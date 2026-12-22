@@ -233,12 +233,9 @@ fn qv2_wanted(decl: V2Decl, full: str, names: Vec<str>, scope: blood.query.Query
 /// Keep the native resolver's package grants in the link query. Dependency definitions can
 /// satisfy C calls without joining the library's public exports or generated header.
 priv fn qv2_library_link(mut request: blood.query.QueryRequest, move target: blood.query.CloseTarget, move link: blood.drive_core.LinkSpec) -> blood.emit.NativeLinkSpec {
-    target.ffi_packages = move link.ffi_packages
+    target.ffi_packages = link.ffi_packages.clone()
     request.parameters.insert(blood.query.close_target_key(), blood_core.packed(target))
-    blood.emit.NativeLinkSpec {
-        inputs: blood.drive_core.LinkInputs { libs: link.libs, lib_dirs: link.lib_dirs, frameworks: link.frameworks, ld_flags: link.ld_flags }
-        c_sources: link.c_sources, include_dirs: link.include_dirs, c_flags: link.c_flags, units: link.units
-    }
+    blood.emit.native_link_from_spec(move link)
 }
 
 fn qv2_host_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, mut request: blood.query.QueryRequest, cmd: Command, decls: Vec<V2Decl>, shape: V2BuildShape) -> Vec<V2Root> needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {

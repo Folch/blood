@@ -123,7 +123,7 @@ test "a receipt reuses a literal __has_include source with zero warm probes and 
 
         // Create `inc/sub/opt.h` inside pre-existing `inc/sub/`: the watched operand directory re-probes -> 10 -> 99!
         npt_write("$dir/inc/sub/opt.h", "#define OPT_VAL 99\n")?
-        let nplan = NativePlan.for_spec(spec.clone(), "$dir/objs", wrap_cc.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
+        let nplan = NativePlan.for_spec(spec.clone(), .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
         let (jobs2, probes2) = native_jobs_with_stats(nplan, mut disk, true)?
         assert probes2 == 1 && !jobs2[0].key.eq(proof1_warm.jobs[0].key)
 
@@ -174,7 +174,7 @@ priv fn npt_assert_bad_dep_rejected(
 ) needs { std.os.Libc } fails { std.os.Errno } {
     npt_write(fake_dep_src, bad_dep)?
     let bad_plan = NativePlan.for_spec(
-        NativeLinkSpec { c_sources: ["$dir/src/ord.c"] },
+        NativeLinkSpec { c_sources: ["$dir/src/ord.c"] }, .Executable,
         "$dir/objs-baddep",
         fake_cc,
         cc,
@@ -337,7 +337,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         npt_write("$dir/parent_hdr.h", "#define PARENT_V 37\n")?
         npt_write("$dir/src/use_parent.c", "#include \"../parent_hdr.h\"\nint use_p(void) { return PARENT_V; }\n")?
         let p_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/use_parent.c"] },
+            NativeLinkSpec { c_sources: ["$dir/src/use_parent.c"] }, .Executable,
             "$dir/objs-parent", cc_path.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test,
         )
         let (p_jobs1, p_probes1) = native_jobs_with_stats(p_plan.clone(), mut disk, true)?
@@ -359,11 +359,11 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             npt_write("$rel_tmp/inc/who.h", "#define WHO_LEN ((int)sizeof(__FILE__))\n")?
             npt_write("$rel_tmp/shim.c", "#include <who.h>\nint fn_len(void) { return WHO_LEN + (int)sizeof(__FILE__); }\n")?
             let rel_plan = NativePlan.for_spec(
-                NativeLinkSpec { c_sources: ["$rel_leaf/shim.c"], include_dirs: ["$rel_leaf/inc"], c_flags: ["-I$rel_leaf/inc"] },
+                NativeLinkSpec { c_sources: ["$rel_leaf/shim.c"], include_dirs: ["$rel_leaf/inc"], c_flags: ["-I$rel_leaf/inc"] }, .Executable,
                 "$dir/objs-rel", cc_path.clone(), cc.clone(), "", .Test,
             )
             let abs_plan = NativePlan.for_spec(
-                NativeLinkSpec { c_sources: ["$rel_tmp/shim.c"], include_dirs: ["$rel_tmp/inc"], c_flags: ["-I$rel_tmp/inc"] },
+                NativeLinkSpec { c_sources: ["$rel_tmp/shim.c"], include_dirs: ["$rel_tmp/inc"], c_flags: ["-I$rel_tmp/inc"] }, .Executable,
                 "$dir/objs-rel", "$dir/no-such-clang", cc.clone(), "", .Test,
             )
             let (rjobs, rprobes) = native_jobs_with_stats(rel_plan, mut disk, true)?
@@ -378,7 +378,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         npt_write("$dir/src/dup_a.c", "int same_body(void) { return 7; }\n")?
         npt_write("$dir/src/dup_b.c", "int same_body(void) { return 7; }\n")?
         let dup_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/dup_a.c", "$dir/src/dup_b.c"] },
+            NativeLinkSpec { c_sources: ["$dir/src/dup_a.c", "$dir/src/dup_b.c"] }, .Executable,
             "$dir/objs-dup", cc_path.clone(), cc.clone(), "", .Test,
         )
         let (dup_jobs, _) = native_jobs_with_stats(dup_plan, mut disk, true)?
@@ -391,8 +391,8 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         { let f1 = std.os.open(drv1.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f1) }; std.os.fchmod(f1.raw, 493u32)? }
         { let f2 = std.os.open(drv2.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f2) }; std.os.fchmod(f2.raw, 493u32)? }
         let libllvm_cc = CcIdentity { version: "libllvm-21\nblake3:1111", target: cc.target.clone(), backend: CcBackend.LibLlvm, flags: cc.flags.clone() }
-        let (lj1, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, "$dir/objs-ll", drv1, libllvm_cc.clone(), "", .Test), mut disk, true)?
-        let (lj2, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, "$dir/objs-ll", drv2, libllvm_cc, "", .Test), mut disk, true)?
+        let (lj1, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, .Executable, "$dir/objs-ll", drv1, libllvm_cc.clone(), "", .Test), mut disk, true)?
+        let (lj2, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, .Executable, "$dir/objs-ll", drv2, libllvm_cc, "", .Test), mut disk, true)?
         assert !lj1[0].key.eq(lj2[0].key)
 
         // `#pragma once` hardlink invalidation: breaking a hardlink between `hl1/once.h` and `hl2/once.h`
@@ -407,7 +407,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             }
             assert blood.drive_core.exit_code(ln_res.status) == 0
             npt_write("$dir/src/use_once.c", "#include \"../hl1/once.h\"\n#include \"../hl2/once.h\"\nint f(void) { return ONCE_V; }\n")?
-            let hl_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_once.c"] }, "$dir/objs-hl", cc_path.clone(), cc.clone(), "", .Test)
+            let hl_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_once.c"] }, .Executable, "$dir/objs-hl", cc_path.clone(), cc.clone(), "", .Test)
             let (hl_jobs1, hl_p1) = native_jobs_with_stats(hl_plan.clone(), mut disk, true)?
             assert hl_p1 == 1 && !hl_jobs1[0].uncertain
             let (_, hl_pwarm) = native_jobs_with_stats(hl_plan.clone(), mut disk, true)?
@@ -424,7 +424,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             }
             assert blood.drive_core.exit_code(ln_imp.status) == 0
             npt_write("$dir/src/use_imp.m", "#import \"../hl1/imp.h\"\n#import \"../hl2/imp.h\"\nint g(void) { return IMP_V; }\n")?
-            let im_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_imp.m"] }, "$dir/objs-hlimp", cc_path.clone(), cc.clone(), "", .Test)
+            let im_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_imp.m"] }, .Executable, "$dir/objs-hlimp", cc_path.clone(), cc.clone(), "", .Test)
             let (im_j1, im_p1) = native_jobs_with_stats(im_plan.clone(), mut disk, true)?
             assert im_p1 == 1 && !im_j1[0].uncertain
             let (_, im_pw) = native_jobs_with_stats(im_plan.clone(), mut disk, true)?
@@ -440,7 +440,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             }
             assert blood.drive_core.exit_code(ln_po.status) == 0
             npt_write("$dir/src/use_po.c", "#include \"../hl1/po.h\"\n#include \"../hl2/po.h\"\nint h(void) { return PO_V; }\n")?
-            let po_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_po.c"] }, "$dir/objs-hlpo", cc_path.clone(), cc.clone(), "", .Test)
+            let po_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_po.c"] }, .Executable, "$dir/objs-hlpo", cc_path.clone(), cc.clone(), "", .Test)
             let (po_j1, po_p1) = native_jobs_with_stats(po_plan.clone(), mut disk, true)?
             assert po_p1 == 1 && !po_j1[0].uncertain
             let (_, po_pw) = native_jobs_with_stats(po_plan.clone(), mut disk, true)?
@@ -456,7 +456,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             }
             assert blood.drive_core.exit_code(ln_pm.status) == 0
             npt_write("$dir/src/use_pm.c", "#define DO(x) _Pragma(#x)\n#include \"../hl1/pm.h\"\n#include \"../hl2/pm.h\"\nint k(void) { return PM_V; }\n")?
-            let pm_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_pm.c"] }, "$dir/objs-hlpm", cc_path.clone(), cc.clone(), "", .Test)
+            let pm_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/use_pm.c"] }, .Executable, "$dir/objs-hlpm", cc_path.clone(), cc.clone(), "", .Test)
             let (pm_j1, pm_p1) = native_jobs_with_stats(pm_plan.clone(), mut disk, true)?
             assert pm_p1 == 1 && !pm_j1[0].uncertain
             let (_, pm_pw) = native_jobs_with_stats(pm_plan.clone(), mut disk, true)?
@@ -480,7 +480,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             native_test_unsetenv("SOURCE_DATE_EPOCH")
             npt_write("$dir/src/clock_now.c", "const char *now_t(void) { return __TIME__; }\nint main(void) { return now_t()[0] != 0; }\n")?
             let dt_spec = NativeLinkSpec { c_sources: ["$dir/src/clock_now.c"] }
-            let dt_plan = NativePlan.for_spec(dt_spec.clone(), "$dir/objs-dt", cc_path.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
+            let dt_plan = NativePlan.for_spec(dt_spec.clone(), .Executable, "$dir/objs-dt", cc_path.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
             let dt_r1 = emit_native_objs(dt_plan.clone(), mut disk)?
             let dt_r2 = emit_native_objs(dt_plan, mut disk)?
             assert dt_r1.spawned == 1 && dt_r2.spawned == 1
@@ -492,7 +492,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         std.os.replace_file("$dir/src/blob.bin", [0xffu8, 0x00u8, '#' , 'i', 'f', ' ', '?', '?', '/', '\n', 0x42u8], std.os.Durability.RenameOnly)?
         npt_write("$dir/src/embed_bin.c", "static const unsigned char DATA[] = {\n#embed \"blob.bin\" suffix(,)\n    0\n};\nint get_b(void) { return DATA[0]; }\n")?
         let emb_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/embed_bin.c"], c_flags: ["-std=c23"] },
+            NativeLinkSpec { c_sources: ["$dir/src/embed_bin.c"], c_flags: ["-std=c23"] }, .Executable,
             "$dir/objs-emb", cc_path.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test,
         )
         let (emb_j1, emb_p1) = native_jobs_with_stats(emb_plan.clone(), mut disk, true)?
@@ -556,7 +556,7 @@ test "caches real system headers stdint.h, stdio.h, and Apple Cocoa/Metal/AVFAud
         npt_write(log_path.clone(), "")?
         let disk = blood.drive_core.system_disk()
         let tflag = blood.drive_core.link_effective_target_flag(cc_identity_target(cc))
-        let base_plan = NativePlan.for_spec(NativeLinkSpec {}, "$dir/objs", wrap_cc, cc.clone(), tflag, blood.drive_core.EmitPurpose.Test)
+        let base_plan = NativePlan.for_spec(NativeLinkSpec {}, .Executable, "$dir/objs", wrap_cc, cc.clone(), tflag, blood.drive_core.EmitPurpose.Test)
         let plan = NativePlan { sources: sources.clone(), ..base_plan }
 
         let (cold_jobs, cold_probes) = native_jobs_with_stats(plan.clone(), mut disk, true)?
@@ -603,7 +603,7 @@ test "batches multiple dirty C sources in parallel and probes only edited source
         npt_write(log_path.clone(), "")?
         let disk = blood.drive_core.system_disk()
         let spec = NativeLinkSpec { c_sources: srcs, include_dirs: ["$dir/inc"] }
-        let plan = NativePlan.for_spec(spec, "$dir/objs", wrap_cc, cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
+        let plan = NativePlan.for_spec(spec, .Executable, "$dir/objs", wrap_cc, cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test)
 
         let (jobs1, probes1) = native_jobs_with_stats(plan.clone(), mut disk, true)?
         assert probes1 == 6 && jobs1.len() == 6
@@ -632,6 +632,10 @@ test "the probe ends with the -Wdate-time flags after every package flag, and li
     let plan = NativePlan { objs_dir: "/o", cc_path: "clang", cc: CcIdentity { version: "", target: "", flags: [] }, target_flag: "--target=x86_64-unknown-linux-gnu", include_dirs: ["/w/inc"] }
     let argv = np_probe_argv(plan, "/w/a.c", ["-std=c23", "-Werror", "-Wno-date-time"], "/t/a.d")
     assert argv == ["clang", "-E", "-MD", "-MF", "/t/a.d", "--target=x86_64-unknown-linux-gnu", "-std=c23", "-Werror", "-Wno-date-time", "-I/w/inc", "-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option", "-o", np_null_out(), "--", "/w/a.c"]
+    let argv_c_out = np_probe_argv_to_lang(plan.cc_path, plan, NativeLang.C, "/w/a.c", ["-std=c23"], plan.include_dirs, "/t/a.d", "/t/a.i")
+    assert argv_c_out == ["clang", "-E", "-MD", "-MF", "/t/a.d", "--target=x86_64-unknown-linux-gnu", "-std=c23", "-I/w/inc", "-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option", "-o", "/t/a.i", "--", "/w/a.c"]
+    let argv_asm = np_probe_argv_to_lang(plan.cc_path, plan, NativeLang.AsmCpp, "/w/a.S", ["-DASM=1"], plan.include_dirs, "/t/a.d", "/t/a.i")
+    assert argv_asm == ["clang", "-E", "-x", "assembler-with-cpp", "-MD", "-MF", "/t/a.d", "--target=x86_64-unknown-linux-gnu", "-DASM=1", "-I/w/inc", "-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option", "-o", "/t/a.i", "--", "/w/a.S"]
     assert np_null_out() == (if std.os.windows() { "NUL" } else { "/dev/null" })
     assert np_date_time("a.c:1:17: warning: expansion of date or time macro is not reproducible [-Wdate-time]\n", [])
     assert !np_date_time("", ["-std=c23"]) && np_date_time("", ["-w"])
@@ -695,7 +699,7 @@ test "Clang's -Wdate-time sees every pasted date or time macro the old scanner m
         let cc = probe_cc(wrap_cc.clone(), .Test)?
         let disk = blood.drive_core.system_disk()
         let tflag = blood.drive_core.link_effective_target_flag(cc_identity_target(cc))
-        let plan = NativePlan { sources, ..NativePlan.for_spec(NativeLinkSpec {}, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test) }
+        let plan = NativePlan { sources, ..NativePlan.for_spec(NativeLinkSpec {}, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test) }
         let (jobs, probes) = native_jobs_with_stats(plan.clone(), mut disk, true)?
         assert probes == headers.len()
         for k in 0..headers.len() {
@@ -709,13 +713,13 @@ test "Clang's -Wdate-time sees every pasted date or time macro the old scanner m
         assert warm == 9 && emit_count_dep_probes(log_path.clone())? == 9
 
         // `-w` silences `-Wdate-time` too, so a `-w` source is treated as reading the clock.
-        let w_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_vdsp_ok.c"], c_flags: ["-w"] }, "$dir/objs-w", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let w_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_vdsp_ok.c"], c_flags: ["-w"] }, .Executable, "$dir/objs-w", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let (w_jobs, _) = native_jobs_with_stats(w_plan, mut disk, true)?
         assert w_jobs[0].force && w_jobs[0].date_time
 
         // With `SOURCE_DATE_EPOCH` a clock-reading source caches (0 warm probes) and the epoch keys it.
         blood.drive_core.host_setenv("SOURCE_DATE_EPOCH", "1700000000")
-        let e_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_cat8.c"] }, "$dir/objs-e", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let e_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_cat8.c"] }, .Executable, "$dir/objs-e", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let (e1, ep1) = native_jobs_with_stats(e_plan.clone(), mut disk, true)?
         assert ep1 == 1 && e1[0].date_time && !e1[0].force && !e1[0].uncertain
         let (e2, ep2) = native_jobs_with_stats(NativePlan { cc_path: "$dir/no-such-clang", ..e_plan.clone() }, mut disk, true)?
@@ -725,7 +729,7 @@ test "Clang's -Wdate-time sees every pasted date or time macro the old scanner m
         assert !e3[0].key.eq(e1[0].key)
 
         // A clean source compiles once and reuses its receipt-checked `.o` with zero spawns.
-        let sal_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_sal_ok.c"] }, "$dir/objs-sal", wrap_cc, cc, tflag, .Test)
+        let sal_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/use_sal_ok.c"] }, .Executable, "$dir/objs-sal", wrap_cc, cc, tflag, .Test)
         let sal_r1 = emit_native_objs(sal_plan.clone(), mut disk)?
         assert sal_r1.spawned == 1 && emit_regular_file_present("${sal_r1.objects[0]}.rcpt", true)
         npt_write(log_path.clone(), "")?
@@ -759,7 +763,7 @@ test "a header new in an existing empty subdirectory shadows a system header, an
 
         // `<sys/types.h>` comes from the system; `inc/sys/` already exists and is empty.
         npt_write("$dir/pkg/src/st.c", "#include <sys/types.h>\nint st;\n")?
-        let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/st.c"], include_dirs: ["$dir/inc"] }, "$dir/objs", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
+        let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/st.c"], include_dirs: ["$dir/inc"] }, .Executable, "$dir/objs", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
         let (j1, p1) = native_jobs_with_stats(plan.clone(), mut disk, true)?
         assert p1 == 1 && !j1[0].uncertain
         let (jw, pw) = native_jobs_with_stats(NativePlan { cc_path: "$dir/no-such-clang", ..plan.clone() }, mut disk, true)?
@@ -770,7 +774,7 @@ test "a header new in an existing empty subdirectory shadows a system header, an
 
         // `"../../outside/x.h"` would be looked up outside every root: probed, never cached.
         npt_write("$dir/pkg/src/up.c", "#if __has_include(\"../../outside/x.h\")\n#endif\nint up;\n")?
-        let up = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/up.c"] }, "$dir/objs-up", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
+        let up = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/up.c"] }, .Executable, "$dir/objs-up", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
         let (u1, _) = native_jobs_with_stats(up.clone(), mut disk, true)?
         assert u1[0].uncertain && !u1[0].force
         let (_, uw) = native_jobs_with_stats(up, mut disk, true)?
@@ -779,7 +783,7 @@ test "a header new in an existing empty subdirectory shadows a system header, an
         // A quoted `..` operand present under its includer and inside a root wins the first lookup.
         npt_write("$dir/pkg/src/opt/y.h", "#define Y 2\n")?
         npt_write("$dir/pkg/src/sub/in.c", "#if __has_include(\"../opt/y.h\")\n#include \"../opt/y.h\"\n#endif\nint in_y = Y;\n")?
-        let inp = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/sub/in.c"], include_dirs: ["$dir/pkg/src"] }, "$dir/objs-in", cc_path, cc, tflag, .Test)
+        let inp = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/sub/in.c"], include_dirs: ["$dir/pkg/src"] }, .Executable, "$dir/objs-in", cc_path, cc, tflag, .Test)
         let (i1, _) = native_jobs_with_stats(inp.clone(), mut disk, true)?
         assert !i1[0].uncertain
         let (_, iw) = native_jobs_with_stats(inp, mut disk, true)?
@@ -913,7 +917,7 @@ test "native preflight rejects @file response flags, trailing extended two-arg f
         npt_write("$dir/plain.c", "int fp(void) { return 2; }\n")?
         // `@/dev/null` expands to nothing, so `-Xlinker` takes the first `-I` and Clang searches the FIFO root.
         let plan_resp = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/main.c"], c_flags: ["-Xlinker", "@/dev/null", "-I", "-I", "$dir/with_fifo"] },
+            NativeLinkSpec { c_sources: ["$dir/main.c"], c_flags: ["-Xlinker", "@/dev/null", "-I", "-I", "$dir/with_fifo"] }, .Executable,
             "$dir/objs_resp", wrap_cc.clone(), cpu_cc.clone(), tflag.clone(), purpose,
         )
         npt_expect_preflight_einval(plan_resp, log_path.clone(), mut disk)?
@@ -923,7 +927,7 @@ test "native preflight rejects @file response flags, trailing extended two-arg f
                 c_sources: ["$dir/main.c"],
                 c_flags: ["-Xlinker"],
                 include_dirs: ["$dir/safe_inc", "$dir/with_fifo"],
-            },
+            }, .Executable,
             "$dir/objs_dangling", wrap_cc.clone(), cpu_cc.clone(), tflag.clone(), purpose,
         )
         npt_expect_preflight_einval(plan_dangling, log_path.clone(), mut disk)?
@@ -934,13 +938,13 @@ test "native preflight rejects @file response flags, trailing extended two-arg f
                     c_sources: ["$dir/main.c"],
                     c_flags: [trailing[i].clone()],
                     include_dirs: ["$dir/safe_inc", "$dir/with_fifo"],
-                },
+                }, .Executable,
                 "$dir/objs_t_$i", wrap_cc.clone(), cpu_cc.clone(), tflag.clone(), purpose,
             )
             npt_expect_preflight_einval(plan, log_path.clone(), mut disk)?
         }
         let plan_z_trail = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/plain.c"], c_flags: ["-z", "-D", "-include"] },
+            NativeLinkSpec { c_sources: ["$dir/plain.c"], c_flags: ["-z", "-D", "-include"] }, .Executable,
             "$dir/objs_z_trail", wrap_cc.clone(), cpu_cc.clone(), tflag.clone(), purpose,
         )
         npt_expect_preflight_einval(plan_z_trail, log_path.clone(), mut disk)?
@@ -963,7 +967,7 @@ test "native preflight rejects @file response flags, trailing extended two-arg f
                     c_flags: ["-Xlinker"],
                     include_dirs: ["$dir/safe_inc", "$dir/with_fifo"],
                 }],
-            },
+            }, .Executable,
             "$dir/objs_unit", wrap_cc.clone(), cpu_cc.clone(), tflag.clone(), purpose,
         )
         npt_expect_preflight_einval(plan_unit, log_path.clone(), mut disk)?
@@ -977,7 +981,7 @@ test "native preflight rejects @file response flags, trailing extended two-arg f
             "x86_64-unknown-linux-gnu",
             true,
         )
-        let plan_cd = NativePlan.for_spec(cd_spec, "$dir/objs_cd_dangling", wrap_cc, cpu_cc, tflag, purpose)
+        let plan_cd = NativePlan.for_spec(cd_spec, .Executable, "$dir/objs_cd_dangling", wrap_cc, cpu_cc, tflag, purpose)
         npt_expect_preflight_einval(plan_cd, log_path, mut disk)?
     }
 }
@@ -1000,7 +1004,7 @@ test "writerless FIFOs fail closed without hanging: as sources or native_objs at
 
         // A FIFO in `c_sources` fails closed with zero spawns.
         let src_failed = try {
-            let _ = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/fifo.c"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), mut disk, false)?
+            let _ = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/fifo.c"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), mut disk, false)?
             false
         } catch {
             blood.drive_core.IoFailed { code, .. } => code == std.os.EINVAL
@@ -1012,14 +1016,14 @@ test "writerless FIFOs fail closed without hanging: as sources or native_objs at
         // A FIFO header, direct or through a link, blocks Clang on open: its one probe is killed at
         // the timeout and the build refused, never compiled.
         npt_write("$dir/inc_fifo.c", "#include \"fifo.h\"\nint f(void) { return 1; }\n")?
-        npt_expect_timeout(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/inc_fifo.c"], include_dirs: ["$dir/inc"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), log_path.clone(), mut disk)?
+        npt_expect_timeout(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/inc_fifo.c"], include_dirs: ["$dir/inc"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), log_path.clone(), mut disk)?
         npt_write("$dir/inc_sym.c", "#include \"sym_fifo.h\"\nint g(void) { return 2; }\n")?
-        npt_expect_timeout(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/inc_sym.c"], include_dirs: ["$dir/inc"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), log_path.clone(), mut disk)?
+        npt_expect_timeout(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/inc_sym.c"], include_dirs: ["$dir/inc"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), log_path.clone(), mut disk)?
 
         // A warm header swapped for a FIFO misses its receipt and the re-probe is bounded too.
         npt_write("$dir/inc/swapped.h", "#define SWAPPED_V 7\n")?
         npt_write("$dir/warm.c", "#include \"swapped.h\"\nint w(void) { return SWAPPED_V; }\n")?
-        let plan_warm = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/warm.c"], include_dirs: ["$dir/inc"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let plan_warm = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/warm.c"], include_dirs: ["$dir/inc"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let _ = emit_native_objs(plan_warm.clone(), mut disk)?
         std.os.unlink("$dir/inc/swapped.h")?
         npt_make_fifo("$dir/inc/swapped.h")?
@@ -1032,7 +1036,7 @@ test "writerless FIFOs fail closed without hanging: as sources or native_objs at
         npt_write("$dir/inc/old_pipe.h", "#define OLD_V 11\n")?
         npt_write("$dir/inc/bridge.h", "#include \"old_pipe.h\"\n#define BRIDGE_V OLD_V\n")?
         npt_write("$dir/stale.c", "#include \"wrap.h\"\n#include \"bridge.h\"\nint s(void) { return WRAP_V + BRIDGE_V; }\n")?
-        let plan_stale = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/stale.c"], include_dirs: ["$dir/inc"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let plan_stale = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/stale.c"], include_dirs: ["$dir/inc"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let r1 = emit_native_objs(plan_stale.clone(), mut disk)?
         std.os.unlink("$dir/inc/foo")?
         std.os.mkdir_all("$dir/inc/foo")?
@@ -1053,7 +1057,7 @@ test "writerless FIFOs fail closed without hanging: as sources or native_objs at
         npt_write("$dir/hi/shadowed.h", "#define SHADOW_V 42\n")?
         npt_make_fifo("$dir/lo/shadowed.h")?
         npt_write("$dir/shadow.c", "#include \"shadowed.h\"\nint shadow_fn(void) { return SHADOW_V; }\n")?
-        let r_sh = emit_native_objs(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/shadow.c"], include_dirs: ["$dir/hi", "$dir/lo"] }, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), mut disk)?
+        let r_sh = emit_native_objs(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/shadow.c"], include_dirs: ["$dir/hi", "$dir/lo"] }, .Executable, "$dir/objs", wrap_cc.clone(), cc.clone(), tflag.clone(), .Test), mut disk)?
         assert r_sh.objects.len() == 1
 
         // A FIFO in `native_objs` fails closed without blocking.
@@ -1196,7 +1200,7 @@ test "external allow_ffi c_sources confinement blocks host, dotdot, symlink, pre
             sources: ["$pkg/ok.c"], include_dirs: ["$pkg/inc"], c_flags: ["-std=c23"],
         }
         let ok_spec = NativeLinkSpec { c_sources: ["$pkg/ok.c"], include_dirs: ["$pkg/inc"], c_flags: ["-std=c23"], units: [ok_unit] }
-        let ok_plan = NativePlan.for_spec(ok_spec, "$dir/objs-ok", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
+        let ok_plan = NativePlan.for_spec(ok_spec, .Executable, "$dir/objs-ok", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
         assert ok_plan.sources[0].external && ok_plan.sources[0].pkg == "good_ext"
         let r_ok = emit_native_objs(ok_plan.clone(), mut disk)?
         assert r_ok.objects.len() == 1 && r_ok.spawned == 1
@@ -1393,7 +1397,7 @@ test "external allow_ffi c_sources confinement blocks host, dotdot, symlink, pre
         }
         let dd_abs = np_lexical_abs_preserve_case("$pkg/dd_inc.c")
         let dd_bytes = np_disk_read_regular(mut disk, dd_abs.clone())?
-        let ext_dc = native_dep_cache_path(reused_ext.clone(), dd_abs.clone(), np_c_driver_id(reused_ext.clone(), disk), native_with_external_no_asm([], true), dd_bytes.view_of())
+        let ext_dc = native_dep_cache_path(reused_ext.clone(), dd_abs.clone(), np_c_driver_id(reused_ext.clone(), disk), native_with_external_no_asm([], true), dd_bytes.view_of(), NativeLang.C, "", blood.zero_hash())
         assert ext_dc != loc_jobs[0].dep_cache
         let bogus_rcpt = std.bytes.of_str("#b2-hdr3:deadbeef:deadbeef:0\n$dir/x.o: $dd_abs $pkg/../secret_hdr.h\n")
         std.os.replace_file(ext_dc, bogus_rcpt.view_of(), std.os.Durability.RenameOnly)?
@@ -1774,7 +1778,7 @@ priv fn npt_assert_stale_dt0_rejected(
     let dc = "${plan.objs_dir}/stale.d"
     npt_write(dc.clone(), "#b2-hdr3:${hdr0.hex()}:${guard.hex()}:0\nx.o: $src_abs $hdr_abs\n")?
     let check_memo = NativeProbeMemo.new()
-    assert np_try_receipt(mut disk, mut check_memo, plan, s, dc, src_abs, roots, flags)? is .None
+    assert np_try_receipt(mut disk, mut check_memo, plan, s, dc, src_abs, "", roots, flags)? is .None
 }
 
 test "relative dotdot includes watch their resolved parent dir and check computed or climbing __has_include while leaving system climbs non-local" {
@@ -1796,7 +1800,7 @@ test "relative dotdot includes watch their resolved parent dir and check compute
         npt_write("$dir/pkg/parent_hdr.h", "#include \"helper.h\"\n#define PV HV\n")?
         npt_write("$dir/pkg/src/use_parent.c", "#include \"../parent_hdr.h\"\nint use_p(void) { return PV; }\n")?
         let p_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/pkg/src/use_parent.c"], include_dirs: ["$dir/pkg/fallback"] },
+            NativeLinkSpec { c_sources: ["$dir/pkg/src/use_parent.c"], include_dirs: ["$dir/pkg/fallback"] }, .Executable,
             "$dir/objs-p1", cc_path.clone(), cc.clone(), tflag.clone(), .Test,
         )
         let (j1, pr1) = native_jobs_with_stats(p_plan.clone(), mut disk, true)?
@@ -1810,7 +1814,7 @@ test "relative dotdot includes watch their resolved parent dir and check compute
         // Computed and climbing `__has_include` inside `../` headers are treated as local and never cached.
         npt_write("$dir/pkg/parent_comp.h", "#define M \"helper.h\"\n#if __has_include(M)\n#define CV 1\n#else\n#define CV 0\n#endif\n")?
         npt_write("$dir/pkg/src/use_comp.c", "#include \"../parent_comp.h\"\nint use_c(void) { return CV; }\n")?
-        let c_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/use_comp.c"] }, "$dir/objs-pc", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
+        let c_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/use_comp.c"] }, .Executable, "$dir/objs-pc", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
         let (cj1, cp1) = native_jobs_with_stats(c_plan.clone(), mut disk, true)?
         assert cp1 == 1 && cj1[0].uncertain && !cj1[0].force
         let (_, cp2) = native_jobs_with_stats(c_plan, mut disk, true)?
@@ -1818,7 +1822,7 @@ test "relative dotdot includes watch their resolved parent dir and check compute
 
         npt_write("$dir/pkg/parent_climb.h", "#if __has_include(\"../../outside.h\")\n#define CLV 1\n#else\n#define CLV 0\n#endif\n")?
         npt_write("$dir/pkg/src/use_climb.c", "#include \"../parent_climb.h\"\nint use_cl(void) { return CLV; }\n")?
-        let cl_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/use_climb.c"] }, "$dir/objs-pcl", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
+        let cl_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/pkg/src/use_climb.c"] }, .Executable, "$dir/objs-pcl", cc_path.clone(), cc.clone(), tflag.clone(), .Test)
         let (clj1, clp1) = native_jobs_with_stats(cl_plan.clone(), mut disk, true)?
         assert clp1 == 1 && clj1[0].uncertain && !clj1[0].force
         let (_, clp2) = native_jobs_with_stats(cl_plan, mut disk, true)?
@@ -1830,7 +1834,7 @@ test "relative dotdot includes watch their resolved parent dir and check compute
         npt_write("$dir/mh/a/b.h", "#include \"../c.h\"\n")?
         npt_write("$dir/mh/src/u.c", "#include \"../a/b.h\"\nint use_m(void) { return MC; }\n")?
         let m_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/mh/src/u.c"], include_dirs: ["$dir/mh/fallback"] },
+            NativeLinkSpec { c_sources: ["$dir/mh/src/u.c"], include_dirs: ["$dir/mh/fallback"] }, .Executable,
             "$dir/objs-mh", cc_path, cc, tflag, .Test,
         )
         let (mj1, mp1) = native_jobs_with_stats(m_plan.clone(), mut disk, true)?
@@ -1899,7 +1903,7 @@ test "climbing __has_include through a symlinked directory refuses caching when 
         let in_c = "$dir/pkg/src/sub/in.c"
         npt_write(in_c.clone(), "#if __has_include(\"../opt/y.h\")\nint has_y = 1;\n#endif\nint ok = 0;\n")?
         let p = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: [in_c.clone()], include_dirs: ["$dir/pkg/src"] },
+            NativeLinkSpec { c_sources: [in_c.clone()], include_dirs: ["$dir/pkg/src"] }, .Executable,
             "$dir/objs-h2", cc_path.clone(), cc.clone(), tflag.clone(), .Test,
         )
         let (j1, pr1) = native_jobs_with_stats(p.clone(), mut disk, true)?
@@ -1921,7 +1925,7 @@ test "climbing __has_include through a symlinked directory refuses caching when 
         // A symlink that stays inside `roots` at a different depth also diverges from its lexical parent.
         npt_write("$dir/pkg/src/sub2/in2.c", "#if __has_include(\"../opt/z.h\")\nint has_z = 1;\n#endif\nint ok2 = 0;\n")?
         let p_in = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/pkg/src/sub2/in2.c"], include_dirs: ["$dir/pkg/src"] },
+            NativeLinkSpec { c_sources: ["$dir/pkg/src/sub2/in2.c"], include_dirs: ["$dir/pkg/src"] }, .Executable,
             "$dir/objs-h2-in", cc_path, cc, tflag, .Test,
         )
         let (ji1, pri1) = native_jobs_with_stats(p_in.clone(), mut disk, true)?
@@ -2013,7 +2017,7 @@ test "local system_header pragmas, local -isystem clock macros, and non-adjacent
         for idx in 0..sh_cases.len() {
             let (spath, body) = sh_cases[idx]
             npt_write(spath.clone(), body.clone())?
-            let sp = NativePlan.for_spec(NativeLinkSpec { c_sources: [spath.clone()] }, "$dir/objs-sh-$idx", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+            let sp = NativePlan.for_spec(NativeLinkSpec { c_sources: [spath.clone()] }, .Executable, "$dir/objs-sh-$idx", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
             let (sj, _) = native_jobs_with_stats(sp, mut disk, true)?
             assert sj[0].date_time && sj[0].force && sj[0].uncertain
         }
@@ -2023,26 +2027,26 @@ test "local system_header pragmas, local -isystem clock macros, and non-adjacent
         npt_write("$dir/vendor/clean.h", "#define VCLEAN 42\n")?
         npt_write("$dir/src/u_vclock.c", "#include <clock.h>\nint fvc(void) { return vt[0]; }\n")?
         npt_write("$dir/src/u_vclean.c", "#include <clean.h>\nint fvcl(void) { return VCLEAN; }\n")?
-        let split_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem", "$dir/vendor"] }, "$dir/objs-vs", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let split_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem", "$dir/vendor"] }, .Executable, "$dir/objs-vs", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let (vsj, _) = native_jobs_with_stats(split_p.clone(), mut disk, true)?
         assert vsj[0].date_time && vsj[0].force && vsj[0].uncertain
-        let join_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem$dir/vendor"] }, "$dir/objs-vj", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let join_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem$dir/vendor"] }, .Executable, "$dir/objs-vj", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let (vjj, _) = native_jobs_with_stats(join_p, mut disk, true)?
         assert vjj[0].date_time && vjj[0].force && vjj[0].uncertain
 
-        let clean_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclean.c"], c_flags: ["-isystem", "$dir/vendor"] }, "$dir/objs-vc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let clean_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclean.c"], c_flags: ["-isystem", "$dir/vendor"] }, .Executable, "$dir/objs-vc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let (vc1, vcp1) = native_jobs_with_stats(clean_p.clone(), mut disk, true)?
         assert vcp1 == 1 && !vc1[0].date_time && !vc1[0].force && !vc1[0].uncertain
         let (vcw, vcpw) = native_jobs_with_stats(NativePlan { cc_path: "$dir/no-such-clang", ..clean_p }, mut disk, true)?
         assert vcpw == 0 && vcw[0].key.eq(vc1[0].key)
 
         // Pre-fix `#b2-hdr3:` receipts with `date_time = 0` are rejected for both cases.
-        let gcc_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_gcc.c"] }, "$dir/objs-stale-gcc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let gcc_p = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_gcc.c"] }, .Executable, "$dir/objs-stale-gcc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         npt_assert_stale_dt0_rejected(gcc_p, "$dir/src/u_gcc.c", "$dir/src/sh_gcc.h", mut disk)?
         npt_assert_stale_dt0_rejected(split_p, "$dir/src/u_vclock.c", "$dir/vendor/clock.h", mut disk)?
 
         // A `system_header` pragma outside `local_roots` (and inside a system SDK tree) is ignored.
-        let sdk_plan = NativePlan.for_spec(NativeLinkSpec {}, "$dir/objs-sdkm", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let sdk_plan = NativePlan.for_spec(NativeLinkSpec {}, .Executable, "$dir/objs-sdkm", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let sdk_memo = NativeProbeMemo.new()
         let sh_b = std.bytes.of_str("#pragma GCC system_header\n")
         let _ = np_memo_put(mut sdk_memo, "/usr/include/stdint.h", sh_b.view_of())
@@ -2053,7 +2057,7 @@ test "local system_header pragmas, local -isystem clock macros, and non-adjacent
 
         // With `SOURCE_DATE_EPOCH` set, both compile cleanly, cache warmly, and bind the epoch and header mtime.
         blood.drive_core.host_setenv("SOURCE_DATE_EPOCH", "1700000000")
-        let ep_gcc = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_gcc.c"] }, "$dir/objs-ep-gcc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
+        let ep_gcc = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_gcc.c"] }, .Executable, "$dir/objs-ep-gcc", quiet_cc.clone(), cc.clone(), tflag.clone(), .Test)
         let r_eg = emit_native_objs(ep_gcc.clone(), mut disk)?
         assert r_eg.spawned == 1 && r_eg.objects.len() == 1
         let (eg1, egp1) = native_jobs_with_stats(NativePlan { cc_path: "$dir/no-such-clang", ..ep_gcc.clone() }, mut disk, true)?
@@ -2063,7 +2067,7 @@ test "local system_header pragmas, local -isystem clock macros, and non-adjacent
         assert !eg2[0].key.eq(eg1[0].key)
 
         let _ = std.sys.Process.run_status(std.sys.argv_command(["touch", "-t", "200001011200", "$dir/vendor/clock.h"]))?
-        let ep_vc = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem", "$dir/vendor"] }, "$dir/objs-ep-vc", quiet_cc, cc, tflag, .Test)
+        let ep_vc = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/u_vclock.c"], c_flags: ["-isystem", "$dir/vendor"] }, .Executable, "$dir/objs-ep-vc", quiet_cc, cc, tflag, .Test)
         let (ev1, evp1) = native_jobs_with_stats(ep_vc.clone(), mut disk, true)?
         assert evp1 == 1 && ev1[0].date_time && !ev1[0].force && !ev1[0].uncertain
         let (evw, evpw) = native_jobs_with_stats(NativePlan { cc_path: "$dir/no-such-clang", ..ep_vc.clone() }, mut disk, true)?
@@ -2090,7 +2094,7 @@ test "fallback dotdot includes through a later search directory fail closed inst
         npt_write("$dir/other/cfg.h", "#define CFG_V 11\n")?
         npt_write("$dir/src/main.c", "#include \"../cfg.h\"\nint cfg(void) { return CFG_V; }\n")?
         let q_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/main.c"], include_dirs: ["$dir/other/inc"] },
+            NativeLinkSpec { c_sources: ["$dir/src/main.c"], include_dirs: ["$dir/other/inc"] }, .Executable,
             "$dir/objs-fb-q", cc_path.clone(), cc.clone(), tflag.clone(), .Test,
         )
         let (j1, pr1) = native_jobs_with_stats(q_plan.clone(), mut disk, true)?
@@ -2103,7 +2107,7 @@ test "fallback dotdot includes through a later search directory fail closed inst
         npt_write("$dir/other/inc/keep.h", "#include \"../cfg3.h\"\n")?
         npt_write("$dir/src/both.c", "#include \"keep.h\"\n#include \"../cfg3.h\"\nint both(void) { return CFG3_V; }\n")?
         let b_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/both.c"], include_dirs: ["$dir/other/inc"] },
+            NativeLinkSpec { c_sources: ["$dir/src/both.c"], include_dirs: ["$dir/other/inc"] }, .Executable,
             "$dir/objs-fb-b", cc_path.clone(), cc.clone(), tflag.clone(), .Test,
         )
         let (bj1, bp1) = native_jobs_with_stats(b_plan.clone(), mut disk, true)?
@@ -2115,7 +2119,7 @@ test "fallback dotdot includes through a later search directory fail closed inst
         npt_write("$dir/other/cfg2.h", "#define CFG2_V 21\n")?
         npt_write("$dir/src/main_ang.c", "#include <../cfg2.h>\nint cfg2(void) { return CFG2_V; }\n")?
         let a_plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/main_ang.c"], include_dirs: ["$dir/dir1/sub", "$dir/other/inc"] },
+            NativeLinkSpec { c_sources: ["$dir/src/main_ang.c"], include_dirs: ["$dir/dir1/sub", "$dir/other/inc"] }, .Executable,
             "$dir/objs-fb-a", cc_path, cc, tflag, .Test,
         )
         let (aj1, ap1) = native_jobs_with_stats(a_plan.clone(), mut disk, true)?
@@ -2218,7 +2222,7 @@ test "climbing and absolute __has_include_next operands fail closed even when a 
         npt_write(h_path.clone(), h_body.clone())?
         npt_write("$dir/src/m.c", "#include \"sub/h.h\"\nint v = HAS_NEXT;\n")?
         let plan = NativePlan.for_spec(
-            NativeLinkSpec { c_sources: ["$dir/src/m.c"], include_dirs: ["$dir/inc1", "$dir/inc2"] },
+            NativeLinkSpec { c_sources: ["$dir/src/m.c"], include_dirs: ["$dir/inc1", "$dir/inc2"] }, .Executable,
             "$dir/objs-next", cc_path, cc, tflag, .Test,
         )
         let (j1, pr1) = native_jobs_with_stats(plan.clone(), mut disk, true)?
@@ -3606,5 +3610,85 @@ test "native_probe: Windows cross-compile accepts SDK headers via INCLUDE and SD
         let (esc_roots, esc_files) = np_system_header_roots(win_root_plan, mut esc_memo)
         assert np_check_external_dep_entry(ctx, esc_roots, esc_files, "/etc/passwd", true, mut esc_memo) is .Some(_)
         assert np_check_external_dep_entry(ctx, esc_roots, esc_files, "$self_sdk/top.h", true, mut esc_memo) is .Some(_)
+    }
+}
+
+test "native_probe: macro-free x86 prefixes stay cached while dynamic directives fail closed" {
+    let x64 = np_asm_syntax_for_triple("x86_64-unknown-linux-gnu")
+    let mac_x64 = np_asm_syntax_for_triple("x86_64-apple-macosx15.0")
+
+    // Macro-free x86 prefixes (including GD TLS calls), `rep` instruction prefix, and AT&T
+    // immediates stay cached on both ELF and Apple x86_64.
+    for safe in [
+        "data16 data16 rex64 call __tls_get_addr@PLT\n",
+        "DATA16 DATA16 REX64 call foo\n",
+        "cs: nop\ncs movq %rax, %rbx\n",
+        "xacquire lock addq $$1, (%rdi)\nxrelease movq $$0, (%rdi)\n",
+        "rep movsb\n",
+        "movl $$42, %eax\nmovl $$0x10, %ecx\n",
+    ] {
+        let sb = std.bytes.of_str(safe)
+        assert !np_scan_asm_file_refs(sb.view_of(), x64).has_computed
+        assert !np_scan_asm_file_refs(sb.view_of(), mac_x64).has_computed
+    }
+
+    // Any dynamic or alternate-syntax directive (bare, uppercase, prefixed, glued, or quoted) and
+    // any bare `\` outside comments/strings/char literals fail closed.
+    for bad in [
+        (".macro M\n.endm\n", ".macro"),
+        (".MACRO M\n.endm\n", ".MACRO"),
+        (".irp v, 0, 1\nnop\n.endr\n", ".irp"),
+        (".irpc c, 01\nnop\n.endr\n", ".irpc"),
+        (".rept 2\nnop\n.endr\n", ".rept"),
+        (".rep 2\nnop\n.endr\n", ".rep"),
+        (".altmacro\n", ".altmacro"),
+        (".intel_syntax noprefix\nmov eax, 1\n", ".intel_syntax"),
+        ("cs .altmacro\n", ".altmacro"),
+        ("DATA16 REX64 .macro N a:vararg\n.endm\n", ".macro"),
+        ("\".macro\" M\n.endm\n", "\".macro\""),
+        (".cfi_escape 1U.macro K\n.endm\n", ".macro"),
+        ("cs \\a\\()macro\n", "\\"),
+        ("cs/ \\a\\()macro\n", "\\"),
+        ("isr_\\n:\n  ret\n", "isr_\\n"),
+    ] {
+        let sb = std.bytes.of_str(bad.0)
+        let sc = np_scan_asm_file_refs(sb.view_of(), x64)
+        assert sc.has_computed && sc.computed_tok == bad.1
+    }
+
+    // Prefixed/pasted mid-statement `.incbin` still records literal paths so escapes are refused.
+    let cp_inc = np_scan_asm_file_refs(b"cs .incbin \"/etc/passwd\"\n", x64)
+    assert cp_inc.has_computed && cp_inc.computed_tok == ".incbin" && cp_inc.refs.len() == 1u64 && cp_inc.refs[0].1 == "/etc/passwd"
+    let cp_dot = np_scan_asm_file_refs(b"c\\p.incbin \"/etc/passwd\"\n", x64)
+    assert cp_dot.has_computed && cp_dot.refs.len() == 1u64 && cp_dot.refs[0].1 == "/etc/passwd"
+
+    // Probe jobs stay cached for macro-free TLS sequences and mark macro, pasted, and
+    // transitively `.include`d macro files uncached (`force && uncertain`).
+    provide { std.os.Libc } {
+        let dir = npt_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "$dir/tls.s", std.bytes.of_str("tls: movl $$42, %eax\ndata16 data16 rex64 call foo\nret\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/isr.s", std.bytes.of_str(".macro ISR n\nisr_\\n: ret\n.endm\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/cs.s", std.bytes.of_str("cs \\a\\()macro\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/defs.inc", std.bytes.of_str(".macro K\n.endm\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/via_inc.s", std.bytes.of_str(".include \"defs.inc\"\nnop\n"))?
+        let plan = NativePlan {
+            objs_dir: "$dir/objs", cc_path: "clang",
+            cc: CcIdentity { version: "test clang", target: "x86_64-unknown-linux-gnu", flags: [] },
+            target_flag: "--target=x86_64-unknown-linux-gnu",
+            sources: [
+                NativeSource { path: "$dir/tls.s", confine_root: dir.clone(), lang: NativeLang.AsmRaw },
+                NativeSource { path: "$dir/isr.s", confine_root: dir.clone(), lang: NativeLang.AsmRaw },
+                NativeSource { path: "$dir/cs.s", confine_root: dir.clone(), lang: NativeLang.AsmRaw },
+                NativeSource { path: "$dir/via_inc.s", confine_root: dir.clone(), lang: NativeLang.AsmRaw, asm_deps: ["$dir/defs.inc"] },
+            ],
+        }
+        let (jobs, probes) = native_jobs_with_stats(plan, mut disk, true)?
+        assert probes == 0u64 && jobs.len() == 4u64
+        assert !jobs[0].force && !jobs[0].uncertain
+        assert jobs[1].force && jobs[1].uncertain
+        assert jobs[2].force && jobs[2].uncertain
+        assert jobs[3].force && jobs[3].uncertain
     }
 }

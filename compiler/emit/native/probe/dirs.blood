@@ -445,6 +445,7 @@ priv fn np_dotdots_all_direct(
         }
         let (has_nonlit_inc, dd_includes) = match memo.files.get_view(memo_key) {
             .Some(f) => {
+                if !f.scanned { return false }
                 if !is_dd && !f.has_nonlit_inc && f.dd_includes.len() == 0 { continue }
                 (f.has_nonlit_inc, f.dd_includes.clone())
             }
@@ -542,7 +543,7 @@ priv fn np_watched_dirs(
     for p in paths {
         let (computed_op, operands) = match memo.files.get_view(p) {
             .Some(f) => {
-                if f.scan_overflow { return .None }
+                if !f.scanned || f.scan_overflow { return .None }
                 if !f.computed_op && f.operands.len() == 0 { continue }
                 (f.computed_op, f.operands.clone())
             }
