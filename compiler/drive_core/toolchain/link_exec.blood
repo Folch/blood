@@ -42,9 +42,8 @@ priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInpu
     std.os.mkdir(scratch_dir.clone(), 448u32)?
     let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
     scratch.scratch_dir = .Some(scratch_dir.clone())
-    if plan.target.obj_format() is compiler.ObjFormat.Coff {
-        let pdb_mode = if win_ld_flags_has_pdb(inputs.ld_flags) { WinPdbMode.External } else { WinPdbMode.Managed }
-        let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, pdb_mode)
+    if plan.target.is_coff() {
+        let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, win_pdb_mode_for(plan.target.profile(), inputs.ld_flags))
         let mk_err: Option<i32> = try {
             std.os.mkdir(st.stage_dir.clone(), 448u32)?
             .None
@@ -288,7 +287,7 @@ fn direct_link_command(
     let target = plan.target
     match target.obj_format() {
         compiler.ObjFormat.Coff => {
-            if !(std.os.target() is .Windows) || !win_direct_lld_enabled_from(env_text("BLOOD_WIN_DIRECT_LLD")) { return .None }
+            if !target.is_windows() || !(std.os.target() is .Windows) || !win_direct_lld_enabled_from(env_text("BLOOD_WIN_DIRECT_LLD")) { return .None }
             let .Some(tc) = discover_win_lld_toolchain_cached(toolchain_cache_dir(), paths.cc_prog, target) else { return .None }
             let .Some(argv) = link_win_lld_argv(plan, inputs, paths.rsp, paths.link_out, tc.lib_paths) else { return .None }
             Option.Some((link_cc_command(tc.lld_link, argv, false), false))
