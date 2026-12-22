@@ -18,7 +18,10 @@ namespace blood.drive_core;
 /// `<rt_prefix>_*` ([[cdylib_host_hooks_for]]); empty keeps the `blood_*` spellings.
 /// `debug_symbols` requests an ELF build ID and asks macOS linked images to run `dsymutil` into a staged `.dSYM` bundle and
 /// publish it atomically beside `out_path` (set only for `--symbols`, never plain `--dev`).
-pub struct LinkPlan { objects: Vec<str>, out_path: str, purpose: EmitPurpose = EmitPurpose.Test, target: Target, keep_syms: bool = false, debug_symbols: bool = false, kind: LinkKind = LinkKind.Executable, export_symbols: Option<Vec<str>> = Option.None, state_abi: Option<compiler.StateAbiHash> = Option.None, thinlto_cache_dir: Option<str> = Option.None, wasm_lto_features: str = "", lto_cpu: str = "", lto_features: str = "", knobs: LinkKnobs = LinkKnobs {}, rt_prefix: str = "" }
+/// `strip_group_other_write` clears group/other write and special bits (`mode & 0o755`) on the
+/// staged primary output on POSIX before stamping or publishing (used by `blood run` so permissive
+/// umasks never leave a group/world-writable cached binary without mutating process-wide `umask`).
+pub struct LinkPlan { objects: Vec<str>, out_path: str, purpose: EmitPurpose = EmitPurpose.Test, target: Target, keep_syms: bool = false, debug_symbols: bool = false, kind: LinkKind = LinkKind.Executable, export_symbols: Option<Vec<str>> = Option.None, state_abi: Option<compiler.StateAbiHash> = Option.None, thinlto_cache_dir: Option<str> = Option.None, wasm_lto_features: str = "", lto_cpu: str = "", lto_features: str = "", knobs: LinkKnobs = LinkKnobs {}, rt_prefix: str = "", strip_group_other_write: bool = false }
 
 @derive(Eq, bind.Pack, Copy)
 pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib }

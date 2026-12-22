@@ -548,6 +548,7 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         lto_features,
         knobs,
         rt_prefix: plan.rt_prefix.clone(),
+        strip_group_other_write: plan.strip_group_other_write,
     }
 }
 
