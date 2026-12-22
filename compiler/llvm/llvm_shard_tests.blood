@@ -36,7 +36,7 @@ priv fn shard_test_fn(sym: str, ret: str, body: str, looped: bool) -> IrFnDef {
     IrFnDef { sym: sym.clone(), linkage: IrLinkage.Internal, ret: ret.clone(), params: "", decl_params: "", attrs: "", dbg: "", allocas: Vec.new(), body: body.clone(), looped }
 }
 
-pub fn new_assembly() -> ShardAssembly { ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [], debug_flag: Option.None } }
+pub fn new_assembly() -> ShardAssembly { ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [] } }
 
 pub fn shard_test_literals(mut wire: BirWire) {
     wire.module.types.push(BirTypeNode.Str)
@@ -841,4 +841,111 @@ test "shard_finish sorts empty, singleton, and over-256 rows identically in forw
     let fwd_ir = shard_rows_ir(fwd)?
     assert fwd_ir == shard_rows_ir(rev)?
     assert std.text.count(fwd_ir, "declare void @k_") == 270
+}
+
+priv fn mod_flags_row(ids_text: str) -> EmitRow {
+    EmitRow { kind: RowKind.ModuleFlags, key: "", text: ids_text.clone() }
+}
+
+priv fn mod_flags_err(rows: Vec<EmitRow>) -> str {
+    try {
+        let asm = ShardAssembly {}
+        for r in rows { shard_add_row(mut asm, r)? }
+        let _ = shard_finish(asm, ShardConfig { target: "x86_64-unknown-linux-gnu" })?
+        ""
+    } catch { BodyGap { reason } => reason }
+}
+
+test "shard module flags deduplicate matching payloads, merge distinct keys, and fail closed on conflicts" {
+    // 1. Matching payloads under distinct node IDs deduplicate identically in either order
+    //    (even when ModuleFlags arrives before its metadata node rows, as metadata_rows emits).
+    let u1: Vec<EmitRow> = [
+        mod_flags_row("!llvm.module.flags = !{!4, !5}\n"),
+        named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+        named_row("!5", "!5 = !{i32 2, !\"Debug Info Version\", i32 3}"),
+    ]
+    let u2: Vec<EmitRow> = [
+        mod_flags_row("!llvm.module.flags = !{!42, !43}\n"),
+        named_row("!42", "!42 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+        named_row("!43", "!43 = !{i32 2, !\"Debug Info Version\", i32 3}"),
+    ]
+    let u3: Vec<EmitRow> = [
+        mod_flags_row("!llvm.module.flags = !{!90200}\n"),
+        named_row("!90200", "!90200 = !{i32 1, !\"Code Model\", i32 2}"),
+    ]
+    let fwd: Vec<EmitRow> = []
+    for r in u1 { fwd.push(r.clone()) }
+    for r in u2 { fwd.push(r.clone()) }
+    for r in u3 { fwd.push(r.clone()) }
+    let rev: Vec<EmitRow> = []
+    for r in u3 { rev.push(r.clone()) }
+    for r in u2 { rev.push(r.clone()) }
+    for r in u1 { rev.push(r.clone()) }
+    let ir_fwd = shard_rows_ir(fwd)?
+    let ir_rev = shard_rows_ir(rev)?
+    assert std.text.count(ir_fwd, "!llvm.module.flags =") == 1u64
+    assert ir_fwd.contains("!llvm.module.flags = !{!4, !5, !90200}\n")
+    assert ir_fwd == ir_rev
+
+    // Verify numeric ID ordering (!100 < !90200, not lexicographic "!100" < "!4").
+    let ir_num = shard_rows_ir([
+        mod_flags_row("!llvm.module.flags = !{!100}\n"),
+        named_row("!100", "!100 = !{i32 1, !\"Code Model\", i32 2}"),
+        mod_flags_row("!llvm.module.flags = !{!4}\n"),
+        named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+    ])?
+    assert ir_num.contains("!llvm.module.flags = !{!4, !100}\n")
+
+    // 2. Conflicting value for the same flag key fails closed.
+    let e_val = mod_flags_err([
+        mod_flags_row("!llvm.module.flags = !{!4}\n"),
+        named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+        mod_flags_row("!llvm.module.flags = !{!42}\n"),
+        named_row("!42", "!42 = !{i32 7, !\"Dwarf Version\", i32 5}"),
+    ])
+    assert e_val.contains("Dwarf Version")
+
+    // 3. Conflicting merge behavior for the same flag key fails closed.
+    let e_beh = mod_flags_err([
+        mod_flags_row("!llvm.module.flags = !{!4}\n"),
+        named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+        mod_flags_row("!llvm.module.flags = !{!42}\n"),
+        named_row("!42", "!42 = !{i32 1, !\"Dwarf Version\", i32 4}"),
+    ])
+    assert e_beh.contains("Dwarf Version")
+
+    // 4. Intra-row conflict fails closed.
+    let e_intra = mod_flags_err([
+        mod_flags_row("!llvm.module.flags = !{!4, !5}\n"),
+        named_row("!4", "!4 = !{i32 1, !\"Code Model\", i32 1}"),
+        named_row("!5", "!5 = !{i32 1, !\"Code Model\", i32 2}"),
+    ])
+    assert e_intra.contains("Code Model")
+
+    // 5. Dangling metadata node fails closed.
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!999}\n")]) != ""
+
+    // 6. Malformed ModuleFlags header or tuple payload fails closed.
+    assert mod_flags_err([mod_flags_row("")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!4, }\n"), named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!4} trailing\n"), named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{4}\n")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!04}\n"), named_row("!04", "!04 = !{i32 7, !\"Dwarf Version\", i32 4}")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!4294967296}\n"), named_row("!4294967296", "!4294967296 = !{i32 7, !\"Dwarf Version\", i32 4}")]) != ""
+    let ir_max = shard_rows_ir([
+        mod_flags_row("!llvm.module.flags = !{!4294967295}\n"),
+        named_row("!4294967295", "!4294967295 = !{i32 1, !\"Code Model\", i32 2}"),
+        mod_flags_row("!llvm.module.flags = !{!4}\n"),
+        named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\", i32 4}"),
+    ])?
+    assert ir_max.contains("!llvm.module.flags = !{!4, !4294967295}\n")
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!4}\n"), named_row("!4", "!4 = !{i32 7, !\"Dwarf Version\"}")]) != ""
+    assert mod_flags_err([mod_flags_row("!llvm.module.flags = !{!4}\n"), named_row("!4", "!4 = !{i32 7, i32 4, i32 4}")]) != ""
+
+    // 7. Outside judge: merged !llvm.module.flags compiles cleanly with clang-23.
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "mod_flags_merged", ir_fwd)?
+    }
 }

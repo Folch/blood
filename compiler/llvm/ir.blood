@@ -227,10 +227,11 @@ pub struct ShardConfig { target: str }
 @derive(Eq, Copy)
 pub enum DeclKind { RuntimeFn, UserFn, SymbolAddr, ExternalGlobal }
 /// What a record is to the shard: a definition replaces the declarations of its key, debug-unit
-/// lists (keyed by compile-unit node) merge, `ModuleFlags` is first-wins (only the first
-/// module-flag row is kept; every unit emits the same flags), `Used` / `CompilerUsed` coalesce
-/// into trailing `@llvm.used` / `@llvm.compiler.used` arrays, and every other record must agree
-/// with its key's earlier copy.
+/// lists (keyed by compile-unit node) merge, `ModuleFlags` entries merge by LLVM flag key in
+/// `shard_finish` (deduplicating identical resolved tuples by lowest numeric metadata node ID and
+/// failing closed with [[BodyGap]] on conflicting payloads or missing/malformed nodes), `Used` /
+/// `CompilerUsed` coalesce into trailing `@llvm.used` / `@llvm.compiler.used` arrays, and every
+/// other record must agree with its key's earlier copy.
 @derive(Copy)
 pub enum RowKind { Define, Declare { kind: DeclKind }, Named, DebugUnits, ModuleFlags, Used, CompilerUsed }
 /// A record's typed definition: a Blood function, a shared glue body, or neither (`Text`).
@@ -244,8 +245,10 @@ pub enum RowDef { Text, Fn { def: IrFnDef }, Glue { def: IrGlueDef } }
 /// constructor or cache codec can silently drop ownership.
 pub struct EmitRow { kind: RowKind, key: str, text: str, def: RowDef = RowDef.Text, local: bool = false }
 /// A typed definition in `fns` or `glue` carries its own loop fact. `declares` are the keys whose
-/// row only declares, and `decl_kinds` states the owner each such row's writer wrote.
-pub struct ShardAssembly { rows: Map<str, str> = Map.new(), definitions: Set<str> = Set.new(), debug_units: Vec<str> = [], debug_flag: Option<str> = Option.None, fns: Map<str, IrFnDef> = Map.new(), glue: Map<str, IrGlueDef> = Map.new(), declares: Set<str> = Set.new(), decl_kinds: Map<str, DeclKind> = Map.new(), used_syms: Vec<str> = [], compiler_used_syms: Vec<str> = [] }
+/// row only declares, and `decl_kinds` states the owner each such row's writer wrote. `module_flags`
+/// is `pub` (not `priv`, even though only this file reads it) so external packages can still write
+/// the `compiler.ShardAssembly {}` struct literal without triggering `priv struct literal`.
+pub struct ShardAssembly { rows: Map<str, str> = Map.new(), definitions: Set<str> = Set.new(), debug_units: Vec<str> = [], pub module_flags: Vec<str> = [], fns: Map<str, IrFnDef> = Map.new(), glue: Map<str, IrGlueDef> = Map.new(), declares: Set<str> = Set.new(), decl_kinds: Map<str, DeclKind> = Map.new(), used_syms: Vec<str> = [], compiler_used_syms: Vec<str> = [] }
 
 /// A record's text ending in exactly one newline, however its writer closed it.
 priv fn row_line(move text: str) -> str {
@@ -538,6 +541,123 @@ pub fn shard_token_end(text: str, at: u64) -> u64 {
     }
 }
 
+/// Parsed `ModuleFlags` entry kept while merging a shard's `!llvm.module.flags` list.
+priv struct MergedModuleFlag { priv id: u64, priv node: str, priv payload: str }
+
+/// Parses one canonical `!N` metadata reference matching LLVM's 32-bit unsigned node ID range
+/// (reusing [[parse_md_id_at]] and rejecting trailing characters or non-canonical leading zeros).
+priv fn parse_md_node_ref(tok: str) -> Option<u64> {
+    let Option.Some((id, after)) = parse_md_id_at(tok, 0u64, tok.len()) else { return Option<u64>.None }
+    if after != tok.len() || (after > 2u64 && tok.byte(1u64) == '0') { return Option<u64>.None }
+    Option.Some(id)
+}
+
+/// Validates one `!llvm.module.flags = !{!N, ...}` row and appends each unique canonical `!N`
+/// reference to `out`, failing closed on malformed syntax or out-of-range IDs.
+priv fn parse_module_flags_refs(text: str, mut out: Vec<str>) fails { BodyGap } {
+    let trimmed = text.trim()
+    let prefix = "!llvm.module.flags = !{"
+    if !trimmed.starts_with(prefix) || !trimmed.ends_with("}") {
+        fail BodyGap { reason: "malformed module flags row" }
+    }
+    let inner = trimmed[prefix.len()..trimmed.len() - 1u64].trim()
+    if inner.len() == 0u64 { return }
+    for raw in inner.split(",") {
+        let tok = raw.trim()
+        if parse_md_node_ref(tok) is Option.None {
+            fail BodyGap { reason: "malformed module flag reference: $tok" }
+        }
+        if !out.contains(tok) { out.push(tok.clone()) }
+    }
+}
+
+/// Extracts the non-empty quoted LLVM module-flag key from `!{i32 <behavior>, !"<key>", <value>}`,
+/// returning `None` when the tuple is malformed or missing its behavior, key, or value.
+priv fn parse_module_flag_key(payload: str) -> Option<str> {
+    if !payload.starts_with("!{i32 ") || !payload.ends_with("}") || payload.contains("\n") || payload.contains("\r") { return Option.None }
+    let end = payload.len() - 1u64
+    let i = skip_ir_hws(payload, 6u64, end)
+    let d_start = i
+    while i < end && payload.byte(i) >= '0' && payload.byte(i) <= '9' { i = i + 1u64 }
+    if i == d_start { return Option.None }
+    i = skip_ir_hws(payload, i, end)
+    if i >= end || payload.byte(i) != ',' { return Option.None }
+    i = skip_ir_hws(payload, i + 1u64, end)
+    if i + 1u64 >= end || payload.byte(i) != '!' || payload.byte(i + 1u64) != '"' { return Option.None }
+    i = i + 2u64
+    let k_start = i
+    while i < end {
+        let b = payload.byte(i)
+        if b == 92u8 {
+            i = i + 2u64
+            if i > end { return Option.None }
+        } else if b == '"' {
+            break
+        } else {
+            i = i + 1u64
+        }
+    }
+    if i >= end || payload.byte(i) != '"' || i == k_start { return Option.None }
+    let key = payload[k_start..i].clone()
+    i = skip_ir_hws(payload, i + 1u64, end)
+    if i >= end || payload.byte(i) != ',' { return Option.None }
+    if payload[i + 1u64..end].trim().len() == 0u64 { return Option.None }
+    Option.Some(key)
+}
+
+/// Resolves every collected `!llvm.module.flags` metadata reference against `rows`, deduplicates
+/// matching payloads per LLVM flag key (keeping the lowest numeric node ID for order-independent
+/// output), fails closed on conflicting payloads or missing/malformed nodes, and formats the single
+/// merged `!llvm.module.flags = !{...}\n` line sorted by numeric node ID (or `""` when empty).
+priv fn shard_merge_module_flags(refs: Vec<str>, rows: Map<str, str>) -> str fails { BodyGap } {
+    if refs.len() == 0u64 { return "" }
+    let by_key = Map.with_capacity<str, MergedModuleFlag>(refs.len())
+    for node in refs {
+        let Option.Some(id) = parse_md_node_ref(node) else {
+            fail BodyGap { reason: "malformed module flag reference: $node" }
+        }
+        let Option.Some(ri) = rows.index_of_str_opt(node) else {
+            fail BodyGap { reason: "missing module flag node: $node" }
+        }
+        let def = rows.values_view()[ri].trim()
+        let head = "${node} = "
+        if !def.starts_with(head) {
+            fail BodyGap { reason: "malformed module flag node: $node" }
+        }
+        let payload = def[head.len()..def.len()].trim()
+        let Option.Some(flag_key) = parse_module_flag_key(payload) else {
+            fail BodyGap { reason: "malformed module flag node: $node" }
+        }
+        match by_key.index_of_str_opt(flag_key) {
+            .Some(ki) => {
+                if by_key.values_view()[ki].payload != payload {
+                    fail BodyGap { reason: "conflicting module flag: $flag_key" }
+                }
+                if id < by_key.values_view()[ki].id {
+                    by_key.with_value_mut(ki, |mut slot| {
+                        slot.id = id
+                        slot.node = node.clone()
+                    })
+                }
+            }
+            .None => {
+                by_key.insert(move flag_key, MergedModuleFlag { id, node: node.clone(), payload: payload.clone() })
+                ()
+            }
+        }
+    }
+    let vals = by_key.values_view()
+    let order: Vec<u64> = [i for i in 0u64..vals.len()]
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { vals[a].id.cmp(vals[b].id) })
+    let out: str = "!llvm.module.flags = !{"
+    for i in 0u64..order.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(vals[order[i]].node)
+    }
+    out.push("}\n")
+    out
+}
+
 /// Returns `true` when `key` was freshly inserted, `false` when an identical row was already kept.
 priv fn shard_keep_fresh(mut assembly: ShardAssembly, key: str, row: str) -> bool fails { BodyGap } {
     match assembly.rows.index_of_str_opt(key) {
@@ -555,7 +675,7 @@ priv fn shard_keep_fresh(mut assembly: ShardAssembly, key: str, row: str) -> boo
 pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap } {
     match row.kind {
         RowKind.DebugUnits => if !assembly.debug_units.contains(row.key) { assembly.debug_units.push(row.key.clone()) }
-        RowKind.ModuleFlags => if assembly.debug_flag is .None { assembly.debug_flag = Option.Some(row.text.clone()) }
+        RowKind.ModuleFlags => parse_module_flags_refs(row.text, mut assembly.module_flags)?
         RowKind.Declare { kind: decl_kind } => if !assembly.definitions.contains_str(row.key) {
             if assembly.declares.contains_str(row.key) {
                 let ri = assembly.rows.index_of_str_opt(row.key) ?? fail BodyGap { reason: "missing shard declaration: ${row.key}" }
@@ -651,6 +771,7 @@ priv fn shard_tag_key(tag: u64, rkeys: [str], fkeys: [str], gkeys: [str]) -> vie
 pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { BodyGap } {
     let target = target_from_triple(cfg.target) ?? fail BodyGap { reason: "unknown shard target" }
     let layout = shard_layout(target)
+    let module_flags_line = shard_merge_module_flags(assembly.module_flags, assembly.rows)?
     let rkeys = assembly.rows.keys_view()
     let rvals = assembly.rows.values_view()
     let fkeys = assembly.fns.keys_view()
@@ -662,7 +783,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
     for i in 0..nr { cap = cap + rvals[i].len() }
     for i in 0..nf { cap = cap + ir_fn_size_est(fvals[i]) }
     for i in 0..ng { cap = cap + ir_glue_size_est(gvals[i]) }
-    if assembly.debug_flag is .Some(value) { cap = cap + value.len() }
+    cap = cap + module_flags_line.len()
     let tags: Vec<u64> = Vec.with_capacity(nr + nf + ng)
     for i in 0..nr { tags.push(i << 2u64) }
     for i in 0..nf { tags.push((i << 2u64) | 1u64) }
@@ -691,7 +812,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
         }
         out.push("}\n")
     }
-    if assembly.debug_flag is .Some(value) { out.push(value) }
+    if module_flags_line.len() > 0u64 { out.push(module_flags_line) }
     out
 }
 

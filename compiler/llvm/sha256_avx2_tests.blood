@@ -132,3 +132,154 @@ test "clang native @__blood_sha256_avx2 matches scalar across 0..32 distinct blo
         }
     }
 }
+
+priv fn sha256_only_wire(target: str) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U32), BirTypeNode.Slice { elem: 1 }, BirTypeNode.Slice { elem: 2 }]
+    let f = ir_probe_fn(0, [
+        BirParam { name: "state", slot: 0, ty: 4, convention: ParamConvention.Inout },
+        BirParam { name: "blocks", slot: 1, ty: 3, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "state", ty: 4, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "blocks", ty: 3, kind: BirSlotKind.ParamValue },
+    ], 0, [3, 0], [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CryptoSha256Blocks { state: BirPlace { root: 0, projections: [] }, blocks: 0, bounds: Bounds.Checked }),
+        ir_probe_inst(BirOp.Const { dst: 1, value: BirLiteral.Unit }),
+    ], 1)
+    m.refs = [tcallee(0x256D)]
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn clmul_only_wire(target: str) -> BirWire {
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.U64)]
+    let f = ir_probe_fn(0, [
+        BirParam { name: "a", slot: 0, ty: 0, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 0, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 0, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 0, kind: BirSlotKind.ParamValue },
+    ], 0, [0, 0, 0], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 0, op: BirBinOp.Clmul, lhs: 0, rhs: 1 }),
+    ], 2)
+    m.refs = [tcallee(0xC10D)]
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "sha256 and clmul honour disabled CPU crypto and SIMD features" {
+    for f in ["-sha", "+nosha", "+sha,-sha", "-sha2", "+nosha2", "-sha256", "+nosha256", "-crypto", "+nocrypto"] {
+        for isa in [SimdIsa.X86Avx2, SimdIsa.X86Avx512Bw] {
+            let u = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("call fastcc void @__blood_sha256_avx2(") && ir.contains("define internal fastcc void @__blood_sha256_scalar(") && ir.contains("declare <4 x i32> @llvm.bswap.v4i32(")
+            assert !ir.contains("attributes #2") && !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("@__blood_cpuid_shani") && !ir.contains("llvm.x86.sha256")
+        }
+        for isa in [SimdIsa.Generic, SimdIsa.X86Ssse3] {
+            let u = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("call fastcc void @__blood_sha256_scalar(")
+            assert !ir.contains("attributes #2") && !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("@__blood_sha256_avx2") && !ir.contains("@__blood_cpuid_shani")
+        }
+    }
+    for f in ["-sse", "-sse2", "-sse3", "-ssse3", "-sse4.1", "-sha,-sse4.2", "-sha,-avx", "-sha,+noavx", "-sha,-avx2", "-sha,+noavx2"] {
+        let u = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("call fastcc void @__blood_sha256_scalar(")
+        assert !ir.contains("attributes #2") && !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("@__blood_sha256_avx2") && !ir.contains("@__blood_cpuid_shani")
+    }
+    // Native-style feature list for an AVX2 CPU without SHA-NI (e.g. skylake) keeps direct AVX2.
+    let skylake_feats = "+64bit,+aes,+avx,+avx2,+bmi,+bmi2,+cx16,+f16c,+fma,+fsgsbase,+mmx,+movbe,+pclmul,+popcnt,+rdrnd,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+xsave,-avx512f,-sha,-vaes"
+    let u_sky = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+    u_sky.simd_isa = SimdIsa.X86Avx2
+    u_sky.target_attrs = TargetCpuAttrs { cpu: "skylake", features: skylake_feats }
+    let ir_sky = emit_fn_unit(u_sky)?
+    assert ir_sky.contains("call fastcc void @__blood_sha256_avx2(") && ir_sky.contains("define internal fastcc void @__blood_sha256_scalar(")
+    assert !ir_sky.contains("attributes #2") && !ir_sky.contains("@__blood_sha256_shani") && !ir_sky.contains("@__blood_sha256_dispatch") && !ir_sky.contains("@__blood_cpuid_shani")
+
+    for keep in ["-sha3", "-sha512", "-sse4.2", "-avx512f"] {
+        let u = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: keep.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("@__blood_sha256_shani")
+        assert ir.contains("@__blood_sha256_avx2") == (keep != "-sse4.2")
+    }
+    for no_avx in ["-avx", "-avx2"] {
+        let u = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: no_avx.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_avx2")
+    }
+    for f in ["-sha2", "+nosha2", "-sha256", "-crypto", "+nocrypto", "-neon", "+nosimd", "-fp-armv8", "+nofp"] {
+        for (triple, isa) in [("aarch64-apple-darwin", SimdIsa.NeonCrypto), ("aarch64-unknown-linux-gnu", SimdIsa.Neon), ("aarch64-pc-windows-msvc", SimdIsa.Neon), ("aarch64-pc-windows-msvc", SimdIsa.NeonCrypto)] {
+            let u = ir_probe_unit(sha256_only_wire(triple), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("@__blood_sha256_scalar") && !ir.contains("@__blood_sha256_arm") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("attributes #2") && !ir.contains("getauxval") && !ir.contains("IsProcessorFeaturePresent")
+        }
+    }
+    let uw = ir_probe_unit(sha256_only_wire("wasm32-unknown-unknown"), [])?
+    uw.simd_isa = SimdIsa.WasmSimd128
+    uw.target_attrs = TargetCpuAttrs { cpu: "", features: "-simd128" }
+    let ir_w = emit_fn_unit(uw)?
+    assert ir_w.contains("@__blood_sha256_scalar") && !ir_w.contains("@__blood_sha256_wasm_v128")
+
+    for f in ["-pclmul", "+nopclmul", "-crypto", "+nocrypto", "-sse", "-sse2"] {
+        let u = ir_probe_unit(clmul_only_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("call fastcc i64 @__blood_clmul_u64_sw(")
+        assert !ir.contains("attributes #3") && !ir.contains("@__blood_clmul_u64_pclmul") && !ir.contains("@__blood_has_pclmul")
+    }
+    for keep in ["+v9a,+aes,+sve-aes", "+v9a,+aes,+sve2-aes"] {
+        assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.NeonCrypto, TargetCpuAttrs { cpu: "", features: keep.clone() }) is ClmulMode.ArmPmull
+        let u = ir_probe_unit(clmul_only_wire("aarch64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.NeonCrypto
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: keep.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("@__blood_clmul_u64_pmull") && ir.contains("attributes #3")
+    }
+    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.NeonCrypto, TargetCpuAttrs { cpu: "", features: "+v9a,+sve2-aes,-aes" }) is ClmulMode.Software
+    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.NeonCrypto, TargetCpuAttrs { cpu: "cortex-a72+nocrypto", features: "" }) is ClmulMode.Software
+    for f in ["-aes", "+noaes", "+v9a,+sve2-aes,-aes", "+v9a -aes", "-pmull", "+nopmull", "-crypto", "+nocrypto", "-neon", "+nosimd", "-fp-armv8", "+nofp"] {
+        for (triple, isa) in [("aarch64-apple-darwin", SimdIsa.NeonCrypto), ("aarch64-unknown-linux-gnu", SimdIsa.Neon), ("aarch64-pc-windows-msvc", SimdIsa.Neon), ("aarch64-pc-windows-msvc", SimdIsa.NeonCrypto)] {
+            let u = ir_probe_unit(clmul_only_wire(triple), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("call fastcc i64 @__blood_clmul_u64_sw(")
+            assert !ir.contains("attributes #3") && !ir.contains("@__blood_clmul_u64_pmull") && !ir.contains("getauxval") && !ir.contains("IsProcessorFeaturePresent")
+        }
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let no_sse = "-x87,-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,-fma,-f16c,-aes,-pclmul,-sha,-vaes,-vpclmulqdq,-rdrnd,-rdseed"
+        let us = ir_probe_unit(sha256_only_wire("x86_64-unknown-linux-gnu"), [])?
+        us.simd_isa = SimdIsa.X86Avx2
+        us.target_attrs = TargetCpuAttrs { cpu: "x86-64", features: no_sse.clone() }
+        let asm_sky = simd_compile_asm(cc, "sha256_skylake_nosha", "x86_64-unknown-linux-gnu", ["-O3"], ir_sky)?
+        assert asm_sky.contains("ymm") && !asm_sky.contains("sha256rnds2") && !asm_sky.contains("sha256msg1") && !asm_sky.contains("sha256msg2") && !asm_sky.contains("cpuid")
+        let asm_s = simd_compile_asm(cc, "sha256_nosse", "x86_64-unknown-linux-gnu", ["-O2"], emit_fn_unit(us)?)?
+        assert !asm_s.contains("%xmm") && !asm_s.contains("%ymm") && !asm_s.contains("%zmm") && !asm_s.contains("sha256rnds2") && !asm_s.contains("sha256msg1") && !asm_s.contains("sha256msg2") && !asm_s.contains("cpuid")
+        let uk = ir_probe_unit(clmul_only_wire("x86_64-unknown-linux-gnu"), [])?
+        uk.simd_isa = SimdIsa.X86Avx2
+        uk.target_attrs = TargetCpuAttrs { cpu: "x86-64", features: no_sse }
+        let asm_k = simd_compile_asm(cc, "clmul_nosse", "x86_64-unknown-linux-gnu", ["-O2"], emit_fn_unit(uk)?)?
+        assert !asm_k.contains("%xmm") && !asm_k.contains("%ymm") && !asm_k.contains("pclmul") && !asm_k.contains("cpuid")
+    }
+}

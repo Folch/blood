@@ -324,7 +324,12 @@ pub fn render_stage_ids_ll(target: str, record: Vec<u8>) -> str {
     out.push(std.bytes.to_str(esc.view_of()) ?? "")
     out.push("\"\n@llvm.used = appending global [1 x ptr] [ptr @${STAGE_RECORD_SYMBOL}], section \"llvm.metadata\"\n")
     // The strong twin of the runtime prelude's weak null `@__b2_stage_ids_ptr`.
-    out.push("define hidden ptr @${STAGE_RECORD_PTR_SYMBOL}() {\n  ret ptr @${STAGE_RECORD_SYMBOL}\n}\n")
+    out.push("define hidden ptr @${STAGE_RECORD_PTR_SYMBOL}() #0 {\n  ret ptr @${STAGE_RECORD_SYMBOL}\n}\n")
+    let attrs = match compiler.target_from_triple(target) {
+        Option.Some(t) => compiler.unit_attrs_for(compiler.unit_unwind(t, false), t, compiler.TargetCpuAttrs {})
+        Option.None => compiler.unit_attrs(compiler.UnitUnwind.None)
+    }
+    out.push(attrs)
     out
 }
 

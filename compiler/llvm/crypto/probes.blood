@@ -6,15 +6,25 @@ priv fn feat_ident_char(b: u8) -> bool {
 }
 
 /// Whether `tok` appears in `s` without trailing feature-identifier characters (so `-sha` does not
-/// match `-sha3` or `-sha512`, and `-sse` does not match `-sse4.2`).
+/// match `-sha3` or `-sha512`, and `-sse` does not match `-sse4.2`). Tokens starting with `-` also
+/// require a leading boundary (index 0, `,`, or space) so `-aes` and `-sha3` do not match inside
+/// hyphenated features such as `+sve-aes` or `+sve2-sha3`, while `+no...` tokens stay unanchored
+/// so CPU suffixes like `cortex-a72+nocrypto` still match.
 priv fn target_feat_has_token(s: str, tok: str) -> bool {
     if tok.len() == 0u64 || s.len() < tok.len() { return false }
+    let need_lead: bool = std.text.byte(tok, 0u64) == '-'
     let i: u64 = 0u64
     let limit: u64 = s.len() - tok.len()
     while i <= limit {
         if s[i..i + tok.len()] == tok {
+            let lead_ok: bool = if !need_lead || i == 0u64 {
+                true
+            } else {
+                let prev: u8 = std.text.byte(s, i - 1u64)
+                prev == ',' || prev == ' '
+            }
             let end: u64 = i + tok.len()
-            if end == s.len() || !feat_ident_char(std.text.byte(s, end)) { return true }
+            if lead_ok && (end == s.len() || !feat_ident_char(std.text.byte(s, end))) { return true }
         }
         i = i + 1u64
     }
@@ -29,6 +39,60 @@ priv fn target_feat_has_any(attrs: TargetCpuAttrs, tokens: [str]) -> bool {
         if target_feat_has_token(feats, tok) || target_feat_has_token(cpu, tok) { return true }
     }
     false
+}
+
+/// Whether `attrs` disables AArch64 NEON/FP or the umbrella `crypto` extension.
+priv fn crypto_arm_base_disabled(attrs: TargetCpuAttrs) -> bool {
+    let tokens: [str] = ["-crypto", "+nocrypto", "-neon", "+nosimd", "-fp-armv8", "+nofp"]
+    target_feat_has_any(attrs, tokens)
+}
+
+/// Whether `attrs` disables x86-64 SSE/SSE2/SSE3/SSSE3/SSE4.1 prerequisites shared by SHA-NI
+/// and AVX2.
+priv fn x86_sse41_disabled(attrs: TargetCpuAttrs) -> bool {
+    let tokens: [str] = ["-sse", "-sse2", "-sse3", "-ssse3", "-sse4.1"]
+    target_feat_has_any(attrs, tokens)
+}
+
+/// Whether `attrs` disables x86-64 AVX2 or any of its SSE/AVX prerequisites.
+priv fn x86_avx2_disabled(attrs: TargetCpuAttrs) -> bool {
+    let tokens: [str] = ["-sse4.2", "-avx", "+noavx", "-avx2", "+noavx2"]
+    x86_sse41_disabled(attrs) || target_feat_has_any(attrs, tokens)
+}
+
+/// Whether `attrs` disables hardware SHA-256 on `target` (x86-64 SHA-NI and its
+/// SSE/SSE2/SSE3/SSSE3/SSE4.1 prerequisites, or AArch64 `sha2`/`sha256`/`crypto`/NEON).
+priv fn sha256_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    let base: [str] = ["-sha2", "+nosha2", "-sha256", "+nosha256", "-crypto", "+nocrypto"]
+    if target_feat_has_any(attrs, base) { return true }
+    if is_x86_64_target(target) {
+        let x86: [str] = ["-sha", "+nosha"]
+        return target_feat_has_any(attrs, x86) || x86_sse41_disabled(attrs)
+    }
+    crypto_arm_base_disabled(attrs)
+}
+
+/// Whether `attrs` disables carry-less multiply on `target` (`PCLMULQDQ` on x86-64, `PMULL` on
+/// AArch64) or its required SSE/SSE2, NEON, or `crypto` prerequisites.
+priv fn clmul_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    if is_x86_64_target(target) {
+        let x86: [str] = ["-pclmul", "+nopclmul", "-crypto", "+nocrypto", "-sse", "-sse2"]
+        return target_feat_has_any(attrs, x86)
+    }
+    let arm: [str] = ["-aes", "+noaes", "-pmull", "+nopmull"]
+    target_feat_has_any(attrs, arm) || crypto_arm_base_disabled(attrs)
+}
+
+/// Whether `attrs` disables hardware AES on `target` (`AES-NI` on x86-64, `FEAT_AES` on AArch64)
+/// or its required SSE/SSE2, NEON, or `crypto` prerequisites.
+priv fn aes_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    let base: [str] = ["-aes", "+noaes", "-crypto", "+nocrypto"]
+    if target_feat_has_any(attrs, base) { return true }
+    if is_x86_64_target(target) {
+        let x86: [str] = ["-sse", "-sse2"]
+        return target_feat_has_any(attrs, x86)
+    }
+    crypto_arm_base_disabled(attrs)
 }
 
 /// Cache an ARM64 feature in one byte: 0 unknown, 1 absent, 2 present. The probe

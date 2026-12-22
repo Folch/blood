@@ -261,7 +261,7 @@ test "stage_ids: O(1) embedded stage-id path builds BinaryIdentity without scann
     let rec = pack_stage_ids_record(h1)
     let ll = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec.clone())
     assert ll.starts_with("source_filename = \"blood\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n")
-    assert ll.contains("define hidden ptr @__b2_stage_ids_ptr() {\n  ret ptr @__b2_stage_ids_v1\n}")
+    assert ll.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n  ret ptr @__b2_stage_ids_v1\n}")
 
     // Direct O(1) embedded path produces identical stages and emitter to scanning, with non-zero image.
     let emb = binary_identity_from_stage_hashes(h1, "")?
@@ -817,4 +817,22 @@ test "stage_ids: lint_batch_digest and hash_stage_closure track reached nominal 
     let (dl_aba, _) = sid_lint_digest(pl_aba)
     let (dl_abb, _) = sid_lint_digest(pl_abb)
     assert !dl_aba.eq(dl_abb)
+}
+
+test "stage_ids: render_stage_ids_ll attaches attribute group #0 and defines target attributes #0" {
+    let rec = pack_stage_ids_record(StageCodeHashes {
+        sig: sid_test_hash(1), check: sid_test_hash(2), access: sid_test_hash(3),
+        body: sid_test_hash(4), emit: sid_test_hash(5), query: sid_test_hash(6), lint: sid_test_hash(7), comptime: sid_test_hash(8),
+    })
+    let ll_lin = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec.clone())
+    assert ll_lin.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_lin.contains("attributes #0 = { nounwind ") && !ll_lin.contains("uwtable")
+    assert ll_lin.contains("\"probe-stack\"=\"inline-asm\"") && ll_lin.contains("\"stack-probe-size\"=\"4096\"")
+    let ll_win = render_stage_ids_ll("x86_64-pc-windows-msvc", rec.clone())
+    assert ll_win.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_win.contains("attributes #0 = { nounwind uwtable ")
+    assert !ll_win.contains("probe-stack") && ll_win.contains("\"stack-probe-size\"=\"4096\"")
+    let ll_unk = render_stage_ids_ll("unknown-unknown-unknown", rec)
+    assert ll_unk.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_unk.contains("attributes #0 = { nounwind ") && !ll_unk.contains("uwtable") && !ll_unk.contains("stack-probe-size")
 }
