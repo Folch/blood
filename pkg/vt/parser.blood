@@ -233,14 +233,26 @@ pub fn Parser.osc_push(mut p: Parser, b: u8) {
 
 priv const PARSER_STR_SHRINK_CAP: u64 = 65_536u64
 
-/// Reset shared DCS/APC capture state, releasing backing storage above 64 KiB.
+/// Clear `p.str_buf`, releasing backing storage above 64 KiB.
 @inline(always)
-pub fn Parser.str_clear(mut p: Parser) {
+pub fn Parser.reset_str_buf(mut p: Parser) {
     if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
         p.str_buf = std.bytes.Bytes.new()
     } else {
         p.str_buf.clear()
     }
+}
+
+@inline(always)
+priv fn Parser.mark_str_overflow(mut p: Parser) {
+    p.str_overflow = true
+    p.reset_str_buf()
+}
+
+/// Reset shared DCS/APC capture state, releasing backing storage above 64 KiB.
+@inline(always)
+pub fn Parser.str_clear(mut p: Parser) {
+    p.reset_str_buf()
     p.str_overflow = false
     p.str_kind = 0u8
     p.dcs_kind = .Ignore
@@ -252,15 +264,22 @@ pub fn Parser.str_clear(mut p: Parser) {
 pub fn Parser.str_push(mut p: Parser, b: u8, limit: u64) {
     if p.str_overflow { return }
     if p.str_buf.len() >= limit {
-        p.str_overflow = true
-        if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
-            p.str_buf = std.bytes.Bytes.new()
-        } else {
-            p.str_buf.clear()
-        }
+        p.mark_str_overflow()
         return
     }
     p.str_buf.push_byte(b)
+}
+
+/// Append `chunk` into `p.str_buf`, latching `str_overflow` without copying if it would exceed `limit`.
+@inline(always)
+pub fn Parser.str_push_slice(mut p: Parser, chunk: [u8], limit: u64) {
+    if p.str_overflow { return }
+    let clen = chunk.len()
+    if clen > limit || p.str_buf.len() > limit - clen {
+        p.mark_str_overflow()
+        return
+    }
+    p.str_buf.push_bytes(chunk)
 }
 
 /// Map a byte in `0x60..=0x7E` through DEC Special Graphics when active.
