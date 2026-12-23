@@ -83,16 +83,30 @@ priv fn math_arity(f: MathFn, n: u64) -> bool {
     }
 }
 
-/// Grammar-only function call parser shared by `CREATE VIEW` (`.StoredRead`)
-/// and stored `DEFAULT (expr)` validation (`.StoredDefault`). Checks call
-/// syntax and argument expressions without validating function existence or
-/// arity; `.StoredDefault` rejects `FILTER` and window `OVER` clauses.
+/// Grammar-only function call parser shared by stored `CREATE VIEW` / trigger
+/// queries (`.StoredRead`) and stored `DEFAULT (expr)` validation
+/// (`.StoredDefault`). Checks call syntax, argument expressions, and optional
+/// trailing `ORDER BY` clauses (including zero-arg non-`*` forms) without
+/// validating function existence or arity; `.StoredDefault` rejects `FILTER`
+/// and window `OVER` clauses.
 priv fn parse_stored_call(mut p: Parser, mut q: Query) -> ExprId fails { Error } {
     p.expect_punct('(')?
-    if p.punct('*') { p.pos += 1; p.expect_punct(')')? }
-    else {
+    if p.punct('*') {
+        p.pos += 1
+        p.expect_punct(')')?
+    } else {
         let _ = p.consume("DISTINCT") || p.consume("ALL")
-        let _ = arguments(mut p, mut q)?
+        if !p.punct(')') && !(p.word("ORDER") && p.word_at(1, "BY")) {
+            loop {
+                let _ = parse_expr(mut p, mut q, 0)?
+                if !p.punct(',') { break }
+                p.pos += 1
+            }
+        }
+        if p.word("ORDER") && p.word_at(1, "BY") {
+            parse_agg_order_by(mut p, mut q)?
+        }
+        p.expect_punct(')')?
     }
     if p.consume("FILTER") {
         if p.syntax == .StoredDefault { fail Error.Sql { at: p.toks[p.pos - 1].off } }
