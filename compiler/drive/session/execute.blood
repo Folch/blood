@@ -452,12 +452,12 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     if cmd is .Build { kind, out, emit_header, emit_ir, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse a header that aliases the library before any store or receipt work can run.
-        let refusal = if emit_ir {
+        let refusal: Option<str> = if emit_ir {
             blood.drive_core.apple_target_refusal(triple)
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
             Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
-        } else if out != "" && emit_header is .Some(hp) && qv2_header_output_collision(blood.drive_core.pgo_vintage_path(out), hp) {
-            Option<str>.Some("--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(out)}")
+        } else if emit_header is .Some(hp) && qv2_pgo_vintage_header_refusal(out, hp) is .Some(why) {
+            .Some(why)
         } else {
             qv2_link_refusal(kind, triple, emit_header)
         }

@@ -614,7 +614,7 @@ priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os
             }
             Option.None
         }
-        ProfileMode.Merge { out, bin, inputs, workloads } => {
+        .Merge { out, bin, inputs, workloads } => {
             if profdata_out_path_error(out) is .Some(want) {
                 return .Some(("-o", "invalid -o: expected $want"))
             }

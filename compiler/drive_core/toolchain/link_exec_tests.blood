@@ -2486,6 +2486,19 @@ test "publish companion paths and explicit cwd lock keys match host-aware split"
         assert link_publish_lock_key_for("\\\\?\\C:app.exe", .Some("C:\\work"), .Windows) != link_publish_lock_key_for("C:\\work\\app.exe", .None, .Windows)
         assert link_publish_lock_key_for("\\\\?\\UNC\\srv\\sh\\a\\..\\b", .None, .Windows) != link_publish_lock_key_for("\\\\srv\\sh\\b", .None, .Windows)
         assert link_publish_lock_key_for("C:D:\\Windows", .Some("C:\\work"), .Windows) != "c:/d:/windows"
+        assert link_split_parent_leaf_in("\\\\?\\C:\\app.exe", .Windows) == ("\\\\?\\C:\\", "app.exe")
+        assert link_split_parent_leaf_in("\\\\.\\C:\\app.exe", .Windows) == ("\\\\.\\C:\\", "app.exe")
+        assert link_split_parent_leaf_in("//?/C:/app.exe", .Windows) == ("//?/C:/", "app.exe")
+        assert link_split_parent_leaf_in("\\\\?\\UNC\\srv\\sh\\app.exe", .Windows) == ("\\\\?\\UNC\\srv\\sh\\", "app.exe")
+        assert link_split_parent_leaf_in("\\\\.\\UNC\\srv\\sh\\app.exe", .Windows) == ("\\\\.\\UNC\\srv\\sh\\", "app.exe")
+        assert link_split_parent_leaf_in("\\\\srv\\sh\\app.exe", .Windows) == ("\\\\srv\\sh\\", "app.exe")
+        assert link_split_parent_leaf_in("\\\\?\\C:", .Windows) == ("\\\\?\\C:", "")
+        assert link_split_parent_leaf_in("\\\\srv\\sh", .Windows) == ("\\\\srv\\sh", "")
+        assert link_split_parent_leaf_in("\\\\?\\C:\\work\\j/app.exe", .Windows) == ("\\\\?\\C:\\work", "j/app.exe")
+        assert link_split_parent_leaf_in("C:\\app.exe", .Windows) == ("C:\\", "app.exe")
+        assert link_split_parent_leaf_in("C:app.exe", .Windows) == ("C:", "app.exe")
+        assert link_split_parent_leaf_in("\\app.exe", .Windows) == ("\\", "app.exe")
+        assert link_split_parent_leaf_in("a\\b", .Linux) == (".", "a\\b")
         if std.os.windows() {
             let cur = std.sys.Fs.resolve(".")?
             if cur.len() >= 3u64 && cur.byte(1u64) == ':' {
@@ -2517,8 +2530,9 @@ test "publish companion paths and explicit cwd lock keys match host-aware split"
             let deeper_key = link_publish_lock_key_for("${deeper}\\app.exe", .None, .Windows)
             assert link_publish_lock_key_for("${link_win}\\app.exe", .None, .Windows) == deeper_key
             assert link_publish_lock_key_for("\\\\?\\${link_win}\\app.exe", .None, .Windows) == deeper_key
+            defer { link_unlink_publish_lock("${deeper}\\app.exe") }
             let held_v = link_acquire_publish_lock("${deeper}\\app.exe")?
-            let contend_v = try link_acquire_publish_lock("\\\\?\\${link_win}\\app.exe")
+            let contend_v = provide { std.sys.Clock.Live } { try link_acquire_publish_lock_wait("\\\\?\\${link_win}\\app.exe", 0u64) }
             std.os.close_quiet(move held_v)
             assert match move contend_v { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
         } else {

@@ -178,16 +178,19 @@ pub enum LinkSealedState {
     Error { code: i32 },
 }
 
-/// Split `path` into `(parent_dir, leaf)` using the host path separator only (so a backslash in
-/// a POSIX filename stays part of `leaf`). Returns `("X:", rest)` on Windows for bare
-/// drive-relative paths such as `"C:foo.exe"`, and `(".", path)` otherwise when `path` has no
-/// separator.
-pub fn link_split_parent_leaf(path: str) -> (str, str) {
-    let is_win = std.os.windows()
+priv fn link_split_parent_leaf_in(path: str, os: std.os.Os) -> (str, str) {
+    let is_win = os is .Windows
+    let (lit_sep, root_end): (bool, u64) = if is_win {
+        let pp = std.path.parse_win_prefix(path)
+        (std.path.win_kind_seps_literal(pp.kind), pp.root_end)
+    } else {
+        (false, 0u64)
+    }
     let last_sep: Option<u64> = .None
     for i in 0u64..path.len() {
         let b = path.byte(i)
-        if b == '/' || (is_win && b == '\\') { last_sep = .Some(i) }
+        let is_sep = if lit_sep { b == '\\' } else { b == '/' || (is_win && b == '\\') }
+        if is_sep { last_sep = .Some(i) }
     }
     match last_sep {
         .None => if is_win && path_is_drive_prefix(path) {
@@ -196,16 +199,29 @@ pub fn link_split_parent_leaf(path: str) -> (str, str) {
             (".", path.clone())
         }
         .Some(pos) => {
+            if is_win && pos + 1u64 < root_end {
+                return (path.clone(), "")
+            }
             let parent = if pos == 0u64 {
                 path[0u64..1u64].clone()
-            } else if is_win && pos == 2u64 && path_is_drive_prefix(path) {
-                path[0u64..3u64].clone()
+            } else if is_win && pos + 1u64 == root_end {
+                path[0u64..root_end].clone()
             } else {
                 path[0u64..pos].clone()
             }
             (parent, path[(pos + 1u64)..path.len()].clone())
         }
     }
+}
+
+/// Split `path` into `(parent_dir, leaf)` using the host path separator only (so a backslash in
+/// a POSIX filename stays part of `leaf`). On Windows, preserves parsed drive/volume/UNC roots
+/// (including `C:\`, `\\?\C:\`, `\\.\C:\`, `\\srv\sh\`, and `\\?\UNC\srv\sh\`),
+/// treats `'/'` as a literal byte inside strict `\\?\` paths, returns `("X:", rest)` for bare
+/// drive-relative paths such as `"C:foo.exe"`, and returns `(path, "")` when the only separators
+/// lie inside the prefix itself.
+pub fn link_split_parent_leaf(path: str) -> (str, str) {
+    link_split_parent_leaf_in(path, std.os.target())
 }
 
 /// Like [[link_split_parent_leaf]], returning `""` instead of `"."` when `path` is a bare
@@ -1632,7 +1648,7 @@ priv fn link_strip_win_verbatim(s: str) -> str {
 
 priv fn link_normalize_win_lock(s: str) -> str {
     let out = normalize_lock_slashes(std.path.normalize_in(.Windows, s))
-    let pp = std.path.parse_win_prefix(out[0u64..out.len()])
+    let pp = std.path.parse_win_prefix(out)
     if pp.kind is .Unc && out.len() == pp.prefix_end + 1u64 && out.ends_with("/") {
         out[0u64..pp.prefix_end].clone()
     } else {
@@ -1641,7 +1657,7 @@ priv fn link_normalize_win_lock(s: str) -> str {
 }
 
 priv fn link_win_lock_is_abs(normalized: str) -> bool {
-    let pp = std.path.parse_win_prefix(normalized[0u64..normalized.len()])
+    let pp = std.path.parse_win_prefix(normalized)
     pp.kind is .DriveAbs | .Unc | .Device | .Verbatim | .VerbatimDrive | .VerbatimUnc
 }
 
@@ -1654,7 +1670,7 @@ priv enum LinkLockProbe {
 priv fn link_join_win_raw(base: str, rest: str) -> str {
     if rest == "" { return base.clone() }
     if base == "" { return rest.clone() }
-    let bare_drive = base.len() == 2u64 && std.path.parse_win_prefix(base[0u64..base.len()]).kind is .DriveRel
+    let bare_drive = base.len() == 2u64 && std.path.parse_win_prefix(base).kind is .DriveRel
     if bare_drive || base.ends_with("/") { "${base}${rest}" } else { "${base}/${rest}" }
 }
 
@@ -1791,7 +1807,7 @@ priv fn link_resolve_canon_dir(move dir: str) -> Option<str> {
 }
 
 priv fn link_win_parent_probe_ok(s: str, pos: u64) -> bool {
-    let pp = std.path.parse_win_prefix(s[0u64..s.len()])
+    let pp = std.path.parse_win_prefix(s)
     if pos < pp.root_end && !(pos == 2u64 && pp.kind is .DriveAbs) { return false }
     !(pos == 2u64 && pp.kind is .DriveRel)
 }

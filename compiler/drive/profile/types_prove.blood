@@ -91,7 +91,7 @@ pub fn profile_validate_bin_req(req: ProfileRequest) -> Option<(str, str)> {
         return .Some(("--bin", "invalid --bin: expected $want"))
     }
     match req.mode {
-        ProfileMode.Static | ProfileMode.Asm { .. } | ProfileMode.Prove { .. } | ProfileMode.Profdata { .. } | ProfileMode.Merge { .. } => {
+        .Static | .Asm { .. } | .Prove { .. } | .Profdata { .. } | .Merge { .. } => {
             return .Some(("--bin", "--bin runs a prebuilt binary and cannot be combined with --static/--asm/--diff-asm/--mca/--prove/--profdata/merge"))
         }
         _ => {}

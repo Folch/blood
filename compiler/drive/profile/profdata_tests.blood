@@ -1154,6 +1154,12 @@ test "qv2_check_pgo_use_build_collisions: Windows junction folds dotdot lexicall
         assert blood.drive_core.link_win_prepare_path("\\\\?\\C:app.exe").form is .Verbatim
         assert blood.drive_core.link_win_prepare_path("\\\\?\\UNC\\srv").form is .Verbatim
         assert blood.drive_core.link_win_prepare_path("\\\\.\\Pipe\\foo").form is .Verbatim
+        assert qv2_pgo_vintage_header_refusal("", "x") is .None
+        assert qv2_pgo_vintage_header_refusal("x", "") is .None
+        let host_root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-pgo-hv")?
+        defer { std.os.remove_all(host_root) ?? () }
+        assert qv2_pgo_vintage_header_refusal("${host_root}/app", "${host_root}/app.pgo-vintage") is .Some(_)
+        assert qv2_pgo_vintage_header_refusal("${host_root}/app", "${host_root}/app.h") is .None
         if !std.os.windows() { return }
         let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-pgo-winj")?
         defer { std.os.remove_all(root) ?? () }
@@ -1206,7 +1212,22 @@ test "qv2_check_pgo_use_build_collisions: Windows junction folds dotdot lexicall
         std.os.replace_file(blood.drive_core.pgo_vintage_path(other_bin), pgo_vintage_seal(other_st).view_of(), .RenameOnly)?
         let raw_dummy = "${root}/a.profraw"
         blood.drive_core.write_rsp(raw_dummy, "x")?
-        let mres = profile_merge_standalone("${root}/merged.profdata", .Some("${link_oth}\\..\\app.exe"), [raw_dummy], [], .Json)
+        let mres = profile_merge_standalone("${root}/merged.profdata", .Some("${link_oth}\\..\\app.exe"), [raw_dummy.clone()], [], .Json)
         assert mres.code != 0u8 && mres.text.contains("vintage_missing")
+        // Strict verbatim `\\?\` paths with `..` must not fold via `Fs.resolve` into `other`'s companion or stamp.
+        let other_sub_win = std.path.normalize_in(.Windows, other_sub)
+        assert pgo_sidecar_load_with_fp("\\\\?\\${other_sub_win}\\..\\real.profdata", other_p).0 is .Missing
+        let mres_v = profile_merge_standalone("${root}/merged-v.profdata", .Some("\\\\?\\${other_sub_win}\\..\\app.exe"), [raw_dummy.clone()], [], .Json)
+        assert mres_v.code != 0u8 && mres_v.text.contains("vintage_missing")
+        // Header-vs-vintage refusal folds ordinary Windows paths lexically before reparse points.
+        assert qv2_pgo_vintage_header_refusal("${other}/app.dll", "${link_oth}\\..\\app.dll.pgo-vintage") is .None
+        assert qv2_pgo_vintage_header_refusal("${root}/app.dll", "${link_oth}\\..\\app.dll.pgo-vintage") is .Some(_)
+        // Final symlink after a lexically eliminated junction resolves via `stat_follow_os` for duplicate detection.
+        let raw_sym = "${root}/raw-sym.profraw"
+        let raw_hard = "${root}/raw-hard.profraw"
+        if (try std.os.symlink(raw_dummy.clone(), raw_sym.clone())).is_ok() && (try std.os.link(raw_dummy, raw_hard.clone())).is_ok() {
+            let dres = profile_merge_standalone("${root}/merged-dup.profdata", .None, ["${link_oth}\\..\\raw-sym.profraw", raw_hard], [], .Json)
+            assert dres.code != 0u8 && dres.text.contains("duplicate merge input")
+        }
     }
 }

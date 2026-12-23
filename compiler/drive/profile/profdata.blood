@@ -413,6 +413,9 @@ priv fn profdata_exit_err_msg(subcmd: str, out: std.sys.Output) -> str {
 }
 
 priv fn profdata_stat_follow(path: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    if std.os.windows() {
+        return try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    }
     try {
         let st = std.sys.Fs.stat(path)?
         if st.kind is std.sys.FileKind.Symlink {
@@ -1469,20 +1472,18 @@ priv fn pgo_sidecar_read_candidate(path: str) -> (PgoSidecarObs, Option<blood.Ha
     (.Bytes { path: path.clone(), raw }, fp)
 }
 
-/// Prepare `path` via the shared Win32 logical-path helper on Windows before `Fs.resolve` or
-/// collision checks, returning `.None` if logical `cwd` cannot be read.
-fn pgo_win_logical_opt(path: str) -> Option<str> {
-    if !std.os.windows() { return .Some(path.clone()) }
-    match (try blood.drive_core.link_win_logical_path(path)).ok() {
-        .Some((eff, _)) => .Some(eff)
-        .None => .None
-    }
+/// Prepare `path` via the shared Win32 logical-path helper on Windows, returning `.None` if
+/// logical `cwd` cannot be read. Off Windows, returns `.Some((path, .Ordinary))`.
+priv fn pgo_win_logical(path: str) -> Option<(str, blood.drive_core.LinkWinPathForm)> {
+    if !std.os.windows() { return .Some((path.clone(), .Ordinary)) }
+    (try blood.drive_core.link_win_logical_path(path)).ok()
 }
 
 priv fn pgo_sidecar_locate(orig_profdata: str) -> (PgoSidecarObs, Option<blood.Hash>) needs { std.os.Libc } {
     match pgo_sidecar_read_candidate(pgo_sidecar_path(orig_profdata)) {
         (.Missing, _) => {
-            let .Some(eff) = pgo_win_logical_opt(orig_profdata) else { return (.Missing, .None) }
+            let .Some((eff, form)) = pgo_win_logical(orig_profdata) else { return (.Missing, .None) }
+            if form is .Verbatim { return (.Missing, .None) }
             let resolved_opt: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(eff)).ok() }
             match resolved_opt {
                 .Some(resolved) => if resolved != eff && resolved != orig_profdata {
@@ -2046,9 +2047,9 @@ priv fn pgo_dir_entry_matches_dir(pdir: std.os.DirFd, leaf: str, want: std.sys.C
 }
 
 priv fn pgo_check_merge_alias(label: str, path: str, out: str, side_path: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
-    let ep = pgo_win_logical_opt(path) ?? path.clone()
-    let eo = pgo_win_logical_opt(out) ?? out.clone()
-    let es = pgo_win_logical_opt(side_path) ?? side_path.clone()
+    let ep = match pgo_win_logical(path) { .Some((e, _)) => e, .None => path.clone() }
+    let eo = match pgo_win_logical(out) { .Some((e, _)) => e, .None => out.clone() }
+    let es = match pgo_win_logical(side_path) { .Some((e, _)) => e, .None => side_path.clone() }
     if qv2_header_output_collision(ep, eo) {
         return .Some(prof_k2_error("invalid_request", "${label} `${path}` aliases output path `${out}`", fmt))
     }
@@ -2279,8 +2280,8 @@ pub fn profile_merge_standalone(
         let vst = std.sys.zero_stat()
         let vcode = std.os.lstat_code(vpath, mut vst)
         let stamp_opt: Option<PgoVintageStamp> = if vcode == std.os.ENOENT || vcode == std.os.ENOTDIR {
-            match pgo_win_logical_opt(bp) {
-                .Some(eff) => match (try std.sys.Fs.resolve(eff)).ok() {
+            match pgo_win_logical(bp) {
+                .Some((eff, .Ordinary)) => match (try std.sys.Fs.resolve(eff)).ok() {
                     .Some(resolved) if resolved != eff && resolved != bp => {
                         let rvp = blood.drive_core.pgo_vintage_path(resolved)
                         if pgo_check_merge_alias("--bin", resolved, out, side_path, fmt) is .Some(err) { return err }
@@ -2291,7 +2292,7 @@ pub fn profile_merge_standalone(
                     }
                     _ => .None
                 }
-                .None => .None
+                _ => .None
             }
         } else {
             pgo_vintage_read(vpath)
@@ -2320,8 +2321,9 @@ pub fn profile_merge_standalone(
             } else {
                 false
             }
-            let key = match pgo_win_logical_opt(f) {
-                .Some(eff) => (try std.sys.Fs.resolve(eff)).ok() ?? eff
+            let key = match pgo_win_logical(f) {
+                .Some((eff, .Ordinary)) => (try std.sys.Fs.resolve(eff)).ok() ?? eff
+                .Some((eff, .Verbatim)) => eff
                 .None => f.clone()
             }
             if dup_fid || !seen_inputs.insert(key) {
@@ -2365,10 +2367,6 @@ pub fn profile_merge_standalone(
         .Ok(value) => value,
         .Err(error) => return error
     }
-
-    let profile_hash = blood.zero_hash()
-    let functions: u64 = 0u64
-    let total_count: u64 = 0u64
 
     // Pin `parent_dir` with a `DirFd` and stage into an exclusively created sibling directory
     // (on POSIX, `0700` and owned by the effective uid; on Windows `std.sys.pal.win` exposes no
@@ -2464,7 +2462,7 @@ pub fn profile_merge_standalone(
     }
     let hashed = blood.emit.cc_pgo_profdata_digest_fd(mfd)
     std.os.close_quiet(move mfd)
-    profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
+    let profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
 
     if !pgo_path_matches_dir(parent_dir, pdir_st) || !pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
         return prof_k2_error("io_error", "output directory `${parent_dir}` changed during merge; retry", fmt)
@@ -2481,12 +2479,10 @@ pub fn profile_merge_standalone(
         return prof_k2_error("io_error", "staged profile changed during inspection; retry", fmt)
     }
 
-    let (frame, tc, fc) = match pgo_build_sidecar_frame(show_out, out, profile_hash, merged_stamp, workloads, fmt) {
+    let (frame, total_count, functions) = match pgo_build_sidecar_frame(show_out, out, profile_hash, merged_stamp, workloads, fmt) {
         .Ok(built) => built
         .Err(err) => return err
     }
-    total_count = tc
-    functions = fc
     let staged_side_fid: Option<std.sys.FileId> = match pgo_write_file_at_excl(sdir, "merged.profdata.k2p", frame.view_of()) {
         .Ok(fid) => fid
         .Err(code) => return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
