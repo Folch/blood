@@ -2019,7 +2019,28 @@ priv fn resolve_prop_runtime<R: blood_core.Reads + FrontReads>(mut ctx: R, targe
     out
 }
 
-fn close_append_prop_runtime(mut target: CloseTarget, prop_runtime: [RuntimeRoot]) fails { blood_core.ReadFault } {
+priv fn attach_prop_runtime<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut reach: Reach,
+    mut eff_target: CloseTarget,
+    mut rt_extra: Vec<Vec<blood_core.DefId>>,
+    mut prop_runtime: Vec<RuntimeRoot>,
+) -> bool fails { blood_core.ReadFault } {
+    let added = resolve_prop_runtime(mut ctx, eff_target)?
+    if added.len() == 0 { return false }
+    let prop_ids: Vec<blood_core.DefId> = Vec.with_capacity(added.len())
+    for rt in added {
+        eff_target.runtime.push(rt.clone())
+        rt_extra.push(Vec.new<blood_core.DefId>())
+        prop_ids.push(rt.id)
+    }
+    prop_runtime = move added
+    // Only invoked for `RootSpec.Tests`, where `close_track_steps` is always true.
+    reach_extend(mut ctx, mut reach, prop_ids, true)?
+    true
+}
+
+priv fn close_append_prop_runtime(mut target: CloseTarget, prop_runtime: [RuntimeRoot]) fails { blood_core.ReadFault } {
     let seen = Set.with_capacity<str>(prop_runtime.len())
     for pr in prop_runtime {
         let name = pr.name.clone()
@@ -2045,7 +2066,7 @@ struct CohortGroupEval {
     rows: Vec<TestManifestRow>
 }
 
-fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, extra_edges: Map<blood.Hash, Vec<blood.Hash>>, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, prop_runtime: Vec<RuntimeRoot> = []) -> CohortGroupEval fails { blood_core.ReadFault } {
+priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, extra_edges: Map<blood.Hash, Vec<blood.Hash>>, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, prop_runtime: Vec<RuntimeRoot> = []) -> CohortGroupEval fails { blood_core.ReadFault } {
     let roots = RootSpec.Tests { tests: g_lins.clone() }
     let (cone_graph, raw_cones) = close_cold_walk(roots, target.triple, summaries, Map.new())
     if cone_graph.len() == 0 || raw_cones.len() != g_ids.len() || g_split_rt.len() != g_ids.len() { fail blood_core.ReadFault.Inconsistent }
@@ -2287,7 +2308,7 @@ priv fn cohort_assign_test_group(
         for u in 0..nu {
             if !mask[u] { continue }
             let step = steps.get_view(uid_of[u]) ?? fail blood_core.ReadFault.Inconsistent
-            if step.step_budget is blood.link.UnitStepBudget.Limit { rt_st.limits.push(u) }
+            if step.step_budget is .Limit { .. } { rt_st.limits.push(u) }
             if step.make_fn_targets.len() > 0 { rt_st.make_fns.push(u) }
         }
         if rt_st.limits.len() > 0 {
@@ -2313,7 +2334,7 @@ priv fn cohort_assign_test_group(
     let hits_rt_boundary = false
     for u in extra {
         let step = steps.get_view(uid_of[u]) ?? fail blood_core.ReadFault.Inconsistent
-        if step.step_budget is blood.link.UnitStepBudget.Limit { extra_limits.push(u) }
+        if step.step_budget is .Limit { .. } { extra_limits.push(u) }
         if step.make_fn_targets.len() > 0 { extra_make_fns.push(u) }
         if !hits_rt_boundary && rt_st.boundary.contains(u) { hits_rt_boundary = true }
     }
@@ -2378,20 +2399,9 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             let any_tape = for ti in 0..n {
                 if cached.get_view((ti, false)) is .Some(rec) && rec.plan is .Some(p) && p.has_tape { break true }
             } else { false }
-            if any_tape {
-                let added = resolve_prop_runtime(mut ctx, eff_target)?
-                if added.len() != 0 {
-                    let prop_ids: Vec<blood_core.DefId> = Vec.with_capacity(added.len())
-                    for rt in added {
-                        eff_target.runtime.push(rt.clone())
-                        rt_extra.push(Vec.new<blood_core.DefId>())
-                        prop_ids.push(rt.id)
-                    }
-                    prop_runtime = move added
-                    reach_extend(mut ctx, mut reach, prop_ids, true)?
-                    if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
-                    continue
-                }
+            if any_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
+                if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+                continue
             }
         }
         let (changed, added) = resolve_c_symbols(mut ctx, reach, cached, eff_target, root_groups, mut rt_extra, mut test_extra, mut split_rt_extra)?
@@ -2454,28 +2464,13 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             let rec = cached.get_view((ti, false)) ?? fail blood_core.ReadFault.Inconsistent
             if rec.plan is .Some(p) && p.has_tape { break true }
         } else { false }
-        if any_tape {
-            let added = resolve_prop_runtime(mut ctx, eff_target)?
-            if added.len() != 0 {
-                let prop_ids: Vec<blood_core.DefId> = Vec.with_capacity(added.len())
-                for rt in added {
-                    eff_target.runtime.push(rt.clone())
-                    rt_extra.push(Vec.new<blood_core.DefId>())
-                    prop_ids.push(rt.id)
-                }
-                prop_runtime = move added
-                reach_extend(mut ctx, mut reach, prop_ids, true)?
-                if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
-            }
+        if any_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
+            if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
         }
     }
     let test_has_tape: Vec<bool> = if prop_runtime.len() == 0 {
         Vec.filled<bool>(n, false)
     } else {
-        let missing_tests: Vec<(u64, bool)> = [(ti, false) for ti in 0..n if !cached.contains((ti, false))]
-        if missing_tests.len() != 0 {
-            cohort_ensure_dev_rows(mut ctx, reach, mut cached, missing_tests)?
-        }
         let tapes = Vec.filled<bool>(n, false)
         for ti in 0..n {
             let rec = cached.get_view((ti, false)) ?? fail blood_core.ReadFault.Inconsistent
@@ -2782,25 +2777,14 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         let nu = reach.units.len()
         let reqs: Vec<(u64, bool)> = [(u, counted.contains(blood.link.unit_id_content(reach.units[u].id))) for u in 0..nu]
         cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
-        if roots is .Tests && !prop_checked && reach.units.len() > 0 {
+        if roots is .Tests { .. } && !prop_checked && reach.units.len() > 0 {
             prop_checked = true
             let test_key = (0u64, counted.contains(blood.link.unit_id_content(reach.units[0].id)))
             let rec = cached.get_view(test_key) ?? fail blood_core.ReadFault.Inconsistent
             let has_tape = rec.plan is .Some(p) && p.has_tape
-            if has_tape {
-                let prop_roots = resolve_prop_runtime(mut ctx, eff_target)?
-                if prop_roots.len() != 0 {
-                    let prop_ids: Vec<blood_core.DefId> = Vec.with_capacity(prop_roots.len())
-                    for rt in prop_roots {
-                        eff_target.runtime.push(rt.clone())
-                        rt_extra.push(Vec.new<blood_core.DefId>())
-                        prop_ids.push(rt.id)
-                    }
-                    prop_runtime = move prop_roots
-                    reach_extend(mut ctx, mut reach, prop_ids, close_track_steps(eff_target, roots))?
-                    if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
-                    continue
-                }
+            if has_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
+                if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+                continue
             }
         }
         let (changed, added) = resolve_c_symbols(mut ctx, reach, cached, eff_target, root_groups, mut rt_extra, mut group_extra, mut split_rt_extra)?
@@ -2974,7 +2958,7 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
     let target = close_target(mut ctx)?
     let library = target.library()
     if ready.prop_runtime.len() != 0 {
-        if !(roots is .Tests) { fail blood_core.ReadFault.Inconsistent }
+        if !(roots is .Tests { .. }) { fail blood_core.ReadFault.Inconsistent }
         close_append_prop_runtime(mut target, ready.prop_runtime.view_of())?
     }
     if ready.request.state != target.state || ready.request.exports != [as_lineage(id) for id in target.exports] {

@@ -516,6 +516,10 @@ pub const std.tape.PROP_SLOT_KIND_DONE: u8 = 2u8;
 pub const std.tape.PROP_SLOT_KIND_DRIFT: u8 = 3u8;
 /// Kind byte for a harness-side property-loop error (e.g. tape open or slot write failure).
 pub const std.tape.PROP_SLOT_KIND_ERROR: u8 = 4u8;
+/// Exit code emitted by the native `-p` loop when writing a terminal `Error` or `Drift` progress
+/// slot fails, so the runner distinguishes failed status publication from a stale `Active` trial
+/// exiting with code 2.
+pub const std.tape.PROP_SLOT_ERR_EXIT: u8 = 125u8;
 /// Flag bit recording that the zero-probe trial ran.
 pub const std.tape.PROP_SLOT_FLAG_ZERO_PROBE: u8 = 1u8;
 
@@ -579,13 +583,13 @@ pub fn std.tape.prop_slot_decode(bytes: [u8]) -> std.tape.PropSlot fails { std.M
     if flags != 0u64 && flags != std.tape.PROP_SLOT_FLAG_ZERO_PROBE.to_u64() { fail std.Malformed { at: 9u64 } }
     let kind_b: u64 = meta & 0xFFu64
     let kind: std.tape.PropSlotKind = if kind_b == std.tape.PROP_SLOT_KIND_ACTIVE.to_u64() {
-        std.tape.PropSlotKind.Active
+        .Active
     } else if kind_b == std.tape.PROP_SLOT_KIND_DONE.to_u64() {
-        std.tape.PropSlotKind.Done
+        .Done
     } else if kind_b == std.tape.PROP_SLOT_KIND_DRIFT.to_u64() {
-        std.tape.PropSlotKind.Drift
+        .Drift
     } else if kind_b == std.tape.PROP_SLOT_KIND_ERROR.to_u64() {
-        std.tape.PropSlotKind.Error
+        .Error
     } else {
         fail std.Malformed { at: 8u64 }
     }
@@ -725,7 +729,7 @@ pub fn std.rt.prop_tape_close(ptr: u64) -> u8 {
     if ptr == 0u64 { return 0u8 }
     let tape: std.Tape = std.rt.cell_load_at<std.Tape>(ptr)
     let flags: u8 = if tape.rejected { std.rt.PROP_TAPE_CLOSE_REJECTED } else { 0u8 }
-    let drifted: bool = tape.mode is std.tape.TapeMode.StrictReplay && std.tape.check_exact(tape) is .Some(_)
+    let drifted: bool = tape.mode is .StrictReplay && std.tape.check_exact(tape) is .Some(_)
     let out: u8 = if drifted { flags | std.rt.PROP_TAPE_CLOSE_DRIFTED } else { flags }
     let align: u64 = std.mem.align_of<std.Tape>()
     std.rt.cell_free_aligned(ptr, align)
@@ -767,13 +771,13 @@ pub fn std.rt.prop_slot_write(
     if kind != std.tape.PROP_SLOT_KIND_ACTIVE && kind != std.tape.PROP_SLOT_KIND_DONE && kind != std.tape.PROP_SLOT_KIND_DRIFT && kind != std.tape.PROP_SLOT_KIND_ERROR { return 1u8 }
     if flags != 0u8 && flags != std.tape.PROP_SLOT_FLAG_ZERO_PROBE { return 1u8 }
     let slot_kind: std.tape.PropSlotKind = if kind == std.tape.PROP_SLOT_KIND_ACTIVE {
-        std.tape.PropSlotKind.Active
+        .Active
     } else if kind == std.tape.PROP_SLOT_KIND_DONE {
-        std.tape.PropSlotKind.Done
+        .Done
     } else if kind == std.tape.PROP_SLOT_KIND_DRIFT {
-        std.tape.PropSlotKind.Drift
+        .Drift
     } else {
-        std.tape.PropSlotKind.Error
+        .Error
     }
     let slot: std.tape.PropSlot = std.tape.PropSlot {
         kind: slot_kind,

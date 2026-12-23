@@ -91,14 +91,14 @@ pub fn SelectedTest.effective_release(t: SelectedTest) -> bool { effective_test_
 pub fn SelectedTest.effective_guard(t: SelectedTest) -> GuardMode { GuardMode.merge_engine(t.engine, t.guard) }
 
 /// Effective ShortLex shrink-probe budget for `t` under `p`.
-pub fn prop_shrink_budget(t: SelectedTest, p: TestPolicy) -> u64 {
-    if t.prop is .Some { p.prop_shrink_probes ?? p.shrink_probes } else { p.shrink_probes }
+priv fn prop_shrink_budget(t: SelectedTest, p: TestPolicy) -> u64 {
+    if t.prop is .Some(_) { p.prop_shrink_probes ?? p.shrink_probes } else { p.shrink_probes }
 }
 
 /// Whether a failed native taped test `t` is eligible for single-trial VM shrinking + native confirm.
 pub fn may_shrink_native_prop(t: SelectedTest, p: TestPolicy) -> bool {
-    t.prop is .Some && t.abi.has_tape && !t.abi.vm_only() && t.abi.runs_in_vm() && !t.process &&
-        !(p.source is .Replay) && !(p.source is .Search) && !p.trace && prop_shrink_budget(t, p) > 0u64
+    t.prop is .Some(_) && t.abi.has_tape && !t.abi.vm_only() && t.abi.runs_in_vm() && !t.process &&
+        !(p.source is .Replay(_)) && !(p.source is .Search(_)) && !p.trace && prop_shrink_budget(t, p) > 0u64
 }
 
 pub struct TestUnavailable { why: str }
@@ -189,14 +189,20 @@ pub fn must_run_native(p: TestPolicy, tier: blood.query.TestTier, process: bool,
         p.engine is .Native
 }
 
-/// Whether `t` cannot execute natively (its ABI is VM-only or it is a non-prop taped test).
-pub fn selected_test_vm_only(t: SelectedTest) -> bool {
-    t.abi.vm_only() || (t.abi.has_tape && t.prop is .None)
+/// Whether `abi` paired with `prop` cannot execute natively (the ABI is VM-only, or it is a
+/// non-prop taped test).
+pub fn plan_vm_only(abi: blood.query.TestCasePlan, prop: Option<blood.PropMeta>) -> bool {
+    abi.vm_only() || (abi.has_tape && prop is .None)
 }
 
-fn selected_engine(p: TestPolicy, abi: blood.query.TestCasePlan, tier: blood.query.TestTier, process: bool, span: SimSpan, is_prop: bool = false) -> TestEngine fails { TestUnavailable } {
-    if p.trace && (span.count != 1 || p.source is .Search) { fail TestUnavailable { why: "trace requires one case; use --seeds START:1" } }
-    let vm = abi.vm_only() || p.trace || p.source is .Search || (abi.has_tape && (!is_prop || p.source is .Replay))
+/// Whether `t` cannot execute natively.
+pub fn selected_test_vm_only(t: SelectedTest) -> bool {
+    plan_vm_only(t.abi, t.prop)
+}
+
+priv fn selected_engine(p: TestPolicy, abi: blood.query.TestCasePlan, tier: blood.query.TestTier, process: bool, span: SimSpan, prop: Option<blood.PropMeta> = .None) -> TestEngine fails { TestUnavailable } {
+    if p.trace && (span.count != 1 || p.source is .Search(_)) { fail TestUnavailable { why: "trace requires one case; use --seeds START:1" } }
+    let vm = plan_vm_only(abi, prop) || p.trace || p.source is .Search(_) || (abi.has_tape && p.source is .Replay(_))
     let release = p.effective_release()
     let guarded = p.effective_guard().enabled()
     let san_enabled = p.sanitizer.is_enabled()
@@ -234,7 +240,7 @@ priv fn resolve_selected_test_parts(name: str, id: blood_core.DefId, target: str
     if cone.purity != expected.purity || cone.target != expected.target || cone.test_def != expected.test_def { fail TestUnavailable { why: "inconsistent test tier or target" } }
     if abi.has_tape && !p.trusted_tape { fail TestUnavailable { why: "std.Tape is not from the trusted standard library" } }
     let span = selected_span(name, abi, p.source, p.prop_trials, prop)?
-    let engine = selected_engine(p, abi, cone.tier, process, span, prop is .Some)?
+    let engine = selected_engine(p, abi, cone.tier, process, span, prop)?
     let release = p.effective_release()
     let guard = p.effective_guard()
     let sanitizer = p.sanitizer
@@ -312,6 +318,9 @@ pub struct TestObservation {
     /// keeping the `stdout`/`stderr` boundary intact for native replay confirmation even when full
     /// stream output is omitted.
     failure_sig: str = ""
+    /// Structured failure tag extracted from `stderr` alone, preventing `stdout` decoys from
+    /// short-circuiting native replay confirmation even when full stream output is omitted.
+    failure_tag: Option<u64> = .None
     stdout: str = ""
     stderr: str = ""
     rerun: str = ""
@@ -621,7 +630,7 @@ priv fn finish_seeded_native_fail(mut out: TestObservation, t: SelectedTest, see
 }
 
 /// Seed of trial `trial` for the native property child started from `seed` with `zero_probe`.
-fn prop_trial_seed(seed: u64, zero_probe: u64, trial: u64) -> u64 {
+priv fn prop_trial_seed(seed: u64, zero_probe: u64, trial: u64) -> u64 {
     if zero_probe != 0u64 && trial == 0u64 {
         0u64
     } else if zero_probe != 0u64 {
@@ -634,7 +643,7 @@ fn prop_trial_seed(seed: u64, zero_probe: u64, trial: u64) -> u64 {
 /// Read and validate the 64-byte native property progress slot at `path`
 /// against the child invocation parameters and `nonce`. Returns `.None` on
 /// any I/O error, malformed record, or inconsistent counter.
-fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64) -> Option<std.tape.PropSlot> needs { std.os.Libc } {
+priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64) -> Option<std.tape.PropSlot> needs { std.os.Libc } {
     let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd: std.os.Fd = try { std.os.open(path, flags, 0u32)? } catch {
         std.os.Errno { .. } => return .None
@@ -646,7 +655,7 @@ fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_at
         }
     }
     let held = std.sys.stat_meta(st)
-    if !(held.kind is std.sys.FileKind.File) {
+    if !(held.kind is .File) {
         std.os.close_quiet(move fd)
         return .None
     }
@@ -672,12 +681,7 @@ fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_at
             if slot.trial > max_attempts || slot.accepted > target_accepted || slot.seed != seed || slot.zero_probe { return .None }
             if slot.accepted != target_accepted && slot.trial != max_attempts { return .None }
         }
-        .Active => {
-            if slot.trial >= max_attempts || slot.accepted >= target_accepted { return .None }
-            let want_zp = zero_probe != 0u64 && slot.trial == 0u64
-            if slot.zero_probe != want_zp || slot.seed != prop_trial_seed(seed, zero_probe, slot.trial) { return .None }
-        }
-        .Drift => {
+        .Active | .Drift => {
             if slot.trial >= max_attempts || slot.accepted >= target_accepted { return .None }
             let want_zp = zero_probe != 0u64 && slot.trial == 0u64
             if slot.zero_probe != want_zp || slot.seed != prop_trial_seed(seed, zero_probe, slot.trial) { return .None }
@@ -741,7 +745,7 @@ priv fn build_native_prop_cmd(
     .Some(cmd)
 }
 
-fn run_native_prop_child(
+priv fn run_native_prop_child(
     abs: str,
     dispatch: u32,
     seed: u64,
@@ -774,25 +778,31 @@ fn run_native_prop_child(
     .Some((row, slot))
 }
 
+priv fn is_prop_slot_err(res: blood.drive_core.TestOutcome) -> bool {
+    res is .Fail { exit_code, .. } && exit_code == std.tape.PROP_SLOT_ERR_EXIT.to_u32()
+}
+
+priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestEngine, guard: GuardMode, sanitizer: compiler.Sanitizer) -> str {
+    let name = sim_shell_arg(t.name)
+    let args = match p.source {
+        .Seeds(span) => "$name --seeds ${span.start}:${span.count}"
+        .Default => if p.prop_trials is .Some(n) { "$name --trials $n" } else { name }
+        _ => name
+    }
+    selected_rerun_cmd(args, engine, guard, sanitizer)
+}
+
 priv fn finish_native_prop_fail(
     mut out: TestObservation,
     t: SelectedTest,
     fail_seed: u64,
     fail_zp: bool,
-    replay_tok: Option<str>,
     stderr: str,
     guard: GuardMode,
     sanitizer: compiler.Sanitizer,
 ) {
     out.failure_sig = if out.stop is .Failed { native_prop_failure_sig(stderr, out.detail) } else { "" }
-    if replay_tok is .Some(tok) {
-        out.zero_probe = false
-        out.seed = .Some(fail_seed)
-        out.original = tok.clone()
-        let cmd = "blood test --replay ${sim_shell_arg(tok)} --engine vm"
-        out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
-        return
-    }
+    out.failure_tag = if out.stop is .Failed | .Crash { extract_fail_tag(stderr) } else { .None }
     if fail_zp {
         out.zero_probe = true
         out.seed = .None
@@ -806,7 +816,7 @@ priv fn finish_native_prop_fail(
     out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
 }
 
-fn run_native_prop(
+priv fn run_native_prop(
     move out: TestObservation,
     t: SelectedTest,
     p: TestPolicy,
@@ -821,6 +831,9 @@ fn run_native_prop(
     if t.prop is .None {
         return TestObservation { stop: .Gap, detail: "non-prop taped tests require VM execution", ..out }
     }
+    if p.source is .Replay(_) {
+        return TestObservation { stop: .Gap, detail: "taped replay tests require VM execution", ..out }
+    }
     let guard = resolved_guard(t, p)
     let sanitizer = resolved_sanitizer(t, p)
     let slot_dir = blood.drive_core.scratch_work_dir("b2-prop-slot")
@@ -831,13 +844,11 @@ fn run_native_prop(
     let base_zp: u64 = if prop_default { 1u64 } else { 0u64 }
     let target_accepted = t.span.count
     let max_attempts = if prop_default { prop_attempt_limit(target_accepted) } else { target_accepted }
-    let (mode, base_seed, replay_tok): (u8, u64, Option<str>) = match p.source {
-        .Replay(w) => (std.rt.PROP_TAPE_MODE_REPLAY, w.seed, Option<str>.Some(std.tape.replay_token(w.suite, w.seed, w.draws)))
-        .Search(_) => return TestObservation { stop: .Gap, detail: "invalid native test plan", ..out }
-        .Default => (std.rt.PROP_TAPE_MODE_FRESH_BIASED, t.span.start, Option<str>.None)
-        .Seeds(_) => (std.rt.PROP_TAPE_MODE_FRESH_BIASED, t.span.start, Option<str>.None),
+    if p.source is .Search(_) {
+        return TestObservation { stop: .Gap, detail: "invalid native test plan", ..out }
     }
-    let chunk_cap: u64 = if p.source is .Replay || !tier.cacheable() { 1u64 } else { batch_cap_override ?? seed_batch_limit(tier) }
+    let base_seed = t.span.start
+    let chunk_cap: u64 = if !tier.cacheable() { 1u64 } else { batch_cap_override ?? seed_batch_limit(tier) }
     if chunk_cap == 0u64 { chunk_cap = 1u64 }
     let total_trial: u64 = 0u64
     let total_accepted: u64 = 0u64
@@ -853,15 +864,15 @@ fn run_native_prop(
         seq += 1u64
         let slot_path = "${slot_base}/slot-$seq.bin"
         let child = run_native_prop_child(
-            abs, dispatch, chunk_seed, chunk_target, chunk_attempts, mode, chunk_zp, slot_path, seq,
-            replay_tok, tier, t.limit_ms, "prop-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
+            abs, dispatch, chunk_seed, chunk_target, chunk_attempts, std.rt.PROP_TAPE_MODE_FRESH_BIASED, chunk_zp, slot_path, seq,
+            .None, tier, t.limit_ms, "prop-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
         ) ?? return TestObservation { stop: .Gap, ran: total_trial, detail: "cannot run native property test", ..out }
         let (row, slot) = child
         let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, t.limit_ms)
-        if res is .Refused {
+        if res is .Refused { .. } {
             return TestObservation { stop: .Gap, ran: total_trial, detail: "native test did not start", ..out }
         }
-        if res is .Pass {
+        if res is .Pass { .. } {
             match slot {
                 .Some(s) => {
                     if s.kind is .Done {
@@ -883,7 +894,7 @@ fn run_native_prop(
                             out.stdout.push(row.stdout)
                             out.stderr.push(row.stderr)
                         }
-                        finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, replay_tok, "", guard, sanitizer)
+                        finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, "", guard, sanitizer)
                         return out
                     }
                     out.stop = .Failed
@@ -907,16 +918,21 @@ fn run_native_prop(
                 }
             }
         }
+        if is_prop_slot_err(res) {
+            out.stop = .Gap
+            out.ran = total_trial
+            out.detail = "native property child failed to publish its progress slot (${range_outcome_detail(res)})"
+            if p.output {
+                out.stdout.push(row.stdout)
+                out.stderr.push(row.stderr)
+            }
+            return out
+        }
         if slot is .Some(s) {
             if s.kind is .Drift {
-                out.ran = total_trial + s.trial + 1u64
-                out.stop = .Drift
-                out.detail = "strict replay witness drifted"
-                if replay_tok is .Some(tok) {
-                    out.seed = .Some(s.seed)
-                    out.original = tok.clone()
-                    out.rerun = "blood test --replay ${sim_shell_arg(tok)} --engine vm"
-                }
+                out.ran = total_trial
+                out.stop = .Gap
+                out.detail = "native property child reported drift outside replay"
                 if p.output {
                     out.stdout.push(row.stdout)
                     out.stderr.push(row.stderr)
@@ -925,16 +941,8 @@ fn run_native_prop(
             }
             if s.kind is .Error {
                 out.ran = total_trial + s.trial
-                if replay_tok is .Some(tok) {
-                    out.stop = .Drift
-                    out.detail = "native replay token rejected"
-                    out.seed = .Some(s.seed)
-                    out.original = tok.clone()
-                    out.rerun = "blood test --replay ${sim_shell_arg(tok)} --engine vm"
-                } else {
-                    out.stop = .Gap
-                    out.detail = "native property harness error (${range_outcome_detail(res)})"
-                }
+                out.stop = .Gap
+                out.detail = "native property harness error (${range_outcome_detail(res)})"
                 if p.output {
                     out.stdout.push(row.stdout)
                     out.stderr.push(row.stderr)
@@ -946,18 +954,18 @@ fn run_native_prop(
                 let global_trial = total_trial + local_trial
                 let fail_seed = s.seed
                 let fail_zp = s.zero_probe
-                if local_trial > 0u64 && !(p.source is .Replay) {
+                if local_trial > 0u64 {
                     seq += 1u64
                     let iso_slot_path = "${slot_base}/slot-$seq.bin"
                     let iso = run_native_prop_child(
-                        abs, dispatch, fail_seed, 1u64, 1u64, mode, 0u64, iso_slot_path, seq,
-                        Option<str>.None, tier, t.limit_ms, "prop-iso-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
+                        abs, dispatch, fail_seed, 1u64, 1u64, std.rt.PROP_TAPE_MODE_FRESH_BIASED, 0u64, iso_slot_path, seq,
+                        .None, tier, t.limit_ms, "prop-iso-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
                     )
                     if iso is .Some(pair) {
                         let (irow, islot) = pair
                         let ires = c3_exit_outcome(irow, "${irow.stdout}${irow.stderr}", irow.elapsed_ms, t.limit_ms)
-                        if ires is .Pass && islot is .Some(ds) && ds.kind is .Done {
-                            if res is .Timeout {
+                        if ires is .Pass { .. } && islot is .Some(ds) && ds.kind is .Done {
+                            if res is .Timeout { .. } {
                                 total_trial += s.trial + ds.trial
                                 total_accepted += s.accepted + ds.accepted
                                 total_rejected += s.rejected + ds.rejected
@@ -972,23 +980,27 @@ fn run_native_prop(
                                 continue
                             }
                             out.ran = global_trial + 1u64
-                            out.stop = if res is .Crash { .Crash } else { .Failed }
-                            out.stop_note = TestStopNote.NonReproducing
+                            out.stop = if res is .Crash { .. } { .Crash } else { .Failed }
+                            out.stop_note = .NonReproducing
                             let iso_verb = if ds.rejected == ds.trial { "was rejected" } else { "passed" }
                             out.detail = "trial $global_trial (seed $fail_seed) failed in batch (${range_outcome_detail(res)}) but $iso_verb when rerun in isolation (non-deterministic or cross-trial state)"
+                            out.seed = .Some(fail_seed)
+                            out.zero_probe = false
+                            out.failure_sig = ""
+                            out.failure_tag = .None
+                            out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
                             if p.output {
                                 out.stdout.push(row.stdout)
                                 out.stderr.push(row.stderr)
                             }
-                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, "", guard, sanitizer)
                             return out
                         }
                         // An isolated rerun that returned Pass without a valid Done slot (even with an Active slot) preserves the original batch failure.
-                        if !(ires is .Refused | .Pass) && islot is .Some(ia) && ia.kind is .Active {
+                        if !(ires is .Refused { .. } | .Pass { .. }) && !is_prop_slot_err(ires) && islot is .Some(ia) && ia.kind is .Active {
                             out.ran = global_trial + 1u64
                             observe_child(mut out, t, fail_seed, ires, irow, p.output, guard, sanitizer)
                             if out.stop is .Gap { return out }
-                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, irow.stderr, guard, sanitizer)
+                            finish_native_prop_fail(mut out, t, fail_seed, false, irow.stderr, guard, sanitizer)
                             return out
                         }
                     }
@@ -996,7 +1008,7 @@ fn run_native_prop(
                 out.ran = global_trial + 1u64
                 observe_child(mut out, t, fail_seed, res, row, p.output, guard, sanitizer)
                 if out.stop is .Gap { return out }
-                finish_native_prop_fail(mut out, t, fail_seed, fail_zp, replay_tok, row.stderr, guard, sanitizer)
+                finish_native_prop_fail(mut out, t, fail_seed, fail_zp, row.stderr, guard, sanitizer)
                 return out
             }
             if s.kind is .Done {
@@ -1006,7 +1018,7 @@ fn run_native_prop(
                 out.detail = "${out.detail} (after completing progress slot)"
                 out.seed = .None
                 out.original = ""
-                let cmd = selected_rerun_cmd(sim_shell_arg(t.name), out.engine, guard, sanitizer)
+                let cmd = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
                 out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
                 return out
             }
@@ -1025,17 +1037,10 @@ fn run_native_prop(
         observe_child(mut out, t, chunk_seed, res, row, p.output, guard, sanitizer)
         if out.stop is .Gap { return out }
         out.detail = "${out.detail} (no progress slot written)"
-        if replay_tok is .Some(tok) {
-            out.seed = .Some(base_seed)
-            out.original = tok.clone()
-            let cmd = "blood test --replay ${sim_shell_arg(tok)} --engine vm"
-            out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
-        } else {
-            out.seed = .None
-            out.original = ""
-            let cmd = selected_rerun_cmd(sim_shell_arg(t.name), out.engine, guard, sanitizer)
-            out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
-        }
+        out.seed = .None
+        out.original = ""
+        let cmd = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+        out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
         return out
     }
     if total_trial == 0u64 {
@@ -1048,7 +1053,7 @@ fn run_native_prop(
         if total_accepted < target_accepted {
             out.ran = total_trial
             out.stop = .Failed
-            out.stop_note = TestStopNote.AllRejected
+            out.stop_note = .AllRejected
             out.detail = if total_accepted == 0u64 {
                 "all $total_rejected trial(s) were rejected"
             } else {
@@ -1060,11 +1065,10 @@ fn run_native_prop(
         }
     } else {
         if total_rejected == total_trial {
-            let real_prop_fail = !(p.source is .Replay)
             out.ran = total_trial
-            out.stop = if real_prop_fail { .Failed } else { .Gap }
-            out.stop_note = TestStopNote.AllRejected
-            out.detail = if real_prop_fail { "all $total_rejected trial(s) were rejected" } else { "all $total_rejected case(s) were rejected" }
+            out.stop = .Failed
+            out.stop_note = .AllRejected
+            out.detail = "all $total_rejected trial(s) were rejected"
         } else {
             out.ran = total_trial
             out.stop = .Complete
@@ -1264,6 +1268,9 @@ pub fn run_tests_batch(t: SelectedTest, p: TestPolicy, validated: ValidatedNativ
         }
         if t.prop is .None {
             return TestObservation { stop: .Gap, detail: "non-prop taped tests require VM execution", ..out }
+        }
+        if p.source is .Replay(_) {
+            return TestObservation { stop: .Gap, detail: "taped replay tests require VM execution", ..out }
         }
         return run_native_prop(move out, t, p, validated.dispatch, abs, tier, cwd, mut batch_dir, mut host_env)
     }
@@ -1656,16 +1663,16 @@ priv fn native_prop_failure_sig(stderr: str, fallback: str) -> str {
 priv fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_sig: str, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
     if want_stop is .Failed {
         let .Fail { message, exit_code, .. } = res else { return false }
-        let got_tag = extract_fail_tag(message)
+        let got_tag = extract_fail_tag(stderr)
         if want_tag is .Some(wt) { return got_tag == .Some(wt) }
         if got_tag is .Some(_) { return false }
         let got_detail = if message == "" { "exit $exit_code" } else { message }
         return native_prop_failure_sig(stderr, got_detail) == want_sig
     }
     if want_stop is .Crash {
-        let .Crash { signal, message, .. } = res else { return false }
+        let .Crash { signal, .. } = res else { return false }
         if !want_detail.starts_with("signal $signal:") { return false }
-        let got_tag = extract_fail_tag(message)
+        let got_tag = extract_fail_tag(stderr)
         if want_tag is .Some(wt) { return got_tag == .Some(wt) }
         return got_tag is .None
     }
@@ -1694,12 +1701,13 @@ priv fn confirm_native_prop_token(
     let slot_path = "${slot_base}/confirm-$seq.bin"
     let pair = run_native_prop_child(
         abs, dispatch, seed, 1u64, 1u64, std.rt.PROP_TAPE_MODE_REPLAY, 0u64, slot_path, seq,
-        Option<str>.Some(tok.clone()), tier, limit_ms, "prop-confirm-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
+        .Some(tok.clone()), tier, limit_ms, "prop-confirm-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
     ) ?? return false
     let (row, slot) = pair
     let .Some(s) = slot else { return false }
     if !(s.kind is .Active) || s.trial != 0u64 { return false }
     let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, limit_ms)
+    if is_prop_slot_err(res) { return false }
     native_prop_outcome_matches(want_stop, want_detail, want_sig, want_tag, res, row.stderr)
 }
 
@@ -1707,7 +1715,7 @@ priv fn confirm_native_prop_token(
 /// reduced (or original) replay witness against the native binary before advertising it.
 pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTest, p: TestPolicy, validated: ValidatedNativeCase, bin: str, mut out: TestObservation) needs { std.os.Libc } {
     if !may_shrink_native_prop(t, p) || !(out.stop is .Failed | .Crash) || out.stop_note is .AllRejected | .NonReproducing || out.reduced != "" ||
-        validated.test_def != t.cone.test_def || prog.const_trap is .Trapped || !matches_singleton_test(prog, t) {
+        validated.test_def != t.cone.test_def || prog.const_trap is .Trapped { .. } || !matches_singleton_test(prog, t) {
         return
     }
     let fail_seed: u64 = 0u64
@@ -1737,7 +1745,7 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     let cap = blood.eval.TraceCapture { tape }
     let run = blood.eval.eval_test_case_sim_timed(vt.module, mut ix, 0, words.clone(), fail_seed, budget, vm_target_os(t.target), mut cap, t.limit_ms)
     let .Finished { verdict } = run else { return }
-    if sim_drift(cap.tape) is .Some { return }
+    if sim_drift(cap.tape) is .Some(_) { return }
     let draws = fuzz_used_draws(cap.tape, words.view_of())
     let vm_obs = TestObservation { engine: .Vm, stop: .Failed, seed: .Some(fail_seed), ran: 1u64 }
     let orig_trap: Option<u64> = .None
@@ -1806,7 +1814,7 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     } else {
         ""
     }
-    let want_tag = extract_fail_tag(want_detail)
+    let want_tag: Option<u64> = if out.failure_tag is .Some(tag) { .Some(tag) } else { extract_fail_tag(out.stderr) }
     let confirmed_reduced = vm_obs.reduced != "" && confirm_native_prop_token(
         abs, validated.dispatch, fail_seed, vm_obs.reduced.clone(), out.stop,
         want_detail, want_sig, want_tag, tier, t.limit_ms,

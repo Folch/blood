@@ -538,7 +538,7 @@ priv fn prop_slot_resign(mut bytes: [u8]) {
 
 test "prop_slot_encode and decode round-trip active and done records" {
     let slot0: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Active,
+        kind: .Active,
         zero_probe: false,
         nonce: 0u64,
         trial: 0u64,
@@ -556,11 +556,11 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded0, 56u64) == std.hash.mix64(std.hash.fnv1a(encoded0[0u64..56u64]))
     let back0: std.tape.PropSlot = std.tape.prop_slot_decode(encoded0)?
     assert back0 == slot0
-    assert back0.kind is std.tape.PropSlotKind.Active
+    assert back0.kind is .Active
     assert !back0.zero_probe
 
     let slot1: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Active,
+        kind: .Active,
         zero_probe: true,
         nonce: 0x0123_4567_89AB_CDEFu64,
         trial: 7u64,
@@ -573,11 +573,11 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded1, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | (1u64 << 8u64) | 1u64
     let back1: std.tape.PropSlot = std.tape.prop_slot_decode(encoded1)?
     assert back1 == slot1
-    assert back1.kind is std.tape.PropSlotKind.Active
+    assert back1.kind is .Active
     assert back1.zero_probe
 
     let slot2: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Done,
+        kind: .Done,
         zero_probe: false,
         nonce: std.u64.MAX,
         trial: std.u64.MAX,
@@ -590,11 +590,11 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded2, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | 2u64
     let back2: std.tape.PropSlot = std.tape.prop_slot_decode(encoded2)?
     assert back2 == slot2
-    assert back2.kind is std.tape.PropSlotKind.Done
+    assert back2.kind is .Done
     assert !back2.zero_probe
 
     let slot3: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Done,
+        kind: .Done,
         zero_probe: true,
         nonce: 0u64,
         trial: 1u64,
@@ -607,10 +607,10 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded3, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | (1u64 << 8u64) | 2u64
     let back3: std.tape.PropSlot = std.tape.prop_slot_decode(encoded3)?
     assert back3 == slot3
-    assert back3.kind is std.tape.PropSlotKind.Done
+    assert back3.kind is .Done
 
     let slot4: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Drift,
+        kind: .Drift,
         zero_probe: false,
         nonce: 21u64,
         trial: 22u64,
@@ -623,11 +623,11 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded4, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | 3u64
     let back4: std.tape.PropSlot = std.tape.prop_slot_decode(encoded4)?
     assert back4 == slot4
-    assert back4.kind is std.tape.PropSlotKind.Drift
+    assert back4.kind is .Drift
     assert !back4.zero_probe
 
     let slot5: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Error,
+        kind: .Error,
         zero_probe: true,
         nonce: 31u64,
         trial: 32u64,
@@ -640,13 +640,13 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert std.bytes.load_u64_le(encoded5, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | (1u64 << 8u64) | 4u64
     let back5: std.tape.PropSlot = std.tape.prop_slot_decode(encoded5)?
     assert back5 == slot5
-    assert back5.kind is std.tape.PropSlotKind.Error
+    assert back5.kind is .Error
     assert back5.zero_probe
 }
 
 test "prop_slot_decode rejects wrong lengths, magic, version, reserved, flags, kind and checksum" {
     let slot: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Active,
+        kind: .Active,
         zero_probe: true,
         nonce: 11u64,
         trial: 12u64,
@@ -707,7 +707,7 @@ test "prop_slot_decode rejects wrong lengths, magic, version, reserved, flags, k
 
 test "prop_slot_decode rejects every single-byte flip" {
     let slot: std.tape.PropSlot = std.tape.PropSlot {
-        kind: std.tape.PropSlotKind.Done,
+        kind: .Done,
         zero_probe: true,
         nonce: 0x1111_2222_3333_4444u64,
         trial: 5u64,
@@ -959,7 +959,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert first_raw.len == std.tape.PROP_SLOT_BYTES
     let first: std.tape.PropSlot = std.tape.prop_slot_decode(first_raw)?
     assert first_bytes.len() == std.tape.PROP_SLOT_BYTES
-    assert first.kind is std.tape.PropSlotKind.Active
+    assert first.kind is .Active
     assert first.zero_probe
     assert first.nonce == nonce && first.trial == 0u64 && first.seed == 7u64
     assert first.accepted == 0u64 && first.rejected == 0u64
@@ -978,7 +978,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert second_raw.len == std.tape.PROP_SLOT_BYTES
     let second: std.tape.PropSlot = std.tape.prop_slot_decode(second_raw)?
     assert second_bytes.len() == std.tape.PROP_SLOT_BYTES
-    assert second.kind is std.tape.PropSlotKind.Done
+    assert second.kind is .Done
     assert !second.zero_probe
     assert second.nonce == nonce && second.trial == 5u64 && second.seed == 7u64
     assert second.accepted == 17u64 && second.rejected == 3u64
@@ -997,7 +997,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert third_raw.len == std.tape.PROP_SLOT_BYTES
     let third: std.tape.PropSlot = std.tape.prop_slot_decode(third_raw)?
     assert third_bytes.len() == std.tape.PROP_SLOT_BYTES
-    assert third.kind is std.tape.PropSlotKind.Drift
+    assert third.kind is .Drift
     assert third.trial == 6u64 && third.accepted == 17u64 && third.rejected == 4u64
 
     assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ERROR, std.tape.PROP_SLOT_FLAG_ZERO_PROBE, nonce, 7u64, 7u64, 17u64, 5u64) == 0u8
@@ -1014,7 +1014,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert fourth_raw.len == std.tape.PROP_SLOT_BYTES
     let fourth: std.tape.PropSlot = std.tape.prop_slot_decode(fourth_raw)?
     assert fourth_bytes.len() == std.tape.PROP_SLOT_BYTES
-    assert fourth.kind is std.tape.PropSlotKind.Error
+    assert fourth.kind is .Error
     assert fourth.zero_probe
     assert fourth.trial == 7u64 && fourth.accepted == 17u64 && fourth.rejected == 5u64
 

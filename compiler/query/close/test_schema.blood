@@ -152,8 +152,8 @@ pub fn TestCasePlan.vm_only(p: TestCasePlan) -> bool {
     if p.uses_fibers { return true }
     if !p.has_tape { return false }
     match p.kind {
-        TestCaseKind.SeedRing { widths, .. } => widths.len() != 0u64
-        TestCaseKind.Single => true
+        .SeedRing { widths, .. } => widths.len() != 0u64
+        .Single => true
     }
 }
 

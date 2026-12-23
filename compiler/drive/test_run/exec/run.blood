@@ -174,8 +174,7 @@ priv fn select_implicit_witness(
     prop: Option<blood.PropMeta>,
 ) -> ImplicitWitnessChoice needs { std.os.Libc } {
     let has_tape = plan.has_tape
-    let vm_only = plan.vm_only()
-    let nonprop_tape = has_tape && prop is .None
+    let vm_only = blood.runner.plan_vm_only(plan, prop)
     let base_engine = h.policy.engine
     let filter: WitnessFilter = if has_tape && blood.runner.must_run_native(h.policy, tier, process, plan) {
         .SkipStrict
@@ -185,7 +184,7 @@ priv fn select_implicit_witness(
     if k2_saved_witness_for(mut h, id, name, filter) is .Some(pw) {
         let PendingWitness { witness, prefer_native } = pw
         let prev_source = std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, k2_witness_case_source(name, witness))
-        let prev_engine: Option<blood.runner.TestEngine> = if prefer_native && !vm_only && !nonprop_tape && !(has_tape && h.policy.source is .Replay(_)) && base_engine is .Auto {
+        let prev_engine: Option<blood.runner.TestEngine> = if prefer_native && !vm_only && !(has_tape && h.policy.source is .Replay(_)) && base_engine is .Auto {
             h.policy.engine = .Native
             .Some(base_engine)
         } else {
@@ -403,8 +402,8 @@ priv fn k2_save_failed_witnesses(h: K2TestHost, choices: Vec<K2Choice>) needs { 
             .None => ()
         }
         if c.tape && o.seed is .Some(seed) {
-            let skip_seed = o.stop_note is blood.runner.TestStopNote.NonReproducing ||
-                ((h.policy.source is .Search) && seed == 0u64 && o.stop_note is blood.runner.TestStopNote.UnconfirmedGuided)
+            let skip_seed = o.stop_note is .NonReproducing ||
+                (h.policy.source is .Search(_) && seed == 0u64 && o.stop_note is .UnconfirmedGuided)
             if !skip_seed {
                 let _ = test_witness_save(h.db, scope, TestWitnessKind.SeedOnly, seed, [])
             }
@@ -471,7 +470,7 @@ fn k2_prepare_choice_cohort(
     }
     let is_seeded = env.row.plan.kind is .SeedRing { .. }
     let prop = k2_prop_meta_for(env.owner, env.hit.id, env.hit.name, env.row.plan)?
-    let nonprop_tape = has_tape && prop is .None
+    let non_native = blood.runner.plan_vm_only(env.row.plan, prop)
     if !env.listing && is_seeded {
         let ImplicitWitnessChoice { saved_source: ss, saved_engine: se, replay_witness: rw, replay_key: rk } =
             select_implicit_witness(mut h, env.hit.id, env.hit.name, env.row.cone.tier, env.row.process, env.row.plan, prop)
@@ -564,7 +563,7 @@ fn k2_prepare_choice_cohort(
         }
     }
     if move replay_witness is .Some(sw) {
-        if k2_witness_finish_attempt(mut h, env.hit.id, env.hit.name, sw, obs, base_engine, vm_only || nonprop_tape || (has_tape && sw.kind is TestWitnessKind.StrictDraws), cacheable) {
+        if k2_witness_finish_attempt(mut h, env.hit.id, env.hit.name, sw, obs, base_engine, non_native || (has_tape && sw.kind is .StrictDraws), cacheable) {
             if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
             if std.mem.replace<Option<blood.runner.CaseSource>>(mut saved_source, .None) is .Some(prev) {
                 h.policy.source = move prev
@@ -619,7 +618,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
         }
     }
     let prop: Option<blood.PropMeta> = if is_seeded && has_tape { k2_link_prop_meta(owner, hit.id, hit.name, link)? } else { .None }
-    let nonprop_tape = has_tape && prop is .None
+    let non_native = if link.cases.len() == 1 { blood.runner.plan_vm_only(link.cases[0].plan, prop) } else { vm_only }
     if !listing && is_seeded && link.cones.len() == 1 && link.cases.len() == 1 {
         let process = if has_tape { blood.query.link_reads_process(link) } else { false }
         let ImplicitWitnessChoice { saved_source: ss, saved_engine: se, replay_witness: rw, replay_key: rk } =
@@ -681,7 +680,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     }
     let obs = k2_observe(mut disk, owner, pin, mut h, ctx.cold, mut native_memo, path, move exec, move t, cut, mut prof, mut phase)?
     if move replay_witness is .Some(sw) {
-        if k2_witness_finish_attempt(mut h, hit.id, hit.name, sw, obs, base_engine, vm_only || nonprop_tape || (has_tape && sw.kind is TestWitnessKind.StrictDraws), cacheable) {
+        if k2_witness_finish_attempt(mut h, hit.id, hit.name, sw, obs, base_engine, non_native || (has_tape && sw.kind is .StrictDraws), cacheable) {
             if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
             if std.mem.replace<Option<blood.runner.CaseSource>>(mut saved_source, .None) is .Some(prev) {
                 h.policy.source = move prev
