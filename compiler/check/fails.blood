@@ -396,6 +396,14 @@ pub fn catch_arm(env: Env, mut s: State, r: Request, arm: std.meta.MatchArm, bra
     }
 }
 
+/// The refusal of a `catch` arm that names `error`, which is none of the errors `reaching` it.
+priv fn catch_unknown_error(env: Env, error: blood.SlotPath, reaching: Vec<blood.SlotPath>, at: blood.Site) -> blood.Rejected {
+    let wanted = if call_slot_display(env, error) is .Some(name) { "`$name`" } else { "this arm's error" }
+    let known = ["`$name`" for p in reaching if call_slot_display(env, p) is .Some(name)]
+    let list = if known.len() != 0 && known.len() == reaching.len() { " (known failure types: ${std.text.join(known, ", ")})" } else { "" }
+    reject(at, blood.Code.UnreachableCatchArm, [blood.DiagArg.Def { slot: error.clone() }, blood.DiagArg.Word { text: "$wanted is not known to reach this `catch`$list" }])
+}
+
 @derive(Copy)
 pub enum CatchTail { Exhaustive, PassOn }
 
@@ -406,7 +414,7 @@ pub fn catch_branches(env: Env, arms: Vec<std.meta.MatchArm>, k: u64, groups: Ve
     let all = env.d.pats[arm.pat.id] is std.meta.PatNode.Wildcard || env.d.pats[arm.pat.id] is std.meta.PatNode.Bind
     if all {
         if arm.has_guard { fail reject(a, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a catch-all `catch` arm (`_` or `e`) cannot have a guard: check the condition inside the arm body" }]) }
-        if k + 1 != arms.len() || tail is CatchTail.PassOn { fail reject(a, blood.Code.UnreachableCatchArm, []) }
+        if k + 1 != arms.len() || tail is CatchTail.PassOn { fail reject(a, blood.Code.UnreachableCatchArm, [blood.DiagArg.Word { text: "only the last arm can be a catch-all (`_`, `e` or `_ => ?`): delete this arm, or every arm after it" }]) }
         let branches: Vec<CatchBranch> = Vec.with_capacity(groups.len())
         for i in 0..groups.len() { if !catch_covered(groups[i], at)? { branches.push(CatchBranch { index: i, pats: [arm.pat] }) } }
         if branches.len() == 0 { fail reject(a, blood.Code.UnreachableCatchArm, []) }
@@ -420,7 +428,7 @@ pub fn catch_branches(env: Env, arms: Vec<std.meta.MatchArm>, k: u64, groups: Ve
         }
         let branches: Vec<CatchBranch> = Vec.with_capacity(alts.len())
         for alt in alts {
-            let idx: u64 = for i in 0..groups.len() { if same_effect(env, alt.error, groups[i].error, a)? { break i } } else { fail reject(a, blood.Code.UnreachableCatchArm, [blood.DiagArg.Def { slot: alt.error.clone() }]) }
+            let idx: u64 = for i in 0..groups.len() { if same_effect(env, alt.error, groups[i].error, a)? { break i } } else { fail catch_unknown_error(env, alt.error, [g.error.clone() for g in groups], a) }
             let found: Option<u64> = for bi in 0..branches.len() { if branches[bi].index == idx { break Option<u64>.Some(bi) } } else { Option<u64>.None }
             match found {
                 .Some(bi) => branches[bi].pats.push(alt.pat)
@@ -514,7 +522,7 @@ pub fn catch_one(env: Env, mut s: State, r: Request, n: u32, move row: Vec<blood
             let fuel: u64 = 8192 + 4 * group.rows.len()
             pat_tree(env, mut s, DecisionEnv { root: group.root, origin: r.expr }, group.rows, [], mut fuel)?
         }
-        if tail is CatchTail.PassOn && !passed { fail reject(at, blood.Code.UnreachableCatchArm, []) }
+        if tail is CatchTail.PassOn && !passed { fail reject(at, blood.Code.UnreachableCatchArm, [blood.DiagArg.Word { text: "the arms above already catch every failure, so `_ => ?` has nothing to pass on: delete it" }]) }
         s.b.at = Option.None
         // Closed once every error's tree is written: errors that share a guard each leave it their own way.
         pat_close_guards(env, mut s, guards_from, r.expr)?
@@ -706,7 +714,7 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             s.elab.in_open_let = saved_open_let
             if h is Option.Some { let _ = s.b.pop_handler()? }
             let n = frame.body
-            if frame.raised.len() == 0 { fail reject(at, blood.Code.UnreachableCatchArm, []) }
+            if frame.raised.len() == 0 { fail reject(at, blood.Code.UnreachableCatchArm, [blood.DiagArg.Word { text: "no failure reaches this `catch`: drop it, and its `try` if it has one (for a `.None`, write `?? ..` instead)" }]) }
             match h {
                 .Some(value) => catch_one(env, mut s, r, n, move frame.raised, arms, tail, value)?
                 .None => {
