@@ -353,7 +353,7 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
         // leave one for a later audit to mount.
         if !mounted && skip == 0 { discard_backing(dir)? }
     } else if prior is .Some(old) && old.fence.generation.value > 0 {
-        detach_shared_backing(dir, cuts.mode)?
+        detach_shared_backing(dir)?
     }
     let excluded: Vec<blood_core.ContentDigest> = []
     let batch = if !mounted && skip == 0 { publication(store, prior, history_len, extent, journal)? }
@@ -373,20 +373,12 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
 }
 
 /// Enforce the single-link workspace isolation invariant on `$dir/backing`
-/// under the exclusive owner lock, dropping stale `backing.idx` after detaching
-/// so the next open re-indexes against the new inode. Transient I/O or
-/// concurrent-swap failures defer detachment to the next publish so an
-/// otherwise valid incremental publish is not aborted; byte-mismatch corruption
-/// still fails closed.
-priv fn detach_shared_backing(dir: str, mode: std.os.SyncMode) needs { std.sys.Fs } fails { DiskFault } {
-    let detached: bool = try {
-        detach_shared_pack_if_linked("$dir/backing", mode)?
-    } catch {
-        DiskFault.Superseded | DiskFault.Unavailable | DiskFault.Limit => false
-        std.sys.IoError { .. } => false
-        err => fail err
-    }
-    if detached {
+/// under the exclusive owner lock using `SyncMode.Stable` durability, dropping
+/// the stat-stamp-bound `backing.idx` after detaching so the next open builds a
+/// fresh index for the new private inode. Detachment failures propagate rather
+/// than silently publishing with a shared hard-linked pack.
+priv fn detach_shared_backing(dir: str) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if detach_shared_pack_if_linked("$dir/backing", .Stable)? {
         let idx = backing_index_path(dir)
         if (try std.sys.Fs.lstat(idx)).ok() is .Some(_) {
             std.sys.Fs.remove(idx) ?? ()
@@ -426,7 +418,7 @@ priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: An
     // before HEAD moves past generation zero and it would look owned to
     // the next mount. Past genesis, enforce single-link isolation on
     // `$dir/backing` under the exclusive owner lock.
-    if at_genesis { discard_backing(dir)? } else { detach_shared_backing(dir, cuts.mode)? }
+    if at_genesis { discard_backing(dir)? } else { detach_shared_backing(dir)? }
     // Persist the new names AND settle any preceding lost-ack rename
     // before collecting leftovers from an interrupted retirement.
     sync_directory(dir, mut cuts)?

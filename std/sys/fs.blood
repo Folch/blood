@@ -1543,7 +1543,7 @@ priv fn fs_copy_bytes_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> u64 needs { st
 
 /// Publishes the already-created temp file `tmp` at `to`: `rename` replaces `to`, while
 /// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux,
-/// `renameatx_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows — requiring no
+/// `renamex_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows — requiring no
 /// hard-link support on ReFS/FAT32/exFAT and never holding a transient `nlink == 2`), falling
 /// back to `link`+`unlink` only when the host lacks no-replace rename. Once `link(tmp, to)`
 /// publishes `to`, a subsequent `unlink(tmp)` failure never unlinks `to` (another writer may
@@ -1558,11 +1558,11 @@ priv fn fs_copy_publish_host(tmp: str, to: str, overwrite: std.sys.CopyOverwrite
         return
     }
     try {
-        std.os.rename_noreplace(tmp, to)?
+        rename_noreplace(tmp, to)?
         return
     } catch {
         std.os.Errno { code } => {
-            if !std.os.copy_range_unsupported(code) {
+            if !rename_noreplace_unsupported(code) {
                 fail fs_copy_errno(code, to)
             }
         }

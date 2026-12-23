@@ -3003,7 +3003,7 @@ test "pin_backing declines cleanly to local WAL when shared pack drifts during c
 /// workspace A's `backing` in place never changes the shared pack or breaks
 /// workspace B.
 test "real SystemFs pin_backing isolates workspace backing inodes from shared cache and sibling workspaces" {
-    if std.os.target_os() >= 3u8 { return }
+    if std.os.target_os() >= 3 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-iso")?
         defer { std.os.remove_all(root) ?? () }
@@ -3033,9 +3033,9 @@ test "real SystemFs pin_backing isolates workspace backing inodes from shared ca
         let st_shared = std.sys.Fs.lstat(shared_pack)?
         let st_a = std.sys.Fs.lstat("$ws_a/backing")?
         let st_b = std.sys.Fs.lstat("$ws_b/backing")?
-        assert std.sys.stat_nlink(std.os.lstat(shared_pack)?) == 1u64
-        assert std.sys.stat_nlink(std.os.lstat("$ws_a/backing")?) == 1u64
-        assert std.sys.stat_nlink(std.os.lstat("$ws_b/backing")?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat(shared_pack)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat("$ws_a/backing")?) == 1
+        assert std.sys.stat_nlink(std.os.lstat("$ws_b/backing")?) == 1
         assert st_a.file_id() != st_shared.file_id()
         assert st_b.file_id() != st_shared.file_id()
         assert st_a.file_id() != st_b.file_id()
@@ -3045,7 +3045,7 @@ test "real SystemFs pin_backing isolates workspace backing inodes from shared ca
             let fd = std.sys.Fs.open("$ws_a/backing", .ReadWriteNoFollow)?
             defer std.sys.close_quiet(move fd)
             let byte = std.bytes.Bytes.new()
-            assert std.sys.Fs.read_at(fd, 40, 1, mut byte)? == 1u64
+            assert std.sys.Fs.read_at(fd, 40, 1, mut byte)? == 1
             let _ = std.sys.Fs.write_at(fd, 40, [byte.view_of()[0] ^ 0x20u8])?
         }
         assert std.sys.Fs.read(shared_pack)? == orig
@@ -3053,9 +3053,9 @@ test "real SystemFs pin_backing isolates workspace backing inodes from shared ca
         {
             let fd = std.sys.Fs.open("$ws_a/backing", .ReadWriteNoFollow)?
             defer std.sys.close_quiet(move fd)
-            std.sys.Fs.truncate(fd, 0u64)?
+            std.sys.Fs.truncate(fd, 0)?
         }
-        assert std.sys.Fs.lstat("$ws_a/backing")?.len == 0u64
+        assert std.sys.Fs.lstat("$ws_a/backing")?.len == 0
         assert std.sys.Fs.read(shared_pack)? == orig
         assert std.sys.Fs.read("$ws_b/backing")? == orig
 

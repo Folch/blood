@@ -89,22 +89,52 @@ priv fn win_wide_keep_alive_nul(enc: std.sys.WinWideEncoded, stk: std.sys.WinWid
     }
 }
 
-/// Strips `FILE_ATTRIBUTE_READONLY` on `path_ptr` if set. Returns `true` if the attribute changed.
-priv fn win_strip_readonly_wide(path_ptr: u64) -> bool {
+/// Clears `FILE_ATTRIBUTE_READONLY` directly on the already-open handle `h` via `FileBasicInfo`
+/// when `attrs` has `READONLY` set and `nlink <= 1`. Never re-resolves a pathname (preventing
+/// TOCTOU swaps) and never clears `READONLY` on multi-linked NTFS files (`nlink > 1`), because
+/// NTFS shares `FILE_ATTRIBUTE_READONLY` across all hard links to an inode.
+priv fn win_clear_readonly_handle(h: u64, attrs: u32, nlink: u32) -> bool {
     if std.os.target() is .Windows {
-        let data: std.sys.WinFileAttrData = win_zero_attr_data()
-        let ok: i32 = provide { WinFsSys } {
-            WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut data)
-        }
-        if ok == 0 || (data.attrs & WIN_ATTR_READONLY) == 0u32 {
-            return false
-        }
-        let next: u32 = data.attrs & ~WIN_ATTR_READONLY
-        let final_attrs: u32 = if next == 0u32 { WIN_ATTR_NORMAL } else { next }
-        let sok: i32 = provide { WinFsSys } {
-            WinFsSys.set_file_attributes_w(std.rt.win_opt_ptr(path_ptr), final_attrs)
+        if (attrs & WIN_ATTR_READONLY) == 0 || nlink > 1 { return false }
+        let next: u32 = attrs & ~WIN_ATTR_READONLY
+        let final_attrs: u32 = if next == 0 { WIN_ATTR_NORMAL } else { next }
+        let sok: i32 = provide { std.mem.Arena } {
+            let basic: [u8] = std.slice.new<u8>(WIN_FBI_SIZE, 0)
+            std.bytes.store_u32_le_slice(mut basic, WIN_FBI_OFF_ATTRS, final_attrs)
+            provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_BASIC, std.rt.win_opt_ptr(win_fs_u8_ptr(basic)), WIN_FBI_SIZE.to_u32())
+            }
         }
         sok != 0
+    } else {
+        false
+    }
+}
+
+/// Strips `FILE_ATTRIBUTE_READONLY` on `path_ptr` if set and single-link (`nlink <= 1`),
+/// performing both the link-count check and `FileBasicInfo` update on the same opened handle
+/// without re-resolving the pathname. Returns `true` if the attribute changed.
+priv fn win_strip_readonly_wide(path_ptr: u64) -> bool {
+    if std.os.target() is .Windows {
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT | WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        if h == std.os.WIN_INVALID_HANDLE { return false }
+        let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
+        let iok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        let changed = iok != 0 && win_clear_readonly_handle(h, info.attrs, info.nlink)
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        changed
     } else {
         false
     }
@@ -137,21 +167,12 @@ priv fn win_try_posix_disposition(h: u64) -> bool {
 }
 
 /// Deletes an already-open handle `h` directly via `FileDispositionInfoEx`, falling back to
-/// clearing `FILE_ATTRIBUTE_READONLY` via `FileBasicInfo` + `FileDispositionInfo` on that SAME
-/// handle (never re-resolving any pathname).
-priv fn win_delete_open_handle(h: u64, attrs: u32) fails { std.os.Errno } {
+/// clearing `FILE_ATTRIBUTE_READONLY` via [[win_clear_readonly_handle]] (only when `nlink <= 1`)
+/// + `FileDispositionInfo` on that SAME handle (never re-resolving any pathname).
+priv fn win_delete_open_handle(h: u64, attrs: u32, nlink: u32) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         if win_try_posix_disposition(h) { return }
-        if (attrs & WIN_ATTR_READONLY) != 0u32 {
-            let cleared: u32 = attrs & ~WIN_ATTR_READONLY
-            let next_attrs: u32 = if cleared == 0u32 { WIN_ATTR_NORMAL } else { cleared }
-            let _ = provide { std.mem.Arena } {
-                let basic: [u8] = std.slice.new<u8>(WIN_FBI_SIZE, 0u8)
-                std.bytes.store_u32_le_slice(mut basic, WIN_FBI_OFF_ATTRS, next_attrs)
-                provide { WinFsSys } {
-                    WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_BASIC, std.rt.win_opt_ptr(win_fs_u8_ptr(basic)), WIN_FBI_SIZE.to_u32())
-                }
-            }
+        if win_clear_readonly_handle(h, attrs, nlink) {
             if win_try_posix_disposition(h) { return }
         }
         let ok: i32 = provide { std.mem.Arena } {
@@ -317,7 +338,7 @@ pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { s
             if !remove_dir && (attrs & WIN_ATTR_DIRECTORY) != 0u32 && (attrs & WIN_ATTR_REPARSE_POINT) == 0u32 {
                 fail std.os.Errno { code: std.os.EISDIR }
             }
-            win_delete_open_handle(h, attrs)?
+            win_delete_open_handle(h, attrs, if iok != 0 { info.nlink } else { 2 })?
             0
         } catch {
             std.os.Errno { code } => code,

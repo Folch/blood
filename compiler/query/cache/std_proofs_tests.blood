@@ -25,6 +25,13 @@ priv layer ZeroInodeFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer FailCopyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to)
+    }
+    ..
+}
+
 priv fn pin_pack_test(from: str, to: str, size: u64) needs { std.sys.Fs } fails { CacheFault } {
     let installed = false
     let _ = pin_pack(from, to, size, mut installed)?
@@ -2722,7 +2729,7 @@ test "StdPrefix.pin rejects aliased source/dst directory, refuses ZeroInode reus
     // 3. Reusing a genuinely volatile (Ordered-only, no dir sync) private copy promotes it to
     //    Stable via `is_private_identical_copy` so it survives a worst-case drop-all crash.
     provide { std.sim.SimDisk } {
-        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
         let data = std.bytes.of_str("volatile-reused-pack-bytes")
         provide { std.sys.SimFs } {
             std.sys.Fs.make_dir_all("/vol-src")?
@@ -2730,14 +2737,14 @@ test "StdPrefix.pin rejects aliased source/dst directory, refuses ZeroInode reus
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/vol-src"))?
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/vol-dst"))?
-            std.sys.Fs.write_durable("/vol-src/intern.pack", data.view_of(), std.os.SyncMode.Stable)?
+            std.sys.Fs.write_durable("/vol-src/intern.pack", data.view_of(), .Stable)?
             // Stage a raw Ordered-only file (no Stable sync, no dir sync) directly at `/vol-dst/intern.pack`.
             {
                 let fd = std.sys.Fs.open("/vol-dst/intern.pack", .CreateNew)?
                 {
                     errdefer std.sys.close_quiet(move fd)
                     std.sys.Fs.write_all(fd, data.view_of())?
-                    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                    std.sys.Fs.sync(fd, .Ordered)?
                 }
                 std.sys.Fs.close(move fd)?
             }
@@ -2765,22 +2772,24 @@ test "StdPrefix.pin rejects aliased source/dst directory, refuses ZeroInode reus
 /// - Read-only `std-store` proof packs (`0444` files inside a `0555` directory) pin cleanly
 ///   into owner-writable private copies.
 test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard links, and supports read-only std-store" {
-    if std.os.target_os() >= 3u8 { return }
-    let is_posix = std.os.target_os() < 2u8
+    if std.os.target_os() >= 3 { return }
+    let is_posix = std.os.target_os() < 2
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-iso")?
         let src_dir = "$root/proof-src"
         let src_intern = "$src_dir/intern.pack"
         let src_memo = "$src_dir/memo.pack"
         defer {
-            if (try std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)).ok() is .Some(dfd) {
-                let _ = try std.os.fchmod(dfd.borrow().raw_fd(), 0o755u32)
+            if (try std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)).ok() is .Some(dfd) {
+                let chmod_ok = (try std.os.fchmod(dfd.borrow().raw_fd(), 0o755)).ok() is .Some(_)
                 std.os.close_quiet(move dfd)
+                assert !is_posix || chmod_ok
             }
             for f in [src_intern.clone(), src_memo.clone()] {
-                if (try std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)).ok() is .Some(ffd) {
-                    let _ = try std.os.fchmod(ffd.borrow().raw_fd(), 0o644u32)
+                if (try std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)).ok() is .Some(ffd) {
+                    let chmod_ok = (try std.os.fchmod(ffd.borrow().raw_fd(), 0o644)).ok() is .Some(_)
                     std.os.close_quiet(move ffd)
+                    assert chmod_ok
                 }
             }
             std.os.remove_all(root) ?? ()
@@ -2818,17 +2827,17 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
         let b_m_id = std.sys.Fs.lstat("$ws_b/std/memo.pack")?.file_id()
         assert a_i_id != src_i_id && b_i_id != src_i_id && a_i_id != b_i_id
         assert a_m_id != src_m_id && b_m_id != src_m_id && a_m_id != b_m_id
-        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1u64
-        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
 
         // Corrupt and truncate workspace A's packs in place: source and workspace B stay intact.
         for target in ["$ws_a/std/intern.pack", "$ws_a/std/memo.pack"] {
             let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
             defer std.sys.close_quiet(move fd)
             let b0 = std.bytes.Bytes.new()
-            assert std.sys.Fs.read_at(fd, 0, 1, mut b0)? == 1u64
+            assert std.sys.Fs.read_at(fd, 0, 1, mut b0)? == 1
             let _ = std.sys.Fs.write_at(fd, 0, [b0.view_of()[0] ^ 0x20u8])?
-            std.sys.Fs.truncate(fd, 0u64)?
+            std.sys.Fs.truncate(fd, 0)?
         }
         assert std.sys.Fs.read(src_intern)? == intern_bytes
         assert std.sys.Fs.read(src_memo)? == memo_bytes
@@ -2870,6 +2879,10 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
             }
             assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 3
             assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 3
+            // Detachment I/O failure must propagate as CacheFault.Storage rather than silently succeeding.
+            let detach_failed = provide { FailCopyFs } { (try detach_shared_std_packs(ws_up)) is .Err(.Storage) }
+            assert detach_failed
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 3
             detach_shared_std_packs(ws_up)?
             assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
             assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
@@ -2960,22 +2973,22 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
 
         // Read-only std-store (`0444` files inside a `0555` directory) pins cleanly into owner-writable private copies.
         for f in [src_intern.clone(), src_memo.clone()] {
-            let ffd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            let ffd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
             defer std.os.close_quiet(move ffd)
-            std.os.fchmod(ffd.borrow().raw_fd(), 0o444u32)?
+            std.os.fchmod(ffd.borrow().raw_fd(), 0o444)?
         }
         if is_posix {
-            let dfd = std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            let dfd = std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
             defer std.os.close_quiet(move dfd)
-            std.os.fchmod(dfd.borrow().raw_fd(), 0o555u32)?
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o555)?
         }
         let _ = p.pin(src_dir, ws_ro)?
         let ro_i_st = std.sys.Fs.lstat("$ws_ro/std/intern.pack")?
         let ro_m_st = std.sys.Fs.lstat("$ws_ro/std/memo.pack")?
         assert ro_i_st.file_id() != src_i_id && ro_m_st.file_id() != src_m_id
-        assert (ro_i_st.mode & 0o200u16) != 0u16 && (ro_m_st.mode & 0o200u16) != 0u16
-        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1u64
-        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1u64
+        assert (ro_i_st.mode & 0o200u16) != 0 && (ro_m_st.mode & 0o200u16) != 0
+        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
         p.check("$ws_ro/std")?
     }
 }

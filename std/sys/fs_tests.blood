@@ -7174,31 +7174,32 @@ priv fn fs_test_join_lock_thread(handle: u64) -> bool {
     }
 }
 
-test "std.os.rename_noreplace moves onto absent targets and refuses existing targets without hard links" {
-    if std.os.target_os() >= 3u8 { return }
+test "copy_file_with FailIfExists publishes via atomic no-replace rename and preserves existing targets" {
+    if std.os.target_os() >= 3 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-noreplace")?
         defer { std.os.remove_all(dir) ?? () }
         let a = "$dir/a"
+        let b = "$dir/b"
         let c = "$dir/c"
         std.sys.Fs.write_atomic(a, std.bytes.of_str("alpha").view_of())?
-        std.os.rename_noreplace(a, c)?
-        assert !(std.sys.Fs.exists(a)?)
+        std.sys.Fs.write_atomic(b, std.bytes.of_str("beta").view_of())?
+        let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }
+        assert std.sys.Fs.copy_file_with(a, c, opts)? == 5
         assert std.sys.Fs.read_text(c)? == "alpha"
-        std.sys.Fs.write_atomic(a, std.bytes.of_str("beta").view_of())?
         let existed: bool = try {
-            std.os.rename_noreplace(a, c)?
+            let _ = std.sys.Fs.copy_file_with(b, c, opts)?
             false
         } catch {
-            std.os.Errno { code } => code == std.os.EEXIST
+            std.sys.IoError { kind: .Exists, .. } => true
+            err => fail err
         }
         assert existed
-        assert std.sys.Fs.read_text(a)? == "beta"
         assert std.sys.Fs.read_text(c)? == "alpha"
     }
 }
 
-test "std.sys.file_link_count returns None on SimFs and tracks host link counts" {
+test "std.sys.file_link_count returns None on SimFs, rejects negative host fd with EBADF, and tracks host link counts" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
             std.sys.Fs.write_atomic("/sim-link-count", std.bytes.of_str("sim").view_of())?
@@ -7207,8 +7208,20 @@ test "std.sys.file_link_count returns None on SimFs and tracks host link counts"
             assert std.sys.file_link_count(fd)? is .None
         }
     }
-    if std.os.target_os() >= 3u8 { return }
+    if std.os.target_os() >= 3 { return }
+    let want_ebadf = std.sys.io_of(std.os.EBADF, "").kind
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        {
+            let bad = std.os.from_raw(-1)
+            defer { let _ = std.os.into_raw(move bad) }
+            let got_ebadf: bool = try {
+                let _ = std.sys.file_link_count(bad)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == want_ebadf
+            }
+            assert got_ebadf
+        }
         let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-link-count")?
         defer { std.os.remove_all(dir) ?? () }
         let a = "$dir/a"
@@ -7217,20 +7230,20 @@ test "std.sys.file_link_count returns None on SimFs and tracks host link counts"
         {
             let fd = std.sys.Fs.open(a, .Read)?
             defer std.sys.close_quiet(move fd)
-            assert std.sys.file_link_count(fd)? == .Some(1u64)
+            assert std.sys.file_link_count(fd)? == .Some(1)
         }
         // Only assert nlink == 2 when the host filesystem supports hard links.
         if (try std.sys.Fs.link_os(std.path.OsPath.from_str(a), std.path.OsPath.from_str(b))).ok() is .Some(_) {
             {
                 let fd = std.sys.Fs.open(a, .Read)?
                 defer std.sys.close_quiet(move fd)
-                assert std.sys.file_link_count(fd)? == .Some(2u64)
+                assert std.sys.file_link_count(fd)? == .Some(2)
             }
             std.sys.Fs.remove(b)?
             {
                 let fd = std.sys.Fs.open(a, .Read)?
                 defer std.sys.close_quiet(move fd)
-                assert std.sys.file_link_count(fd)? == .Some(1u64)
+                assert std.sys.file_link_count(fd)? == .Some(1)
             }
         }
     }

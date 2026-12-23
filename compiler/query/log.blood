@@ -3211,9 +3211,10 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     }
     if cache.image is .Some(old) && can_reseal(cache, request, wave, moved.view_of(), old, live_shared) {
         verify_ordinals(cache.pack_dir, old, cache.ordinals.flushed_len, cache.ordinals.digest)?
-        if has_shared_std_packs(request.cache_dir) {
+        let shared = collect_shared_std_packs(request.cache_dir)?
+        if shared.len() != 0 {
             cache_unmap_idle(mut cache)
-            detach_shared_std_packs(request.cache_dir)?
+            detach_shared_std_pack_paths(shared)?
         }
         let seal = publish_seal(cache, old, request, current, wave, .None)?
         cache.image = .Some(old)
