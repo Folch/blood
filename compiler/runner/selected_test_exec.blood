@@ -758,23 +758,10 @@ priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestE
     selected_rerun_cmd(args, engine, guard, sanitizer)
 }
 
-priv fn finish_native_prop_fail(
-    mut out: TestObservation,
-    t: SelectedTest,
-    fail_seed: u64,
-    fail_zp: bool,
-    guard: GuardMode,
-    sanitizer: compiler.Sanitizer,
-) {
-    if fail_zp {
-        out.seed = .None
-        let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --trials 1", out.engine, guard, sanitizer)
-        out.rerun = if out.stop is .Timeout { format_timeout_rerun_flag(cmd, t.name, t.limit_ms) } else { cmd }
-        return
-    }
-    out.seed = .Some(fail_seed)
-    let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --seeds $fail_seed:1", out.engine, guard, sanitizer)
-    out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
+priv fn finish_native_prop_zero_probe(mut out: TestObservation, t: SelectedTest, guard: GuardMode, sanitizer: compiler.Sanitizer) {
+    out.seed = .None
+    let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --trials 1", out.engine, guard, sanitizer)
+    out.rerun = if out.stop is .Timeout { format_timeout_rerun_flag(cmd, t.name, t.limit_ms) } else { cmd }
 }
 
 priv fn run_native_prop(
@@ -853,7 +840,11 @@ priv fn run_native_prop(
                         out.stdout.push(row.stdout)
                         out.stderr.push(row.stderr)
                     }
-                    finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, guard, sanitizer)
+                    if s.zero_probe {
+                        finish_native_prop_zero_probe(mut out, t, guard, sanitizer)
+                    } else {
+                        observed_failure(mut out, t, s.seed, guard, sanitizer)
+                    }
                     return out
                 }
             }
@@ -861,7 +852,6 @@ priv fn run_native_prop(
             out.ran = total_trial
             out.detail = "native property child exited 0 without a valid Done progress slot"
             out.seed = .None
-            out.original = ""
             out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
             if p.output {
                 out.stdout.push(row.stdout)
@@ -926,7 +916,7 @@ priv fn run_native_prop(
                                     out.stdout.push(irow.stdout)
                                     out.stderr.push(irow.stderr)
                                 }
-                                chunk_cap = if chunk_attempts > 1u64 { chunk_attempts / 2u64 } else { 1u64 }
+                                chunk_cap = chunk_attempts / 2u64
                                 continue
                             }
                             out.ran = global_trial + 1u64
@@ -946,25 +936,20 @@ priv fn run_native_prop(
                         if !(ires is .Refused { .. } | .Pass { .. }) && !is_prop_slot_err(ires) && islot is .Some(ia) && ia.kind is .Active {
                             out.ran = global_trial + 1u64
                             observe_child(mut out, t, fail_seed, ires, irow, p.output, guard, sanitizer)
-                            if out.stop is .Gap { return out }
-                            finish_native_prop_fail(mut out, t, fail_seed, false, guard, sanitizer)
                             return out
                         }
                     }
                 }
                 out.ran = global_trial + 1u64
                 observe_child(mut out, t, fail_seed, res, row, p.output, guard, sanitizer)
-                if out.stop is .Gap { return out }
-                finish_native_prop_fail(mut out, t, fail_seed, fail_zp, guard, sanitizer)
+                if fail_zp { finish_native_prop_zero_probe(mut out, t, guard, sanitizer) }
                 return out
             }
             if s.kind is .Done {
                 out.ran = total_trial + s.trial
                 observe_child(mut out, t, chunk_seed, res, row, p.output, guard, sanitizer)
-                if out.stop is .Gap { return out }
                 out.detail = "${out.detail} (after completing progress slot)"
                 out.seed = .None
-                out.original = ""
                 let cmd = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
                 out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
                 return out
@@ -982,10 +967,8 @@ priv fn run_native_prop(
         }
         out.ran = total_trial
         observe_child(mut out, t, chunk_seed, res, row, p.output, guard, sanitizer)
-        if out.stop is .Gap { return out }
         out.detail = "${out.detail} (no progress slot written)"
         out.seed = .None
-        out.original = ""
         let cmd = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
         out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
         return out
@@ -1212,12 +1195,6 @@ pub fn run_tests_batch(t: SelectedTest, p: TestPolicy, validated: ValidatedNativ
     if t.abi.has_tape {
         if !is_binary {
             return TestObservation { stop: .Gap, detail: "native taped tests require an LLVM binary", ..out }
-        }
-        if t.prop is .None {
-            return TestObservation { stop: .Gap, detail: "non-prop taped tests require VM execution", ..out }
-        }
-        if p.source is .Replay(_) {
-            return TestObservation { stop: .Gap, detail: "taped replay tests require VM execution", ..out }
         }
         return run_native_prop(move out, t, p, validated.dispatch, abs, tier, cwd, mut batch_dir, mut host_env)
     }

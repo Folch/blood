@@ -769,6 +769,7 @@ test "prop_tape_open builds fresh, zero-probe and strict replay tapes and reject
     assert std.rt.PROP_TAPE_MODE_REPLAY == 3u8
     assert std.rt.PROP_TAPE_CLOSE_REJECTED == 1u8
     assert std.rt.PROP_TAPE_CLOSE_DRIFTED == 2u8
+    assert std.rt.PROP_TAPE_CLOSE_EXACT == 4u8
 
     let p_biased: u64 = std.rt.prop_tape_open(11u64, std.rt.PROP_TAPE_MODE_FRESH_BIASED, 0u64)
     assert p_biased != 0u64

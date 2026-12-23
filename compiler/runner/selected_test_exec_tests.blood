@@ -1891,7 +1891,7 @@ priv fn build_prop_stub(mut disk: blood.drive_core.Disk, dir: str, cc: str) -> s
         "  if (disp == 16) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, tseed(seed, zp, 2), 2, 0); fprintf(stderr, \"active iso boom\\n\"); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return 0; }",
         "  if (disp == 19) { write_slot(slot, 1, zp, nonce, 0, zp ? 0 : seed, 0, 0); return 125; }",
         "  if (disp == 20) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, tseed(seed, zp, 2), 2, 0); fprintf(stderr, \"slot err iso boom\\n\"); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return 125; }",
-        "  if (disp == 21) { write_slot(slot, 1, 2, nonce, 0, seed, 0, 0); fprintf(stderr, \"boom\"); return 1; }",
+        "  if (disp == 21) { write_slot(slot, 1, 2, nonce, 0, zp ? 0 : seed, 0, 0); fprintf(stderr, \"boom\"); return 1; }",
         "  return 3;",
         "}",
     ], "\n")
@@ -2228,9 +2228,8 @@ test "K2 native prop campaign batching, host isolation, backoff, and dispatch gu
         let slot_err_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), prop_policy)?
         let slot_err_obs = run_prop_stub(slot_err_t, prop_policy, 19u32, stub_abs, cwd)
         assert slot_err_obs.stop is .Gap && slot_err_obs.seed is .None && slot_err_obs.ran == 0u64 && slot_err_obs.detail.contains("publish its progress slot")
-        let live_exact_obs = run_prop_stub(slot_err_t, prop_policy, 21u32, stub_abs, cwd)
-        assert live_exact_obs.stop is .Failed && live_exact_obs.seed is .None && live_exact_obs.detail.contains("no progress slot written")
-
+        let bad_flag_obs = run_prop_stub(slot_err_t, prop_policy, 21u32, stub_abs, cwd)
+        assert bad_flag_obs.stop is .Failed && bad_flag_obs.seed is .None && bad_flag_obs.detail.contains("no progress slot written")
     }
 }
 
@@ -2305,6 +2304,5 @@ test "K2 native prop isolation, non-reproducing reruns, and malformed exits" {
         let iso_slot_err_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(10u64), seed: .Some(100u64) }), prop_policy)?
         let iso_slot_err_obs = run_prop_stub(iso_slot_err_t, prop_policy, 20u32, stub_abs, cwd)
         assert iso_slot_err_obs.stop is .Failed && iso_slot_err_obs.detail.contains("slot err iso boom")
-
     }
 }

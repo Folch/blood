@@ -623,7 +623,7 @@ pub const std.rt.PROP_TAPE_MODE_FRESH: u8 = 2u8;
 pub const std.rt.PROP_TAPE_MODE_REPLAY: u8 = 3u8;
 /// Status bit returned by `std.rt.prop_tape_close` when the tape was marked rejected.
 pub const std.rt.PROP_TAPE_CLOSE_REJECTED: u8 = 1u8;
-/// Status bit returned by `std.rt.prop_tape_close` when a `StrictReplay` tape drifted (`check_exact` failed).
+/// Status bit returned by `std.rt.prop_tape_close` when a `StrictReplay` tape drifted (`is_exact` failed).
 pub const std.rt.PROP_TAPE_CLOSE_DRIFTED: u8 = 2u8;
 /// Status bit returned by `std.rt.prop_tape_close` when a `StrictReplay` tape satisfied `is_exact`.
 pub const std.rt.PROP_TAPE_CLOSE_EXACT: u8 = 4u8;
