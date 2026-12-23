@@ -3,7 +3,7 @@
 Each `.blood` file belongs to one package. `namespace a.b` runs to the next `namespace` or the file's end. No imports: write `p.thing`, or a bare `@prelude` name (`Vec`, `Option`, `Result`, `Map`, `Eq`). `//` and `///` only; omit `;`. Dot paths, never `::`.
 
 ## Definitions & visibility
-`pub` exports an item or field. A `priv` item is for its own namespace and package, where other files use its bare name. A `priv fn T.f` is for its file. Others can read a `priv` field, except in `std`'s types, but not write it or build, update or destructure its struct. With neither word, it's public for now.
+`pub` exports an item or field. A `priv` item is for its file and, by its bare name, for other files of its namespace and package. A `priv fn T.f` is only for its file. Others can read a `priv` field, except in `std`'s types, but not write it or build, update or destructure its struct. With neither word, it's public for now.
 ```blood
 namespace shop.cart
 pub struct Line { sku: str, qty: u64 = 1 }

@@ -2,7 +2,7 @@
 
 `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). Include Objective-C selectors and classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. `std.os.Libc` alone: `Ffi {}`. External deps using FFI directly or indirectly need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With `allow_ffi`, `main` or tests can `provide` a direct dep's service without `ffi`.
 
-C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. Native `ld_flags` are `-pthread`, `-L<dir>` (no space) and `-Wl,-rpath,<dir>`. `<dir>` can be relative to the package, or under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`. An rpath can also start with `$ORIGIN` (in a raw string, `r".."`), `@loader_path`, `@executable_path` or `@rpath`. The `@` ones can go up one folder, as in `@loader_path/../lib`; `$ORIGIN/../lib` needs a compiler newer than 0.0.20.
+C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. Native `ld_flags` are `-pthread`, `-Wl,-rpath,<dir>` and `-L<dir>` (no space; a path inside the package such as `vendor/lib`, or one under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`). To load a shared library from a `lib` folder next to your program, use `r"-Wl,-rpath,$ORIGIN/lib"` on Linux and `"-Wl,-rpath,@loader_path/lib"` on macOS.
 
 ## Imports: `extern service`
 

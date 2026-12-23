@@ -38,7 +38,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- WebAssembly has one thread, so `std.tasks` runs tasks one after another, in the order you list them. A `Channel.recv` that needs a later task to send never returns, even inside `with_timeout`, so list the sender first. `recv_timeout` does return, but gives `Timeout` right away if the channel is empty.
+- On WebAssembly, `std.tasks` runs tasks one after another, so a task can't wait for one that comes later.
 - `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
