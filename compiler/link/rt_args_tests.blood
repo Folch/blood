@@ -12,14 +12,13 @@ test "rt_attach_named refuses unplaced helpers and reports missing required help
         catch { RtMissing { names, .. } => names.contains("std.rt.monotonic_ns"), blood.Unsupported { .. } => false }
 }
 
-
 /// A module with five placed functions, defs 0..4, for property-test helper bindings.
 priv fn prop_helper_module() -> compiler.BirModule {
     let m = compiler.empty_module()
     let fns: Vec<compiler.BirFunctionEntry> = []
     for i in 0..5u64 {
         let id = i.to_u32()
-        let f = compiler.BirFunction { counted: Option.None, def: id, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+        let f = compiler.BirFunction { counted: .None, def: id, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 0, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [] }
         fns.push(compiler.BirFunctionEntry { def: id, function: f })
     }
     m.functions = fns

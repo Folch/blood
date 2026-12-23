@@ -671,9 +671,9 @@ test "session: unpack_link_inputs_within pre-sizes decode, matches derived bind.
             RuntimeRoot { name: "std.rt.prop_slot_close", id: blood_core.DefId { hi: 9u64, lo: 10u64 } },
         ],
         prop_runtime_units: [
-            blood.link.UnitId.Content { hash: clt_hash(800u64) },
-            blood.link.UnitId.Content { hash: clt_hash(801u64) },
-            blood.link.UnitId.Content { hash: clt_hash(802u64) },
+            .Content { hash: clt_hash(800u64) },
+            .Content { hash: clt_hash(801u64) },
+            .Content { hash: clt_hash(802u64) },
         ],
     }
     let e_tests_bytes = blood_core.packed(e_tests)
@@ -954,7 +954,7 @@ priv fn clt_prop_root(i: u64, id: blood_core.DefId) -> RuntimeRoot {
 priv fn clt_row_for(lin: blood.ingest.Lineage, uid: blood.link.UnitId) -> DevRow {
     DevRow {
         id: uid,
-        key: DevKey { id: as_id(lin), specialization: Option.None },
+        key: DevKey { id: as_id(lin), specialization: .None },
         name: blood_core.DefName { pkg: "app", ns: "app", label: "f" },
         owner: "app",
         memo: cd_hash(lin.lo + 10u64),
@@ -967,7 +967,7 @@ priv fn clt_row_for(lin: blood.ingest.Lineage, uid: blood.link.UnitId) -> DevRow
 
 priv fn clt_entry_for(lin: blood.ingest.Lineage, uid: blood.link.UnitId) -> ClosedNodeEntry {
     ClosedNodeEntry {
-        node: CloseNode.Member { def: lin },
+        node: .Member { def: lin },
         summary: summary_with_digest(uid, cd_hash(lin.lo + 40u64), .None, .None, UnitFlags { bits: 0u8 }, [], [], []),
     }
 }
@@ -987,15 +987,15 @@ priv fn clt_verify_rejects(links: Map<blood_core.Product, LinkInputs>, indexes: 
 }
 
 test "cohort link: resolve_prop_runtime returns sorted missing helpers only under trusted std" {
-    let (untrusted_tape, _) = clt_prop_tape(blood.PackageTrust.User, Option.None)
+    let (untrusted_tape, _) = clt_prop_tape(blood.PackageTrust.User, .None)
     let untrusted = resolve_prop_runtime(mut untrusted_tape, CloseTarget { triple: "aarch64-apple-darwin" })?
     assert untrusted.len() == 0u64
 
-    let (missing_tape, _) = clt_prop_tape(blood.PackageTrust.Std, Option.Some(2u64))
+    let (missing_tape, _) = clt_prop_tape(blood.PackageTrust.Std, .Some(2u64))
     let missing = resolve_prop_runtime(mut missing_tape, CloseTarget { triple: "aarch64-apple-darwin" })?
     assert missing.len() == 0u64
 
-    let (full_tape, ids) = clt_prop_tape(blood.PackageTrust.Std, Option.None)
+    let (full_tape, ids) = clt_prop_tape(blood.PackageTrust.Std, .None)
     let target = CloseTarget { triple: "aarch64-apple-darwin", runtime: [clt_prop_root(3u64, ids[3])] }
     let got = resolve_prop_runtime(mut full_tape, target)?
     let want_idx: [u64; 4] = [4u64, 2u64, 1u64, 0u64]
@@ -1058,7 +1058,7 @@ test "cohort link: slice_cohort_link and verify_closed_test_batch keep prop runt
     let prop_uid_b = blood.link.UnitId.Content { hash: clt_hash(911u64) }
     let prop_root = RuntimeRoot { name: blood.link.RT_PROP_HELPERS[0].clone(), id: blood_core.DefId { hi: 0x7200u64, lo: 1u64 } }
     let ready = LinkInputs {
-        request: LinkRequest { roots: RootSpec.Tests { tests: [lin_a, lin_b] }, target: "aarch64-apple-darwin" },
+        request: LinkRequest { roots: .Tests { tests: [lin_a, lin_b] }, target: "aarch64-apple-darwin" },
         units: [
             clt_row_for(lin_a, uid_a),
             clt_row_for(lin_b, uid_b),
@@ -1067,8 +1067,8 @@ test "cohort link: slice_cohort_link and verify_closed_test_batch keep prop runt
         ],
         graph: [clt_entry_for(lin_a, uid_a), clt_entry_for(lin_b, uid_b)],
         cones: [
-            TestConeSpec { test_def: lin_a, purity: TestPurity.Pure, cone_obj_digest: cd_hash(11u64) },
-            TestConeSpec { test_def: lin_b, purity: TestPurity.Pure, cone_obj_digest: cd_hash(12u64) },
+            TestConeSpec { test_def: lin_a, purity: .Pure, cone_obj_digest: cd_hash(11u64) },
+            TestConeSpec { test_def: lin_b, purity: .Pure, cone_obj_digest: cd_hash(12u64) },
         ],
         cases: [
             TestCasePlanRow { test_def: lin_a, plan: TestCasePlan { has_tape: true, ..TestCasePlan.single() } },
@@ -1247,6 +1247,167 @@ test "cohort link: slow-path prop_runtime step cones include taped tests and kee
             let link = cs.selected_link(prod)?
             assert link.cones.len() == 1 && link.cones[0].test_def == as_lineage(id_plain)
             assert link.prop_runtime.len() == 0u64 && link.prop_runtime_units.len() == 0u64
+        }
+    }
+}
+
+priv fn clt_has_member(link: LinkInputs, id: blood_core.DefId) -> bool {
+    for row in link.units {
+        if row.key.specialization is .None && row.key.id == id { break true }
+    } else { false }
+}
+
+priv const CLT_PROP_CSYM_STD: str = """
+namespace std;
+
+pub struct std.Vec<T> { items: buf<T> }
+pub enum std.Option<T> { None, Some { value: T } }
+
+pub struct std.tape.Span { len_slot: u64, start: u64, end: u64 }
+pub enum std.tape.TapeMode { Explore, ShrinkCandidate, StrictReplay }
+pub struct std.tape.Drift { at: u64, width: u64 }
+pub struct std.rand.Rng { state: u64 }
+
+pub struct std.Tape {
+    draws: std.Vec<u64>,
+    spans: std.Vec<std.tape.Span>,
+    at: u64,
+    depth: u64,
+    rejected: bool,
+    rng: std.rand.Rng,
+    mode: std.tape.TapeMode,
+    bad: std.Option<std.tape.Drift>,
+}
+
+extern service PropCbSys { @c_symbol("clt_prop_root_cb") fn cb() -> std.ffi.CFn<u64>; }
+pub fn std.rt.prop_tape_open(seed: u64, mode: u8, token_cstr: u64) -> u64 {
+    let _ = seed; let _ = mode; let _ = token_cstr
+    provide { PropCbSys } { let p = PropCbSys.cb(); let _ = p }
+    0u64
+}
+pub fn std.rt.prop_tape_close(handle: u64) -> u8 { let _ = handle; 0u8 }
+pub fn std.rt.prop_slot_open(path_cstr: u64) -> u64 { let _ = path_cstr; 0u64 }
+pub fn std.rt.prop_slot_write(
+    handle: u64,
+    kind: u8,
+    flags: u8,
+    nonce: u64,
+    trial: u64,
+    seed: u64,
+    accepted: u64,
+    rejected: u64,
+) -> u8 {
+    let _ = handle; let _ = kind; let _ = flags; let _ = nonce
+    let _ = trial; let _ = seed; let _ = accepted; let _ = rejected
+    0u8
+}
+pub fn std.rt.prop_slot_close(handle: u64) { let _ = handle; () }
+"""
+
+priv const CLT_PROP_CSYM_APP_BUDGET: str = """
+namespace app;
+
+@budget(max_steps: 50)
+priv fn root_cb_helper() -> i64 { 7 }
+@c_fn("clt_prop_root_cb")
+pub fn root_cb() -> i64 { root_cb_helper() }
+test "taped" (seed: u64, mut t: std.Tape) { let _ = seed; let _ = t; () }
+test "plain" () { () }
+"""
+
+priv const CLT_PROP_CSYM_APP_FAST: str = """
+namespace app;
+
+priv fn root_cb_helper() -> i64 { 7 }
+@c_fn("clt_prop_root_cb")
+pub fn root_cb() -> i64 { root_cb_helper() }
+test "taped" (seed: u64, mut t: std.Tape) { let _ = seed; let _ = t; () }
+test "plain" () { () }
+"""
+
+@derive(Copy)
+priv enum CltCsymMode { Budget, Fast }
+
+priv fn clt_assert_prop_csym_isolation(app_src: str, cache_tag: str, mode: CltCsymMode) needs { std.sys.Fs, std.sys.Process } fails { NotFound, std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault, blood_core.SourceFault } {
+    let pkgs: Vec<(str, blood.PkgMeta)> = [("std", csr_pkg("std", false)), ("app", csr_pkg("app", true))]
+    let (owner, ids) = csr_import(pkgs.clone(), [
+        ("std/lib.blood", "std", CLT_PROP_CSYM_STD.clone()),
+        ("std/ffi.blood", "std", CSYM_STD_FFI.clone()),
+        ("app/src/main.blood", "app", app_src.clone()),
+    ])?
+    let id_taped = ids.get_cloned("app:app.taped") ?? fail NotFound {}
+    let id_plain = ids.get_cloned("app:app.plain") ?? fail NotFound {}
+    let id_root_cb = ids.get_cloned("app:app.root_cb") ?? fail NotFound {}
+    let target = CloseTarget { triple: "aarch64-apple-darwin" }
+    let (_, d, raw) = test_cohort_roster([id_taped, id_plain])
+    let prod = test_cohort_product(d)
+    let req = csr_req([prod], pkgs.clone(), target.clone(), cache_tag, 1)
+    req.parameters.insert(test_cohort_param_key(d), move raw)
+    std.sys.Fs.make_dir_all(req.cache_dir)?
+    let cs = QuerySession.check(move owner, req)?
+    assert cs.is_clean()
+    let m = cs.test_manifest(prod)?
+    assert m.rows.len() == 2
+    let plain_seen = false
+    let taped_seen = false
+    for row in m.rows {
+        if as_id(row.test_def) == id_plain {
+            assert row.counted_group == 0u32
+            plain_seen = true
+        }
+        if as_id(row.test_def) == id_taped { taped_seen = true }
+    }
+    assert plain_seen && taped_seen
+    let probe_ids: Vec<blood_core.DefId> = [id_taped, id_plain]
+    for idx in 0..2 {
+        let id = probe_ids[idx]
+        let sp = member_product(id, .Test)
+        let sreq = csr_req([sp], pkgs.clone(), target.clone(), "$cache_tag-single-$idx", 1)
+        std.sys.Fs.make_dir_all(sreq.cache_dir.clone())?
+        let sc = QuerySession.check(blood.store_v2.recover_tip("/store")?, sreq)?
+        assert sc.is_clean()
+        let sl = sc.selected_link(sp)?
+        assert sl.cones.len() == 1
+        if id == id_plain { assert !clt_has_member(sl, id_root_cb) }
+        if id == id_taped { assert clt_has_member(sl, id_root_cb) }
+        let matched = false
+        for row in m.rows {
+            if as_id(row.test_def) == id {
+                assert row.cone == sl.cones[0]
+                assert row.cone.cone_obj_digest == sl.cones[0].cone_obj_digest
+                assert row.process == link_reads_process(sl)
+                matched = true
+            }
+        }
+        assert matched
+    }
+    if mode is .Budget {
+        assert !m.all_in_link
+        let link = cs.selected_link(prod)?
+        assert link.cones.len() == 1 && link.cones[0].test_def == as_lineage(id_plain)
+        assert link.prop_runtime.len() == 0u64 && link.prop_runtime_units.len() == 0u64
+        assert !clt_has_member(link, id_root_cb)
+    } else {
+        assert m.all_in_link
+        let plain_batch = cs.selected_test_batch(prod, [id_plain])?
+        assert !clt_has_member(plain_batch.link, id_root_cb)
+        let taped_batch = cs.selected_test_batch(prod, [id_taped])?
+        assert clt_has_member(taped_batch.link, id_root_cb)
+    }
+}
+
+test "cohort link: prop_runtime @c_symbol resolved to root-package @c_fn does not contaminate untaped sibling" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            clt_assert_prop_csym_isolation(CLT_PROP_CSYM_APP_BUDGET, "/cache-prop-csym", .Budget)?
+        }
+    }
+}
+
+test "cohort link: prop_runtime @c_symbol fast path isolates untaped sibling from root-package @c_fn" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            clt_assert_prop_csym_isolation(CLT_PROP_CSYM_APP_FAST, "/cache-prop-csym-fast", .Fast)?
         }
     }
 }

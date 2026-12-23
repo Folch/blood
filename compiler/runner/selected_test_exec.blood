@@ -301,6 +301,16 @@ pub enum TestStop { Complete, Failed, Timeout, Crash, Gap, Drift }
 @derive(Copy, Eq)
 pub enum TestStopNote { None, AllRejected, UnconfirmedGuided, NonReproducing }
 
+/// Normalized native failure identity keeping structured `stderr` headers distinct from raw
+/// combined-output fallbacks (so `stdout` matching a header string without a newline cannot
+/// spoof a structured `stderr` header).
+@derive(Eq)
+pub enum NativeFailureSig {
+    None
+    Header(str)
+    Raw(str)
+}
+
 /// One invocation-local answer. The engine is the route that actually ran, and `cutover` names
 /// why a VM case handed the run to native code — absence is no cutover, never an empty string.
 /// This type is not a wire format: the K2 receipt projects it once, at one render boundary.
@@ -314,10 +324,10 @@ pub struct TestObservation {
     seed: Option<u64> = .None
     /// True when the observed outcome came from the trial-0 all-zero probe (not literal `@seed(0)`).
     zero_probe: bool = false
-    /// Normalized failure header from `stderr` (or `detail` verbatim when `stderr` lacks one),
-    /// keeping the `stdout`/`stderr` boundary intact for native replay confirmation even when full
-    /// stream output is omitted.
-    failure_sig: str = ""
+    /// Normalized failure identity from `stderr` (or `detail` verbatim when `stderr` lacks one),
+    /// keeping structured `stderr` headers distinct from raw fallbacks for native replay
+    /// confirmation even when full stream output is omitted.
+    failure_sig: NativeFailureSig = .None
     /// Structured failure tag extracted from `stderr` alone, preventing `stdout` decoys from
     /// short-circuiting native replay confirmation even when full stream output is omitted.
     failure_tag: Option<u64> = .None
@@ -633,10 +643,13 @@ priv fn prop_trial_seed(seed: u64, zero_probe: u64, trial: u64) -> u64 {
     }
 }
 
+@derive(Copy)
+priv enum PropSlotMode { Live, Replay }
+
 /// Read and validate the 64-byte native property progress slot at `path`
 /// against the child invocation parameters and `nonce`. Returns `.None` on
 /// any I/O error, malformed record, or inconsistent counter.
-priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64) -> Option<std.tape.PropSlot> needs { std.os.Libc } {
+priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64, slot_mode: PropSlotMode = .Live) -> Option<std.tape.PropSlot> needs { std.os.Libc } {
     let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd: std.os.Fd = try { std.os.open(path, flags, 0u32)? } catch {
         std.os.Errno { .. } => return .None
@@ -669,6 +682,7 @@ priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, m
     }
     if slot.nonce != nonce { return .None }
     if slot.accepted > slot.trial || slot.trial - slot.accepted != slot.rejected { return .None }
+    if slot.replay_exact && (!(slot_mode is .Replay) || !(slot.kind is .Active)) { return .None }
     match slot.kind {
         .Done => {
             if slot.trial > max_attempts || slot.accepted > target_accepted || slot.seed != seed || slot.zero_probe { return .None }
@@ -766,7 +780,7 @@ priv fn run_native_prop_child(
     let rows = run_native_capture([cmd], 1u64) ?? return .None
     if rows.len() != 1 { return .None }
     let row = rows[0].clone()
-    let slot = read_prop_slot(slot_path, nonce, seed, target_accepted, max_attempts, zero_probe)
+    let slot = read_prop_slot(slot_path, nonce, seed, target_accepted, max_attempts, zero_probe, if mode == std.rt.PROP_TAPE_MODE_REPLAY { .Replay } else { .Live })
     std.os.unlink_quiet(slot_path)
     .Some((row, slot))
 }
@@ -794,7 +808,7 @@ priv fn finish_native_prop_fail(
     guard: GuardMode,
     sanitizer: compiler.Sanitizer,
 ) {
-    out.failure_sig = if out.stop is .Failed { native_prop_failure_sig(stderr, out.detail) } else { "" }
+    out.failure_sig = if out.stop is .Failed { native_prop_failure_sig(stderr, out.detail) } else { .None }
     out.failure_tag = if out.stop is .Failed | .Crash { extract_fail_tag(stderr) } else { .None }
     if fail_zp {
         out.zero_probe = true
@@ -866,50 +880,41 @@ priv fn run_native_prop(
             return TestObservation { stop: .Gap, ran: total_trial, detail: "native test did not start", ..out }
         }
         if res is .Pass { .. } {
-            match slot {
-                .Some(s) => {
-                    if s.kind is .Done {
-                        if p.output {
-                            out.stdout.push(row.stdout)
-                            out.stderr.push(row.stderr)
-                        }
-                        total_trial += s.trial
-                        total_accepted += s.accepted
-                        total_rejected += s.rejected
-                        if s.trial == 0u64 { break }
-                        continue
-                    }
-                    if s.kind is .Active {
-                        out.stop = .Failed
-                        out.ran = total_trial + s.trial + 1u64
-                        out.detail = "native property child exited 0 without completing its progress slot (active trial ${total_trial + s.trial})"
-                        if p.output {
-                            out.stdout.push(row.stdout)
-                            out.stderr.push(row.stderr)
-                        }
-                        finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, "", guard, sanitizer)
-                        return out
-                    }
-                    out.stop = .Failed
-                    out.ran = total_trial
-                    out.detail = "native property child exited 0 without a valid Done progress slot"
+            if slot is .Some(s) {
+                if s.kind is .Done {
                     if p.output {
                         out.stdout.push(row.stdout)
                         out.stderr.push(row.stderr)
                     }
-                    return out
+                    total_trial += s.trial
+                    total_accepted += s.accepted
+                    total_rejected += s.rejected
+                    if s.trial == 0u64 { break }
+                    continue
                 }
-                .None => {
+                if s.kind is .Active {
                     out.stop = .Failed
-                    out.ran = total_trial
-                    out.detail = "native property child exited 0 without a valid Done progress slot"
+                    out.ran = total_trial + s.trial + 1u64
+                    out.detail = "native property child exited 0 without completing its progress slot (active trial ${total_trial + s.trial})"
                     if p.output {
                         out.stdout.push(row.stdout)
                         out.stderr.push(row.stderr)
                     }
+                    finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, "", guard, sanitizer)
                     return out
                 }
             }
+            out.stop = .Failed
+            out.ran = total_trial
+            out.detail = "native property child exited 0 without a valid Done progress slot"
+            out.seed = .None
+            out.original = ""
+            out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+            if p.output {
+                out.stdout.push(row.stdout)
+                out.stderr.push(row.stderr)
+            }
+            return out
         }
         if is_prop_slot_err(res) {
             out.stop = .Gap
@@ -979,7 +984,7 @@ priv fn run_native_prop(
                             out.detail = "trial $global_trial (seed $fail_seed) failed in batch (${range_outcome_detail(res)}) but $iso_verb when rerun in isolation (non-deterministic or cross-trial state)"
                             out.seed = .Some(fail_seed)
                             out.zero_probe = false
-                            out.failure_sig = ""
+                            out.failure_sig = .None
                             out.failure_tag = .None
                             out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
                             if p.output {
@@ -1620,7 +1625,7 @@ priv fn bounds_suffix_end(line: str) -> u64 {
 /// verbatim when `stderr` has no structured header. Prefers line-start headers so a quoted
 /// assertion operand cannot override its own header; falls back to the final substring header
 /// only when no `stderr` line begins with one (e.g. an unterminated stderr write before assert).
-priv fn native_prop_failure_sig(stderr: str, fallback: str) -> str {
+priv fn native_prop_failure_sig(stderr: str, fallback: str) -> NativeFailureSig {
     let n = stderr.len()
     let best_start = n
     let start: u64 = 0u64
@@ -1642,18 +1647,18 @@ priv fn native_prop_failure_sig(stderr: str, fallback: str) -> str {
                 from = at + 1u64
             }
         }
-        if best_start == n { return fallback.clone() }
+        if best_start == n { return .Raw(fallback.clone()) }
     }
     let line_end = std.text.find_byte_in(stderr, best_start, n, 10u8)
     if line_end > best_start && stderr.byte(line_end - 1u64) == 13u8 { line_end -= 1u64 }
     let line = stderr[best_start..line_end]
     if line.starts_with("blood trap: ") {
-        return line[0u64..bounds_suffix_end(line)].clone()
+        return .Header(line[0u64..bounds_suffix_end(line)].clone())
     }
-    line.clone()
+    .Header(line.clone())
 }
 
-priv fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_sig: str, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
+priv fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_sig: NativeFailureSig, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
     if want_stop is .Failed {
         let .Fail { message, exit_code, .. } = res else { return false }
         let got_tag = extract_fail_tag(stderr)
@@ -1679,7 +1684,7 @@ priv fn confirm_native_prop_token(
     tok: str,
     want_stop: TestStop,
     want_detail: str,
-    want_sig: str,
+    want_sig: NativeFailureSig,
     want_tag: Option<u64>,
     tier: blood.query.TestTier,
     limit_ms: u64,
@@ -1698,7 +1703,7 @@ priv fn confirm_native_prop_token(
     ) ?? return false
     let (row, slot) = pair
     let .Some(s) = slot else { return false }
-    if !(s.kind is .Active) || s.trial != 0u64 { return false }
+    if !(s.kind is .Active) || s.trial != 0u64 || !s.replay_exact { return false }
     let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, limit_ms)
     if is_prop_slot_err(res) { return false }
     native_prop_outcome_matches(want_stop, want_detail, want_sig, want_tag, res, row.stderr)
@@ -1802,12 +1807,8 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     }
     let slot_base = abs_against(slot_dir, cwd)
     let want_detail = out.detail.clone()
-    let want_sig = if out.stop is .Failed {
-        if out.failure_sig != "" { out.failure_sig.clone() } else { native_prop_failure_sig(out.stderr, want_detail) }
-    } else {
-        ""
-    }
-    let want_tag: Option<u64> = if out.failure_tag is .Some(tag) { .Some(tag) } else { extract_fail_tag(out.stderr) }
+    let want_sig = out.failure_sig.clone()
+    let want_tag = out.failure_tag
     let confirmed_reduced = vm_obs.reduced != "" && confirm_native_prop_token(
         abs, validated.dispatch, fail_seed, vm_obs.reduced.clone(), out.stop,
         want_detail, want_sig, want_tag, tier, t.limit_ms,

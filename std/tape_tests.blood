@@ -106,6 +106,23 @@ test "int_span handles full i64 range and spans wider than i64.MAX without overf
     assert std.tape.check_exact(rep) is Option.None
 }
 
+test "is_exact distinguishes exact, trailing unread and drifted strict replays" {
+    let exact: std.Tape = std.Tape.replaying_strict([1u64])
+    assert exact.pick(4u64) == 1u64
+    assert std.tape.is_exact(exact)
+    assert std.tape.check_exact(exact) is .None
+
+    let trailing: std.Tape = std.Tape.replaying_strict([1u64, 2u64])
+    assert trailing.pick(4u64) == 1u64
+    assert !std.tape.is_exact(trailing)
+    assert std.tape.check_exact(trailing) is .Some(_)
+
+    let drifted: std.Tape = std.Tape.replaying_strict([9u64])
+    assert drifted.pick(4u64) == 0u64
+    assert !std.tape.is_exact(drifted)
+    assert std.tape.check_exact(drifted) is .Some(_)
+}
+
 test "strict pick past EOF reports witness ended before draw, not width mismatch" {
     let empty: std.Tape = std.Tape.replaying_strict([])
     assert empty.pick(9u64) == 0u64
@@ -576,6 +593,23 @@ test "prop_slot_encode and decode round-trip active and done records" {
     assert back1.kind is .Active
     assert back1.zero_probe
 
+    let slot_exact: std.tape.PropSlot = std.tape.PropSlot {
+        kind: .Active,
+        replay_exact: true,
+        nonce: 55u64,
+        trial: 56u64,
+        seed: 57u64,
+        accepted: 58u64,
+        rejected: 59u64,
+    }
+    let encoded_exact: [u8; 64] = std.tape.prop_slot_encode(slot_exact)
+    assert std.bytes.load_u64_le(encoded_exact, 8u64) == (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | (std.tape.PROP_SLOT_FLAG_EXACT.to_u64() << 8u64) | 1u64
+    assert encoded_exact[9u64] == std.tape.PROP_SLOT_FLAG_EXACT
+    let back_exact: std.tape.PropSlot = std.tape.prop_slot_decode(encoded_exact)?
+    assert back_exact == slot_exact
+    assert back_exact.kind is .Active
+    assert back_exact.replay_exact && !back_exact.zero_probe
+
     let slot2: std.tape.PropSlot = std.tape.PropSlot {
         kind: .Done,
         zero_probe: false,
@@ -682,10 +716,31 @@ test "prop_slot_decode rejects wrong lengths, magic, version, reserved, flags, k
     assert reserved_bad
 
     let bad_flags: [u8; 64] = raw
-    bad_flags[9u64] = 2u8
+    bad_flags[9u64] = 3u8
     prop_slot_resign(mut bad_flags)
     let flags_bad: bool = try { let _ = std.tape.prop_slot_decode(bad_flags)?; false } catch { std.Malformed { at } => at == 9u64 }
     assert flags_bad
+
+    let exact_done: [u8; 64] = raw
+    exact_done[8u64] = std.tape.PROP_SLOT_KIND_DONE
+    exact_done[9u64] = std.tape.PROP_SLOT_FLAG_EXACT
+    prop_slot_resign(mut exact_done)
+    let done_bad: bool = try { let _ = std.tape.prop_slot_decode(exact_done)?; false } catch { std.Malformed { at } => at == 9u64 }
+    assert done_bad
+
+    let exact_drift: [u8; 64] = raw
+    exact_drift[8u64] = std.tape.PROP_SLOT_KIND_DRIFT
+    exact_drift[9u64] = std.tape.PROP_SLOT_FLAG_EXACT
+    prop_slot_resign(mut exact_drift)
+    let drift_bad: bool = try { let _ = std.tape.prop_slot_decode(exact_drift)?; false } catch { std.Malformed { at } => at == 9u64 }
+    assert drift_bad
+
+    let exact_error: [u8; 64] = raw
+    exact_error[8u64] = std.tape.PROP_SLOT_KIND_ERROR
+    exact_error[9u64] = std.tape.PROP_SLOT_FLAG_EXACT
+    prop_slot_resign(mut exact_error)
+    let error_bad: bool = try { let _ = std.tape.prop_slot_decode(exact_error)?; false } catch { std.Malformed { at } => at == 9u64 }
+    assert error_bad
 
     let bad_kind0: [u8; 64] = raw
     bad_kind0[8u64] = 0u8
@@ -944,7 +999,10 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ACTIVE, std.tape.PROP_SLOT_FLAG_ZERO_PROBE, nonce, 0u64, 7u64, 0u64, 0u64) == 0u8
     assert std.rt.prop_slot_write(handle, 0u8, 0u8, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
     assert std.rt.prop_slot_write(handle, 5u8, 0u8, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
-    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ACTIVE, 2u8, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
+    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ACTIVE, 3u8, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
+    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_DONE, std.tape.PROP_SLOT_FLAG_EXACT, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
+    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_DRIFT, std.tape.PROP_SLOT_FLAG_EXACT, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
+    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ERROR, std.tape.PROP_SLOT_FLAG_EXACT, nonce, 0u64, 7u64, 0u64, 0u64) == 1u8
 
     let first_bytes: std.bytes.Bytes = provide { std.os.Libc } {
         let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
@@ -963,6 +1021,24 @@ test "prop_slot_open write close round-trips active and done records at offset z
     assert first.zero_probe
     assert first.nonce == nonce && first.trial == 0u64 && first.seed == 7u64
     assert first.accepted == 0u64 && first.rejected == 0u64
+
+    assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_ACTIVE, std.tape.PROP_SLOT_FLAG_EXACT, nonce, 0u64, 7u64, 0u64, 0u64) == 0u8
+    let exact_bytes: std.bytes.Bytes = provide { std.os.Libc } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        try {
+            std.os.read_file(path, mut b)?
+        } catch {
+            std.os.Errno { code } => assert code == 0,
+        }
+        b
+    }
+    let exact_raw: [u8] = exact_bytes.view_of()
+    assert exact_raw.len == std.tape.PROP_SLOT_BYTES
+    let exact: std.tape.PropSlot = std.tape.prop_slot_decode(exact_raw)?
+    assert exact_bytes.len() == std.tape.PROP_SLOT_BYTES
+    assert exact.kind is .Active
+    assert exact.replay_exact && !exact.zero_probe
+    assert exact.nonce == nonce && exact.trial == 0u64 && exact.seed == 7u64
 
     assert std.rt.prop_slot_write(handle, std.tape.PROP_SLOT_KIND_DONE, 0u8, nonce, 5u64, 7u64, 17u64, 3u64) == 0u8
     let second_bytes: std.bytes.Bytes = provide { std.os.Libc } {

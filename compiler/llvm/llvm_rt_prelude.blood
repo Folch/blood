@@ -22,6 +22,11 @@ pub const RT_IR_CALLED_HOOKS: [str; 5] = [
     RT_HOOK_PREEMPT_POLL,
 ]
 
+/// Weak Program-mode (non-wasm) trap hook overridden by the `TestBatch` entry stub when taped
+/// property tests are present so a trapping strict replay records exactness before `_exit(101)`.
+/// Emitted directly by `llvm_unit_entry`, not a `std/rt` `@c_fn`, so omitted from `RT_IR_CALLED_HOOKS`.
+pub const RT_HOOK_PROP_TRAP_FLUSH: str = "__blood_prop_trap_flush"
+
 /// The trap lines, private to the runtime: only its trap handlers print them.
 pub const TRAP_FMT: RtCstr = RtCstr { sym: "@.trap_fmt", text: "blood trap: %s in %.*s (expr %d)\n" }
 pub const TRAP_LOC_FMT: RtCstr = RtCstr { sym: "@.trap_loc_fmt", text: "blood trap: %s in %.*s at %s\n" }
@@ -562,15 +567,27 @@ priv fn ensure_coff_alternatenames(mut out: str, syms: Vec<str>) {
     out = rebuilt
 }
 
+priv fn has_prop_trap_flush(mode: TrapBodyMode, target: LlvmTarget) -> bool {
+    mode is .Program && !target_is_wasm(target)
+}
+
+priv fn prop_trap_flush_ir(mode: TrapBodyMode, target: LlvmTarget) -> str {
+    if has_prop_trap_flush(mode, target) { "call void @${RT_HOOK_PROP_TRAP_FLUSH}()\n" } else { "" }
+}
+
 /// Weak overridable runtime hooks: `define weak ${link}` on ELF/Mach-O (matching
 /// `blood_rt_scope_unwind`, so `Program`/`Resident`/`Library` emit `weak hidden` while
 /// `HostExport` keeps default visibility), and strong `__blood_default_*` stubs paired with
 /// COFF `/alternatename` linker directives on Windows (avoiding COFF `LNK2005`).
 priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTarget, link: str) {
+    let prop_flush = has_prop_trap_flush(mode, target)
     if !target_is_windows(target) {
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT}() #0 {\nret void\n}\n")
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}() #0 {\nret void\n}\n")
         out.push(DEFINE_STAGE_IDS_PTR)
+        if prop_flush {
+            out.push("define weak ${link}void @${RT_HOOK_PROP_TRAP_FLUSH}() #0 {\nret void\n}\n")
+        }
         return
     }
     ensure_rt_decl(mut out, "@${RT_HOOK_RESTORE_ABNORMAL_EXIT}", RT_DECL_RESTORE_ABNORMAL_EXIT)
@@ -584,6 +601,11 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
         RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC,
         "__b2_stage_ids_ptr",
     ]
+    if prop_flush {
+        ensure_rt_decl(mut out, "@${RT_HOOK_PROP_TRAP_FLUSH}", "declare void @${RT_HOOK_PROP_TRAP_FLUSH}() nounwind")
+        out.push("define void @__blood_default_${RT_HOOK_PROP_TRAP_FLUSH}() #0 {\nret void\n}\n")
+        hooks.push(RT_HOOK_PROP_TRAP_FLUSH.clone())
+    }
     if mode is TrapBodyMode.Library { hooks.push(RT_HOOK_SCOPE_UNWIND.clone()) }
     ensure_coff_alternatenames(mut out, hooks)
 }
@@ -680,7 +702,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
     push_err_fmt_ir(mut out, target, "be", "%w_e", "ptr nonnull @.trap_among_or, i32 %e")
     out.push("br label %body_done\nbody_done:\n%i1 = add i32 %i, 1\nbr label %head\ntail:\n")
     push_err_fmt_ir(mut out, target, "tl", "%wt", "ptr nonnull @.trap_among_tail")
-    out.push("${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
+    out.push("${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}${prop_trap_flush_ir(mode, target)}call void @_exit(i32 101)\nunreachable\n}\n\n")
 }
 
 @derive(Copy)
@@ -745,7 +767,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
         TrapBodyKind.Bounds { .. } => out.push(TRAP_FRAME_ADDR_IR)
         TrapBodyKind.Common => ()
     }
-    out.push("${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
+    out.push("${TRAP_UNWIND_WRITE_IR}${prop_trap_flush_ir(mode, target)}call void @_exit(i32 101)\nunreachable\n}\n\n")
 }
 
 /// Shared trap body emitted lazily once per module for program (`@__blood_trap_common`) or

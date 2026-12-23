@@ -134,8 +134,14 @@ pub fn std.Tape.replaying_strict(draws: Vec<u64>) -> std.Tape {
     std.Tape { draws: draws.clone(), spans: [], at: 0, depth: 0, rejected: false, rng: std.rand.seeded(0), mode: std.tape.TapeMode.StrictReplay, bad: Option.None }
 }
 
+/// Whether a strict replay tape read every recorded draw with no drift (allocation-free).
+pub fn std.tape.is_exact(t: std.Tape) -> bool {
+    t.bad is .None && t.at == t.draws.len()
+}
+
 /// Why a strict replay no longer matches its witness, in one sentence; None when it read it exactly.
 pub fn std.tape.check_exact(t: std.Tape) -> Option<str> {
+    if std.tape.is_exact(t) { return .None }
     match t.bad {
         .Some(value) => Option.Some(if value.width == 0 { "witness ended before draw ${value.at}" } else { "witness draw ${value.at} does not fit width ${value.width}" })
         .None => {
@@ -522,6 +528,10 @@ pub const std.tape.PROP_SLOT_KIND_ERROR: u8 = 4u8;
 pub const std.tape.PROP_SLOT_ERR_EXIT: u8 = 125u8;
 /// Flag bit recording that the zero-probe trial ran.
 pub const std.tape.PROP_SLOT_FLAG_ZERO_PROBE: u8 = 1u8;
+/// Flag bit recording that a native strict-replay trial consumed its recorded witness exactly
+/// (valid only on `PropSlotKind.Active` records, and mutually exclusive with
+/// `PROP_SLOT_FLAG_ZERO_PROBE`).
+pub const std.tape.PROP_SLOT_FLAG_EXACT: u8 = 2u8;
 
 /// Lifecycle state of a progress slot: an active trial, a completed campaign, a strict-replay
 /// drift detected at trial close, or a harness-side property-loop error.
@@ -529,16 +539,26 @@ pub const std.tape.PROP_SLOT_FLAG_ZERO_PROBE: u8 = 1u8;
 pub enum std.tape.PropSlotKind { Active, Done, Drift, Error }
 
 /// One property-test progress record as stored in a 64-byte regular-file slot: its lifecycle
-/// kind, whether the zero-probe trial ran, the worker nonce, and the trial counters.
+/// kind, whether the zero-probe trial ran, whether a strict-replay trial consumed its recorded
+/// witness exactly, the worker nonce, and the trial counters.
 @derive(std.Eq, Copy, std.Show)
 pub struct std.tape.PropSlot {
     kind: std.tape.PropSlotKind,
     zero_probe: bool = false,
+    replay_exact: bool = false,
     nonce: u64,
     trial: u64,
     seed: u64,
     accepted: u64,
     rejected: u64,
+}
+
+/// Whether `flags` is a valid flag byte for a record of kind `kind_byte`: no flags, the zero
+/// probe, or exact strict-replay consumption on an active trial.
+priv fn prop_slot_flags_valid(kind_byte: u8, flags: u8) -> bool {
+    flags == 0u8 ||
+        flags == std.tape.PROP_SLOT_FLAG_ZERO_PROBE ||
+        (flags == std.tape.PROP_SLOT_FLAG_EXACT && kind_byte == std.tape.PROP_SLOT_KIND_ACTIVE)
 }
 
 /// Encodes `slot` as 64 little-endian bytes: magic, meta (version, flags, kind), nonce, trial,
@@ -551,7 +571,8 @@ pub fn std.tape.prop_slot_encode(slot: std.tape.PropSlot) -> [u8; 64] {
         .Drift => std.tape.PROP_SLOT_KIND_DRIFT.to_u64(),
         .Error => std.tape.PROP_SLOT_KIND_ERROR.to_u64(),
     }
-    let flags: u64 = if slot.zero_probe { std.tape.PROP_SLOT_FLAG_ZERO_PROBE.to_u64() } else { 0u64 }
+    let flags: u64 = (if slot.zero_probe { std.tape.PROP_SLOT_FLAG_ZERO_PROBE.to_u64() } else { 0u64 }) |
+        (if slot.replay_exact { std.tape.PROP_SLOT_FLAG_EXACT.to_u64() } else { 0u64 })
     let meta: u64 = (std.tape.PROP_SLOT_VERSION.to_u64() << 32u64) | (flags << 8u64) | kind_byte
     std.bytes.store_u64_le_slice(mut buf, 0u64, std.tape.PROP_SLOT_MAGIC)
     std.bytes.store_u64_le_slice(mut buf, 8u64, meta)
@@ -580,7 +601,7 @@ pub fn std.tape.prop_slot_decode(bytes: [u8]) -> std.tape.PropSlot fails { std.M
     let reserved: u64 = (meta >> 16u64) & 0xFFFFu64
     if reserved != 0u64 { fail std.Malformed { at: 10u64 } }
     let flags: u64 = (meta >> 8u64) & 0xFFu64
-    if flags != 0u64 && flags != std.tape.PROP_SLOT_FLAG_ZERO_PROBE.to_u64() { fail std.Malformed { at: 9u64 } }
+    if flags > std.tape.PROP_SLOT_FLAG_EXACT.to_u64() { fail std.Malformed { at: 9u64 } }
     let kind_b: u64 = meta & 0xFFu64
     let kind: std.tape.PropSlotKind = if kind_b == std.tape.PROP_SLOT_KIND_ACTIVE.to_u64() {
         .Active
@@ -593,6 +614,7 @@ pub fn std.tape.prop_slot_decode(bytes: [u8]) -> std.tape.PropSlot fails { std.M
     } else {
         fail std.Malformed { at: 8u64 }
     }
+    if !std.prop_slot_flags_valid(kind_b.to_u8(), flags.to_u8()) { fail std.Malformed { at: 9u64 } }
     let nonce: u64 = std.bytes.load_u64_le(bytes, 16u64)
     let trial: u64 = std.bytes.load_u64_le(bytes, 24u64)
     let seed: u64 = std.bytes.load_u64_le(bytes, 32u64)
@@ -601,6 +623,7 @@ pub fn std.tape.prop_slot_decode(bytes: [u8]) -> std.tape.PropSlot fails { std.M
     std.tape.PropSlot {
         kind: kind,
         zero_probe: flags == std.tape.PROP_SLOT_FLAG_ZERO_PROBE.to_u64(),
+        replay_exact: flags == std.tape.PROP_SLOT_FLAG_EXACT.to_u64(),
         nonce: nonce,
         trial: trial,
         seed: seed,
@@ -729,7 +752,7 @@ pub fn std.rt.prop_tape_close(ptr: u64) -> u8 {
     if ptr == 0u64 { return 0u8 }
     let tape: std.Tape = std.rt.cell_load_at<std.Tape>(ptr)
     let flags: u8 = if tape.rejected { std.rt.PROP_TAPE_CLOSE_REJECTED } else { 0u8 }
-    let drifted: bool = tape.mode is .StrictReplay && std.tape.check_exact(tape) is .Some(_)
+    let drifted: bool = tape.mode is .StrictReplay && !std.tape.is_exact(tape)
     let out: u8 = if drifted { flags | std.rt.PROP_TAPE_CLOSE_DRIFTED } else { flags }
     let align: u64 = std.mem.align_of<std.Tape>()
     std.rt.cell_free_aligned(ptr, align)
@@ -769,7 +792,7 @@ pub fn std.rt.prop_slot_write(
 ) -> u8 {
     if handle == 0u64 { return 1u8 }
     if kind != std.tape.PROP_SLOT_KIND_ACTIVE && kind != std.tape.PROP_SLOT_KIND_DONE && kind != std.tape.PROP_SLOT_KIND_DRIFT && kind != std.tape.PROP_SLOT_KIND_ERROR { return 1u8 }
-    if flags != 0u8 && flags != std.tape.PROP_SLOT_FLAG_ZERO_PROBE { return 1u8 }
+    if !std.prop_slot_flags_valid(kind, flags) { return 1u8 }
     let slot_kind: std.tape.PropSlotKind = if kind == std.tape.PROP_SLOT_KIND_ACTIVE {
         .Active
     } else if kind == std.tape.PROP_SLOT_KIND_DONE {
@@ -782,6 +805,7 @@ pub fn std.rt.prop_slot_write(
     let slot: std.tape.PropSlot = std.tape.PropSlot {
         kind: slot_kind,
         zero_probe: flags == std.tape.PROP_SLOT_FLAG_ZERO_PROBE,
+        replay_exact: flags == std.tape.PROP_SLOT_FLAG_EXACT,
         nonce: nonce,
         trial: trial,
         seed: seed,
