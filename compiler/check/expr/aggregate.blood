@@ -368,6 +368,7 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
     let ns: Vec<CArg> = Vec.with_capacity(items.len())
     let ts: Vec<blood.TyId> = Vec.with_capacity(items.len())
     let tuple_hint = Mode.closed(mut s, r.ctx.elab)?
+    let live = !s.b.is_dead()
     for k in 0..items.len() {
         let h: Option<blood.TyId> = match tuple_hint {
             Option.Some(value) => match s.b.g.types.nodes[blood.Ordinal.index(value)] {
@@ -377,9 +378,12 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
             Option.None => Option.None
         }
         let m = v_mark(s)
-        let live = !s.b.is_dead()
         let n = expr(env, mut s, child(r, items[k], h))?
-        let n = if h is .Some(want) && live && !s.b.is_dead() && !flow_dead(s, n) && !node_open(mut s, n)? {
+        if !live || s.b.is_dead() || flow_dead(s, n) {
+            live = false
+            s.b.at = .None
+        }
+        let n = if h is .Some(want) && live && !node_open(mut s, n)? {
             refine_read_known(env, mut s, n, want, .View, items[k], r.scope)?
         } else { n }
         let nt = known_ty(mut s, n, site(items[k]))?
@@ -388,6 +392,7 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
         ts.push(nt)
     }
     let t = ty(mut s, blood.TyNode.Tuple { items: ts }, site(r.expr))?
+    if !live || s.b.is_dead() { s.b.at = .None }
     v_make_args(env, mut s, blood.cfg.Shape.Tuple, ns, [], t, r.expr)?
 }
 
