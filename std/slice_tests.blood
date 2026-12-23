@@ -1377,6 +1377,8 @@ test "split_at and split_at_mut divide slices across empty, boundary, owning, un
         {
             let s = v.slice_mut(0, 5)
             let (l, r) = std.slice.split_at_mut(mut s, mid)
+            assert l.len() == mid
+            assert r.len() == 5 - mid
             for i in 0..l.len() { l[i] = 100 + i }
             for j in 0..r.len() { r[j] = 200 + j }
         }
@@ -1390,8 +1392,8 @@ test "split_at and split_at_mut divide slices across empty, boundary, owning, un
         let (middle, right) = std.slice.split_at_mut(mut rest, 3)
         split_bump_pair(mut left, mut middle)
         split_bump_pair(mut middle, mut right)
-        left[0] = left[0] + 10
-        right[1] = right[1] + 100
+        left[0] += 10
+        right[1] += 100
     }
     assert nv[0] == 12
     assert nv[1] == 2
@@ -1464,7 +1466,7 @@ test "split_at and split_at_mut divide slices across empty, boundary, owning, un
         assert s[3].id == 30
     }
     let total = 0u64
-    Vec.drain_with<LinTok>(move lin, { move tok: LinTok => total += lin_drop(move tok) })
+    Vec.drain_with(move lin) { move tok => total += lin_drop(move tok) }
     assert total == 100
 }
 
