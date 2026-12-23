@@ -1267,6 +1267,24 @@ test "drive cli: build default output naming covers executables, wasm, libraries
     assert cli_build_default_out("demo.main", staticlib, "windows-x64") is Option.Some("demo.lib")
 }
 
+test "drive cli: explicit -o gains .exe for Windows executables only when the name has no extension" {
+    provide { std.os.Libc } {
+        let mem = blood.drive_core.mem_files()
+        // Extensionless names gain the suffix, with or without a directory part.
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "hello", target: "windows-x64" }, ".") == ("demo.main", "hello.exe")
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "bin/hello", target: "windows-x64" }, ".") == ("demo.main", "bin/hello.exe")
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "bin\\hello", target: "windows-x64" }, ".") == ("demo.main", "bin\\hello.exe")
+        // Names that already carry an extension are left as given.
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "hello.bin", target: "windows-x64" }, ".") == ("demo.main", "hello.bin")
+        // Non-Windows targets are untouched, as are library kinds.
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "hello", target: "macos-arm64" }, ".") == ("demo.main", "hello")
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "hello", target: "x86_64-unknown-linux-gnu" }, ".") == ("demo.main", "hello")
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "hello", kind: blood.drive_core.LinkKind.CDylib, target: "windows-x64" }, ".") == ("demo.main", "hello")
+        // An IR export directory never gains the suffix.
+        assert ct_build_ok(mut mem, Command.Build { entry: "demo.main", out: "myir", target: "windows-x64", emit_ir: true }, ".") == ("demo.main", "myir")
+    }
+}
+
 priv fn ct_build_ok(mut disk: blood.drive_core.Disk, cmd: Command, dir: str) -> (str, str) needs { std.os.Libc } {
     let res = cli_resolve_build_cmd(mut disk, cmd, dir)
     match res {

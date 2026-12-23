@@ -612,6 +612,35 @@ priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, targe
     Option<str>.Some(name)
 }
 
+/// The text after the last path separator in `p` (both `/` and `\` count), or the whole string
+/// when `p` holds no separator.
+priv fn cli_build_base_name(p: str) -> str {
+    let slash: Option<u64> = Option<u64>.None
+    for i in 0..p.len() {
+        if blood.drive_core.path_is_sep(p.byte(i)) { slash = Option<u64>.Some(i) }
+    }
+    match slash {
+        Option.Some(at) => p[at + 1u64..p.len()].clone()
+        Option.None => p.clone()
+    }
+}
+
+/// Appends the COFF executable suffix (`.exe`) to an explicit `-o` name when the target is a
+/// Windows executable and the name's last segment carries no extension, matching the default-name
+/// path in `cli_build_default_out`; a PE file named `hello` cannot be started as `.\hello`. Names
+/// that already have a dot in the last segment, such as `hello.bin`, are left as given.
+priv fn cli_build_out_ext(out: str, kind: blood.drive_core.LinkKind, target: str) -> str {
+    if !(kind is blood.drive_core.LinkKind.Executable || kind is blood.drive_core.LinkKind.HostExport) { return out.clone() }
+    let prof: compiler.TargetProfile = match (try blood.drive_core.Target.parse_or_host(target)).ok() {
+        Option.Some(t) => t.profile()
+        Option.None => blood.drive_core.host_target().profile()
+    }
+    if !(prof.obj_format is compiler.ObjFormat.Coff) { return out.clone() }
+    let ext = prof.exe_ext()
+    if ext == "" || cli_build_base_name(out).contains(".") { return out.clone() }
+    "$out$ext"
+}
+
 priv fn cli_manifest_display_path(dir: str, file: str) -> str {
     if dir == "" || dir == "." { return file.clone() }
     if dir.ends_with("/") { "$dir$file" } else { "$dir/$file" }
@@ -633,8 +662,9 @@ priv fn cli_build_launch_dir(mut disk: blood.drive_core.Disk, root: str) -> str 
 /// Fill omitted `entry` (from the nearest enclosing `package.blood`, stopping at `workspace.blood`
 /// or a `.git` boundary) and omitted `out` (derived from the resolved `entry`, `kind`, and
 /// `target`) on a `Command.Build`. Refuses `--emit-ir` when `out` is omitted so an IR directory
-/// export never writes to or cleans an implicit path. Leaves explicit values and non-build
-/// commands untouched.
+/// export never writes to or cleans an implicit path. An explicit `-o` for a Windows executable
+/// gains the `.exe` suffix when its name carries no extension; `--emit-ir` output directories and
+/// non-build commands are otherwise untouched.
 priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str) -> Result<Command, str> needs { std.os.Libc } {
     let owned = cmd.clone()
     let Command.Build { entry, out, target, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt } = owned else {
@@ -676,7 +706,8 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
             }
         }
     }
-    let resolved_out: str = if out.trim() != "" {
+    let explicit_out = out.trim() != ""
+    let resolved_out: str = if explicit_out {
         out
     } else {
         match cli_build_default_out(resolved_entry, kind, target) {
@@ -684,7 +715,12 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
             Option.None => return Result<Command, str>.Err { error: "cannot derive a default output filename from entry '$resolved_entry'; pass `-o OUT`" }
         }
     }
+    let final_out: str = if explicit_out && !emit_ir {
+        cli_build_out_ext(resolved_out, kind, target)
+    } else {
+        resolved_out
+    }
     Result<Command, str>.Ok {
-        value: Command.Build { entry: resolved_entry, out: resolved_out, target, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt }
+        value: Command.Build { entry: resolved_entry, out: final_out, target, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt }
     }
 }
