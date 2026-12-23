@@ -415,7 +415,7 @@ pub fn condition_if(env: Env, mut s: State, r: Request, cond: std.meta.Expr, the
     s.b.at = Option.None
     let yes = Request { expr: r.expr, scope: std.mem.take(mut c.scope), narrow: std.mem.take(mut c.narrow), ctx: r.ctx, provided: r.provided.clone(), in_region: r.in_region, in_plain_fn: r.in_plain_fn, cap_clamp: r.cap_clamp, lazy_unconfirmed: r.lazy_unconfirmed.clone() }
     let cur_hint = Mode.closed(mut s, r.ctx.elab)?
-    let flip = r.ctx.elab is Mode.Synth && sibling_typed(env, then_branch) && !sibling_typed(env, else_branch)
+    let flip = r.ctx.elab is .Synth && sibling_typed(env, then_branch, r.ctx.value) && !sibling_typed(env, else_branch, r.ctx.value)
     // Each branch is written in its own block; `flip` checks the else side first.
     s.b.at = if flip { Option.Some { value: no } } else { then_at }
     let first = if flip { expr(env, mut s, child_as_mode(r, else_branch, Mode.Synth))? } else { pat_arm_expr(env, mut s, child_as_mode(yes, then_branch, r.ctx.elab), c.locals)? }
@@ -423,8 +423,8 @@ pub fn condition_if(env: Env, mut s: State, r: Request, cond: std.meta.Expr, the
     let other = if flip { then_branch } else { else_branch }
     let first_nt = node_ty(mut s, first)?
     let first_ty: Option<blood.TyId> = if ty_open(mut s, first_nt) { .None } else { .Some(first_nt) }
-    let other_mode: Mode = if r.ctx.elab is Mode.Synth && sibling_typed(env, other) && !flow_dead(s, first) && first_ty is .Some(ft) {
-        Mode.Check { expected: ft, origin: ExpectOrigin.Branch { site: site(other) } }
+    let other_mode: Mode = if r.ctx.elab is .Synth && sibling_typed(env, other, r.ctx.value) && !flow_dead(s, first) && first_ty is .Some(ft) {
+        .Check { expected: ft, origin: .Branch { site: site(other) } }
     } else { r.ctx.elab }
     s.b.at = if flip { then_at } else { Option.Some { value: no } }
     let second = if flip { pat_arm_expr(env, mut s, child_as_mode(yes, other, other_mode), c.locals)? }

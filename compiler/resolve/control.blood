@@ -590,30 +590,27 @@ pub enum ExprResultStep {
 /// and a bounded step count.
 pub fn expr_result_step(d: blood.Def, cur: u64, mut work: Vec<u64>) -> ExprResultStep {
     match d.exprs[cur] {
-        std.meta.ExprNode.Block { has_tail: true, tail, .. } => .Next { next: tail.id }
-        std.meta.ExprNode.Let { body: next, .. }
-        | std.meta.ExprNode.Destructure { body: next, .. }
-        | std.meta.ExprNode.Defer { body: next, .. }
-        | std.meta.ExprNode.Errdefer { body: next, .. }
-        | std.meta.ExprNode.Region { body: next }
-        | std.meta.ExprNode.ProvideItems { body: next, .. }
-        | std.meta.ExprNode.Move { value: next } => .Next { next: next.id }
-        std.meta.ExprNode.If { then_branch, else_branch, .. } => {
+        .Block { has_tail: true, tail, .. } => .Next { next: tail.id }
+        .Let { body: next, .. }
+        | .Destructure { body: next, .. }
+        | .Defer { body: next, .. }
+        | .Errdefer { body: next, .. }
+        | .Region { body: next }
+        | .ProvideItems { body: next, .. }
+        | .Move { value: next } => .Next { next: next.id }
+        .If { then_branch, else_branch, .. } => {
             work.push(else_branch.id)
             .Next { next: then_branch.id }
         }
-        std.meta.ExprNode.Match { arms, .. } => {
+        .Match { arms, .. } => {
             for arm in arms { work.push(arm.body.id) }
             .Pushed
         }
-        std.meta.ExprNode.Try { body, arms, .. } => {
+        .Try { body, arms, .. } => {
             for arm in arms { work.push(arm.body.id) }
             .Next { next: body.id }
         }
-        std.meta.ExprNode.Return { .. }
-        | std.meta.ExprNode.Break { .. }
-        | std.meta.ExprNode.Recur { .. }
-        | std.meta.ExprNode.Fail { .. } => .Diverge
+        .Return { .. } | .Break { .. } | .Recur { .. } | .Fail { .. } => .Diverge
         _ => .Leaf
     }
 }
@@ -629,8 +626,8 @@ priv fn expr_result_open_dot(d: blood.Def, e: std.meta.Expr, require_all: bool) 
             .Diverge | .Pushed => ()
             .Leaf => {
                 let is_dot = match d.exprs[cur] {
-                    std.meta.ExprNode.EnumInit { ty: def, .. } => def.id < d.refs.len() && d.refs[def.id] is blood.DefRef.Open
-                    std.meta.ExprNode.Call { callee, has_member: true, .. } => callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.Open
+                    .EnumInit { ty: def, .. } => def.id < d.refs.len() && d.refs[def.id] is .Open
+                    .Call { callee, has_member: true, .. } => callee.id < d.refs.len() && d.refs[callee.id] is .Open
                     _ => false
                 }
                 if is_dot {

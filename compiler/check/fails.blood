@@ -330,9 +330,9 @@ pub fn catch_arm(env: Env, mut s: State, r: Request, arm: std.meta.MatchArm, bra
                 let arm_mode: Mode = match r.ctx.elab {
                     Mode.Synth => {
                         let j = (elab_try_zonk(mut s, join)?) ?? join
-                        if !ty_is_never(s.b.g.types, j) && (ty_open(mut s, j) || sibling_typed(env, arm.body) || blood.resolve.expr_result_has_open_dot(env.d, arm.body)) {
-                            Mode.Check { expected: j, origin: ExpectOrigin.Branch { site: a } }
-                        } else { Mode.Synth }
+                        if !ty_is_never(s.b.g.types, j) && (ty_open(mut s, j) || sibling_typed(env, arm.body, .Read) || blood.resolve.expr_result_has_open_dot(env.d, arm.body)) {
+                            .Check { expected: j, origin: .Branch { site: a } }
+                        } else { .Synth }
                     }
                     Mode.Check { expected: exp, origin } => {
                         if ty_open(mut s, exp) {
@@ -689,14 +689,15 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
         std.meta.ExprNode.Try { body, arms, pass_on } => {
             if env.own.node is blood.SigNode.Const { fail reject(at, blood.Code.InvalidConstExpression, []) }
             let tail = if pass_on { CatchTail.PassOn } else { CatchTail.Exhaustive }
-            let defer_body = r.ctx.elab is Mode.Synth && arms.len() != 0
-            // Check all-sibling-typed bodies with no missing owner under a fresh open variable
-            // (allocated before raising `in_open_let` or opening the handler) so generic unit
-            // variants defer via `PendingInit` and close from a typed catch arm; `NeedOwner`
-            // bodies stay in `Synth` to preserve their missing-owner diagnostics.
-            let body_mode: Mode = if defer_body && sibling_kind(env, body) is .NeedHint && sibling_any_typed(env, arms) {
-                let (_, tv) = elab_fresh(mut s, ExpectOrigin.Branch { site: site(body) }, InferKind.General)?
-                Mode.Check { expected: tv, origin: ExpectOrigin.Branch { site: site(body) } }
+            let defer_body = r.ctx.elab is .Synth && arms.len() != 0
+            // Check `.NeedHint` bodies under a fresh open variable (allocated before raising
+            // `in_open_let` or opening the handler) so generic unit variants defer via
+            // `PendingInit` and close from a self-typed catch arm; `.NeedOwner` bodies stay in
+            // `.Synth` to preserve their missing-owner diagnostics. `try`/`catch` always joins arm
+            // types, so it passes `.Read` regardless of enclosing `ValueUse`.
+            let body_mode: Mode = if defer_body && branch_kind(env, body, .Read) is .NeedHint && any_arm_self_typed(env, arms, .Read) {
+                let (_, tv) = elab_fresh(mut s, .Branch { site: site(body) }, .General)?
+                .Check { expected: tv, origin: .Branch { site: site(body) } }
             } else { r.ctx.elab }
             let saved_open_let = s.elab.in_open_let
             if defer_body { s.elab.in_open_let = s.elab.in_open_let + 1 }

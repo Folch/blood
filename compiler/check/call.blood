@@ -255,11 +255,12 @@ priv fn call_is_cstr_static(env: Env, path: blood.SlotPath) -> bool {
 priv fn is_scope_token_target(env: Env, path: blood.SlotPath) -> bool {
     call_sig_is(env, path, "std.tasks.scope_token")
 }
-@derive(Copy)
-pub struct EnumVariantInfo { generics: u64, fields: u64 }
 
-pub fn sig_variant_fields_len(sig: blood.Sig, name: str) -> Option<u64> {
-    let blood.SigNode.Enum { variants, .. } = sig.node else { return .None }
+@derive(Copy)
+pub struct EnumVariantInfo { pub generics_len: u64, pub fields_len: u64, pub all_defaulted: bool }
+
+priv fn sig_variant_fields_len(sig: blood.Sig, name: str) -> Option<u64> {
+    let .Enum { variants, .. } = sig.node else { return .None }
     for v in variants { if v.name == name { break .Some(v.fields.len()) } } else { .None }
 }
 
@@ -267,14 +268,18 @@ pub fn sig_has_variant(sig: blood.Sig, name: str) -> bool {
     sig_variant_fields_len(sig, name) is .Some(_)
 }
 
-/// Generic and field counts for `name` when `d` resolves to an enum declaring it.
+/// Generic and field counts, and whether every generic has a default, when `d` resolves to an enum declaring `name`.
 pub fn enum_variant_info(env: Env, d: std.meta.Def, name: str) -> Option<EnumVariantInfo> {
-    if d.id >= env.d.refs.len() || env.d.refs[d.id] is blood.DefRef.Open { return .None }
+    if d.id >= env.d.refs.len() || env.d.refs[d.id] is .Open { return .None }
     try {
-        let path = target_path_only(env, d, blood.Site.Whole)?
-        let sig = nominal_sig_view(env, path, blood.Site.Whole)?
+        let path = target_path_only(env, d, .Whole)?
+        let sig = nominal_sig_view(env, path, .Whole)?
         match sig_variant_fields_len(sig, name) {
-            .Some(fields) => .Some(EnumVariantInfo { generics: sig.generics.len(), fields })
+            .Some(fields_len) => {
+                let all_defaulted = sig.generics.len() != 0
+                    && for g in sig.generics { if g.default is .None { break false } } else { true }
+                .Some(EnumVariantInfo { generics_len: sig.generics.len(), fields_len, all_defaulted })
+            }
             .None => .None
         }
     } catch {

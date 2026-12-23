@@ -235,9 +235,8 @@ priv fn call_open_enum_var(env: Env, sig: blood.Sig, inf: Infer, pty: blood.TyId
     let Bind.Var { var } = inf.binds[k] else { return Option.None }
     match env.d.exprs[e.id] {
         std.meta.ExprNode.EnumInit { ty, type_args, .. } if type_args.len() == 0 && ty.id < env.d.refs.len() && !(env.d.refs[ty.id] is blood.DefRef.Open) => Option.Some(var)
-        std.meta.ExprNode.Call { callee, type_args, has_member: true, member, .. }
-            if type_args.len() == 0 && callee.id < env.d.refs.len() && !(env.d.refs[callee.id] is blood.DefRef.Open) => {
-            if open_dot(env.open, e.id.to_u32()) is Option.Some { return Option.None }
+        .Call { callee, type_args, has_member: true, member, .. } if type_args.len() == 0 => {
+            if open_dot(env.open, e.id.to_u32()) is .Some(_) { return .None }
             if enum_variant_info(env, callee, member) is .Some(_) { .Some(var) } else { .None }
         }
         _ => Option.None
