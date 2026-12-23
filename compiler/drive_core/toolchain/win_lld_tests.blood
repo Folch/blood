@@ -461,13 +461,13 @@ test "drive test_runner: Windows Unicode paths stay UTF-8 safe across ascii_lowe
 
         // 5. link_publish_lock_key normalizes ASCII drive case, never treats C:foo.exe as absolute,
         //    and hashes a normalized path into a `lock.<hex>` leaf if cwd is unavailable.
-        let lock_upper = link_publish_lock_key("D:\\Smoke [v0.0.2] — 日本語\\hello.exe")
-        let lock_lower = link_publish_lock_key("d:\\Smoke [v0.0.2] — 日本語\\hello.exe")
-        let lock_slash = link_publish_lock_key("D:/Smoke [v0.0.2] — 日本語/./hello.exe")
+        let lock_upper = link_publish_lock_key_for("D:\\Smoke [v0.0.2] — 日本語\\hello.exe", .None, .Windows)
+        let lock_lower = link_publish_lock_key_for("d:\\Smoke [v0.0.2] — 日本語\\hello.exe", .None, .Windows)
+        let lock_slash = link_publish_lock_key_for("D:/Smoke [v0.0.2] — 日本語/./hello.exe", .None, .Windows)
         assert lock_upper == lock_lower && lock_upper == lock_slash
 
-        let rel_a = link_publish_lock_key_for("C:foo.exe", Option.Some("C:\\work\\a"))
-        let rel_b = link_publish_lock_key_for("C:foo.exe", Option.Some("C:\\work\\b"))
+        let rel_a = link_publish_lock_key_for("C:foo.exe", .Some("C:\\work\\a"), .Windows)
+        let rel_b = link_publish_lock_key_for("C:foo.exe", .Some("C:\\work\\b"), .Windows)
         assert rel_a != rel_b
 
         let no_cwd = link_lock_key_leaf(link_publish_lock_key_for("dist/Smoke [v0.0.2] — 日本語/hello.exe", Option<str>.None))

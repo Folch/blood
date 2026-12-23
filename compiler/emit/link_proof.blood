@@ -196,8 +196,8 @@ priv fn lp_spec_digest(spec: NativeLinkSpec, cc_path: str, objs_dir: str) -> blo
 }
 
 priv fn lp_make_private_stage_dir_in(flavor: std.path.PathFlavor, parent: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    if parent != "" {
-        std.os.mkdir_all(parent)?
+    if parent != "" && parent != "." {
+        std.os.mkdir_all(blood.drive_core.link_dir_open_path(parent))?
     }
     let pid = std.os.current_pid().to_i32()
     let seed = std.rt.temp_nonce(pid, "lprf")
@@ -566,15 +566,12 @@ priv fn lp_stage_and_publish_output(
     cc: CcIdentity,
     mut disk: blood.drive_core.Disk,
 ) -> (blood.drive_core.LinkReceipt, Option<OutputReceipt>) needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.LinkFault, NativeFault, NotFound, blood.drive_core.IoFailed } {
-    let parent = blood.drive_core.path_parent_dir(plan.out_path)
-    if plan.expected_parent_fid is .Some(want_pfid) && !(std.os.target() is .Wasm) {
-        let (check_dir, _) = blood.drive_core.link_split_parent_leaf(plan.out_path)
-        if blood.drive_core.link_dir_fid_of_path(check_dir) != .Some(want_pfid) {
-            fail std.os.Errno { code: std.os.EEXIST }
-        }
+    let (parent, _) = blood.drive_core.link_split_stage_parent_leaf(plan.out_path)
+    if !blood.drive_core.link_parent_fid_ok(plan.out_path, plan.expected_parent_fid) {
+        fail std.os.Errno { code: std.os.EEXIST }
     }
     let stage_dir = lp_make_private_stage_dir(parent)?
-    let staged_out = blood.drive_core.path_join_sep(stage_dir, base)
+    let staged_out = std.path.join_in(std.path.host_flavor(), stage_dir, base)
     defer {
         blood.drive_core.link_unlink_publish_lock(staged_out)
         let _ = (try std.os.remove_all(stage_dir)).ok()
@@ -669,7 +666,7 @@ pub fn link_package_with_proof(
     // single source of truth for Release ThinLTO/FatLTO/PGO/BOLT link plan derivation.
     let precompiled_spec = NativeLinkSpec { inputs }
     let eff_plan = link_plan_for(plan, cc, objs_dir, blood.drive_core.link_emit_relocs())
-    let base = blood.drive_core.path_basename(plan.out_path)
+    let (_, base) = blood.drive_core.link_split_parent_leaf(plan.out_path)
     if base == "" || !disk.is_system() {
         let (linked, _) = link_package(plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
         return (linked, spawned, capture_output_receipt(eff_plan, .None, mut disk), compiled)

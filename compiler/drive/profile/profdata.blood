@@ -948,30 +948,14 @@ pub fn pgo_parse_max_stale_bps(raw: str) -> Option<u32> {
     Option.Some { value: bps.to_u32() }
 }
 
-/// Exact 128-bit product of two `u64` values as `(hi, lo)`, without overflow.
-priv fn pgo_mul_u128(a: u64, b: u64) -> (u64, u64) {
-    let a0 = a & 0xFFFF_FFFFu64
-    let a1 = a >> 32u64
-    let b0 = b & 0xFFFF_FFFFu64
-    let b1 = b >> 32u64
-    let ll = a0 * b0
-    let lh = a0 * b1
-    let hl = a1 * b0
-    let hh = a1 * b1
-    let mid = (ll >> 32u64) + (lh & 0xFFFF_FFFFu64) + (hl & 0xFFFF_FFFFu64)
-    let lo = (ll & 0xFFFF_FFFFu64) | ((mid & 0xFFFF_FFFFu64) << 32u64)
-    let hi = hh + (lh >> 32u64) + (hl >> 32u64) + (mid >> 32u64)
-    (hi, lo)
-}
-
-priv fn pgo_u128_gt(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 > b.0 || (a.0 == b.0 && a.1 > b.1)
+priv fn pgo_wide_gt(a: std.u64.Wide, b: std.u64.Wide) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
 }
 
 /// Whether `part / total` exceeds `max_bps` basis points, evaluated overflow-free.
 pub fn pgo_exceeds_bps(part: u64, total: u64, max_bps: u32) -> bool {
     if total == 0u64 { return part > 0u64 }
-    pgo_u128_gt(pgo_mul_u128(part, 10000u64), pgo_mul_u128(max_bps.to_u64(), total))
+    pgo_wide_gt(part.mul_wide(10000u64), max_bps.to_u64().mul_wide(total))
 }
 
 priv fn pgo_bps_rounded(part: u64, total: u64) -> u32 {
@@ -981,13 +965,13 @@ priv fn pgo_bps_rounded(part: u64, total: u64) -> u32 {
     let hi: u32 = 10000u32
     while lo < hi {
         let mid: u32 = (lo + hi + 1u32) / 2u32
-        if pgo_u128_gt(pgo_mul_u128(mid.to_u64(), total), pgo_mul_u128(part, 10000u64)) {
+        if pgo_wide_gt(mid.to_u64().mul_wide(total), part.mul_wide(10000u64)) {
             hi = mid - 1u32
         } else {
             lo = mid
         }
     }
-    if lo < 10000u32 && !pgo_u128_gt(pgo_mul_u128((lo * 2u32 + 1u32).to_u64(), total), pgo_mul_u128(part, 20000u64)) {
+    if lo < 10000u32 && !pgo_wide_gt((lo * 2u32 + 1u32).to_u64().mul_wide(total), part.mul_wide(20000u64)) {
         lo + 1u32
     } else {
         lo
@@ -2001,7 +1985,7 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
 }
 
 /// Validate and execute a `ProfileMode.Merge` request, or return `None` for other modes.
-fn profile_merge_try_exec(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+priv fn profile_merge_try_exec(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let ProfileMode.Merge { out, bin, inputs, workloads } = req.mode else { return Option.None }
     if profile_validate_bin_req(req) is .Some((_, why)) {
         return Option.Some(prof_k2_error("invalid_request", why, fmt))
@@ -2313,13 +2297,15 @@ pub fn profile_merge_standalone(
     let total_count: u64 = 0u64
 
     if use_dirfd {
-        // Pin `parent_dir` with a `DirFd` and stage into an exclusively created `0700` sibling
-        // directory owned by the effective uid. The external `llvm-profdata` process takes string
-        // paths rather than dirfds, so in a shared directory the OS sticky bit (as on `/tmp`)
-        // prevents other unprivileged users from replacing the `0700` stage directory, and callers
-        // must not place `-o` under an attacker-writable non-sticky ancestor. We hash, write, and
-        // publish strictly through pinned `DirFd` handles and re-verify `parent_dir`, `stage_dir`,
-        // and `merged.profdata` identities across `llvm-profdata show`.
+        // Pin `parent_dir` with a `DirFd` and stage into an exclusively created sibling directory
+        // (on POSIX, `0700` and owned by the effective uid; on Windows `std.sys.pal.win` exposes no
+        // custom DACL constructor, so isolation rests on handle-relative `FILE_OPEN_REPARSE_POINT`
+        // operations, non-replacing renames, and `win_unlink_at_file_id`). The external `llvm-profdata`
+        // process takes string paths rather than dirfds, so in a shared POSIX directory the sticky
+        // bit (as on `/tmp`) prevents other unprivileged users from replacing the `0700` stage
+        // directory, and callers must not place `-o` under an attacker-writable non-sticky ancestor.
+        // We hash, write, and publish strictly through pinned `DirFd` handles and re-verify
+        // `parent_dir`, `stage_dir`, and `merged.profdata` identities across `llvm-profdata show`.
         let pdir: std.os.DirFd = match move (try blood.drive_core.link_open_parent_dir(parent_dir)) {
             .Ok(d) => d
             .Err(e) => return prof_k2_error("io_error", "cannot open output directory `${parent_dir}` (errno ${e.code})", fmt)
@@ -2348,21 +2334,32 @@ pub fn profile_merge_standalone(
         }
         let sdir_fid: Option<std.sys.FileId> = std.sys.stat_meta(sdir_st).file_id()
         let keep_stage = false
+        let win_merged_fid: Option<std.sys.FileId> = .None
+        let win_side_fid: Option<std.sys.FileId> = .None
         let win_prev_leaf = ""
         let win_prev_fid: Option<std.sys.FileId> = .None
         let keep_win_prev = false
         defer {
             if !keep_stage {
-                let _ = try sdir.unlink_at("merged.profdata", 0)
-                let _ = try sdir.unlink_at("merged.profdata.k2p", 0)
-                let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
-                let _ = try sdir.unlink_at("rollback.cur", 0)
+                if std.os.windows() {
+                    if win_merged_fid is .Some(mf) {
+                        let _ = try std.rt.win_unlink_at_file_id(sdir.raw_fd(), "merged.profdata", 0, mf)
+                    }
+                    if win_side_fid is .Some(sf) {
+                        let _ = try std.rt.win_unlink_at_file_id(sdir.raw_fd(), "merged.profdata.k2p", 0, sf)
+                    }
+                } else {
+                    let _ = try sdir.unlink_at("merged.profdata", 0)
+                    let _ = try sdir.unlink_at("merged.profdata.k2p", 0)
+                    let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
+                    let _ = try sdir.unlink_at("rollback.cur", 0)
+                }
             }
             std.os.DirFd.close_quiet(move sdir)
             if !keep_stage {
                 if std.os.windows() {
                     if sdir_fid is .Some(sf) {
-                        let _ = try std.rt.win_unlink_at_fid(pdir.raw_fd(), stage_leaf[0u64..stage_leaf.len()], std.os.AT_REMOVEDIR, sf)
+                        let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), stage_leaf[0u64..stage_leaf.len()], std.os.AT_REMOVEDIR, sf)
                     }
                 } else if pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
                     let _ = try pdir.unlink_at(stage_leaf, std.os.AT_REMOVEDIR)
@@ -2370,7 +2367,7 @@ pub fn profile_merge_standalone(
             }
             if !keep_win_prev && win_prev_leaf != "" {
                 if win_prev_fid is .Some(pf) {
-                    let _ = try std.rt.win_unlink_at_fid(pdir.raw_fd(), win_prev_leaf[0u64..win_prev_leaf.len()], 0, pf)
+                    let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_prev_leaf[0u64..win_prev_leaf.len()], 0, pf)
                 }
             }
         }
@@ -2390,6 +2387,7 @@ pub fn profile_merge_standalone(
                 return prof_k2_error("io_error", "cannot stat staged merged profile (errno ${e.code})", fmt)
             }
         }
+        if std.os.windows() { win_merged_fid = std.sys.stat_meta(mst).file_id() }
         let hashed = blood.emit.cc_pgo_profdata_digest_fd(mfd)
         std.os.close_quiet(move mfd)
         profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
@@ -2441,6 +2439,7 @@ pub fn profile_merge_standalone(
             .Ok(st) => std.sys.stat_meta(st).file_id() ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar", fmt)
             .Err(e) => return prof_k2_error("io_error", "cannot stat staged PGO sidecar (errno ${e.code})", fmt)
         }
+        if std.os.windows() { win_side_fid = .Some(new_side_fid) }
 
         let lock: std.os.Fd = match move (try blood.drive_core.link_acquire_publish_lock(lock_key)) {
             .Ok(fd) => fd
@@ -2518,16 +2517,27 @@ pub fn profile_merge_standalone(
                     if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
                     return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
                 }
-                let (q_state, q_fid) = if is_win {
+                let (q_state, q_fid): (blood.drive_core.LinkSealedState, Option<std.sys.FileId>) = if is_win {
                     blood.drive_core.link_inspect_sealed_frame_at_fid(pdir, win_prev_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
                 } else {
-                    (blood.drive_core.link_inspect_sealed_frame_at(sdir, "prev.profdata.k2p", blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), Option<std.sys.FileId>.None)
+                    (blood.drive_core.link_inspect_sealed_frame_at(sdir, "prev.profdata.k2p", blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), .None)
                 }
                 match q_state {
                     .Owned => {
                         if is_win {
                             match q_fid {
-                                .Some(pf) => { win_prev_fid = .Some(pf) }
+                                .Some(pf) => {
+                                    if pgo_fids_contain(input_fids.view_of(), pf) {
+                                        let rb_err = blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                                        if rb_err is .Some(rc) {
+                                            keep_win_prev = true
+                                            return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
+                                        }
+                                        win_prev_leaf = ""
+                                        return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
+                                    }
+                                    win_prev_fid = .Some(pf)
+                                }
                                 .None => {
                                     let rb_err = blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
                                     let note = match rb_err {
@@ -2599,12 +2609,14 @@ pub fn profile_merge_standalone(
             } else { "" }
             return prof_k2_error("io_error", "cannot install PGO sidecar `${side_path}` (errno ${code})${note}", fmt)
         }
+        if is_win { win_side_fid = .None }
         let out_mv_err: Option<i32> = try {
             blood.drive_core.link_rename_at(sdir, "merged.profdata", pdir, out_leaf)?
             .None
         } catch {
             std.os.Errno { code } => .Some(code)
         }
+        if out_mv_err is .None && is_win { win_merged_fid = .None }
         if out_mv_err is .Some(code) {
             // Pre-check that `side_leaf` still points to our staged file before quarantining, so a
             // concurrently swapped-in directory is not displaced into quarantine.
@@ -2689,7 +2701,7 @@ pub fn profile_merge_standalone(
                             }
                         } else {
                             if is_win {
-                                let _ = try std.rt.win_unlink_at_fid(pdir.raw_fd(), win_rb_leaf[0u64..win_rb_leaf.len()], 0, new_side_fid)
+                                let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_rb_leaf[0u64..win_rb_leaf.len()], 0, new_side_fid)
                             } else {
                                 let _ = try sdir.unlink_at("rollback.cur", 0)
                             }

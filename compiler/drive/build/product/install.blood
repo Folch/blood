@@ -115,7 +115,7 @@ fn build_product_header(mut product: BuildProduct, path: str, text: str, mut dis
 /// Stamp `<bin_path>.pgo-vintage` as a companion of the installed output when staged link
 /// publication did not already record it, verifying the on-disk bytes match `expected` and hold
 /// across the read (matching [[build_product_header]]).
-fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expected: [u8], mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
+priv fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expected: [u8], mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
     let .Some(installed) = std.mem.take(mut product.installed) else { return }
     let vp = pgo_vintage_path(bin_path)
     let want_digest = blood.digest(blood.emit.dev_output_file_domain(), expected)
@@ -140,7 +140,7 @@ fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expected:
 /// Drop `product.installed` when the sidecar fingerprint loaded during emission disagrees with
 /// the one baked into `product.key`, preventing a concurrent sidecar change from poisoning the
 /// cached `pgo_report` under an old key.
-fn build_product_verify_pgo_sidecar_fp(mut product: BuildProduct, loaded_fp: Option<blood.Hash>) {
+priv fn build_product_verify_pgo_sidecar_fp(mut product: BuildProduct, loaded_fp: Option<blood.Hash>) {
     if product.pgo_sidecar_fp_set && product.pgo_sidecar_fp != loaded_fp {
         product.installed = .None
         product.key = .None
@@ -153,7 +153,7 @@ fn build_product_verify_pgo_sidecar_fp(mut product: BuildProduct, loaded_fp: Opt
 /// lock that `out` still matches `primary` before removing an owned stamp. Returns `true` when
 /// no retirement is needed or the stamp is absent, unowned, or retired; `false` when `out`
 /// changed concurrently or retirement failed.
-fn build_product_retire_pgo_vintage(out: str, dev: bool, target: str, kind: blood.drive_core.LinkKind, sanitizer: compiler.Sanitizer, pgo: Option<blood.drive_core.PgoMode>, primary: blood.emit.OutputFileStamp, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
+priv fn build_product_retire_pgo_vintage(out: str, dev: bool, target: str, kind: blood.drive_core.LinkKind, sanitizer: compiler.Sanitizer, pgo: Option<blood.drive_core.PgoMode>, primary: blood.emit.OutputFileStamp, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
     let is_gen = if !dev && blood.drive_core.link_is_image(kind) {
         match (try blood.drive_core.Target.parse_or_host(target)).ok() {
             .Some(pt) => {
@@ -230,12 +230,13 @@ priv fn build_product_dsym_stamp_at(dsym_dir: str, out: str, mut disk: blood.dri
 }
 
 priv fn build_product_make_stage_dir(parent: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    if parent != "" { std.os.mkdir_all(parent)? }
+    let flavor = std.path.host_flavor()
+    if parent != "" && parent != "." { std.os.mkdir_all(blood.drive_core.link_dir_open_path(parent))? }
     let pid = std.os.current_pid().to_i32()
     let seed = std.rt.temp_nonce(pid, "bpdsym")
     for attempt in 0..64u64 {
         let leaf = ".blood-dsym-${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}"
-        let cand = if parent == "" { leaf } else { blood.drive_core.path_join_sep(parent, leaf) }
+        let cand = if parent == "" { leaf } else { std.path.join_in(flavor, parent, leaf) }
         let created = try {
             std.os.mkdir(cand, 448u32)?
             true
@@ -264,18 +265,14 @@ priv fn build_product_link_apple_dsym(
 ) -> (Option<blood.emit.OutputReceipt>, Vec<str>) needs { std.os.Libc } fails { HostRefusal } {
     let out = plan.out_path.clone()
     let head = "native link failed for $name -> $out"
-    let base = blood.drive_core.path_basename(out)
-    let parent = blood.drive_core.path_parent_dir(out)
-    if plan.expected_parent_fid is .Some(want_pfid) && !(std.os.target() is .Wasm) {
-        let (check_dir, _) = blood.drive_core.link_split_parent_leaf(out)
-        if blood.drive_core.link_dir_fid_of_path(check_dir) != .Some(want_pfid) {
-            fail HostRefusal { text: "$head\noutput directory for $out changed during compilation; retry" }
-        }
+    let (parent, base) = blood.drive_core.link_split_stage_parent_leaf(out)
+    if !blood.drive_core.link_parent_fid_ok(out, plan.expected_parent_fid) {
+        fail HostRefusal { text: "$head\noutput directory for $out changed during compilation; retry" }
     }
     let stage_dir = try { build_product_make_stage_dir(parent)? } catch {
         std.os.Errno { code } => fail HostRefusal { text: "$head\nerrno $code" }
     }
-    let staged_out = blood.drive_core.path_join_sep(stage_dir, base)
+    let staged_out = std.path.join_in(std.path.host_flavor(), stage_dir, base)
     defer {
         blood.drive_core.link_unlink_publish_lock(staged_out)
         std.os.remove_all(stage_dir) ?? ()

@@ -252,6 +252,19 @@ priv fn unix_publish_noreplace(from_dirfd: i32, from: str, to_dirfd: i32, to: st
     }
 }
 
+/// Atomically renames `old_rel` under `old_dir` to `new_rel` under `new_dir` without replacing an
+/// existing entry or following a trailing symlink (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(RENAME_EXCL)` on macOS). Fails `EEXIST` if `new_rel` exists, and `ENOSYS` on
+/// Windows and Wasm.
+pub fn std.os.BorrowedDirFd.rename_at_noreplace(
+    old_dir: std.os.BorrowedDirFd,
+    old_rel: str,
+    new_dir: std.os.BorrowedDirFd,
+    new_rel: str,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    unix_publish_noreplace(old_dir.raw_fd(), old_rel, new_dir.raw_fd(), new_rel)?
+}
+
 /// Directory open mode that pins a directory without requiring read permission (`O_PATH` on Linux,
 /// `O_SEARCH` on macOS).
 priv fn unix_dir_pin_flags() -> i32 {

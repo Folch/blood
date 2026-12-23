@@ -26,12 +26,11 @@ priv fn link_hex_u64(v: u64) -> str {
 /// and fixed-width hex for the nonce so derived scratch leaf names stay well under `NAME_MAX`
 /// even for a 255-byte output basename and `nonce = std.u64.MAX`.
 priv fn link_scratch_stem(out_path: str, pid: i32, nonce: u64) -> str {
-    let base = path_basename(out_path)
+    let (parent, base) = link_split_stage_parent_leaf(out_path)
     let base_hex = link_hex_u64(std.hash.fnv1a(base[0u64..base.len()]))
     let nonce_hex = link_hex_u64(nonce)
     let leaf = ".blood-link-$base_hex-${pid.to_i64()}-$nonce_hex"
-    let parent = path_parent_dir(out_path)
-    if parent == "" { leaf } else { path_join_sep(parent, leaf) }
+    if parent == "" { leaf } else { link_join_parent_leaf(parent, leaf) }
 }
 
 pub fn LinkScratch.of(out_path: str, pid: i32, nonce: u64) -> LinkScratch {
@@ -180,7 +179,9 @@ pub enum LinkSealedState {
 }
 
 /// Split `path` into `(parent_dir, leaf)` using the host path separator only (so a backslash in
-/// a POSIX filename stays part of `leaf`). Returns `"."` as parent when `path` has no separator.
+/// a POSIX filename stays part of `leaf`). Returns `("X:", rest)` on Windows for bare
+/// drive-relative paths such as `"C:foo.exe"`, and `(".", path)` otherwise when `path` has no
+/// separator.
 pub fn link_split_parent_leaf(path: str) -> (str, str) {
     let is_win = std.os.windows()
     let last_sep: Option<u64> = Option.None
@@ -207,28 +208,60 @@ pub fn link_split_parent_leaf(path: str) -> (str, str) {
     }
 }
 
-/// Whether `leaf` is a strict single path component safe for `*at` operations on the host OS.
-pub fn link_leaf_valid(leaf: str) -> bool {
-    leaf != ""
-        && leaf != "."
-        && leaf != ".."
-        && !leaf.contains("/")
-        && !(std.os.windows() && (leaf.contains("\\") || leaf.contains(":")))
-}
-
-/// Open `parent` as a pinned `DirFd`, mapping `""` to `"."` and bare Windows drive-relative
-/// `"X:"` to `"X:."` so Win32 opens that drive's current working directory unambiguously.
-pub fn link_open_parent_dir(parent: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    if std.os.windows() && parent.len() == 2u64 && path_is_drive_prefix(parent) {
-        std.os.DirFd.open_dir("${parent}.")?
+/// Like [[link_split_parent_leaf]], returning `""` instead of `"."` when `path` is a bare
+/// relative name (no separator and no Windows drive prefix) so sibling staging paths omit a
+/// synthetic `./` prefix while still keeping `D:` and POSIX `a\b` in the guarded parent.
+pub fn link_split_stage_parent_leaf(path: str) -> (str, str) {
+    let (parent, leaf) = link_split_parent_leaf(path)
+    if parent == "." && !path.starts_with("./") && !(std.os.windows() && path.starts_with(".\\")) {
+        ("", leaf)
     } else {
-        std.os.DirFd.open_dir(if parent == "" { "." } else { parent })?
+        (parent, leaf)
     }
 }
 
-/// Handle-relative replacing rename from `(old_dir, old_leaf)` to `(new_dir, new_leaf)` on POSIX
-/// and Windows.
-pub fn link_rename_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: std.os.DirFd, new_leaf: str) needs { std.os.Libc } fails { std.os.Errno } {
+/// Whether `leaf` is a strict single path component safe for `*at` operations on the host OS
+/// (rejecting empty, `.`, `..`, embedded NUL, `/`, and on Windows `\` or `:`).
+pub fn link_leaf_valid(leaf: str) -> bool {
+    if leaf == "" || leaf == "." || leaf == ".." { return false }
+    let is_win = std.os.windows()
+    for i in 0u64..leaf.len() {
+        let b = leaf.byte(i)
+        if b == 0u8 || b == '/' || (is_win && (b == '\\' || b == ':')) { return false }
+    }
+    true
+}
+
+/// Normalize `parent` for directory open/`mkdir_all`: maps `""` to `"."` and bare Windows
+/// drive-relative `"X:"` to `"X:."` so Win32 targets that drive's current working directory.
+pub fn link_dir_open_path(parent: str) -> str {
+    if std.os.windows() && parent.len() == 2u64 && path_is_drive_prefix(parent) {
+        "${parent}."
+    } else if parent == "" {
+        "."
+    } else {
+        parent.clone()
+    }
+}
+
+/// Join a host-split `parent` with a child `leaf`, preserving literal `\` inside POSIX directory
+/// names and keeping bare Windows drive-relative `"D:"` as `"D:<leaf>"` (not `"D:/<leaf>"`).
+pub fn link_join_parent_leaf(parent: str, leaf: str) -> str {
+    if !std.os.windows() {
+        std.path.join_in(.Posix, parent, leaf)
+    } else if parent.len() == 2u64 && path_is_drive_prefix(parent) {
+        "${parent}${leaf}"
+    } else {
+        path_join_sep(parent, leaf)
+    }
+}
+
+/// Open `parent` as a pinned `DirFd` using [[link_dir_open_path]].
+pub fn link_open_parent_dir(parent: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.open_dir(link_dir_open_path(parent))?
+}
+
+priv fn link_rename_borrowed(old_dir: std.os.BorrowedDirFd, old_leaf: str, new_dir: std.os.BorrowedDirFd, new_leaf: str) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.windows() {
         std.rt.win_rename_at(old_dir.raw_fd(), old_leaf[0u64..old_leaf.len()], new_dir.raw_fd(), new_leaf[0u64..new_leaf.len()], .Replace)?
     } else {
@@ -236,11 +269,13 @@ pub fn link_rename_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: std.os.DirF
     }
 }
 
-/// Handle-relative non-clobbering install from `(old_dir, old_leaf)` to `(new_dir, new_leaf)`.
-/// On Windows uses `std.rt.win_rename_at(..., .NoReplace)` (moving `old_leaf` without relying
-/// on hard links or path resolution); on POSIX uses `linkat` (leaving `old_leaf` for the caller
-/// to unlink). Returns `None` on success or `Some(errno)` on failure (`EEXIST` if occupied).
-pub fn link_install_noreplace_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: std.os.DirFd, new_leaf: str) -> Option<i32> needs { std.os.Libc } {
+/// Handle-relative replacing rename from `(old_dir, old_leaf)` to `(new_dir, new_leaf)` on POSIX
+/// and Windows.
+pub fn link_rename_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: std.os.DirFd, new_leaf: str) needs { std.os.Libc } fails { std.os.Errno } {
+    link_rename_borrowed(old_dir.borrow_dir(), old_leaf, new_dir.borrow_dir(), new_leaf)?
+}
+
+priv fn link_install_noreplace_borrowed(old_dir: std.os.BorrowedDirFd, old_leaf: str, new_dir: std.os.BorrowedDirFd, new_leaf: str) -> Option<i32> needs { std.os.Libc } {
     try {
         if std.os.windows() {
             std.rt.win_rename_at(old_dir.raw_fd(), old_leaf[0u64..old_leaf.len()], new_dir.raw_fd(), new_leaf[0u64..new_leaf.len()], .NoReplace)?
@@ -251,6 +286,14 @@ pub fn link_install_noreplace_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: 
     } catch {
         std.os.Errno { code } => .Some(code)
     }
+}
+
+/// Handle-relative non-clobbering install from `(old_dir, old_leaf)` to `(new_dir, new_leaf)`.
+/// On Windows uses `std.rt.win_rename_at(..., .NoReplace)` (moving `old_leaf` without relying
+/// on hard links or path resolution); on POSIX uses `linkat` (leaving `old_leaf` for the caller
+/// to unlink). Returns `None` on success or `Some(errno)` on failure (`EEXIST` if occupied).
+pub fn link_install_noreplace_at(old_dir: std.os.DirFd, old_leaf: str, new_dir: std.os.DirFd, new_leaf: str) -> Option<i32> needs { std.os.Libc } {
+    link_install_noreplace_borrowed(old_dir.borrow_dir(), old_leaf, new_dir.borrow_dir(), new_leaf)
 }
 
 /// Whether two `CStat` records refer to the same unmodified regular-file snapshot.
@@ -279,6 +322,10 @@ pub fn link_stat_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
 /// its leaf name into `out_leaf` and returning its `DirFd`. The name fits well under `NAME_MAX`
 /// even when `seed_leaf` is 255 bytes.
 pub fn link_make_private_dir_at(pdir: std.os.DirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> std.Result<std.os.DirFd, i32> needs { std.os.Libc } {
+    link_make_private_dir_borrowed(pdir.borrow_dir(), prefix, seed_leaf, mut out_leaf)
+}
+
+priv fn link_make_private_dir_borrowed(pdir: std.os.BorrowedDirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> std.Result<std.os.DirFd, i32> needs { std.os.Libc } {
     let pid = std.os.current_pid().to_i32()
     let seed = std.rt.temp_nonce(pid, prefix)
     let leaf_hex = link_hex_u64(std.hash.fnv1a(seed_leaf[0u64..seed_leaf.len()]))
@@ -389,6 +436,10 @@ priv fn link_inspect_sealed_frame_fd(fd: std.os.Fd, domain: str, max_bytes: u64)
 /// Inspect `leaf` under pinned `dir` without following symlinks, also returning the verified
 /// open descriptor's `FileId` when the entry is `.Owned` (or `.None` otherwise).
 pub fn link_inspect_sealed_frame_at_fid(dir: std.os.DirFd, leaf: str, domain: str, max_bytes: u64) -> (LinkSealedState, Option<std.sys.FileId>) needs { std.os.Libc } {
+    link_inspect_sealed_frame_borrowed(dir.borrow_dir(), leaf, domain, max_bytes)
+}
+
+priv fn link_inspect_sealed_frame_borrowed(dir: std.os.BorrowedDirFd, leaf: str, domain: str, max_bytes: u64) -> (LinkSealedState, Option<std.sys.FileId>) needs { std.os.Libc } {
     let st: std.sys.CStat = try {
         dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
     } catch {
@@ -398,7 +449,7 @@ pub fn link_inspect_sealed_frame_at_fid(dir: std.os.DirFd, leaf: str, domain: st
             return (.Error { code }, .None)
         }
     }
-    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) { return (.Unowned, .None) }
+    if !(std.sys.stat_meta(st).kind is .File) { return (.Unowned, .None) }
     let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
     let fd: std.os.Fd = try {
         dir.open_at_bytes(leaf, flags, 0u32)?
@@ -472,11 +523,15 @@ pub fn link_inspect_pgo_vintage(path: str) -> LinkSealedState needs { std.os.Lib
 /// Rename single-component `old_leaf` to `new_leaf` strictly relative to pinned `dir` on Windows
 /// using `std.rt.win_rename_at_noreplace` (`ReplaceIfExists = FALSE`, `FILE_OPEN_REPARSE_POINT`).
 pub fn link_win_rename_noreplace_at(dir: std.os.DirFd, old_leaf: str, new_leaf: str) -> Option<i32> needs { std.os.Libc } {
+    link_win_rename_noreplace_borrowed(dir.borrow_dir(), old_leaf, new_leaf)
+}
+
+priv fn link_win_rename_noreplace_borrowed(dir: std.os.BorrowedDirFd, old_leaf: str, new_leaf: str) -> Option<i32> needs { std.os.Libc } {
     try {
         std.rt.win_rename_at_noreplace(dir.raw_fd(), old_leaf[0u64..old_leaf.len()], new_leaf[0u64..new_leaf.len()])?
-        Option.None
+        .None
     } catch {
-        std.os.Errno { code } => Option.Some(code)
+        std.os.Errno { code } => .Some(code)
     }
 }
 
@@ -484,6 +539,10 @@ pub fn link_win_rename_noreplace_at(dir: std.os.DirFd, old_leaf: str, new_leaf: 
 /// Windows using `std.rt.win_rename_at_noreplace`, writing the chosen leaf name into `out_leaf`.
 /// Returns `None` on success, or `Some(errno)` on failure (`ENOENT` if `old_leaf` vanished).
 pub fn link_win_rename_quarantine_at(dir: std.os.DirFd, old_leaf: str, prefix: str, mut out_leaf: str) -> Option<i32> needs { std.os.Libc } {
+    link_win_rename_quarantine_borrowed(dir.borrow_dir(), old_leaf, prefix, mut out_leaf)
+}
+
+priv fn link_win_rename_quarantine_borrowed(dir: std.os.BorrowedDirFd, old_leaf: str, prefix: str, mut out_leaf: str) -> Option<i32> needs { std.os.Libc } {
     let pid = std.os.current_pid().to_i32()
     let seed = std.rt.temp_nonce(pid, prefix)
     let leaf_hex = link_hex_u64(std.hash.fnv1a(old_leaf[0u64..old_leaf.len()]))
@@ -512,34 +571,33 @@ pub fn link_win_rename_quarantine_at(dir: std.os.DirFd, old_leaf: str, prefix: s
 /// creation, no `remove_all`, no unpinned pathnames). Note: `std.sys.pal.win` exposes no custom
 /// DACL constructor (matching `link_open_publish_lock_dir`), so isolation within a shared dir
 /// rests on handle-relative `FILE_OPEN_REPARSE_POINT` operations and non-replacing renames.
-priv fn link_quarantine_retire_owned_win_at(pdir: std.os.DirFd, leaf: str, domain: str, max_bytes: u64) -> Option<i32> needs { std.os.Libc } {
-    match link_inspect_sealed_frame_at(pdir, leaf, domain, max_bytes) {
-        .Absent | .Unowned => return Option.None
-        .Error { code } => return Option.Some(code)
+priv fn link_quarantine_retire_owned_win_at(pdir: std.os.BorrowedDirFd, leaf: str, domain: str, max_bytes: u64) -> Option<i32> needs { std.os.Libc } {
+    match link_inspect_sealed_frame_borrowed(pdir, leaf, domain, max_bytes).0 {
+        .Absent | .Unowned => return .None
+        .Error { code } => return .Some(code)
         .Owned => {}
     }
     let q_leaf = ""
-    if link_win_rename_quarantine_at(pdir, leaf, ".blood-retire", mut q_leaf) is .Some(code) {
-        if code == std.os.ENOENT { return Option.None }
-        return Option.Some(code)
+    if link_win_rename_quarantine_borrowed(pdir, leaf, ".blood-retire", mut q_leaf) is .Some(code) {
+        return if code == std.os.ENOENT { .None } else { .Some(code) }
     }
-    let (q_state, q_fid) = link_inspect_sealed_frame_at_fid(pdir, q_leaf, domain, max_bytes)
+    let (q_state, q_fid) = link_inspect_sealed_frame_borrowed(pdir, q_leaf, domain, max_bytes)
     match q_state {
         .Owned => match q_fid {
             .Some(fid) => try {
-                std.rt.win_unlink_at_fid(pdir.raw_fd(), q_leaf[0u64..q_leaf.len()], 0, fid)?
+                std.rt.win_unlink_at_file_id(pdir.raw_fd(), q_leaf[0u64..q_leaf.len()], 0, fid)?
                 .None
             } catch { std.os.Errno { code } => if code == std.os.ENOENT { .None } else { .Some(code) } }
             .None => {
-                let _ = link_win_rename_noreplace_at(pdir, q_leaf, leaf)
+                let _ = link_win_rename_noreplace_borrowed(pdir, q_leaf, leaf)
                 .Some(std.os.EEXIST)
             }
         }
         .Absent => .None
-        .Unowned => link_win_rename_noreplace_at(pdir, q_leaf, leaf)
+        .Unowned => link_win_rename_noreplace_borrowed(pdir, q_leaf, leaf)
         .Error { code } => {
-            let _ = link_win_rename_noreplace_at(pdir, q_leaf, leaf)
-            Option.Some(code)
+            let _ = link_win_rename_noreplace_borrowed(pdir, q_leaf, leaf)
+            .Some(code)
         }
     }
 }
@@ -547,22 +605,22 @@ priv fn link_quarantine_retire_owned_win_at(pdir: std.os.DirFd, leaf: str, domai
 /// Atomically quarantine `leaf` under pinned `pdir` (into a private `0700` subdirectory on POSIX,
 /// or a bounded sibling via `win_rename_at_noreplace` on Windows), re-verify it carries a valid
 /// sealed `PGO_VINTAGE_DOMAIN` frame, and unlink it only when confirmed (using handle-bound
-/// `win_unlink_at_fid` on Windows). If an unlocked writer swapped in an unowned entry between
+/// `win_unlink_at_file_id` on Windows). If an unlocked writer swapped in an unowned entry between
 /// pre-check and rename, restore it without overwriting a newer occupant or preserve the
 /// quarantine entry and return `Some(errno)` rather than deleting unowned data.
-priv fn link_quarantine_retire_owned_at(pdir: std.os.DirFd, leaf: str) -> Option<i32> needs { std.os.Libc } {
+priv fn link_quarantine_retire_owned_at(pdir: std.os.BorrowedDirFd, leaf: str) -> Option<i32> needs { std.os.Libc } {
     if std.os.windows() {
         return link_quarantine_retire_owned_win_at(pdir, leaf, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES)
     }
-    match link_inspect_sealed_frame_at(pdir, leaf, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES) {
-        .Absent | .Unowned => return Option.None
-        .Error { code } => return Option.Some(code)
+    match link_inspect_sealed_frame_borrowed(pdir, leaf, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES).0 {
+        .Absent | .Unowned => return .None
+        .Error { code } => return .Some(code)
         .Owned => {}
     }
     let q_leaf = ""
-    let qdir: std.os.DirFd = match move link_make_private_dir_at(pdir, ".blood-retire", leaf, mut q_leaf) {
+    let qdir: std.os.DirFd = match move link_make_private_dir_borrowed(pdir, ".blood-retire", leaf, mut q_leaf) {
         .Ok(d) => d
-        .Err(code) => return Option.Some(code)
+        .Err(code) => return .Some(code)
     }
     let keep_qdir = false
     defer {
@@ -570,49 +628,48 @@ priv fn link_quarantine_retire_owned_at(pdir: std.os.DirFd, leaf: str) -> Option
         if !keep_qdir { let _ = try pdir.unlink_at(q_leaf, std.os.AT_REMOVEDIR) }
     }
     let mv_err: Option<i32> = try {
-        pdir.rename_at_bytes(leaf, qdir, "v")?
-        Option.None
+        pdir.rename_at_bytes(leaf, qdir.borrow_dir(), "v")?
+        .None
     } catch {
-        std.os.Errno { code } => Option.Some(code)
+        std.os.Errno { code } => .Some(code)
     }
     if mv_err is .Some(code) {
-        if code == std.os.ENOENT { return Option.None }
-        return Option.Some(code)
+        return if code == std.os.ENOENT { .None } else { .Some(code) }
     }
     match link_inspect_sealed_frame_at(qdir, "v", PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES) {
         .Owned => try {
             qdir.unlink_at("v", 0)?
-            Option.None
+            .None
         } catch {
-            std.os.Errno { code } => if code == std.os.ENOENT { Option.None } else { Option.Some(code) }
+            std.os.Errno { code } => if code == std.os.ENOENT { .None } else { .Some(code) }
         }
-        .Absent => Option.None
+        .Absent => .None
         .Unowned => {
             let rb_err: Option<i32> = try {
-                qdir.link_at_bytes("v", pdir, leaf, 0)?
-                Option.None
+                qdir.borrow_dir().link_at_bytes("v", pdir, leaf, 0)?
+                .None
             } catch {
-                std.os.Errno { code } => Option.Some(code)
+                std.os.Errno { code } => .Some(code)
             }
             match rb_err {
                 .None => {
                     let _ = try qdir.unlink_at("v", 0)
-                    Option.None
+                    .None
                 }
                 .Some(code) => {
                     keep_qdir = true
-                    Option.Some(code)
+                    .Some(code)
                 }
             }
         }
         .Error { code } => {
-            let rb_ok = (try { qdir.link_at_bytes("v", pdir, leaf, 0)?; true }).ok() ?? false
+            let rb_ok = (try { qdir.borrow_dir().link_at_bytes("v", pdir, leaf, 0)?; true }).ok() ?? false
             if rb_ok {
                 let _ = try qdir.unlink_at("v", 0)
             } else {
                 keep_qdir = true
             }
-            Option.Some(code)
+            .Some(code)
         }
     }
 }
@@ -715,46 +772,46 @@ priv fn link_quarantine_retire_owned_path(path: str, domain: str, max_bytes: u64
     }
 }
 
-priv fn link_install_pgo_vintage_at(pdir: std.os.DirFd, vp_leaf: str, vtmp: str) -> Option<i32> needs { std.os.Libc } {
+priv fn link_install_pgo_vintage_at(pdir: std.os.BorrowedDirFd, vp_leaf: str, vtmp: str) -> Option<i32> needs { std.os.Libc } {
     let (vt_parent, vt_leaf) = link_split_parent_leaf(vtmp)
-    if !link_leaf_valid(vt_leaf) { return Option.Some(std.os.EINVAL) }
+    if !link_leaf_valid(vt_leaf) { return .Some(std.os.EINVAL) }
     let vdir: std.os.DirFd = match move (try link_open_parent_dir(vt_parent)) {
         .Ok(d) => d
-        .Err(e) => return Option.Some(e.code)
+        .Err(e) => return .Some(e.code)
     }
     defer { std.os.DirFd.close_quiet(move vdir) }
     for _attempt in 0u64..4u64 {
-        let ln_err = link_install_noreplace_at(vdir, vt_leaf, pdir, vp_leaf)
+        let ln_err = link_install_noreplace_borrowed(vdir.borrow_dir(), vt_leaf, pdir, vp_leaf)
         match ln_err {
             .None => {
                 if !std.os.windows() { let _ = try vdir.unlink_at(vt_leaf, 0) }
-                return Option.None
+                return .None
             }
             .Some(code) => {
                 if code != std.os.EEXIST {
                     let _ = link_quarantine_retire_owned_at(pdir, vp_leaf)
-                    return Option.Some(code)
+                    return .Some(code)
                 }
             }
         }
-        match link_inspect_sealed_frame_at(pdir, vp_leaf, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES) {
+        match link_inspect_sealed_frame_borrowed(pdir, vp_leaf, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES).0 {
             .Absent => continue
-            .Unowned => return Option.Some(std.os.EEXIST)
-            .Error { code } => return Option.Some(code)
+            .Unowned => return .Some(std.os.EEXIST)
+            .Error { code } => return .Some(code)
             .Owned => {
                 if link_quarantine_retire_owned_at(pdir, vp_leaf) is .Some(rerr) {
-                    return Option.Some(rerr)
+                    return .Some(rerr)
                 }
             }
         }
     }
-    Option.Some(std.os.EEXIST)
+    .Some(std.os.EEXIST)
 }
 
 /// Install staged `vtmp` at `vp_path` without ever overwriting an unowned occupant (caller holds
 /// the publish lock for `out_path`). On POSIX uses `linkat` against pinned directory descriptors;
 /// on Windows uses handle-relative `std.rt.win_rename_at(..., .NoReplace)` and
-/// `std.rt.win_unlink_at_fid` quarantine/retirement. On Wasm uses non-clobbering `std.os.link`
+/// `std.rt.win_unlink_at_file_id` quarantine/retirement. On Wasm uses non-clobbering `std.os.link`
 /// plus quarantine/re-verification.
 priv fn link_install_pgo_vintage_unlocked(vp_path: str, vtmp: str) -> Option<i32> needs { std.os.Libc } {
     if std.os.target() is .Wasm {
@@ -794,7 +851,7 @@ priv fn link_install_pgo_vintage_unlocked(vp_path: str, vtmp: str) -> Option<i32
         .Err(e) => return Option.Some(e.code)
     }
     defer { std.os.DirFd.close_quiet(move pdir) }
-    link_install_pgo_vintage_at(pdir, vp_leaf, vtmp)
+    link_install_pgo_vintage_at(pdir.borrow_dir(), vp_leaf, vtmp)
 }
 
 /// Remove `path` only when it is a non-symlink regular file carrying a valid sealed
@@ -813,7 +870,7 @@ pub fn link_retire_owned_pgo_vintage_unlocked(path: str) -> Option<i32> needs { 
             }
         }
         defer { std.os.DirFd.close_quiet(move pdir) }
-        return link_quarantine_retire_owned_at(pdir, leaf)
+        return link_quarantine_retire_owned_at(pdir.borrow_dir(), leaf)
     }
     link_quarantine_retire_owned_path(path, PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES)
 }
@@ -855,27 +912,15 @@ priv fn link_replace_or_retire_file(src: Option<str>, dst: str) -> Option<i32> n
     }
 }
 
-/// Publish or retire one staged sidecar file, applying the failed-probe rule: a probe failure
-/// (for example EACCES or EIO) is reported rather than mistaken for absence, still retiring a
-/// stale destination beside the new binary best-effort and returning the probe errno.
-priv fn link_publish_sidecar_file(sc: StagedSidecar) -> Option<i32> needs { std.os.Libc } {
-    match sidecar_is_present(sc) {
-        .Ok(true) => link_replace_or_retire_file(Option.Some(sc.tmp.clone()), sc.out)
-        .Ok(false) => link_replace_or_retire_file(Option<str>.None, sc.out)
-        .Err(code) => {
-            let _ = link_replace_or_retire_file(Option<str>.None, sc.out)
-            Option.Some(code)
-        }
-    }
-}
-
 /// The stable lock inode serializes binary and sidecar publication, including metadata removal.
 /// It lives in the user's temp directory ([[link_acquire_publish_lock]]), so the output directory
 /// receives the binary and its sidecars and nothing else. Under the lock, renames the staged
 /// binary onto `out_path` first, so a failed binary rename leaves the existing binary and every
 /// sidecar intact. It then publishes or retires each sidecar in order without short-circuiting:
 /// `.state-abi.json` first (minimizing the window where unlocked readers observe the new binary
-/// with an old hot-state ABI hash), then the managed Windows `.pdb` (published when `keep_syms`
+/// with an old hot-state ABI hash), then the sealed `.pgo-vintage` stamp (installed when staged,
+/// or retired when `retire_pgo_vintage` is set and an owned stamp exists, never overwriting
+/// unowned entries), then the managed Windows `.pdb` (published when `keep_syms`
 /// and its stage is present, otherwise unlinked), then a DLL `.lib` (published when present,
 /// otherwise unlinked), and last the Apple `.dSYM` bundle (a staged bundle replaces any existing
 /// one and a `retire_dsym` build removes any existing bundle). A failed staged sidecar rename
@@ -910,7 +955,7 @@ priv fn link_fid_in(fids: [std.sys.FileId], want: std.sys.FileId) -> bool {
 }
 
 priv fn link_check_entry_not_protected_at(
-    dir: std.os.DirFd,
+    dir: std.os.BorrowedDirFd,
     leaf: str,
     fids: [std.sys.FileId],
     anc_fids: [std.sys.FileId],
@@ -947,6 +992,15 @@ priv fn link_check_path_not_protected(
     }
 }
 
+/// Whether `out_path`'s host-aware parent directory still matches `expected` when set (always
+/// `true` when `expected` is `None` or on Wasm).
+pub fn link_parent_fid_ok(out_path: str, expected: Option<std.sys.FileId>) -> bool needs { std.os.Libc } {
+    let .Some(want) = expected else { return true }
+    if std.os.target() is .Wasm { return true }
+    let (parent, _) = link_split_parent_leaf(out_path)
+    link_dir_fid_of_path(parent) == .Some(want)
+}
+
 /// Return the followed directory `FileId` for `path`, or `None` when absent, non-directory, or unavailable.
 pub fn link_dir_fid_of_path(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
     let d: std.os.DirFd = match move (try link_open_parent_dir(path)) {
@@ -963,72 +1017,29 @@ pub fn link_dir_fid_of_path(path: str) -> Option<std.sys.FileId> needs { std.os.
     }
 }
 
-priv fn link_publish_sidecars_rest(
-    out_path: str,
-    sidecars: PublishSidecars,
-    mut first_err: Option<i32>,
-) needs { std.os.Libc, DsymProbe } {
-    let vp_path = "${out_path}.pgo-vintage"
-    let vp_err: Option<i32> = if sidecars.pgo_vintage_stage is .Some(vtmp) {
-        link_install_pgo_vintage_unlocked(vp_path, vtmp)
-    } else if sidecars.retire_pgo_vintage {
-        link_retire_owned_pgo_vintage_unlocked(vp_path)
-    } else {
-        Option.None
-    }
-    if vp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-    if sidecars.pdb is .Some(pdb) {
-        let pdb_err: Option<i32> = if !sidecars.keep_syms {
-            link_replace_or_retire_file(Option<str>.None, pdb.out)
-        } else {
-            link_publish_sidecar_file(pdb)
-        }
-        if pdb_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-    }
-    if sidecars.implib is .Some(imp) {
-        let imp_err: Option<i32> = link_publish_sidecar_file(imp)
-        if imp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-    }
-    if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
-        let dsym = "${out_path}.dSYM"
-        let st = std.sys.zero_stat()
-        let can_rename = true
-        let probe = DsymProbe.lstat_code(dsym, mut st)
-        if probe == 0 {
-            let rm_err: Option<i32> = try {
-                std.os.remove_all(dsym)?
-                Option.None
-            } catch { std.os.Errno { code } => Option.Some(code) }
-            if rm_err is .Some(code) {
-                can_rename = false
-                if first_err is .None { first_err = Option.Some(code) }
-            }
-        } else if probe != std.os.ENOENT && probe != std.os.ENOTDIR {
-            can_rename = false
-            if first_err is .None { first_err = Option.Some(probe) }
-        }
-        if can_rename && sidecars.dsym_stage is .Some(dsym_src) {
-            let mv_err: Option<i32> = try {
-                std.os.rename(dsym_src, dsym)?
-                Option.None
-            } catch { std.os.Errno { code } => Option.Some(code) }
-            if mv_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-        }
+priv fn link_record_first_err(mut first_err: Option<i32>, err: Option<i32>) {
+    if err is .Some(code) && first_err is .None { first_err = .Some(code) }
+}
+
+priv fn link_probe_sidecar(sc: StagedSidecar) -> (Option<str>, Option<i32>) needs { std.os.Libc } {
+    match sidecar_is_present(sc) {
+        .Ok(true) => (.Some(sc.tmp.clone()), .None)
+        .Ok(false) => (.None, .None)
+        .Err(code) => (.None, .Some(code))
     }
 }
 
-priv fn link_replace_or_retire_at(src: Option<str>, pdir: std.os.DirFd, leaf: str) -> Option<i32> needs { std.os.Libc } {
+priv fn link_replace_or_retire_at(src: Option<str>, pdir: std.os.BorrowedDirFd, leaf: str) -> Option<i32> needs { std.os.Libc } {
     if src is .Some(tmp) {
         let (sp, sl) = link_split_parent_leaf(tmp)
         if !link_leaf_valid(sl) { return .Some(std.os.EINVAL) }
         let mv_err: Option<i32> = try {
             let sd = link_open_parent_dir(sp)?
             defer { std.os.DirFd.close_quiet(move sd) }
-            link_rename_at(sd, sl, pdir, leaf)?
+            link_rename_borrowed(sd.borrow_dir(), sl, pdir, leaf)?
             .None
         } catch { std.os.Errno { code } => .Some(code) }
         if mv_err is .Some(code) {
-            // Best-effort retire any stale destination beside the newly installed binary.
             let _ = try pdir.unlink_at(leaf, 0)
             .Some(code)
         } else {
@@ -1045,7 +1056,7 @@ priv fn link_replace_or_retire_at(src: Option<str>, pdir: std.os.DirFd, leaf: st
 priv fn link_apply_sidecar_pinned(
     dst_out: str,
     src_opt: Option<str>,
-    pdir: std.os.DirFd,
+    pdir: std.os.BorrowedDirFd,
     out_parent: str,
     fids: [std.sys.FileId],
     anc_fids: [std.sys.FileId],
@@ -1061,31 +1072,16 @@ priv fn link_apply_sidecar_pinned(
         try {
             let sdir = link_open_parent_dir(sc_parent)?
             defer { std.os.DirFd.close_quiet(move sdir) }
-            link_check_entry_not_protected_at(sdir, sc_leaf, fids, anc_fids)?
-            link_replace_or_retire_at(src_opt, sdir, sc_leaf)
+            let sb = sdir.borrow_dir()
+            link_check_entry_not_protected_at(sb, sc_leaf, fids, anc_fids)?
+            link_replace_or_retire_at(src_opt, sb, sc_leaf)
         } catch { std.os.Errno { code } => .Some(code) }
     }
 }
 
-priv fn link_publish_sidecar_pinned(
-    sc: StagedSidecar,
-    pdir: std.os.DirFd,
-    out_parent: str,
-    fids: [std.sys.FileId],
-    anc_fids: [std.sys.FileId],
-) -> Option<i32> needs { std.os.Libc } {
-    let (src_opt, probe_err): (Option<str>, Option<i32>) = match sidecar_is_present(sc) {
-        .Ok(true) => (.Some(sc.tmp.clone()), .None)
-        .Ok(false) => (.None, .None)
-        .Err(code) => (.None, .Some(code))
-    }
-    let op_err = link_apply_sidecar_pinned(sc.out, src_opt, pdir, out_parent, fids, anc_fids)
-    if probe_err is .Some(_) { probe_err } else { op_err }
-}
-
 priv fn link_check_sidecar_not_protected_pinned(
     sc_out: str,
-    pdir: std.os.DirFd,
+    pdir: std.os.BorrowedDirFd,
     out_parent: str,
     fids: [std.sys.FileId],
     anc_fids: [std.sys.FileId],
@@ -1098,7 +1094,7 @@ priv fn link_check_sidecar_not_protected_pinned(
         match move (try link_open_parent_dir(sc_parent)) {
             .Ok(sdir) => {
                 defer { std.os.DirFd.close_quiet(move sdir) }
-                link_check_entry_not_protected_at(sdir, sc_leaf, fids, anc_fids)?
+                link_check_entry_not_protected_at(sdir.borrow_dir(), sc_leaf, fids, anc_fids)?
             }
             .Err(e) => if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR {
                 fail std.os.Errno { code: e.code }
@@ -1107,8 +1103,47 @@ priv fn link_check_sidecar_not_protected_pinned(
     }
 }
 
+/// Restore quarantined `d` under `qdir` back to `(pdir, leaf)` atomically without replacing any
+/// existing entry (`renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)`). Falls back to
+/// `linkat` + `unlinkat` for non-directories only when the filesystem reports an unsupported
+/// flag. When restoration fails, emits a warning with the quarantine path and returns `false`.
+priv fn link_restore_quarantined_posix(
+    qdir: std.os.BorrowedDirFd,
+    pdir: std.os.BorrowedDirFd,
+    out_parent: str,
+    q_leaf: str,
+    leaf: str,
+    entry_kind: Option<std.sys.FileKind>,
+) -> bool needs { std.os.Libc } {
+    let rn_err: Option<i32> = try {
+        qdir.rename_at_noreplace("d", pdir, leaf)?
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    match rn_err {
+        .None => true
+        .Some(rc) => {
+            let unsupported = rc == std.os.ENOSYS || rc == std.os.EINVAL || rc == std.os.ENOTSUP
+            let not_dir = match entry_kind {
+                .Some(k) => !(k is .Dir)
+                .None => false
+            }
+            if unsupported && not_dir {
+                let linked = (try { qdir.link_at_bytes("d", pdir, leaf, 0)?; true }).ok() == .Some(true)
+                if linked {
+                    let _ = try qdir.unlink_at("d", 0)
+                    return true
+                }
+            }
+            let q_path = link_join_parent_leaf(out_parent, q_leaf)
+            std.os.eprint("warning: could not restore quarantined ${leaf}; preserved at ${q_path} (errno ${rc})\n") ?? ()
+            false
+        }
+    }
+}
+
 priv fn link_retire_dir_entry_pinned(
-    pdir: std.os.DirFd,
+    pdir: std.os.BorrowedDirFd,
+    out_parent: str,
     leaf: str,
     fids: [std.sys.FileId],
     anc_fids: [std.sys.FileId],
@@ -1141,12 +1176,12 @@ priv fn link_retire_dir_entry_pinned(
                 .Err(e) => return .Some(e.code)
             }
             try {
-                std.rt.win_unlink_at_fid(pdir.raw_fd(), leaf[0u64..leaf.len()], std.os.AT_REMOVEDIR, dfid)?
+                std.rt.win_unlink_at_file_id(pdir.raw_fd(), leaf[0u64..leaf.len()], std.os.AT_REMOVEDIR, dfid)?
                 .None
             } catch { std.os.Errno { code } => if code == std.os.ENOENT { .None } else { .Some(code) } }
         } else {
             try {
-                std.rt.win_unlink_at_fid(pdir.raw_fd(), leaf[0u64..leaf.len()], 0, fid)?
+                std.rt.win_unlink_at_file_id(pdir.raw_fd(), leaf[0u64..leaf.len()], 0, fid)?
                 .None
             } catch { std.os.Errno { code } => if code == std.os.ENOENT { .None } else { .Some(code) } }
         }
@@ -1154,7 +1189,7 @@ priv fn link_retire_dir_entry_pinned(
         // Quarantine into a private `0700` sibling via `renameat`, re-verify identity on the
         // quarantined handle, then clear recursively via `std.os.DirFd.clear_tree` (no pathnames).
         let q_leaf = ""
-        let qdir: std.os.DirFd = match move link_make_private_dir_at(pdir, ".blood-dsym", leaf, mut q_leaf) {
+        let qdir: std.os.DirFd = match move link_make_private_dir_borrowed(pdir, ".blood-dsym", leaf, mut q_leaf) {
             .Ok(d) => d
             .Err(code) => return .Some(code)
         }
@@ -1163,7 +1198,8 @@ priv fn link_retire_dir_entry_pinned(
             std.os.DirFd.close_quiet(move qdir)
             if !keep_qdir { let _ = try pdir.unlink_at(q_leaf, std.os.AT_REMOVEDIR) }
         }
-        let mv_err: Option<i32> = try { pdir.rename_at_bytes(leaf, qdir, "d")?; .None } catch {
+        let qb = qdir.borrow_dir()
+        let mv_err: Option<i32> = try { pdir.rename_at_bytes(leaf, qb, "d")?; .None } catch {
             std.os.Errno { code } => .Some(code)
         }
         if mv_err is .Some(code) {
@@ -1172,8 +1208,9 @@ priv fn link_retire_dir_entry_pinned(
         let qst: std.sys.CStat = match (try qdir.fstatat("d", std.os.AT_SYMLINK_NOFOLLOW)) {
             .Ok(v) => v
             .Err(e) => {
-                // Keep quarantined rather than blindly overwriting a newer occupant at `leaf`.
-                if e.code != std.os.ENOENT { keep_qdir = true }
+                if e.code != std.os.ENOENT && !link_restore_quarantined_posix(qb, pdir, out_parent, q_leaf, leaf, .None) {
+                    keep_qdir = true
+                }
                 return .Some(e.code)
             }
         }
@@ -1183,14 +1220,9 @@ priv fn link_retire_dir_entry_pinned(
             .None => true
         }
         if q_protected {
-            let restored = if qmeta.kind is .Dir {
-                (try { qdir.rename_at_bytes("d", pdir, leaf)?; true }).ok() == .Some(true)
-            } else {
-                let linked = (try { qdir.link_at_bytes("d", pdir, leaf, 0)?; true }).ok() == .Some(true)
-                if linked { let _ = try qdir.unlink_at("d", 0) }
-                linked
+            if !link_restore_quarantined_posix(qb, pdir, out_parent, q_leaf, leaf, .Some(qmeta.kind)) {
+                keep_qdir = true
             }
-            if !restored { keep_qdir = true }
             return .Some(std.os.EEXIST)
         }
         if qmeta.kind is .Dir {
@@ -1208,88 +1240,162 @@ priv fn link_retire_dir_entry_pinned(
     }
 }
 
-priv fn link_publish_staged_pinned(out_path: str, staged_tmp: str, sidecars: PublishSidecars) -> Option<i32> needs { std.os.Libc } fails { std.os.Errno } {
+priv fn link_put_sidecar_file(
+    dst_out: str,
+    src_opt: Option<str>,
+    pinned_dir: Option<std.os.DirFd>,
+    out_parent: str,
+    fids: [std.sys.FileId],
+    anc_fids: [std.sys.FileId],
+) -> Option<i32> needs { std.os.Libc } {
+    match pinned_dir {
+        .Some(pdir) => link_apply_sidecar_pinned(dst_out, src_opt, pdir.borrow_dir(), out_parent, fids, anc_fids)
+        .None => link_replace_or_retire_file(src_opt, dst_out)
+    }
+}
+
+priv fn link_put_dsym_bundle(
+    out_path: str,
+    dsym_stage: Option<str>,
+    pinned_dir: Option<std.os.DirFd>,
+    out_parent: str,
+    out_leaf: str,
+    fids: [std.sys.FileId],
+    anc_fids: [std.sys.FileId],
+) -> Option<i32> needs { std.os.Libc, DsymProbe } {
+    match pinned_dir {
+        .Some(pdir) => {
+            let pb = pdir.borrow_dir()
+            let dsym_leaf = "${out_leaf}.dSYM"
+            if link_retire_dir_entry_pinned(pb, out_parent, dsym_leaf, fids, anc_fids) is .Some(code) {
+                return .Some(code)
+            }
+            let .Some(dsym_src) = dsym_stage else { return .None }
+            let (dp, dl) = link_split_parent_leaf(dsym_src)
+            if !link_leaf_valid(dl) { return .Some(std.os.EINVAL) }
+            try {
+                let dd = link_open_parent_dir(dp)?
+                defer { std.os.DirFd.close_quiet(move dd) }
+                link_rename_borrowed(dd.borrow_dir(), dl, pb, dsym_leaf)?
+                .None
+            } catch { std.os.Errno { code } => .Some(code) }
+        }
+        .None => {
+            let dsym = "${out_path}.dSYM"
+            let st = std.sys.zero_stat()
+            let probe = DsymProbe.lstat_code(dsym, mut st)
+            if probe == 0 {
+                let rm_err: Option<i32> = try { std.os.remove_all(dsym)?; .None } catch { std.os.Errno { code } => .Some(code) }
+                if rm_err is .Some(code) { return .Some(code) }
+            } else if probe != std.os.ENOENT && probe != std.os.ENOTDIR {
+                return .Some(probe)
+            }
+            let .Some(dsym_src) = dsym_stage else { return .None }
+            try { std.os.rename(dsym_src, dsym)?; .None } catch { std.os.Errno { code } => .Some(code) }
+        }
+    }
+}
+
+/// Publish or retire every sidecar in canonical order (`.state-abi.json`, `.pgo-vintage`, `.pdb`,
+/// `.lib`, `.dSYM`) without short-circuiting, applying the failed-probe rule and returning the
+/// first errno. Descriptor-relative (`pinned = .Some`) and pathname (`pinned = .None`) paths
+/// share this single policy.
+priv fn link_publish_sidecars(
+    out_path: str,
+    sidecars: PublishSidecars,
+    pinned_dir: Option<std.os.DirFd>,
+    out_parent: str,
+    out_leaf: str,
+) -> Option<i32> needs { std.os.Libc, DsymProbe } {
+    let fids = sidecars.protected_fids.view_of()
+    let anc_fids = sidecars.protected_ancestor_fids.view_of()
+    let first_err: Option<i32> = .None
+    link_record_first_err(mut first_err, link_put_sidecar_file("${out_path}.state-abi.json", sidecars.state_stage.clone(), pinned_dir, out_parent, fids, anc_fids))
+    let vp_err: Option<i32> = if sidecars.pgo_vintage_stage is .Some(vtmp) {
+        match pinned_dir {
+            .Some(pdir) => link_install_pgo_vintage_at(pdir.borrow_dir(), "${out_leaf}.pgo-vintage", vtmp)
+            .None => link_install_pgo_vintage_unlocked("${out_path}.pgo-vintage", vtmp)
+        }
+    } else if sidecars.retire_pgo_vintage {
+        match pinned_dir {
+            .Some(pdir) => link_quarantine_retire_owned_at(pdir.borrow_dir(), "${out_leaf}.pgo-vintage")
+            .None => link_retire_owned_pgo_vintage_unlocked("${out_path}.pgo-vintage")
+        }
+    } else {
+        .None
+    }
+    link_record_first_err(mut first_err, vp_err)
+    if sidecars.pdb is .Some(pdb) {
+        let (src_opt, probe_err): (Option<str>, Option<i32>) = if sidecars.keep_syms { link_probe_sidecar(pdb) } else { (.None, .None) }
+        let op_err = link_put_sidecar_file(pdb.out, src_opt, pinned_dir, out_parent, fids, anc_fids)
+        link_record_first_err(mut first_err, if probe_err is .Some(_) { probe_err } else { op_err })
+    }
+    if sidecars.implib is .Some(imp) {
+        let (src_opt, probe_err) = link_probe_sidecar(imp)
+        let op_err = link_put_sidecar_file(imp.out, src_opt, pinned_dir, out_parent, fids, anc_fids)
+        link_record_first_err(mut first_err, if probe_err is .Some(_) { probe_err } else { op_err })
+    }
+    if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
+        link_record_first_err(mut first_err, link_put_dsym_bundle(out_path, sidecars.dsym_stage, pinned_dir, out_parent, out_leaf, fids, anc_fids))
+    }
+    first_err
+}
+
+priv fn link_publish_staged_pinned(out_path: str, staged_tmp: str, sidecars: PublishSidecars) -> Option<i32> needs { std.os.Libc, DsymProbe } fails { std.os.Errno } {
     let (out_parent, out_leaf) = link_split_parent_leaf(out_path)
     if !link_leaf_valid(out_leaf) { fail std.os.Errno { code: std.os.EINVAL } }
     let pdir = link_open_parent_dir(out_parent)?
-    defer { std.os.DirFd.close_quiet(move pdir) }
-    let pst = pdir.fstatat_bytes(".", 0)?
-    let pmeta = std.sys.stat_meta(pst)
-    if !(pmeta.kind is std.sys.FileKind.Dir) { fail std.os.Errno { code: std.os.ENOTDIR } }
-    if sidecars.expected_parent_fid is .Some(want_pfid) {
-        if pmeta.file_id() != .Some(want_pfid) { fail std.os.Errno { code: std.os.EEXIST } }
-    }
-    let fids = sidecars.protected_fids.view_of()
-    let anc_fids = sidecars.protected_ancestor_fids.view_of()
-    link_check_entry_not_protected_at(pdir, out_leaf, fids, anc_fids)?
-    link_check_entry_not_protected_at(pdir, "${out_leaf}.state-abi.json", fids, anc_fids)?
-    link_check_entry_not_protected_at(pdir, "${out_leaf}.pgo-vintage", fids, anc_fids)?
-    if sidecars.pdb is .Some(pdb) {
-        link_check_sidecar_not_protected_pinned(pdb.out, pdir, out_parent, fids, anc_fids)?
-    }
-    if sidecars.implib is .Some(imp) {
-        link_check_sidecar_not_protected_pinned(imp.out, pdir, out_parent, fids, anc_fids)?
-    }
-    if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
-        link_check_entry_not_protected_at(pdir, "${out_leaf}.dSYM", fids, anc_fids)?
-    }
-    if sidecars.pgo_vintage_stage is .Some(_) {
-        match link_inspect_sealed_frame_at(pdir, "${out_leaf}.pgo-vintage", PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES) {
-            .Absent | .Owned => {}
-            .Unowned => fail std.os.Errno { code: std.os.EEXIST }
-            .Error { code } => fail std.os.Errno { code }
+    let pre_err: Option<i32> = try {
+        let pb = pdir.borrow_dir()
+        let pst = pdir.fstatat_bytes(".", 0)?
+        let pmeta = std.sys.stat_meta(pst)
+        if !(pmeta.kind is .Dir) { fail std.os.Errno { code: std.os.ENOTDIR } }
+        if sidecars.expected_parent_fid is .Some(want_pfid) && pmeta.file_id() != .Some(want_pfid) {
+            fail std.os.Errno { code: std.os.EEXIST }
         }
-    }
-    let (st_parent, st_leaf) = link_split_parent_leaf(staged_tmp)
-    if !link_leaf_valid(st_leaf) { fail std.os.Errno { code: std.os.EINVAL } }
-    let sdir = link_open_parent_dir(st_parent)?
-    defer { std.os.DirFd.close_quiet(move sdir) }
-    link_rename_at(sdir, st_leaf, pdir, out_leaf)?
-    let first_err: Option<i32> = Option.None
-    let state_err = link_replace_or_retire_at(sidecars.state_stage.clone(), pdir, "${out_leaf}.state-abi.json")
-    if state_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-    let vp_leaf = "${out_leaf}.pgo-vintage"
-    let vp_err: Option<i32> = if sidecars.pgo_vintage_stage is .Some(vtmp) {
-        link_install_pgo_vintage_at(pdir, vp_leaf, vtmp)
-    } else if sidecars.retire_pgo_vintage {
-        link_quarantine_retire_owned_at(pdir, vp_leaf)
-    } else {
-        Option.None
-    }
-    if vp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-    if sidecars.pdb is .Some(pdb) {
-        let pdb_err = if sidecars.keep_syms {
-            link_publish_sidecar_pinned(pdb, pdir, out_parent, fids, anc_fids)
-        } else {
-            link_apply_sidecar_pinned(pdb.out, .None, pdir, out_parent, fids, anc_fids)
+        let fids = sidecars.protected_fids.view_of()
+        let anc_fids = sidecars.protected_ancestor_fids.view_of()
+        link_check_entry_not_protected_at(pb, out_leaf, fids, anc_fids)?
+        link_check_entry_not_protected_at(pb, "${out_leaf}.state-abi.json", fids, anc_fids)?
+        link_check_entry_not_protected_at(pb, "${out_leaf}.pgo-vintage", fids, anc_fids)?
+        if sidecars.pdb is .Some(pdb) {
+            link_check_sidecar_not_protected_pinned(pdb.out, pb, out_parent, fids, anc_fids)?
         }
-        if pdb_err is .Some(code) && first_err is .None { first_err = .Some(code) }
-    }
-    if sidecars.implib is .Some(imp) {
-        let imp_err = link_publish_sidecar_pinned(imp, pdir, out_parent, fids, anc_fids)
-        if imp_err is .Some(code) && first_err is .None { first_err = .Some(code) }
-    }
-    if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
-        let dsym_leaf = "${out_leaf}.dSYM"
-        let rm_err = link_retire_dir_entry_pinned(pdir, dsym_leaf, fids, anc_fids)
-        if rm_err is .Some(code) {
-            if first_err is .None { first_err = .Some(code) }
-        } else if sidecars.dsym_stage is .Some(dsym_src) {
-            let (dp, dl) = link_split_parent_leaf(dsym_src)
-            let mv_err: Option<i32> = if !link_leaf_valid(dl) {
-                .Some(std.os.EINVAL)
-            } else {
-                try {
-                    let dd = link_open_parent_dir(dp)?
-                    defer { std.os.DirFd.close_quiet(move dd) }
-                    link_rename_at(dd, dl, pdir, dsym_leaf)?
-                    .None
-                } catch { std.os.Errno { code } => .Some(code) }
+        if sidecars.implib is .Some(imp) {
+            link_check_sidecar_not_protected_pinned(imp.out, pb, out_parent, fids, anc_fids)?
+        }
+        if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
+            link_check_entry_not_protected_at(pb, "${out_leaf}.dSYM", fids, anc_fids)?
+        }
+        if sidecars.pgo_vintage_stage is .Some(_) {
+            match link_inspect_sealed_frame_at(pdir, "${out_leaf}.pgo-vintage", PGO_VINTAGE_DOMAIN, PGO_VINTAGE_MAX_BYTES) {
+                .Absent | .Owned => {}
+                .Unowned => fail std.os.Errno { code: std.os.EEXIST }
+                .Error { code } => fail std.os.Errno { code }
             }
-            if mv_err is .Some(code) && first_err is .None { first_err = .Some(code) }
         }
+        let (st_parent, st_leaf) = link_split_parent_leaf(staged_tmp)
+        if !link_leaf_valid(st_leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+        let sdir = link_open_parent_dir(st_parent)?
+        defer { std.os.DirFd.close_quiet(move sdir) }
+        link_rename_at(sdir, st_leaf, pdir, out_leaf)?
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    if pre_err is .Some(code) {
+        std.os.DirFd.close_quiet(move pdir)
+        fail std.os.Errno { code }
     }
-    first_err
+    let pinned_dir: Option<std.os.DirFd> = .Some(move pdir)
+    let err = link_publish_sidecars(out_path, sidecars, pinned_dir, out_parent, out_leaf)
+    link_close_opt_dir(move pinned_dir)
+    err
+}
+
+priv fn link_close_opt_dir(move dir: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move dir {
+        .Some(d) => std.os.DirFd.close_quiet(move d)
+        .None => {}
+    }
 }
 
 priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, DsymProbe } fails { std.os.Errno } {
@@ -1313,25 +1419,22 @@ priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: 
                     link_check_path_not_protected("${out_path}.dSYM", fids, anc_fids)?
                 }
             }
-            let vp_path = "${out_path}.pgo-vintage"
             if sidecars.pgo_vintage_stage is .Some(_) {
-                match link_inspect_pgo_vintage(vp_path) {
+                match link_inspect_pgo_vintage("${out_path}.pgo-vintage") {
                     .Absent | .Owned => {}
                     .Unowned => fail std.os.Errno { code: std.os.EEXIST }
                     .Error { code } => fail std.os.Errno { code }
                 }
             }
             std.os.rename(staged_tmp, out_path)?
-            let first_err: Option<i32> = Option.None
-            let state_err = link_replace_or_retire_file(sidecars.state_stage, "${out_path}.state-abi.json")
-            if state_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
-            link_publish_sidecars_rest(out_path, sidecars, mut first_err)
-            first_err
+            let no_dir: Option<std.os.DirFd> = .None
+            let err = link_publish_sidecars(out_path, sidecars, no_dir, "", "")
+            link_close_opt_dir(move no_dir)
+            err
         }
-    } catch { std.os.Errno { code } => Option.Some(code) }
+    } catch { std.os.Errno { code } => .Some(code) }
     link_release_publish_lock(move lock, error)?
 }
-
 priv fn link_release_publish_lock(move lock: std.os.Fd, primary_err: Option<i32>) needs { std.os.Libc } fails { std.os.Errno } {
     match primary_err {
         .Some(code) => {
@@ -1444,12 +1547,8 @@ priv fn link_fold_case(s: str) -> str {
     std.text.Builder.finish(move b)
 }
 
-priv fn link_has_unc_prefix(s: str) -> bool {
-    s.starts_with("//") && (s.len() == 2u64 || s.byte(2u64) != '/')
-}
-
 priv fn normalize_lock_case_for(path: str, os: std.os.Os) -> str {
-    if os is .Windows | .MacOs || path_is_drive_prefix(path) || link_has_unc_prefix(path) {
+    if os is .Windows | .MacOs {
         link_fold_case(path)
     } else {
         path.clone()
@@ -1475,57 +1574,60 @@ priv fn link_strip_win_verbatim(s: str) -> str {
     s.clone()
 }
 
-priv fn link_normalize_preserving_unc(s: str) -> str {
-    if link_has_unc_prefix(s) {
-        let tail = s[1u64..s.len()].clone()
-        let rest = std.path.normalize(tail)
-        if rest.starts_with("/") { "/${rest}" } else { "//${rest}" }
+priv fn link_normalize_win_lock(s: str) -> str {
+    let out = normalize_lock_slashes(std.path.normalize_in(.Windows, s))
+    let pp = std.path.parse_win_prefix(out[0u64..out.len()])
+    if pp.kind is .Unc && out.len() == pp.prefix_end + 1u64 && out.ends_with("/") {
+        out[0u64..pp.prefix_end].clone()
     } else {
-        std.path.normalize(s)
+        out
     }
 }
 
-priv fn link_anchor_lock_path(normalized: str, cwd: Option<str>) -> str {
-    if link_publish_lock_is_abs(normalized) {
+priv fn link_win_lock_is_abs(normalized: str) -> bool {
+    let pp = std.path.parse_win_prefix(normalized[0u64..normalized.len()])
+    pp.kind is .DriveAbs | .Unc | .Device | .Verbatim | .VerbatimDrive | .VerbatimUnc
+}
+
+priv fn link_anchor_win_lock_path(normalized: str, cwd: Option<str>, resolve_fs: bool) -> str {
+    if link_win_lock_is_abs(normalized) {
         return normalized.clone()
     }
     let pp = std.path.parse_win_prefix(normalized[0u64..normalized.len()])
     if pp.kind is .DriveRel {
         let rest = normalized[pp.root_end..normalized.len()]
         if cwd is .Some(cur) {
-            let slash_cwd = link_strip_win_verbatim(normalize_lock_slashes(cur))
+            let slash_cwd = link_normalize_win_lock(link_strip_win_verbatim(normalize_lock_slashes(cur)))
             let bp = std.path.parse_win_prefix(slash_cwd[0u64..slash_cwd.len()])
             if bp.kind is .DriveAbs | .DriveRel && bp.drive == pp.drive {
-                return if rest == "" { slash_cwd } else { link_normalize_preserving_unc("${slash_cwd}/${rest}") }
+                return if rest == "" { slash_cwd } else { link_normalize_win_lock("${slash_cwd}/${rest}") }
             }
         }
-        if std.os.windows() {
+        if resolve_fs {
             let drv = "${normalized[0u64..2u64]}."
             if link_resolve_canon_dir(move drv) is .Some(canon) {
-                return if rest == "" { canon } else { link_join_canon_suffix(canon, "/${rest}") }
+                return if rest == "" { link_normalize_win_lock(canon) } else { link_normalize_win_lock("${canon}/${rest}") }
+            }
+        }
+        return normalized.clone()
+    }
+    if pp.kind is .Rooted {
+        if cwd is .Some(cur) {
+            let slash_cwd = link_normalize_win_lock(link_strip_win_verbatim(normalize_lock_slashes(cur)))
+            let bp = std.path.parse_win_prefix(slash_cwd[0u64..slash_cwd.len()])
+            if bp.prefix_end > 0u64 {
+                return link_normalize_win_lock("${slash_cwd[0u64..bp.prefix_end]}${normalized}")
             }
         }
         return normalized.clone()
     }
     match cwd {
         .Some(cur) => {
-            let slash_cwd = link_strip_win_verbatim(normalize_lock_slashes(cur))
-            link_normalize_preserving_unc("$slash_cwd/$normalized")
+            let slash_cwd = link_normalize_win_lock(link_strip_win_verbatim(normalize_lock_slashes(cur)))
+            link_normalize_win_lock("${slash_cwd}/${normalized}")
         }
-        .None => normalized.clone(),
+        .None => normalized.clone()
     }
-}
-
-priv fn link_publish_lock_is_abs(normalized: str) -> bool {
-    std.path.is_abs(normalized)
-        || (normalized.len() >= 3u64
-            && ascii_is_alpha(normalized.byte(0))
-            && normalized.byte(1) == ':'
-            && normalized.byte(2) == '/')
-}
-
-priv fn link_publish_lock_key_for(normalized: str, cwd: Option<str>) -> str {
-    normalize_lock_case_for(link_anchor_lock_path(normalized, cwd), std.os.target())
 }
 
 priv fn link_lock_key_leaf(key: str) -> str {
@@ -1541,76 +1643,65 @@ priv fn link_publish_lock_base() -> str needs { std.os.Libc } {
 }
 
 priv fn link_last_slash(path: str) -> Option<u64> {
-    let found: Option<u64> = Option.None
+    let found: Option<u64> = .None
     for i in 0u64..path.len() {
-        if path.byte(i) == '/' { found = Option.Some(i) }
+        if path.byte(i) == '/' { found = .Some(i) }
     }
     found
 }
 
 priv fn link_resolve_canon_dir(move dir: str) -> Option<str> {
-    let raw = provide { std.sys.SystemFs } {
-        let st = (try std.sys.Fs.stat(dir)).ok() ?? return Option<str>.None
-        let is_sym = st.kind is std.sys.FileKind.Symlink
-        if !(st.kind is std.sys.FileKind.Dir) && !is_sym { return Option<str>.None }
-        let resolved = (try std.sys.Fs.resolve(dir)).ok() ?? return Option<str>.None
+    let raw_opt: Option<str> = provide { std.sys.SystemFs } {
+        let st = (try std.sys.Fs.stat(dir)).ok() ?? return .None
+        let is_sym = st.kind is .Symlink
+        if !(st.kind is .Dir) && !is_sym { return .None }
+        let resolved = (try std.sys.Fs.resolve(dir)).ok() ?? return .None
         if is_sym {
-            let rst = (try std.sys.Fs.stat(resolved)).ok() ?? return Option<str>.None
-            if !(rst.kind is std.sys.FileKind.Dir) { return Option<str>.None }
+            let rst = (try std.sys.Fs.stat(resolved)).ok() ?? return .None
+            if !(rst.kind is .Dir) { return .None }
         }
-        Option.Some(resolved)
-    } ?? return Option.None
-    Option.Some(if std.os.windows() { link_strip_win_verbatim(normalize_lock_slashes(raw)) } else { raw })
-}
-
-priv fn link_join_canon_suffix(canon: str, suffix: str) -> str {
-    if canon.ends_with("/") && suffix.starts_with("/") {
-        link_normalize_preserving_unc("${canon}${suffix[1u64..suffix.len()]}")
-    } else {
-        link_normalize_preserving_unc("${canon}${suffix}")
+        .Some(resolved)
     }
+    let raw = raw_opt ?? return .None
+    .Some(if std.os.windows() { link_strip_win_verbatim(normalize_lock_slashes(raw)) } else { raw })
 }
 
-priv fn link_resolve_lock_parent(raw_slash: str, anchored: str) -> str {
-    let is_unc = link_has_unc_prefix(anchored)
-    if !std.os.windows() && (is_unc || path_is_drive_prefix(anchored)) { return anchored.clone() }
+priv fn link_win_parent_probe_ok(s: str, pos: u64) -> bool {
+    let pp = std.path.parse_win_prefix(s[0u64..s.len()])
+    if pos < pp.root_end && !(pos == 2u64 && pp.kind is .DriveAbs) { return false }
+    !(pos == 2u64 && pp.kind is .DriveRel)
+}
+
+priv fn link_resolve_win_lock_parent(raw_slash: str, anchored: str) -> str {
     // Resolve the literal parent directory before lexical `..` folding when it already exists,
     // so `alias/app` and `alias/../app` match `real/app` without following a symlinked leaf.
-    if link_last_slash(raw_slash) is .Some(pos) && pos + 1u64 < raw_slash.len() && !(link_has_unc_prefix(raw_slash) && pos <= 1u64) {
+    if link_last_slash(raw_slash) is .Some(pos) && pos + 1u64 < raw_slash.len() && link_win_parent_probe_ok(raw_slash, pos) {
         let leaf = raw_slash[(pos + 1u64)..raw_slash.len()]
         if leaf != "" && leaf != "." && leaf != ".." {
-            let parent = if pos == 0u64 {
-                "/"
-            } else if pos == 2u64 && path_is_drive_abs(raw_slash) {
+            let parent = if pos == 2u64 && path_is_drive_abs(raw_slash) {
                 raw_slash[0u64..3u64]
             } else {
                 raw_slash[0u64..pos]
             }
             let parent_owned = parent.clone()
             if link_resolve_canon_dir(move parent_owned) is .Some(canon) {
-                return link_join_canon_suffix(canon, "/${leaf}")
+                return link_normalize_win_lock("${canon}/${leaf}")
             }
         }
     }
-    // Otherwise walk up the anchored path's ancestors (never probing the leaf itself) so
-    // `real/newsub/app` and `alias/newsub/app` still share one lock key before `newsub` exists.
     let split_at = link_last_slash(anchored)
     loop {
         let .Some(pos) = split_at else { break }
-        if is_unc && pos <= 1u64 { break }
+        if !link_win_parent_probe_ok(anchored, pos) { break }
         let suffix = anchored[pos..anchored.len()]
-        let probe = if pos == 0u64 {
-            "/"
-        } else if pos == 2u64 && path_is_drive_abs(anchored) {
+        let probe = if pos == 2u64 && path_is_drive_abs(anchored) {
             anchored[0u64..3u64]
         } else {
             anchored[0u64..pos]
         }
-        let is_drive_bare = probe.len() == 2u64 && path_is_drive_prefix(probe)
-        if is_drive_bare { break }
         let probe_owned = probe.clone()
         if link_resolve_canon_dir(move probe_owned) is .Some(canon) {
-            return link_join_canon_suffix(canon, suffix.clone())
+            return link_normalize_win_lock("${canon}${suffix}")
         }
         if pos == 0u64 || (pos == 2u64 && path_is_drive_abs(anchored)) { break }
         split_at = link_last_slash(anchored[0u64..pos])
@@ -1618,19 +1709,11 @@ priv fn link_resolve_lock_parent(raw_slash: str, anchored: str) -> str {
     anchored.clone()
 }
 
-priv fn link_is_win_spell(path: str) -> bool {
-    path_is_drive_prefix(path)
-        || path.starts_with("//?/")
-        || path.starts_with("//./")
-        || path.starts_with("\\\\")
-}
-
 /// On POSIX, anchor relative paths with the raw `cwd` (preserving literal `\`), find the deepest
-/// existing native `/`-delimited ancestor via `link_resolve_canon_dir` (never probing the leaf),
-/// and apply `normalize_lock_slashes` only to the unresolved suffix. This keeps every spelling of
-/// one physical file converged (including literal-backslash parents, symlinks, and `cwd`) while
-/// preserving lexical `dist\app == dist/app` normalization when `dist` does not exist.
-priv fn link_resolve_posix_lock_path(out_path: str, cwd: Option<str>) -> str {
+/// existing native `/`-delimited ancestor via `link_resolve_canon_dir` (never probing the leaf)
+/// when `resolve_fs` is true, and apply `normalize_lock_slashes` only to the unresolved suffix
+/// before calling plain POSIX `std.path.normalize`.
+priv fn link_resolve_posix_lock_path(out_path: str, cwd: Option<str>, resolve_fs: bool) -> str {
     let anchored = if out_path.starts_with("/") {
         out_path.clone()
     } else if cwd is .Some(cur) {
@@ -1638,46 +1721,54 @@ priv fn link_resolve_posix_lock_path(out_path: str, cwd: Option<str>) -> str {
     } else {
         out_path.clone()
     }
-    let split_at = link_last_slash(anchored)
-    loop {
-        let .Some(pos) = split_at else { break }
-        let probe = if pos == 0u64 { "/" } else { anchored[0u64..pos] }
-        let probe_owned = probe.clone()
-        if link_resolve_canon_dir(move probe_owned) is .Some(canon) {
-            let raw_suffix = anchored[pos..anchored.len()].clone()
-            let suffix = normalize_lock_slashes(raw_suffix).clone()
-            return link_join_canon_suffix(canon, suffix)
+    if resolve_fs {
+        let split_at = link_last_slash(anchored)
+        loop {
+            let .Some(pos) = split_at else { break }
+            let probe = if pos == 0u64 { "/" } else { anchored[0u64..pos] }
+            let probe_owned = probe.clone()
+            if link_resolve_canon_dir(move probe_owned) is .Some(canon) {
+                let raw_suffix = anchored[pos..anchored.len()].clone()
+                let suffix = normalize_lock_slashes(raw_suffix)
+                return std.path.normalize("${canon}${suffix}")
+            }
+            if pos == 0u64 { break }
+            split_at = link_last_slash(anchored[0u64..pos])
         }
-        if pos == 0u64 { break }
-        split_at = link_last_slash(anchored[0u64..pos])
     }
-    let fallback = normalize_lock_slashes(anchored).clone()
-    link_normalize_preserving_unc(fallback)
+    std.path.normalize(normalize_lock_slashes(anchored))
+}
+
+/// Canonical publish lock key for `out_path` under `os` path and case-folding rules, anchored
+/// against `cwd` when relative. Probes the live filesystem only when `os == std.os.target()`.
+pub fn link_publish_lock_key_for(out_path: str, cwd: Option<str>, os: std.os.Os = std.os.target()) -> str {
+    let resolve_fs = os == std.os.target()
+    if !(os is .Windows) {
+        return normalize_lock_case_for(link_resolve_posix_lock_path(out_path, cwd, resolve_fs), os)
+    }
+    let slash = link_strip_win_verbatim(normalize_lock_slashes(out_path))
+    let normalized = link_normalize_win_lock(slash)
+    let anchored = link_anchor_win_lock_path(normalized, cwd, resolve_fs)
+    let resolved = if resolve_fs { link_resolve_win_lock_parent(slash, anchored) } else { anchored }
+    normalize_lock_case_for(resolved, .Windows)
 }
 
 priv fn link_publish_lock_key(out_path: str) -> str needs { std.os.Libc } {
-    if !std.os.windows() && !link_is_win_spell(out_path) {
-        let cwd: Option<str> = if out_path.starts_with("/") {
-            .None
-        } else {
-            (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok()
-        }
-        return normalize_lock_case_for(link_resolve_posix_lock_path(out_path, cwd), std.os.target())
+    let os = std.os.target()
+    let is_abs = if os is .Windows {
+        link_win_lock_is_abs(link_normalize_win_lock(link_strip_win_verbatim(normalize_lock_slashes(out_path))))
+    } else {
+        out_path.starts_with("/")
     }
-    let slash = link_strip_win_verbatim(normalize_lock_slashes(out_path))
-    let normalized = link_normalize_preserving_unc(slash)
-    let cwd: Option<str> = if link_publish_lock_is_abs(normalized) {
-        Option<str>.None
+    let cwd: Option<str> = if is_abs {
+        .None
     } else {
         // A process with no readable cwd still hashes its lexical path inside `host_temp_dir()`
         // so one build runner meets one lock without ever locking `out_path` itself.
         (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok()
     }
-    let anchored = link_anchor_lock_path(normalized, cwd)
-    let resolved = link_resolve_lock_parent(slash, anchored)
-    normalize_lock_case_for(resolved, std.os.target())
+    link_publish_lock_key_for(out_path, cwd, os)
 }
-
 /// Open and exclusively lock `out_path`'s publish lock inside the pinned, uid-owned `0700`
 /// directory descriptor ([[link_open_publish_lock_dir]]) with `O_NOFOLLOW`.
 ///

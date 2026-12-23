@@ -358,7 +358,7 @@ pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { s
 /// opened handle equals `want` (failing `EEXIST` on mismatch or missing identity), and deletes
 /// that same handle via `win_delete_open_handle`. Fails `ENOSYS` on non-Windows targets and
 /// never falls back to path-based deletion.
-pub fn std.rt.win_unlink_at_fid(raw_dir: i32, rel_bytes: [u8], flags: i32, want: std.sys.FileId) fails { std.os.Errno } {
+pub fn std.rt.win_unlink_at_file_id(raw_dir: i32, rel_bytes: [u8], flags: i32, want: std.sys.FileId) fails { std.os.Errno } {
     win_unlink_at_impl(raw_dir, rel_bytes, flags, .Some(want))?
 }
 
@@ -400,13 +400,40 @@ priv fn win_pack_rename_info_into(mut buf: [u64], root_handle: u64, name_units: 
 
 /// Replacement policy for [[std.rt.win_rename_at]].
 @derive(Copy)
-pub enum std.rt.WinRenameMode {
+pub enum std.sys.WinRenameMode {
     Replace,
     NoReplace,
 }
 
-priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.rt.WinRenameMode) fails { std.os.Errno } {
-    let replace: bool = mode is .Replace
+priv fn win_nt_set_rename(
+    set_info_fp: u64,
+    h: u64,
+    mut iosb: [u64],
+    mut buf: [u64],
+    buf_bytes: u32,
+    flags: u64,
+    info_class: u32,
+) -> u32 {
+    iosb[0u64] = 0u64
+    iosb[1u64] = 0u64
+    buf[WIN_FRI_OFF_FLAGS >> 3u64] = flags
+    if std.os.target() is .Windows {
+        provide { WinNtSys } {
+            WinNtSys.nt_set_information_file(
+                set_info_fp,
+                h,
+                win_fs_u64_ptr(iosb),
+                win_fs_u64_ptr(buf),
+                buf_bytes,
+                info_class,
+            )
+        }
+    } else {
+        NT_STATUS_NOT_SUPPORTED
+    }
+}
+
+priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.sys.WinRenameMode) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         if old_dir == std.os.AT_FDCWD || new_dir == std.os.AT_FDCWD {
             fail std.os.Errno { code: std.os.EINVAL }
@@ -448,6 +475,10 @@ priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [
         if !(new_pin.kind is std.os.WinFdKind.Dir) {
             fail std.os.Errno { code: std.os.ENOTDIR }
         }
+        let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()
+        if set_info_fp == 0u64 {
+            fail std.os.Errno { code: std.os.ENOSYS }
+        }
         let h: u64 = win_nt_open_relative(
             old_pin.handle,
             old_nt,
@@ -455,47 +486,46 @@ priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [
             NT_FILE_OPEN,
             NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT,
         )?
-        let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()
         let err_code: i32 = provide { std.mem.Arena } {
             let buf: [u64] = std.slice.new<u64>(word_count, 0u64)
+            let iosb: [u64] = std.slice.new<u64>(WIN_IOSB_SIZE >> 3u64, 0u64)
+            let buf_u32: u32 = buf_bytes.to_u32()
             win_pack_rename_info_into(mut buf, new_pin.handle, new_nt.view_of(), units)
-            let ex_ok: bool = if replace {
-                buf[WIN_FRI_OFF_FLAGS >> 3u64] = (WIN_RENAME_REPLACE | WIN_RENAME_POSIX | WIN_RENAME_IGNORE_RO).to_u64()
-                provide { WinFsSys } {
-                    WinFsSys.set_file_information_by_handle(
-                        h,
-                        WIN_FILE_INFO_RENAME_EX,
-                        std.rt.win_opt_ptr(win_fs_u64_ptr(buf)),
-                        buf_bytes.to_u32(),
-                    ) != 0
-                }
-            } else {
-                false
-            }
-            if ex_ok {
-                0
-            } else if set_info_fp == 0u64 {
-                std.os.ENOSYS
-            } else {
-                buf[WIN_FRI_OFF_FLAGS >> 3u64] = if replace { 1u64 } else { 0u64 }
-                let iosb: [u64] = std.slice.new<u64>(WIN_IOSB_SIZE >> 3u64, 0u64)
-                // `h` is opened with `SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT`, so
-                // `NtSetInformationFile` completes synchronously with the final `NTSTATUS`.
-                let status: u32 = provide { WinNtSys } {
-                    WinNtSys.nt_set_information_file(
-                        set_info_fp,
-                        h,
-                        win_fs_u64_ptr(iosb),
-                        win_fs_u64_ptr(buf),
-                        buf_bytes.to_u32(),
-                        NT_FILE_RENAME_INFORMATION,
+            // Call `NtSetInformationFile` directly (Win32 `SetFileInformationByHandle` rewrites
+            // bare relative names via `RtlDosPathNameToNtPathName`, which conflicts with a
+            // non-NULL `RootDirectory`). `h` uses `SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT`, so
+            // each call completes synchronously with the final `NTSTATUS`.
+            let status: u32 = match mode {
+                .Replace => {
+                    let s1: u32 = win_nt_set_rename(
+                        set_info_fp, h, mut iosb, mut buf, buf_u32,
+                        (WIN_RENAME_REPLACE | WIN_RENAME_POSIX | WIN_RENAME_IGNORE_RO).to_u64(),
+                        NT_FILE_RENAME_INFORMATION_EX,
                     )
+                    let s2: u32 = if s1 == NT_STATUS_INVALID_PARAMETER {
+                        win_nt_set_rename(
+                            set_info_fp, h, mut iosb, mut buf, buf_u32,
+                            (WIN_RENAME_REPLACE | WIN_RENAME_POSIX).to_u64(),
+                            NT_FILE_RENAME_INFORMATION_EX,
+                        )
+                    } else {
+                        s1
+                    }
+                    if s2 == NT_STATUS_INVALID_INFO_CLASS
+                        || s2 == NT_STATUS_INVALID_PARAMETER
+                        || s2 == NT_STATUS_NOT_SUPPORTED
+                    {
+                        win_nt_set_rename(set_info_fp, h, mut iosb, mut buf, buf_u32, 1u64, NT_FILE_RENAME_INFORMATION)
+                    } else {
+                        s2
+                    }
                 }
-                if (status & 0x8000_0000u32) == 0u32 {
-                    0
-                } else {
-                    win_nt_err(status, rtl_fp)
-                }
+                .NoReplace => win_nt_set_rename(set_info_fp, h, mut iosb, mut buf, buf_u32, 0u64, NT_FILE_RENAME_INFORMATION)
+            }
+            if (status & 0x8000_0000u32) == 0u32 {
+                0
+            } else {
+                win_nt_err(status, rtl_fp)
             }
         }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
@@ -510,12 +540,14 @@ priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [
 /// Handle-relative rename from `(old_dir, old_rel)` to `(new_dir, new_rel)` on Windows (same or
 /// different pinned directory handles on the same volume). Opens `old_rel` with
 /// `FILE_OPEN_REPARSE_POINT` (never following symlinks or junctions). Under `WinRenameMode.Replace`,
-/// tries `SetFileInformationByHandle(FileRenameInfoEx)` with POSIX/replace/ignore-readonly flags
-/// before falling back to `NtSetInformationFile(FileRenameInformation, ReplaceIfExists = TRUE)`;
-/// under `WinRenameMode.NoReplace`, uses `NtSetInformationFile` with `ReplaceIfExists = FALSE`
-/// (failing `EEXIST` if the target exists). Both names must be strict single path components.
-/// Fails `ENOSYS` on non-Windows targets.
-pub fn std.rt.win_rename_at(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.rt.WinRenameMode) fails { std.os.Errno } {
+/// calls `NtSetInformationFile(FileRenameInformationEx)` (`65`) with
+/// `REPLACE | POSIX | IGNORE_READONLY` (retrying `REPLACE | POSIX` on `STATUS_INVALID_PARAMETER`,
+/// and falling back to `FileRenameInformation` (`10`, `ReplaceIfExists = TRUE`) only on
+/// `STATUS_INVALID_INFO_CLASS` / `STATUS_INVALID_PARAMETER` / `STATUS_NOT_SUPPORTED`); under
+/// `WinRenameMode.NoReplace`, calls `FileRenameInformation` (`10`, `ReplaceIfExists = FALSE`,
+/// failing `EEXIST` if the target exists). Both names must be strict single path components.
+/// Fails `ENOSYS` on non-Windows targets or when `NtSetInformationFile` is unavailable.
+pub fn std.rt.win_rename_at(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.sys.WinRenameMode) fails { std.os.Errno } {
     win_rename_at_impl(old_dir, old_rel, new_dir, new_rel, mode)?
 }
 

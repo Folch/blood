@@ -712,11 +712,9 @@ test "drive test_runner: link_publish retries transient lock contention and succ
 }
 
 test "drive test_runner: publish lock key folds ASCII path case on Windows paths" {
-    provide { std.os.Libc } {
-        assert link_publish_lock_key("C:\\Out\\App.exe") == link_publish_lock_key("c:\\out\\app.EXE")
-        assert link_publish_lock_key("D:\\Smoke\\日本語\\App.exe") == link_publish_lock_key("d:\\smoke\\日本語\\app.exe")
-        assert link_publish_lock_key("C:\\Out\\App.exe") != link_publish_lock_key("C:\\Out\\Other.exe")
-    }
+    assert link_publish_lock_key_for("C:\\Out\\App.exe", .None, .Windows) == link_publish_lock_key_for("c:\\out\\app.EXE", .None, .Windows)
+    assert link_publish_lock_key_for("D:\\Smoke\\日本語\\App.exe", .None, .Windows) == link_publish_lock_key_for("d:\\smoke\\日本語\\app.exe", .None, .Windows)
+    assert link_publish_lock_key_for("C:\\Out\\App.exe", .None, .Windows) != link_publish_lock_key_for("C:\\Out\\Other.exe", .None, .Windows)
     assert normalize_lock_case_for("//Server/Share/App.exe", std.os.Os.Windows)
         == normalize_lock_case_for("//server/share/app.exe", std.os.Os.Windows)
     assert normalize_lock_case_for("/tmp/App", std.os.Os.MacOs)

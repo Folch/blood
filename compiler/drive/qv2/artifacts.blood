@@ -633,10 +633,58 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     }
 }
 
-priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } {
+priv fn qv2_pgo_push_unique_path(mut out: Vec<(str, str)>, label: str, path: str) {
+    for pair in out {
+        if pair.1 == path { return }
+    }
     out.push((label.clone(), path.clone()))
-    if (try std.sys.Fs.resolve(path)).ok() is .Some(resolved) && resolved != path {
-        out.push((label.clone(), resolved))
+}
+
+priv fn qv2_pgo_expand_first_symlink(path: str, flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Fs } {
+    let steps: Vec<(str, str)> = []
+    let cur = path.clone()
+    let suffix = ""
+    loop {
+        if cur == "" || cur == "." || cur == "/" { break }
+        steps.push((cur.clone(), suffix.clone()))
+        let (parent, leaf) = blood.drive_core.link_split_parent_leaf(cur)
+        if leaf != "" {
+            suffix = if suffix == "" { leaf } else { std.path.join_in(flavor, leaf, suffix) }
+        }
+        if qv2_pgo_is_terminal_parent(parent, cur) { break }
+        cur = parent
+    }
+    let idx = steps.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (prefix, tail) = steps[idx]
+        if (try std.sys.Fs.read_link(prefix)).ok() is .Some(target) {
+            let resolved_prefix = if std.path.is_abs_in(flavor, target) {
+                std.path.normalize_in(flavor, target)
+            } else {
+                let (pp, _) = blood.drive_core.link_split_stage_parent_leaf(prefix)
+                std.path.normalize_in(flavor, if pp == "" { target } else { std.path.join_in(flavor, pp, target) })
+            }
+            return .Some(if tail == "" { resolved_prefix } else { std.path.join_in(flavor, resolved_prefix, tail) })
+        }
+    }
+    .None
+}
+
+priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } {
+    qv2_pgo_push_unique_path(mut out, label, path.clone())
+    // Record every intermediate symlink hop (including directory symlinks) so a chain like
+    // `input.profdata -> app.dSYM/p -> /data/real.profdata` keeps `app.dSYM` protected.
+    let flavor = std.path.host_flavor()
+    let cur = path.clone()
+    for _hop in 0u64..40u64 {
+        let .Some(next) = qv2_pgo_expand_first_symlink(cur, flavor) else { break }
+        if next == cur { break }
+        qv2_pgo_push_unique_path(mut out, label, next.clone())
+        cur = next
+    }
+    if (try std.sys.Fs.resolve(path)).ok() is .Some(resolved) {
+        qv2_pgo_push_unique_path(mut out, label, resolved)
     }
 }
 
@@ -716,14 +764,19 @@ priv fn qv2_check_pgo_use_build_collisions(
             qv2_check_pgo_use_output_collision("dSYM companion", "${dest}.dSYM", orig_path, snap_path, loaded_sidecar)?
         }
         if target.is_windows() {
-            let pdb = blood.drive_core.windows_pdb_path(dest, dest, kind)
-            qv2_check_pgo_use_output_collision("PDB companion", pdb, orig_path, snap_path, loaded_sidecar)?
-            for ext_pdb in blood.drive_core.win_ld_flags_pdb_paths(ld_flags) {
+            if !blood.drive_core.win_ld_flags_has_pdb(ld_flags.clone()) {
+                let pdb = blood.drive_core.windows_pdb_path(dest, dest, kind)
+                qv2_check_pgo_use_output_collision("PDB companion", pdb, orig_path, snap_path, loaded_sidecar)?
+            }
+            for ext_pdb in blood.drive_core.win_ld_flags_pdb_paths(ld_flags.clone()) {
                 qv2_check_pgo_use_output_collision("PDB companion", ext_pdb, orig_path, snap_path, loaded_sidecar)?
             }
             if blood.drive_core.link_is_shared(kind) {
                 let imp = blood.drive_core.windows_implib_path(dest, dest)
                 qv2_check_pgo_use_output_collision("import-library companion", imp, orig_path, snap_path, loaded_sidecar)?
+            }
+            for ext_imp in blood.drive_core.win_ld_flags_implib_paths(ld_flags) {
+                qv2_check_pgo_use_output_collision("import-library companion", ext_imp, orig_path, snap_path, loaded_sidecar)?
             }
         }
     }

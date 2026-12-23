@@ -427,7 +427,7 @@ test "profile merge: bps parsing, overflow-free threshold, workload parser, and 
     assert pgo_parse_max_stale_bps("100") == Option.Some(10000u32)
     assert pgo_parse_max_stale_bps("100.00") == Option.Some(10000u32)
     for bad in ["", "%", "-0", "-1", "+1", "1.", ".5", "5.001", "100.01", "101", "5%%", " 5", "1_0", "abc"] {
-        assert pgo_parse_max_stale_bps(bad) is Option.None
+        assert pgo_parse_max_stale_bps(bad) is .None
     }
     assert pgo_fmt_bps(0u32) == "0%" && pgo_fmt_bps(5u32) == "0.05%" && pgo_fmt_bps(110u32) == "1.1%" && pgo_fmt_bps(1234u32) == "12.34%" && pgo_fmt_bps(10000u32) == "100%"
 
@@ -441,18 +441,18 @@ test "profile merge: bps parsing, overflow-free threshold, workload parser, and 
 
     // Workload parsing and validation.
     let .Ok(w0) = profdata_parse_workload("hono=0") else { assert false; return }
-    assert w0.name == "hono" && w0.exit_code == 0u8 && w0.expected_exit_codes == [0u8] && w0.profraw_count is Option.None
+    assert w0.name == "hono" && w0.exit_code == 0u8 && w0.expected_exit_codes == [0u8] && w0.profraw_count is .None
     let .Ok(w1) = profdata_parse_workload("zod=2:2") else { assert false; return }
     assert w1.exit_code == 2u8 && w1.expected_exit_codes == [2u8]
     let .Ok(w2) = profdata_parse_workload("query=0:0,2:4") else { assert false; return }
     assert w2.expected_exit_codes == [0u8, 2u8] && w2.profraw_count == Option.Some(4u64)
     for bad_w in ["", "noeq", "=0", " :0=0", "a=", "a=256", "a=-1", "a=0:bad", "a=0:0:0", "a=0:0:1:2", "a=0=1", "a\nb=0"] {
-        assert profdata_parse_workload(bad_w) is Result.Err
+        assert profdata_parse_workload(bad_w) is .Err(_)
     }
     let wl_ok: Vec<PgoWorkloadRecord> = [w0.clone(), w1.clone()]
     let wl_dup: Vec<PgoWorkloadRecord> = [w0.clone(), w0]
-    assert profdata_validate_workloads(wl_ok.view_of()) is Option.None
-    assert profdata_validate_workloads(wl_dup.view_of()) is Option.Some
+    assert profdata_validate_workloads(wl_ok.view_of()) is .None
+    assert profdata_validate_workloads(wl_dup.view_of()) is .Some(_)
 
     // IR + Front-end + empty inventory parsing, normalization, and duplicate coalescing.
     let hx_a = "00112233445566778899aabbccddeeff"
@@ -472,25 +472,25 @@ test "profile merge: bps parsing, overflow-free threshold, workload parser, and 
     assert tc_e == 0u64 && inv_e.len() == 0u64
 
     // Malformed inventory, missing fields, cardinality mismatch, Total count mismatch, and overflow fail closed.
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 2\n    Block counts: [1]\nTotal functions: 1\nTotal count: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal count: 99\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [18446744073709551615]\n  g:\n    Hash: 0x2\n    Counters: 1\n    Block counts: [1]\nTotal functions: 2\nTotal count: 0\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 123\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1,]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 2\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Function count: 1\n    Function count: 1\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\n    Block counts: [1]\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal count: 1\nTotal count: 1\n") is Result.Err
-    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nCounters:\nTotal functions: 1\n") is Result.Err
-    assert profdata_parse_workload(" a =0") is Result.Err
-    assert profdata_parse_workload("a=0: 0") is Result.Err
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 2\n    Block counts: [1]\nTotal functions: 1\nTotal count: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal count: 99\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [18446744073709551615]\n  g:\n    Hash: 0x2\n    Counters: 1\n    Block counts: [1]\nTotal functions: 2\nTotal count: 0\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 123\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1,]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 2\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Function count: 1\n    Function count: 1\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\n    Block counts: [1]\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nTotal functions: 1\nTotal count: 1\nTotal count: 1\n") is .Err(_)
+    assert profdata_parse_inventory("Counters:\n  f:\n    Hash: 0x1\n    Counters: 1\n    Block counts: [1]\nCounters:\nTotal functions: 1\n") is .Err(_)
+    assert profdata_parse_workload(" a =0") is .Err(_)
+    assert profdata_parse_workload("a=0: 0") is .Err(_)
 }
 
 test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, and evaluation gate" {
@@ -514,7 +514,7 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
     let cc_u = blood.emit.CcIdentity { version: "c", target: "t", flags: ["-mllvm", "-fprofile-use=/ignored", "-fprofile-use=/a", "-fprofile-generate", "-fprofile-use=/b"] }
     assert blood.emit.cc_pgo_use_path(cc_u) == Option.Some("/b")
     let cc_g = blood.emit.CcIdentity { version: "c", target: "t", flags: ["-fprofile-use=/a", "-fprofile-use="] }
-    assert blood.emit.cc_pgo_use_path(cc_g) is Option.None
+    assert blood.emit.cc_pgo_use_path(cc_g) is .None
 
     // Seal/unseal + tamper + symlink O_NOFOLLOW checks.
     let stamp = PgoVintageStamp {
@@ -530,10 +530,10 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
     assert pgo_vintage_unseal(sf.view_of()) == Option.Some(stamp.clone())
     let flipped = sf.clone()
     flipped[blood.emit.PGO_FRAME_HEAD_BYTES] = flipped[blood.emit.PGO_FRAME_HEAD_BYTES] ^ 1u8
-    assert pgo_vintage_unseal(flipped.view_of()) is Option.None
-    assert pgo_vintage_unseal(sf[0u64..(sf.len() - 1u64)]) is Option.None
+    assert pgo_vintage_unseal(flipped.view_of()) is .None
+    assert pgo_vintage_unseal(sf[0u64..(sf.len() - 1u64)]) is .None
     let bad_ver = pgo_vintage_seal(PgoVintageStamp { version: 2u16, ..stamp.clone() })
-    assert pgo_vintage_unseal(bad_ver.view_of()) is Option.None
+    assert pgo_vintage_unseal(bad_ver.view_of()) is .None
 
     // 4-figure evaluation, deduplication, absent Blood vs C symbols, sanitization, and fail-closed gate.
     let sym_stale = "blood$$app.hot$$11111111111111112222222222222222"
@@ -579,35 +579,35 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
     assert txt.contains("75% matched") && txt.contains("5% stale in 1 fn(s)") && txt.contains("20% absent from program (1 fn(s))")
     assert txt.contains("2 live fn(s) unprofiled") && txt.contains("vintage ok") && !txt.contains("\x1b") && txt.contains("\\x1b")
     // Gate checks stale mass (5%), NOT absent mass (20%).
-    assert pgo_check_max_stale(ev.clone(), 500u32) is Option.None
-    assert pgo_check_max_stale(ev, 499u32) is Option.Some
+    assert pgo_check_max_stale(ev.clone(), 500u32) is .None
+    assert pgo_check_max_stale(ev, 499u32) is .Some(_)
 
     // Missing / invalid sidecar / vintage mismatch / unknown vintage / unnamed / zero total all fail closed.
     let ev_miss = pgo_evaluate_report(rep.clone(), PgoSidecarLoad.Missing, live.clone(), cur.clone(), "0.0.18")
     assert pgo_format_evaluated_report(rep.clone(), ev_miss.clone()) == blood.emit.emit_format_pgo_report(rep.clone())
-    assert pgo_check_max_stale(ev_miss, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_miss, 10000u32) is .Some(_)
     let clean_rep = profdata_t_report(true, [], 0u64, [])
     let ev_bad = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Invalid { path: "p.k2p", reason: "corrupt" }, live.clone(), cur.clone(), "0.0.18")
     assert pgo_format_evaluated_report(clean_rep.clone(), ev_bad.clone()).contains("provenance unknown")
-    assert pgo_check_max_stale(ev_bad, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_bad, 10000u32) is .Some(_)
     let cur_other = Option.Some(blood.emit.PgoVintageInfo { vintage: profdata_t_hash(555u64), clang_version: "clang 24", leaf_policy: 1u8 })
     assert pgo_pre_compile_vintage_warning(sc.clone(), cur_other.clone(), "0.0.19").contains("vintage mismatch")
     assert pgo_pre_compile_vintage_warning(sc.clone(), cur.clone(), "0.0.18") == ""
     let ev_mm = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Found { sidecar: sc.clone(), path: "p.k2p" }, live.clone(), cur_other, "0.0.19")
-    assert pgo_check_max_stale(ev_mm, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_mm, 10000u32) is .Some(_)
     let sc_nov = PgoSidecar { has_vintage: false, ..sc.clone() }
     let ev_nov = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Found { sidecar: sc_nov, path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert pgo_check_max_stale(ev_nov, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_nov, 10000u32) is .Some(_)
     let rep_un = profdata_t_report(true, [], 1u64, [])
     let ev_un = pgo_evaluate_report(rep_un, PgoSidecarLoad.Found { sidecar: sc.clone(), path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert pgo_check_max_stale(ev_un, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_un, 10000u32) is .Some(_)
     let sc_zero = PgoSidecar { total_count: 0u64, inventory: [], ..sc.clone() }
     let ev_zero = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Found { sidecar: sc_zero, path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert pgo_check_max_stale(ev_zero, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_zero, 10000u32) is .Some(_)
     // Inconsistent total_count and multi-CFG ambiguous inventory both fail closed even with 0 mismatches.
     let sc_inc = PgoSidecar { total_count: 1001u64, ..sc.clone() }
     let ev_inc = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Found { sidecar: sc_inc, path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert ev_inc.counts_inconsistent && pgo_check_max_stale(ev_inc, 10000u32) is Option.Some
+    assert ev_inc.counts_inconsistent && pgo_check_max_stale(ev_inc, 10000u32) is .Some(_)
     let sc_amb = PgoSidecar {
         total_count: 100u64,
         inventory: [
@@ -617,7 +617,7 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
         ..sc.clone()
     }
     let ev_amb = pgo_evaluate_report(clean_rep.clone(), PgoSidecarLoad.Found { sidecar: sc_amb, path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert ev_amb.ambiguous_cfg_fns == 1u64 && pgo_check_max_stale(ev_amb, 10000u32) is Option.Some
+    assert ev_amb.ambiguous_cfg_fns == 1u64 && pgo_check_max_stale(ev_amb, 10000u32) is .Some(_)
     // Absent functions deduplicate across multiple CFG rows of the same symbol; u64 overflow fails closed.
     let sc_dup_abs = PgoSidecar {
         total_count: 30u64,
@@ -638,14 +638,14 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
         ..sc.clone()
     }
     let ev_ovf = pgo_evaluate_report(clean_rep, PgoSidecarLoad.Found { sidecar: sc_ovf, path: "p.k2p" }, live.clone(), cur.clone(), "0.0.18")
-    assert ev_ovf.counts_overflow && pgo_check_max_stale(ev_ovf, 10000u32) is Option.Some
+    assert ev_ovf.counts_overflow && pgo_check_max_stale(ev_ovf, 10000u32) is .Some(_)
     let inactive_rep = profdata_t_report(false, [], 0u64, [])
     let ev_inact = pgo_evaluate_report(inactive_rep.clone(), PgoSidecarLoad.Found { sidecar: sc.clone(), path: "p.k2p" }, live, cur, "0.0.18")
     assert !ev_inact.active && pgo_format_evaluated_report(inactive_rep, ev_inact.clone()) == ""
-    assert pgo_check_max_stale(ev_inact, 10000u32) is Option.Some
+    assert pgo_check_max_stale(ev_inact, 10000u32) is .Some(_)
     // Sidecar with has_vintage=true and shard_layout=0 is rejected on unseal.
     let bad_sl = pgo_sidecar_seal(PgoSidecar { shard_layout: 0u16, ..sc.clone() })
-    assert pgo_sidecar_unseal(bad_sl.view_of()) is Option.None
+    assert pgo_sidecar_unseal(bad_sl.view_of()) is .None
     // Evaluated report surfaces unnamed mismatches and unmatched-in-inventory mismatches.
     let ev_unm = PgoEval {
         active: true, has_sidecar: true, vintage: PgoVintageStatus.Unknown, stale_fns: 2u64, stale_unnamed: 1u64,
@@ -657,9 +657,9 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
     assert fmt_unm.contains("+ 1 unnamed") && fmt_unm.contains("no matching sidecar inventory entry")
     provide { std.os.Libc } {
         let ll_cc = blood.emit.CcIdentity { version: "0", target: "x86_64-unknown-linux-gnu", flags: [], backend: blood.emit.CcBackend.LibLlvm }
-        assert blood.emit.emit_pgo_vintage("clang", "x86_64-unknown-linux-gnu", ll_cc, em1, blood.drive_core.EmitPurpose.Release) is Option.None
+        assert blood.emit.emit_pgo_vintage("clang", "x86_64-unknown-linux-gnu", ll_cc, em1, blood.drive_core.EmitPurpose.Release) is .None
         let bad_cc = blood.emit.CcIdentity { version: "deadbeef", target: "x86_64-unknown-linux-gnu", flags: [], backend: blood.emit.CcBackend.Clang }
-        assert blood.emit.emit_pgo_vintage("clang", "x86_64-unknown-linux-gnu", bad_cc, em1, blood.drive_core.EmitPurpose.Release) is Option.None
+        assert blood.emit.emit_pgo_vintage("clang", "x86_64-unknown-linux-gnu", bad_cc, em1, blood.drive_core.EmitPurpose.Release) is .None
     }
 }
 
@@ -698,7 +698,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         // Symlinked .pgo-vintage must be refused (O_NOFOLLOW).
         let link_bin = blood.drive_core.path_join_sep(root, "link-gen")
         std.os.symlink(pgo_vintage_path(gen_bin.clone()), pgo_vintage_path(link_bin.clone()))?
-        assert pgo_vintage_read(pgo_vintage_path(link_bin.clone())) is Option.None
+        assert pgo_vintage_read(pgo_vintage_path(link_bin.clone())) is .None
 
         // Merge with --bin and workloads (including zod rc=2 and query rc=0 in 0,2).
         let out_dir = blood.drive_core.path_join_sep(root, "out")
@@ -729,15 +729,15 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         assert !blood.emit.cc_pgo_snapshot_digest_ok(out_prof.clone(), profdata_t_hash(1u64))
         assert pgo_sidecar_load_with_fp(prof_link.clone(), out_prof.clone()) .0 is PgoSidecarLoad.Found { .. }
         let fp_valid = pgo_sidecar_fingerprint(prof_link.clone())
-        assert fp_valid is Option.Some
+        assert fp_valid is .Some(_)
         std.os.symlink(pgo_sidecar_path(out_prof.clone()), pgo_sidecar_path(prof_link.clone()))?
         assert pgo_sidecar_load_with_fp(prof_link.clone(), out_prof.clone()) .0 is PgoSidecarLoad.Invalid { .. }
         let fp_sym = pgo_sidecar_fingerprint(prof_link.clone())
-        assert fp_sym is Option.Some && fp_sym != fp_valid
+        assert fp_sym is .Some(_) && fp_sym != fp_valid
         std.os.unlink_quiet(pgo_sidecar_path(prof_link.clone()))
         std.sys.Fs.make_dir_all(pgo_sidecar_path(prof_link.clone()))?
         let fp_dir = pgo_sidecar_fingerprint(prof_link.clone())
-        assert fp_dir is Option.Some && fp_dir != fp_sym && fp_dir != fp_valid
+        assert fp_dir is .Some(_) && fp_dir != fp_sym && fp_dir != fp_valid
         assert std.path.join("", ".bare.k2p") == ".bare.k2p"
         // Digest mismatch on snapshot rejects sidecar (bit-rot defense).
         let bad_snap = blood.drive_core.path_join_sep(root, "tampered.profdata")
@@ -906,42 +906,33 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let sym_bs_res = try blood.drive_core.link_acquire_publish_lock("${sym_to_bs}/app")
         std.os.close_quiet(move held_real_bs)
         assert match move sym_bs_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        // Unicode case folding and Windows verbatim/UNC/drive-relative lock key convergence.
-        let held_uc = blood.drive_core.link_acquire_publish_lock("C:/Dir/Äpp")?
-        let uc_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\äpp")
-        std.os.close_quiet(move held_uc)
-        assert match move uc_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_vb = blood.drive_core.link_acquire_publish_lock("//?/C:/Dir/App")?
-        let vb_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\app")
-        std.os.close_quiet(move held_vb)
-        assert match move vb_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_unc = blood.drive_core.link_acquire_publish_lock("\\\\?\\Unc\\srv\\sh\\app")?
-        let unc_res = try blood.drive_core.link_acquire_publish_lock("\\\\srv\\sh\\app")
-        std.os.close_quiet(move held_unc)
-        assert match move unc_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_dr = blood.drive_core.link_acquire_publish_lock("C:rel\\app")?
-        let dr_res = try blood.drive_core.link_acquire_publish_lock("c:rel/app")
-        std.os.close_quiet(move held_dr)
-        assert match move dr_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        // Full simple Unicode case folding (Σ/ς), UTF-8 boundary-safe verbatim strip, //./, and UNC // preservation.
-        let held_sig = blood.drive_core.link_acquire_publish_lock("C:/Dir/Σ.exe")?
-        let sig_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\ς.exe")
-        std.os.close_quiet(move held_sig)
-        assert match move sig_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_jp = blood.drive_core.link_acquire_publish_lock("\\\\?\\C:\\日本語\\app.exe")?
-        let jp_res = try blood.drive_core.link_acquire_publish_lock("c:\\日本語\\app.exe")
-        std.os.close_quiet(move held_jp)
-        assert match move jp_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_dev = blood.drive_core.link_acquire_publish_lock("//./C:/Dir/App")?
-        let dev_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\app")
-        std.os.close_quiet(move held_dev)
-        assert match move dev_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
-        let held_unc2 = blood.drive_core.link_acquire_publish_lock("\\\\srv\\sh\\distinct")?
-        let local_res = try blood.drive_core.link_acquire_publish_lock("/srv/sh/distinct")
-        let unc_case_res = try blood.drive_core.link_acquire_publish_lock("\\\\SRV\\SH\\DISTINCT")
-        std.os.close_quiet(move held_unc2)
-        assert match move local_res { .Ok(fd) => { std.os.close_quiet(move fd); true }, .Err(_) => false }
-        assert match move unc_case_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        // Windows path rules (tested explicitly with `.Windows` so POSIX lock keys treat `C:` natively).
+        assert blood.drive_core.link_publish_lock_key_for("C:/Dir/Äpp", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:\\dir\\äpp", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("//?/C:/Dir/App", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:\\dir\\app", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("\\\\?\\Unc\\srv\\sh\\app", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\app", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("C:rel\\app", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:rel/app", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("C:/Dir/Σ.exe", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:\\dir\\ς.exe", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("\\\\?\\C:\\日本語\\app.exe", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:\\日本語\\app.exe", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("//./C:/Dir/App", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("c:\\dir\\app", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\distinct", .None, .Windows) != blood.drive_core.link_publish_lock_key_for("/srv/sh/distinct", .None, .Linux)
+        assert blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\distinct", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("\\\\SRV\\SH\\DISTINCT", .None, .Windows)
+        assert blood.drive_core.link_publish_lock_key_for("C:../../b", .Some("C:\\work"), .Windows) == "c:/b"
+        assert blood.drive_core.link_publish_lock_key_for("../../b", .Some("C:\\work"), .Windows) == "c:/b"
+        assert blood.drive_core.link_publish_lock_key_for("D:a\\..\\sub\\b", .Some("C:\\work"), .Windows) == "d:sub/b"
+        assert blood.drive_core.link_publish_lock_key_for("C:/../sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
+        assert blood.drive_core.link_publish_lock_key_for("C:", .Some("C:\\work\\"), .Windows) == "c:/work"
+        assert blood.drive_core.link_publish_lock_key_for("/sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
+        assert blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\a\\..\\..\\other", .None, .Windows) == "//srv/sh/other"
+        assert blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\a\\..", .None, .Windows) == blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh", .None, .Windows)
+        // POSIX keeps `/\FOO` distinct from `//foo` and matches `C:foo.profdata` with `./C:foo.profdata`.
+        assert blood.drive_core.link_publish_lock_key_for("/\\FOO", .None, .Linux) == "/FOO"
+        assert blood.drive_core.link_publish_lock_key_for("/\\FOO", .None, .Linux) == blood.drive_core.link_publish_lock_key_for("/tmp/missing/../../\\FOO", .None, .Linux)
+        assert blood.drive_core.link_publish_lock_key_for("/\\srv\\sh\\x", .None, .Linux) != blood.drive_core.link_publish_lock_key_for("\\\\srv\\sh\\x", .None, .Windows)
+        let held_colon = blood.drive_core.link_acquire_publish_lock("C:foo.profdata")?
+        let dot_colon = try blood.drive_core.link_acquire_publish_lock("./C:foo.profdata")
+        std.os.close_quiet(move held_colon)
+        assert match move dot_colon { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        assert !blood.drive_core.link_leaf_valid("a\0b")
         // POSIX literal-backslash leaf stays consistent across symlinked parent and direct parent.
         let held_leaf_bs = blood.drive_core.link_acquire_publish_lock("${bs_sym}/out\\x.profdata")?
         let leaf_bs_res = try blood.drive_core.link_acquire_publish_lock("${real_d}/out\\x.profdata")
@@ -970,6 +961,25 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         assert (std.sys.Fs.read_text(deep_prof) ?? "") == "dp"
         assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/custom.pdb", "", "", ["/PDB:${root}/custom.pdb"])).is_err()
         assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/wl.pdb", "", "", ["-Wl,-OPT:REF,-pdb:${root}/wl.pdb"])).is_err()
+        // Explicit /PDB: opts out of the managed sibling PDB; explicit /IMPLIB: is still protected.
+        assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/win.pdb", "", "", ["-Wl,/PDB:${root}/other.pdb"])).is_ok()
+        assert (try qv2_check_pgo_use_build_collisions("${root}/win.dll", blood.drive_core.WINDOWS_X64, .CDylib, .None, "${root}/custom.lib", "", "", ["-Wl,/IMPLIB:${root}/custom.lib"])).is_err()
+        // Intermediate symlink hop inside a `.dSYM` bundle keeps the bundle protected.
+        let real_chain = "${root}/real-chain.profdata"
+        blood.drive_core.write_rsp(real_chain.clone(), "rc")?
+        let mid_dsym = "${prot_dir}/chainapp.dSYM"
+        std.sys.Fs.make_dir_all(mid_dsym.clone())?
+        let mid_link = "${mid_dsym}/p"
+        std.os.symlink(real_chain, mid_link.clone())?
+        let outer_link = "${root}/outer-chain.profdata"
+        std.os.symlink(mid_link, outer_link.clone())?
+        assert (try qv2_check_pgo_use_build_collisions("${prot_dir}/chainapp", blood.drive_core.MACOS_ARM64, .Executable, .None, outer_link.clone(), "", "")).is_err()
+        let cfids: Vec<std.sys.FileId> = []
+        let cafids: Vec<std.sys.FileId> = []
+        qv2_collect_pgo_protected_fids(outer_link, "", "", mut cfids, mut cafids)
+        let stg_chain = "${prot_dir}/chain.tmp"
+        blood.drive_core.write_rsp(stg_chain.clone(), "bin")?
+        assert match (try blood.drive_core.link_publish_staged("${prot_dir}/chainapp", stg_chain, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: cfids, protected_ancestor_fids: cafids })) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         let anc_dir = "${root}/anc-prof"
         std.sys.Fs.make_dir_all(anc_dir.clone())?
         blood.drive_core.write_rsp("${anc_dir}/p.profdata", "ap")?
@@ -988,13 +998,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         assert pr_abi.is_err()
         assert !(std.sys.Fs.exists(ok_abi) ?? true)
         assert !(std.sys.Fs.exists(ok_dsym) ?? true)
-        if !std.os.windows() {
-            let pdfd = std.os.DirFd.open_dir(prot_dir)?
-            assert blood.drive_core.link_win_rename_noreplace_at(pdfd, "a", "b") == Option.Some(std.os.ENOSYS)
-            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
-            assert match (try std.rt.win_unlink_at_fid(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
-            std.os.DirFd.close_quiet(move pdfd)
-        }
+
 
         // Overlong sidecar basename (252-byte output name + ".k2p" = 256 > NAME_MAX 255) fails cleanly before touching output.
         let long_b = std.text.Builder.new()
@@ -1019,7 +1023,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let big_frame = pgo_vintage_seal(PgoVintageStamp { entry: std.text.Builder.finish(move big_b), ..stamp.clone() })
         assert big_frame.len() > blood.emit.PGO_VINTAGE_MAX_BYTES
         assert !blood.drive_core.link_is_pgo_vintage_frame(big_frame.view_of())
-        assert pgo_vintage_unseal(big_frame.view_of()) is Option.None
+        assert pgo_vintage_unseal(big_frame.view_of()) is .None
 
         // link_publish_staged refuses occupied unowned <out>.pgo-vintage (file or symlink) before replacing <out>,
         // and replaces an existing owned vintage frame cleanly.
@@ -1091,5 +1095,74 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let .Some(gen_st) = blood.emit.stamp_output_file(gen_bin.clone(), mut disk) else { assert false; return }
         assert blood.emit.retire_output_pgo_vintage_if_primary(gen_bin, gen_st.digest, Option.None, mut disk) is blood.emit.RetireVintageStatus.Retired
         assert (try std.os.lstat(real_vp)).is_err()
+    }
+}
+
+test "win_rename_at and win_unlink_at_file_id: handle-relative replace, collision, fid check, and ENOSYS" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("win-rename-fid")?
+        defer { std.os.remove_all(root) ?? () }
+        if !std.os.windows() {
+            let pdfd = std.os.DirFd.open_dir(root)?
+            defer { std.os.DirFd.close_quiet(move pdfd) }
+            assert blood.drive_core.link_win_rename_noreplace_at(pdfd, "a", "b") == .Some(std.os.ENOSYS)
+            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            assert match (try std.rt.win_unlink_at_file_id(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            return
+        }
+        let src_dir = std.path.join_in(.Windows, root, "src")
+        let src_moved = std.path.join_in(.Windows, root, "src-moved")
+        let dst_dir = std.path.join_in(.Windows, root, "dst")
+        let sub_dir = std.path.join_in(.Windows, dst_dir, "empty")
+        std.sys.Fs.make_dir_all(src_dir.clone())?
+        std.sys.Fs.make_dir_all(sub_dir.clone())?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "f1"), "new1")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "f2"), "old2")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "ro_src"), "new-ro")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "ro_dst"), "old-ro")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "nr_src"), "nr-new")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "nr_dst"), "nr-keep")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "pinned-body")?
+        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "del"), "bye")?
+        {
+            let sfd = std.os.DirFd.open_dir(src_dir.clone())?
+            defer { std.os.DirFd.close_quiet(move sfd) }
+            let dfd = std.os.DirFd.open_dir(dst_dir.clone())?
+            defer { std.os.DirFd.close_quiet(move dfd) }
+            // Cross-directory .Replace over existing file.
+            std.rt.win_rename_at(sfd.raw_fd(), "f1", dfd.raw_fd(), "f2", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "f2")) ?? "") == "new1"
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_dir, "f1")) ?? true)
+            // Cross-directory .Replace over read-only destination.
+            {
+                let ro_fd = dfd.open_at_bytes("ro_dst", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+                defer { std.os.close_quiet(move ro_fd) }
+                std.os.fchmod(ro_fd.borrow().raw_fd(), 292u32)?
+            }
+            std.rt.win_rename_at(sfd.raw_fd(), "ro_src", dfd.raw_fd(), "ro_dst", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "ro_dst")) ?? "") == "new-ro"
+            // Cross-directory .NoReplace collision fails EEXIST without replacing target.
+            assert match (try std.rt.win_rename_at(sfd.raw_fd(), "nr_src", dfd.raw_fd(), "nr_dst", .NoReplace)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "nr_dst")) ?? "") == "nr-keep"
+            // win_unlink_at_file_id rejects wrong FileId (EEXIST) and removes matching file and empty dir.
+            let .Some(del_fid) = std.sys.stat_meta(dfd.fstatat("del", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
+            let wrong_fid = std.sys.FileId { dev: del_fid.dev, low: del_fid.low ^ 1u64, high: del_fid.high }
+            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? false
+            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, del_fid)?
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? true)
+            let .Some(dir_fid) = std.sys.stat_meta(dfd.fstatat("empty", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
+            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, dir_fid)?
+            assert !(std.sys.Fs.exists(sub_dir) ?? true)
+            // Pinned handle follows renamed source parent rather than a decoy at the old path.
+            std.os.rename(src_dir.clone(), src_moved.clone())?
+            std.sys.Fs.make_dir_all(src_dir.clone())?
+            blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "decoy")?
+            std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "pin_out")) ?? "") == "pinned-body"
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, src_dir, "pin")) ?? "") == "decoy"
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_moved, "pin")) ?? true)
+        }
     }
 }

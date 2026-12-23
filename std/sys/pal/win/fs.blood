@@ -100,6 +100,11 @@ priv const WIN_FILE_INFO_RENAME_EX: u32 = 22u32;
 
 /// WDK `FILE_INFORMATION_CLASS::FileRenameInformation` (`10`, distinct from Win32 `FileRenameInfo = 3`).
 priv const NT_FILE_RENAME_INFORMATION: u32 = 10u32;
+/// WDK `FILE_INFORMATION_CLASS::FileRenameInformationEx` (`65`, distinct from Win32 `FileRenameInfoEx = 22`).
+priv const NT_FILE_RENAME_INFORMATION_EX: u32 = 65u32;
+priv const NT_STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003u32;
+priv const NT_STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32;
+priv const NT_STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32;
 
 priv const WIN_DISP_DELETE: u32 = 0x0000_0001u32;
 priv const WIN_DISP_POSIX: u32 = 0x0000_0002u32;

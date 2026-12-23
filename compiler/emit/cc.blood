@@ -461,11 +461,8 @@ pub fn link_package(plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_
     let link_res: Result<blood.drive_core.LinkReceipt, blood.drive_core.LinkFault> = {
         defer emit_close_opt_fd(move thinlto_lock)
         try {
-            if eff_plan.expected_parent_fid is .Some(want_pfid) && !(std.os.target() is .Wasm) {
-                let (check_dir, _) = blood.drive_core.link_split_parent_leaf(eff_plan.out_path)
-                if blood.drive_core.link_dir_fid_of_path(check_dir) != .Some(want_pfid) {
-                    fail std.os.Errno { code: std.os.EEXIST }
-                }
+            if !blood.drive_core.link_parent_fid_ok(eff_plan.out_path, eff_plan.expected_parent_fid) {
+                fail std.os.Errno { code: std.os.EEXIST }
             }
             Result.Ok(blood.drive_core.link_objects_with(eff_plan, eff_inputs, cc_path)?)
         } catch {
