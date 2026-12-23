@@ -568,7 +568,7 @@ priv fn lp_stage_and_publish_output(
 ) -> (blood.drive_core.LinkReceipt, Option<OutputReceipt>) needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.LinkFault, NativeFault, NotFound, blood.drive_core.IoFailed } {
     let parent = blood.drive_core.path_parent_dir(plan.out_path)
     if plan.expected_parent_fid is .Some(want_pfid) && !(std.os.target() is .Wasm) {
-        let check_dir = if parent == "" { "." } else { parent }
+        let (check_dir, _) = blood.drive_core.link_split_parent_leaf(plan.out_path)
         if blood.drive_core.link_dir_fid_of_path(check_dir) != .Some(want_pfid) {
             fail std.os.Errno { code: std.os.EEXIST }
         }

@@ -920,12 +920,79 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         std.os.close_quiet(move held_unc)
         assert match move unc_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
         let held_dr = blood.drive_core.link_acquire_publish_lock("C:rel\\app")?
-        let dr_res = try blood.drive_core.link_acquire_publish_lock("C:rel/app")
+        let dr_res = try blood.drive_core.link_acquire_publish_lock("c:rel/app")
         std.os.close_quiet(move held_dr)
         assert match move dr_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        // Full simple Unicode case folding (Σ/ς), UTF-8 boundary-safe verbatim strip, //./, and UNC // preservation.
+        let held_sig = blood.drive_core.link_acquire_publish_lock("C:/Dir/Σ.exe")?
+        let sig_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\ς.exe")
+        std.os.close_quiet(move held_sig)
+        assert match move sig_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        let held_jp = blood.drive_core.link_acquire_publish_lock("\\\\?\\C:\\日本語\\app.exe")?
+        let jp_res = try blood.drive_core.link_acquire_publish_lock("c:\\日本語\\app.exe")
+        std.os.close_quiet(move held_jp)
+        assert match move jp_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        let held_dev = blood.drive_core.link_acquire_publish_lock("//./C:/Dir/App")?
+        let dev_res = try blood.drive_core.link_acquire_publish_lock("c:\\dir\\app")
+        std.os.close_quiet(move held_dev)
+        assert match move dev_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        let held_unc2 = blood.drive_core.link_acquire_publish_lock("\\\\srv\\sh\\distinct")?
+        let local_res = try blood.drive_core.link_acquire_publish_lock("/srv/sh/distinct")
+        let unc_case_res = try blood.drive_core.link_acquire_publish_lock("\\\\SRV\\SH\\DISTINCT")
+        std.os.close_quiet(move held_unc2)
+        assert match move local_res { .Ok(fd) => { std.os.close_quiet(move fd); true }, .Err(_) => false }
+        assert match move unc_case_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        // POSIX literal-backslash leaf stays consistent across symlinked parent and direct parent.
+        let held_leaf_bs = blood.drive_core.link_acquire_publish_lock("${bs_sym}/out\\x.profdata")?
+        let leaf_bs_res = try blood.drive_core.link_acquire_publish_lock("${real_d}/out\\x.profdata")
+        std.os.close_quiet(move held_leaf_bs)
+        assert match move leaf_bs_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        let held_bs_leaf = blood.drive_core.link_acquire_publish_lock("${bs_dir}/a\\b")?
+        let bs_leaf_res = try blood.drive_core.link_acquire_publish_lock("${sym_to_bs}/a\\b")
+        std.os.close_quiet(move held_bs_leaf)
+        assert match move bs_leaf_res { .Ok(fd) => { std.os.close_quiet(move fd); false }, .Err(e) => e.code == std.os.EAGAIN }
+        // Deep (>64 components) .dSYM descendant, explicit /PDB: flag, and ancestor-symlink companion collisions.
+        let deep_b = std.text.Builder.new()
+        deep_b.push_str(mac_dsym.clone())
+        for _i in 0u64..66u64 { deep_b.push_str("/d") }
+        let deep_dir = std.text.Builder.finish(move deep_b)
+        std.sys.Fs.make_dir_all(deep_dir.clone())?
+        let deep_prof = "${deep_dir}/t.profdata"
+        blood.drive_core.write_rsp(deep_prof.clone(), "dp")?
+        assert (try qv2_check_pgo_use_build_collisions(mac_app.clone(), blood.drive_core.MACOS_ARM64, .Executable, .None, deep_prof.clone(), "", "")).is_err()
+        let ddfids: Vec<std.sys.FileId> = []
+        let ddafids: Vec<std.sys.FileId> = []
+        qv2_collect_pgo_protected_fids(deep_prof.clone(), "", "", mut ddfids, mut ddafids)
+        let stg_deep = "${prot_dir}/deep.tmp"
+        blood.drive_core.write_rsp(stg_deep.clone(), "bin")?
+        let pr_deep = try blood.drive_core.link_publish_staged(mac_app.clone(), stg_deep.clone(), blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: ddfids, protected_ancestor_fids: ddafids })
+        assert match pr_deep { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+        assert (std.sys.Fs.read_text(deep_prof) ?? "") == "dp"
+        assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/custom.pdb", "", "", ["/PDB:${root}/custom.pdb"])).is_err()
+        assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/wl.pdb", "", "", ["-Wl,-OPT:REF,-pdb:${root}/wl.pdb"])).is_err()
+        let anc_dir = "${root}/anc-prof"
+        std.sys.Fs.make_dir_all(anc_dir.clone())?
+        blood.drive_core.write_rsp("${anc_dir}/p.profdata", "ap")?
+        let anc_abi = "${prot_dir}/abiapp.state-abi.json"
+        std.os.symlink(anc_dir, anc_abi.clone())?
+        assert (try qv2_check_pgo_use_build_collisions("${prot_dir}/abiapp", blood.drive_core.MACOS_ARM64, .Executable, .None, "${anc_abi}/p.profdata", "", "")).is_err()
+        // Pinned publish retires stale .state-abi.json when staged ABI rename fails, and clears unprotected .dSYM.
+        let ok_app = "${prot_dir}/okapp"
+        let ok_abi = "${ok_app}.state-abi.json"
+        let ok_dsym = "${ok_app}.dSYM"
+        std.sys.Fs.make_dir_all(ok_dsym.clone())?
+        blood.drive_core.write_rsp("${ok_dsym}/x", "old")?
+        blood.drive_core.write_rsp(ok_abi.clone(), "stale-abi")?
+        let ok_pfid = blood.drive_core.link_dir_fid_of_path(prot_dir.clone())
+        let pr_abi = try blood.drive_core.link_publish_staged(ok_app, stg_deep, blood.drive_core.PublishSidecars { state_stage: .Some("${prot_dir}/missing.abi"), retire_dsym: true, expected_parent_fid: ok_pfid })
+        assert pr_abi.is_err()
+        assert !(std.sys.Fs.exists(ok_abi) ?? true)
+        assert !(std.sys.Fs.exists(ok_dsym) ?? true)
         if !std.os.windows() {
             let pdfd = std.os.DirFd.open_dir(prot_dir)?
             assert blood.drive_core.link_win_rename_noreplace_at(pdfd, "a", "b") == Option.Some(std.os.ENOSYS)
+            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            assert match (try std.rt.win_unlink_at_fid(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
             std.os.DirFd.close_quiet(move pdfd)
         }
 

@@ -280,11 +280,15 @@ pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
     if err_code != 0 { fail std.os.Errno { code: err_code } }
 }
 
-/// Handle-relative `unlinkat` on Windows: opens the child strictly relative to `raw_dir`'s kernel
-/// handle via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` and deletes THAT opened
-/// handle via `FileDispositionInfoEx` (never re-resolving pathnames, immune to CVE-2022-21658).
-pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { std.os.Errno } {
+priv fn win_unlink_at_impl(raw_dir: i32, rel_bytes: [u8], flags: i32, want: Option<std.sys.FileId>) fails { std.os.Errno } {
+    let check_fid: bool = want is .Some(_)
+    if check_fid && !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
     if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    if check_fid && (raw_dir == std.os.AT_FDCWD || !win_single_leaf_bytes_ok(rel_bytes)) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
     let remove_dir: bool = (flags & std.os.AT_REMOVEDIR) != 0
     if raw_dir == std.os.AT_FDCWD {
@@ -305,6 +309,11 @@ pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { s
             win_nt_open_relative(pin.handle, nt_rel, access, NT_FILE_OPEN, opts)?
         }
         let err_code: i32 = try {
+            if want is .Some(want_fid) {
+                if win_query_file_id_info(h) != .Some(want_fid) {
+                    fail std.os.Errno { code: std.os.EEXIST }
+                }
+            }
             let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
             let iok: i32 = provide { std.rt.WinKernelSys } {
                 std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
@@ -326,12 +335,31 @@ pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { s
         if err_code != 0 { fail std.os.Errno { code: err_code } }
         return
     }
+    if check_fid {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
     let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
     if remove_dir {
         win_rmdir_wide_vec(wide)?
     } else {
         win_unlink_wide_vec(wide)?
     }
+}
+
+/// Handle-relative `unlinkat` on Windows: opens the child strictly relative to `raw_dir`'s kernel
+/// handle via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` and deletes THAT opened
+/// handle via `FileDispositionInfoEx` (never re-resolving pathnames, immune to CVE-2022-21658).
+pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { std.os.Errno } {
+    win_unlink_at_impl(raw_dir, rel_bytes, flags, .None)?
+}
+
+/// Handle-relative, identity-checked `unlinkat` on Windows: opens single-component `rel_bytes`
+/// strictly relative to `raw_dir` with `FILE_OPEN_REPARSE_POINT`, checks `FileIdInfo` on that
+/// opened handle equals `want` (failing `EEXIST` on mismatch or missing identity), and deletes
+/// that same handle via `win_delete_open_handle`. Fails `ENOSYS` on non-Windows targets and
+/// never falls back to path-based deletion.
+pub fn std.rt.win_unlink_at_fid(raw_dir: i32, rel_bytes: [u8], flags: i32, want: std.sys.FileId) fails { std.os.Errno } {
+    win_unlink_at_impl(raw_dir, rel_bytes, flags, .Some(want))?
 }
 
 /// Returns `true` when `rel` is a non-empty single path component with no separators, colons,
@@ -370,17 +398,17 @@ priv fn win_pack_rename_info_into(mut buf: [u64], root_handle: u64, name_units: 
     }
 }
 
-/// Handle-relative, non-replacing same-directory rename on Windows.
-/// Opens `old_rel` strictly relative to `raw_dir`'s pinned kernel directory handle via
-/// `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` (never following symlinks or junctions)
-/// and renames it to `new_rel` via `NtSetInformationFile(FileRenameInformation)` with
-/// `ReplaceIfExists = FALSE` and `RootDirectory = pin.handle`. Concurrent `FILE_SHARE_DELETE`
-/// renames of `raw_dir` or any ancestor cannot redirect the rename, and an existing sibling fails
-/// with `EEXIST`. Both names must be strict single path components (no `/`, `\`, `:`, NUL,
-/// `.`, or `..`). Fails `ENOSYS` on non-Windows targets or if `NtSetInformationFile` is absent.
-pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]) fails { std.os.Errno } {
+/// Replacement policy for [[std.rt.win_rename_at]].
+@derive(Copy)
+pub enum std.rt.WinRenameMode {
+    Replace,
+    NoReplace,
+}
+
+priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.rt.WinRenameMode) fails { std.os.Errno } {
+    let replace: bool = mode is .Replace
     if std.os.target() is .Windows {
-        if raw_dir == std.os.AT_FDCWD {
+        if old_dir == std.os.AT_FDCWD || new_dir == std.os.AT_FDCWD {
             fail std.os.Errno { code: std.os.EINVAL }
         }
         if !win_single_leaf_bytes_ok(old_rel) || !win_single_leaf_bytes_ok(new_rel) {
@@ -410,27 +438,47 @@ pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]
         }
         let word_count: u64 = win_rename_info_words(units)
         let buf_bytes: u64 = word_count * 8u64
-        let pin: WinFdPin = win_fd_pin(raw_dir)?
-        defer win_fd_unpin(move pin)
-        if !(pin.kind is std.os.WinFdKind.Dir) {
+        let old_pin: WinFdPin = win_fd_pin(old_dir)?
+        defer win_fd_unpin(move old_pin)
+        if !(old_pin.kind is std.os.WinFdKind.Dir) {
             fail std.os.Errno { code: std.os.ENOTDIR }
         }
-        let root_handle: u64 = pin.handle
+        let new_pin: WinFdPin = win_fd_pin(new_dir)?
+        defer win_fd_unpin(move new_pin)
+        if !(new_pin.kind is std.os.WinFdKind.Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
         let h: u64 = win_nt_open_relative(
-            root_handle,
+            old_pin.handle,
             old_nt,
             WIN_DELETE | WIN_SYNCHRONIZE,
             NT_FILE_OPEN,
             NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT,
         )?
         let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()
-        let err_code: i32 = if set_info_fp == 0u64 {
-            std.os.ENOSYS
-        } else {
-            provide { std.mem.Arena } {
+        let err_code: i32 = provide { std.mem.Arena } {
+            let buf: [u64] = std.slice.new<u64>(word_count, 0u64)
+            win_pack_rename_info_into(mut buf, new_pin.handle, new_nt.view_of(), units)
+            let ex_ok: bool = if replace {
+                buf[WIN_FRI_OFF_FLAGS >> 3u64] = (WIN_RENAME_REPLACE | WIN_RENAME_POSIX | WIN_RENAME_IGNORE_RO).to_u64()
+                provide { WinFsSys } {
+                    WinFsSys.set_file_information_by_handle(
+                        h,
+                        WIN_FILE_INFO_RENAME_EX,
+                        std.rt.win_opt_ptr(win_fs_u64_ptr(buf)),
+                        buf_bytes.to_u32(),
+                    ) != 0
+                }
+            } else {
+                false
+            }
+            if ex_ok {
+                0
+            } else if set_info_fp == 0u64 {
+                std.os.ENOSYS
+            } else {
+                buf[WIN_FRI_OFF_FLAGS >> 3u64] = if replace { 1u64 } else { 0u64 }
                 let iosb: [u64] = std.slice.new<u64>(WIN_IOSB_SIZE >> 3u64, 0u64)
-                let buf: [u64] = std.slice.new<u64>(word_count, 0u64)
-                win_pack_rename_info_into(mut buf, root_handle, new_nt.view_of(), units)
                 // `h` is opened with `SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT`, so
                 // `NtSetInformationFile` completes synchronously with the final `NTSTATUS`.
                 let status: u32 = provide { WinNtSys } {
@@ -457,6 +505,24 @@ pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+}
+
+/// Handle-relative rename from `(old_dir, old_rel)` to `(new_dir, new_rel)` on Windows (same or
+/// different pinned directory handles on the same volume). Opens `old_rel` with
+/// `FILE_OPEN_REPARSE_POINT` (never following symlinks or junctions). Under `WinRenameMode.Replace`,
+/// tries `SetFileInformationByHandle(FileRenameInfoEx)` with POSIX/replace/ignore-readonly flags
+/// before falling back to `NtSetInformationFile(FileRenameInformation, ReplaceIfExists = TRUE)`;
+/// under `WinRenameMode.NoReplace`, uses `NtSetInformationFile` with `ReplaceIfExists = FALSE`
+/// (failing `EEXIST` if the target exists). Both names must be strict single path components.
+/// Fails `ENOSYS` on non-Windows targets.
+pub fn std.rt.win_rename_at(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], mode: std.rt.WinRenameMode) fails { std.os.Errno } {
+    win_rename_at_impl(old_dir, old_rel, new_dir, new_rel, mode)?
+}
+
+/// Handle-relative, non-replacing same-directory rename on Windows; equivalent to
+/// `std.rt.win_rename_at(raw_dir, old_rel, raw_dir, new_rel, .NoReplace)`.
+pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]) fails { std.os.Errno } {
+    win_rename_at_impl(raw_dir, old_rel, raw_dir, new_rel, .NoReplace)?
 }
 
 /// Attempts NTFS atomic rename via `SetFileInformationByHandle(FileRenameInfoEx,

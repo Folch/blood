@@ -453,7 +453,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
             Option.Some { value: (hp, _) } => Option.Some(hp.clone())
             Option.None => Option.None
         }
-        qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt, orig_path, pre_snap_path, loaded_sidecar_path)?
+        qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
         if dest != "" {
             pre_emit_parent_fid = qv2_pgo_parent_dir_fid(dest)
         }
@@ -591,7 +591,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
             Option.Some { value: (hp, _) } => Option.Some(hp.clone())
             Option.None => Option.None
         }
-        qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt2, orig_path, pre_snap_path, loaded_sidecar_path)?
+        qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt2, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
         if dest != "" {
             let pre_link_parent = qv2_pgo_parent_dir_fid(dest)
             if pre_emit_parent_fid is .Some(pf1) && pre_link_parent is .Some(pf2) && pf1 != pf2 {
@@ -652,20 +652,33 @@ priv fn qv2_pgo_protected_paths(orig_path: str, snap_path: str, loaded_sidecar: 
     out
 }
 
+priv fn qv2_pgo_is_terminal_parent(parent: str, cur: str) -> bool {
+    parent == ""
+        || parent == "."
+        || parent == "/"
+        || parent == cur
+        || parent.len() >= cur.len()
+        || (parent.len() == 2u64 && blood.drive_core.path_is_drive_prefix(parent))
+}
+
 priv fn qv2_pgo_dir_contains_path(dir_path: str, candidate: str) -> bool needs { std.sys.Fs } {
     let cur = candidate.clone()
-    for _step in 0u64..64u64 {
+    loop {
         if qv2_header_output_collision(dir_path, cur) { return true }
         let (parent, _) = blood.drive_core.link_split_parent_leaf(cur)
-        if parent == "" || parent == "." || parent == cur { break }
+        if parent == "" || parent == cur { break }
+        if qv2_pgo_is_terminal_parent(parent, cur) {
+            return qv2_header_output_collision(dir_path, parent)
+        }
         cur = parent
     }
     false
 }
 
-/// Refuse a planned build output that aliases the active `--pgo=use` / `BLOOD_PGO_USE` profile,
-/// its resolved target, its content-addressed snapshot, or its sibling `.profdata.k2p` sidecar.
-fn qv2_check_pgo_use_output_collision(
+/// Refuse a planned build output that aliases or is an ancestor of the active `--pgo=use` /
+/// `BLOOD_PGO_USE` profile, its resolved target, its content-addressed snapshot, or its sibling
+/// `.profdata.k2p` sidecar.
+priv fn qv2_check_pgo_use_output_collision(
     out_label: str,
     out_path: str,
     orig_path: str,
@@ -675,16 +688,17 @@ fn qv2_check_pgo_use_output_collision(
     if out_path == "" { return }
     for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar) {
         let (kind_lbl, prot) = pair
-        if qv2_header_output_collision(out_path, prot) {
-            fail HostRefusal { text: "${out_label} path must differ from the ${kind_lbl} path ${prot}" }
+        if qv2_pgo_dir_contains_path(out_path, prot) {
+            fail HostRefusal { text: "${out_label} path must not alias or contain the ${kind_lbl} path ${prot}" }
         }
     }
 }
 
 /// Refuse `-o`, `--emit-header`, and every planned link companion (`.state-abi.json`,
-/// `.pgo-vintage`, Apple `.dSYM` bundle and its descendants, and Windows `.pdb`/`.lib`) that
-/// aliases any active `--pgo=use` / `BLOOD_PGO_USE` profile, snapshot, or sidecar.
-fn qv2_check_pgo_use_build_collisions(
+/// `.pgo-vintage`, Apple `.dSYM` bundle and its descendants, and Windows `.pdb`/`.lib` plus any
+/// explicit `/PDB:` flag) that aliases or contains any active `--pgo=use` / `BLOOD_PGO_USE`
+/// profile, snapshot, or sidecar.
+priv fn qv2_check_pgo_use_build_collisions(
     dest: str,
     target: blood.drive_core.Target,
     kind: blood.drive_core.LinkKind,
@@ -692,23 +706,21 @@ fn qv2_check_pgo_use_build_collisions(
     orig_path: str,
     snap_path: str,
     loaded_sidecar: str,
+    ld_flags: Vec<str> = [],
 ) needs { std.sys.Fs } fails { HostRefusal } {
     if dest != "" {
         qv2_check_pgo_use_output_collision("-o output", dest, orig_path, snap_path, loaded_sidecar)?
         qv2_check_pgo_use_output_collision("state-abi companion", "${dest}.state-abi.json", orig_path, snap_path, loaded_sidecar)?
         qv2_check_pgo_use_output_collision("PGO vintage companion", pgo_vintage_path(dest), orig_path, snap_path, loaded_sidecar)?
         if target.is_apple() && blood.drive_core.link_is_image(kind) {
-            let dsym = "${dest}.dSYM"
-            for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar) {
-                let (kind_lbl, prot) = pair
-                if qv2_pgo_dir_contains_path(dsym, prot) {
-                    fail HostRefusal { text: "dSYM companion ${dsym} must not contain or alias the ${kind_lbl} path ${prot}" }
-                }
-            }
+            qv2_check_pgo_use_output_collision("dSYM companion", "${dest}.dSYM", orig_path, snap_path, loaded_sidecar)?
         }
         if target.is_windows() {
             let pdb = blood.drive_core.windows_pdb_path(dest, dest, kind)
             qv2_check_pgo_use_output_collision("PDB companion", pdb, orig_path, snap_path, loaded_sidecar)?
+            for ext_pdb in blood.drive_core.win_ld_flags_pdb_paths(ld_flags) {
+                qv2_check_pgo_use_output_collision("PDB companion", ext_pdb, orig_path, snap_path, loaded_sidecar)?
+            }
             if blood.drive_core.link_is_shared(kind) {
                 let imp = blood.drive_core.windows_implib_path(dest, dest)
                 qv2_check_pgo_use_output_collision("import-library companion", imp, orig_path, snap_path, loaded_sidecar)?
@@ -732,7 +744,7 @@ priv fn qv2_push_unique_fid(mut fids: Vec<std.sys.FileId>, fid: std.sys.FileId) 
     fids.push(fid)
 }
 
-fn qv2_collect_pgo_protected_fids(
+priv fn qv2_collect_pgo_protected_fids(
     orig_path: str,
     snap_path: str,
     loaded_sidecar: str,
@@ -749,7 +761,7 @@ fn qv2_collect_pgo_protected_fids(
             if fst.file_id() is .Some(fid) { qv2_push_unique_fid(mut fids, fid) }
         }
         let cur = prot.clone()
-        for _step in 0u64..64u64 {
+        loop {
             let (parent, _) = blood.drive_core.link_split_parent_leaf(cur)
             if parent == "" || parent == cur { break }
             let plst = std.sys.zero_stat()
@@ -759,7 +771,7 @@ fn qv2_collect_pgo_protected_fids(
             if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))).ok() is .Some(pst) && pst.kind is std.sys.FileKind.Dir {
                 if pst.file_id() is .Some(pfid) { qv2_push_unique_fid(mut anc_fids, pfid) }
             }
-            if parent == "." || parent == "/" { break }
+            if qv2_pgo_is_terminal_parent(parent, cur) { break }
             cur = parent
         }
     }
