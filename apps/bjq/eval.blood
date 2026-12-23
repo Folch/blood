@@ -600,14 +600,14 @@ priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) n
                 }
             } else {
                 let keys = std.buf.new<Value>()
-                eval_into(mut ast, key, input, mut keys)?
-                if keys.len() == 0u64 { return }
+                let held = eval_held(mut ast, key, input, mut keys)
                 if ts >= ast.frames[tfr].vars.len() { fail runtime("internal: unbound variable") }
                 for ki in 0..keys.len() {
                     try { out.push(subscript(ast.frames[tfr].vars[ts], keys.get(ki))?) } catch {
                         err => if !optional { fail err },
                     }
                 }
+                raise_held(mut ast, move held)?
             }
         },
         Node.DynIndex { .. } | Node.DynSlice { .. } => dynamic_into(mut ast, id, input, mut out)?,

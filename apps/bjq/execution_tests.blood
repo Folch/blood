@@ -523,3 +523,55 @@ test "streaming output reformats decimal literals with exponents and tiny fracti
         assert prc == 0u8 && pout == want && perr == ""
     }
 }
+
+test "values made before a fault reach the output in every generator position" {
+    check_eval([
+        ("[(1, 2, error(\"x\"))?]", "null", "[1,2]"),
+        ("[try (1, 2, error(\"x\")) catch .]", "null", "[1,2,\"x\"]"),
+        ("[try .[(1, 2, error(\"x\")):] catch .]", "[1,2,3,4]", "[[2,3,4],[3,4],\"x\"]"),
+        ("[try .[(0, 1):(2, error(\"x\"))] catch .]", "[1,2,3,4]", "[[1,2],\"x\"]"),
+        ("[try .[:(1, error(\"x\"))][0] catch .]", "[1,2,3,4]", "[1,\"x\"]"),
+        (". as $$d | [try $$d[(0, 1, error(\"x\"))] catch .]", "[1,2,3,4]", "[1,2,\"x\"]"),
+        ("[try (. as {(\"a\", \"b\", error(\"x\")): $$v} | $$v) catch .]", "{\"a\":1,\"b\":2}", "[1,2,\"x\"]"),
+        ("[try (. as {(\"a\", \"b\"): $$v, (\"a\", error(\"x\")): $$w} | [$$v, $$w]) catch .]", "{\"a\":1,\"b\":2}", "[[1,1],\"x\"]"),
+        ("[try (reduce (1, 2) as $$i ((0, 10, error(\"x\")); . + $$i)) catch .]", "null", "[3,13,\"x\"]"),
+        ("[try (foreach (1, 2) as $$i ((0, error(\"x\")); . + $$i)) catch .]", "null", "[1,3,\"x\"]"),
+        ("[try (foreach (1, 2) as $$i (0; (. + $$i, error(\"x\")))) catch .]", "null", "[1,\"x\"]"),
+        ("[try repeat(1, error(\"x\")) catch .]", "null", "[1,\"x\"]"),
+        ("[limit(1; repeat((1, error(\"x\")) // 3))]", "null", "[1]"),
+        ("[try while(. < 4; (. + 1, error(\"x\"))) catch .]", "1", "[1,2,3,\"x\"]"),
+        ("[try while((. < 3, error(\"x\")); . + 1) catch .]", "1", "[1,2,\"x\"]"),
+        ("[try until((. > 2, error(\"x\")); . + 1) catch .]", "3", "[3,\"x\"]"),
+        ("[try until(. > 2; (. + 1, error(\"x\"))) catch .]", "1", "[3,\"x\"]"),
+        ("[try recurse(if . < 3 then . + 1, error(\"x\") else empty end) catch .]", "1", "[1,2,3,\"x\"]"),
+        ("[try recurse(. + 1; (. < 3, error(\"x\"))) catch .]", "1", "[1,2,\"x\"]"),
+        ("[try JOIN({\"1\": 2}; (1, error(\"x\")); tostring) catch .]", "null", "[[1,2],\"x\"]"),
+        ("[try JOIN(({\"1\": 2}, error(\"x\")); 1; tostring) catch .]", "null", "[[1,2],\"x\"]"),
+        ("[try JOIN(({\"1\": 2}, error(\"x\")); tostring) catch .]", "[1]", "[[[1,2]],\"x\"]"),
+        ("[try JOIN({\"1\": 2}; 1; tostring; (., error(\"x\"))) catch .]", "null", "[[1,2],\"x\"]"),
+        ("[try (.[0] = (7, 8, error(\"x\"))) catch .]", "[0]", "[[7],[8],\"x\"]"),
+        ("[label $$f | .[(0, 1, break $$f)]]", "[1,2,3,4]", "[1,2]"),
+        ("[label $$f | repeat(1, 2, break $$f)]", "null", "[1,2]"),
+        ("[try (.[(0, error({y: 1}))] | try error(\"in\") catch .) catch .]", "[1,2,3,4]", "[\"in\",{\"y\":1}]"),
+        ("[try (.[(0, error({y: 1}))] | try (1 / 0) catch 2) catch .]", "[1,2,3,4]", "[2,{\"y\":1}]"),
+        ("{a: ., b: [try ((1, error(\"x\")) // 3) catch .]}", "null", "{\"a\":null,\"b\":[1,\"x\"]}"),
+        ("{a: ., b: [try (((null // (1, error(\"x\"))) // 2) // 3) catch .]}", "null", "{\"a\":null,\"b\":[1,\"x\"]}"),
+        ("{a: ., b: [try ((((1, error(\"x\")) // 2) + (10, \"a\")) // 3) catch .]}", "null", "{\"a\":null,\"b\":[11,\"x\"]}"),
+        ("{a: ., b: [try ((((1, error(\"x\")) // 2) and (true, error(\"y\"))) // 3) catch .]}", "null", "{\"a\":null,\"b\":[true,\"y\"]}"),
+        ("[try walk((., error(\"x\")) // 3) catch .]", "1", "[1,\"x\"]"),
+    ])?
+}
+
+test "a fault right after the last value a cutoff wants is never raised" {
+    check_eval([
+        ("first(.[(0, error(\"x\")):])", "[1,2,3]", "[1,2,3]"),
+        ("[label $$f | first(.[(0, break $$f):])]", "[1,2]", "[[1,2]]"),
+        ("first(JOIN(({\"1\": 2}, error(\"x\")); 1; tostring))", "null", "[1,2]"),
+        ("first(JOIN({\"1\": 2}; 1; tostring; (., error(\"x\"))))", "null", "[1,2]"),
+        ("first(foreach 1 as $$i ((0, error(\"x\")); .))", "null", "0"),
+        ("limit(1; reduce 1 as $$i ((0, error(\"x\")); .))", "null", "0"),
+        ("first(until((true, error(\"x\")); .))", "1", "1"),
+        ("map_values(.[(0, error(\"x\")):])", "{\"a\":[1,2]}", "{\"a\":[1,2]}"),
+        ("walk(if type == \"array\" then .[(0, error(\"x\")):] else . end)", "{\"a\":[1,2]}", "{\"a\":[1,2]}"),
+    ])?
+}

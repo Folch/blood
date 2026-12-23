@@ -34,8 +34,7 @@ priv fn eval_assign_into(
             }
             k = k + 1u64
         }
-        let ordered: Vec<Path> = ordered_paths(base, dels)
-        base = path_del_ordered_owned(move base, ordered)?
+        base = delete_paths(move base, move dels)?
         observe_value_depth(mut ast, base)
         out.push(move base)
         return
@@ -44,12 +43,13 @@ priv fn eval_assign_into(
     // output at all instead of failing to index 5 (jq 1.7). `|=` must read the path first: its
     // right side runs on each old value.
     let values: buf<Value> = std.buf.new<Value>()
-    eval_into(mut ast, rhs, input, mut values)?
+    let held = eval_held(mut ast, rhs, input, mut values)
     for i in 0..values.len() {
         let built = assign_value(mut ast, path, op, input, values.get(i))?
         observe_value_depth(mut ast, built)
         out.push(move built)
     }
+    raise_held(mut ast, move held)?
 }
 
 /// One assignment result. The paths are a filter too: evaluate it once for
@@ -347,8 +347,7 @@ priv fn apply_multi_paths_owned(
             }
             k = k + 1u64
         }
-        let ordered: Vec<Path> = ordered_paths(base, dels)
-        base = path_del_ordered_owned(move base, ordered)?
+        base = delete_paths(move base, move dels)?
         observe_value_depth(mut ast, base)
         out.push(move base)
         return
@@ -436,22 +435,22 @@ priv fn eval_assign_owned_into(
         _ => false,
     }
     if !(op is AssignOp.Update) && !literal_rhs {
-        try { eval_into(mut ast, rhs, input, mut rv)? } catch {
-            err => { drop_value_iter(move input); fail err },
-        }
+        let held = eval_held(mut ast, rhs, input, mut rv)
         if rv.len() == 0u64 {
             drop_value_iter(move input)
+            raise_held(mut ast, move held)?
             return
         }
-    }
-    if !(op is .Update) && !literal_rhs && rv.len() > 1 {
-        for i in 0..rv.len() {
-            let built = assign_value(mut ast, path, op, input, rv.get(i))?
-            observe_value_depth(mut ast, built)
-            out.push(move built)
+        if rv.len() > 1 || held is .Some {
+            for i in 0..rv.len() {
+                let built = assign_value(mut ast, path, op, input, rv.get(i))?
+                observe_value_depth(mut ast, built)
+                out.push(move built)
+            }
+            drop_value_iter(move input)
+            raise_held(mut ast, move held)?
+            return
         }
-        drop_value_iter(move input)
-        return
     }
     if owned_plan_of(ast, path) is .Some(owned) {
         let steps = owned.steps.view_of()
@@ -614,13 +613,12 @@ priv fn eval_assign_owned_into(
     }
 }
 
-/// `del(PATH)`: remove every path, with negative indexes read against the original arrays
-/// and duplicates collapsed, then from the end so array indexes stay put.
+/// `del(PATH)`: `delpaths([path(PATH)])`, with [[delete_paths]] applying jq's order.
 priv fn eval_del_into(mut ast: Ast, path: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
     let paths: Vec<Path> = Vec.new()
     let prefix: Vec<PathStep> = Vec.new()
     paths_into(mut ast, path, input, mut prefix, mut paths)?
-    out.push(path_del_ordered(input, ordered_paths(input, paths))?)
+    out.push(delete_paths(clone_value(input), move paths)?)
 }
 
 priv fn eval_del_owned_into(mut ast: Ast, path: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
@@ -629,6 +627,5 @@ priv fn eval_del_owned_into(mut ast: Ast, path: NodeId, move input: Value, mut o
     try { paths_into(mut ast, path, input, mut prefix, mut paths)? } catch {
         err => { drop_value_iter(move input); fail err },
     }
-    let ordered = ordered_paths(input, paths)
-    out.push(path_del_ordered_owned(move input, ordered)?)
+    out.push(delete_paths(move input, move paths)?)
 }

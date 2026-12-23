@@ -17,7 +17,7 @@ priv fn join_stream_limited(
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
     let indexes: buf<Value> = std.buf.new<Value>()
-    eval_into(mut ast, a, input, mut indexes)?
+    let held = eval_held(mut ast, a, input, mut indexes)
     for i in 0..indexes.len() {
         if sink_reached(sink, stop) { return }
         let slot: u64 = ast.binds.len()
@@ -32,6 +32,7 @@ priv fn join_stream_limited(
         truncate_vec_values_iter(mut ast.binds, slot)
         if failed is Option.Some(err) { fail err }
     }
+    if !sink_reached(sink, stop) { raise_held(mut ast, move held)? }
 }
 
 /// One row of a streamed `JOIN`: build `[row, index[idx_expr]]` and run the join expression (or
@@ -61,12 +62,13 @@ priv fn run_join_row(
     match join_expr {
         Option.Some(j) => {
             let made: buf<Value> = std.buf.new<Value>()
-            eval_into(mut ast, j, joined, mut made)?
+            let held = eval_held(mut ast, j, joined, mut made)
             for m in 0..made.len() {
                 if sink_reached(sink, stop) { return }
                 let row_v: Value = clone_value(made.get(m))
                 eval_pipe_owned_limited(mut ast, conts, at, move row_v, stop, mut sink)?
             }
+            if !sink_reached(sink, stop) { raise_held(mut ast, move held)? }
         },
         Option.None => if !sink_reached(sink, stop) {
             eval_pipe_owned_limited(mut ast, conts, at, move joined, stop, mut sink)?
@@ -146,13 +148,15 @@ priv fn run_bind_body_limited(
         // already emitted remain in the sink. An empty result is success.
         let saved_try_esc = ast.try_escape
         let failed: Option<Fault> = try {
-            let rows = pattern_rows(mut ast, pattern, item, i)?
+            let held: Option<HeldFault> = .None
+            let rows = pattern_rows(mut ast, pattern, item, i, mut held)?
             while rows.len() != 0 && !sink_reached(sink, stop) {
                 let prev = ast.cur
                 let frame = push_frame(mut ast, cont.env, rows.items.pop(), [])
                 defer { pop_frame(mut ast, frame, prev) }
                 eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
             }
+            if !sink_reached(sink, stop) { raise_held(mut ast, move held)? }
             .None
         } catch { err => .Some(err) }
         let .Some(err) = failed else { return }
@@ -177,7 +181,7 @@ priv fn foreach_stream_limited(
         Node.Foreach { expr, init, update, .. } => {
             let _ = update
             let inits: buf<Value> = std.buf.new<Value>()
-            eval_into(mut ast, init, v, mut inits)?
+            let held = eval_held(mut ast, init, v, mut inits)
             for si in 0..inits.len() {
                 if sink_reached(sink, stop) { return }
                 let fold = begin_fold(mut ast, clone_value(inits.get(si)))?
@@ -208,6 +212,7 @@ priv fn foreach_stream_limited(
                 if failed is Option.Some(err) { fail err }
                 if tail_err is Option.Some(err) { fail err }
             }
+            if !sink_reached(sink, stop) { raise_held(mut ast, move held)? }
         },
         _ => fail runtime("internal: a foreach stage is not a foreach"),
     }
@@ -276,16 +281,16 @@ priv fn measure_fold_updates_ub(mut ast: Ast, ext_ub: u64, mut updates: buf<Valu
 }
 
 /// One item of a fold: snapshot `ext_ub` over all live values outside `ast.folds`, restore the
-/// parked accumulator's `acc_ub`, run `update` on the owned state, and return `(updates, ext_ub, updates_ub)`.
-priv fn fold_updates(mut ast: Ast, fold: u64, update: NodeId) -> (buf<Value>, u64, u64) needs { QueryHost } fails { Fault } {
+/// parked accumulator's `acc_ub`, run `update` on the owned state, and return `(updates, ext_ub, updates_ub, held)`.
+priv fn fold_updates(mut ast: Ast, fold: u64, update: NodeId) -> (buf<Value>, u64, u64, Option<HeldFault>) needs { QueryHost } fails { Fault } {
     let ext_ub: u64 = ast.max_depth_ub
     let acc_ub: u64 = ast.folds[fold].acc_ub
     if acc_ub > ast.max_depth_ub { ast.max_depth_ub = acc_ub }
     let value: Value = Fold.take_value(mut ast.folds[fold])
     let updates: buf<Value> = Fold.take_scratch(mut ast.folds[fold])
-    eval_owned_into(mut ast, update, move value, mut updates)?
+    let held = eval_owned_held(mut ast, update, move value, mut updates)
     let updates_ub: u64 = measure_fold_updates_ub(mut ast, ext_ub, mut updates)?;
-    (move updates, ext_ub, updates_ub)
+    (move updates, ext_ub, updates_ub, move held)
 }
 
 priv fn run_fold_value(
@@ -299,7 +304,7 @@ priv fn run_fold_value(
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
     let sink_before: u64 = if sink.mode is .Collect { sink.items.len() } else { 0 }
-    let (updates, ext_ub, updates_ub) = fold_updates(mut ast, fold, update)?
+    let (updates, ext_ub, updates_ub, held) = fold_updates(mut ast, fold, update)?
     for u in 0..updates.len() {
         if sink_reached(sink, stop) { break }
         try {
@@ -314,6 +319,10 @@ priv fn run_fold_value(
         } catch {
             err => { drain_buf_iter(mut updates); fail err },
         }
+    }
+    if held is .Some && !sink_reached(sink, stop) {
+        drain_buf_iter(mut updates)
+        raise_held(mut ast, move held)?
     }
     let post_ub: u64 = ast.max_depth_ub
     let next_ext_ub: u64 = if at < conts.len() {
@@ -363,7 +372,8 @@ priv fn run_cont_limited(
 
 /// The universal rule for a node that is not a generator: evaluate it once with the plain
 /// evaluator (no stopping rule, so every buffer it fills is complete) and forward what it made,
-/// one value at a time, until the sink is full.
+/// one value at a time, until the sink is full. A fault goes on after the values made before it,
+/// unless one of them filled the sink.
 priv fn forward_whole(
     mut ast: Ast,
     id: NodeId,
@@ -378,7 +388,11 @@ priv fn forward_whole(
         return
     }
     let tmp: buf<Value> = std.buf.new<Value>()
-    eval_into(mut ast, id, v, mut tmp)?
+    // Not [[eval_held]]: that streams a generator, which is how the walk got here.
+    let held: Option<HeldFault> = try {
+        eval_into(mut ast, id, v, mut tmp)?
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
     // Drain from the end so each value leaves the buffer by move: forwarding one value at a time
     // must not clone the elements a whole-node step just built.
     reverse_buf(mut tmp)
@@ -387,6 +401,7 @@ priv fn forward_whole(
         let popped: Value = tmp.pop()
         eval_pipe_owned_limited(mut ast, conts, at, move popped, stop, mut sink)?
     }
+    if !sink_reached(sink, stop) { raise_held(mut ast, move held)? }
 }
 
 /// A nested `left | right` inside a stage: its own chain runs first and hands every value it

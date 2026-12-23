@@ -290,7 +290,7 @@ priv fn eval_bind_owned_into(
         eval_owned_into(mut ast, body, move input, mut out)?
         return
     }
-    if multiple(ast.flow, expr) || pattern_count(pattern) > 1 {
+    if multiple(ast.flow, expr) || pattern_multiple(ast.flow, pattern) || pattern_count(pattern) > 1 {
         eval_limited_drop_owned(mut ast, id, move input, mut out)?
         return
     }
@@ -303,33 +303,17 @@ priv fn eval_bind_owned_into(
         drop_value_iter(move input)
         return
     }
-    let rows = try { pattern_rows(mut ast, pattern, vals.get(0), 0)? } catch {
+    let held: Option<HeldFault> = .None
+    let rows = try { pattern_rows(mut ast, pattern, vals.get(0), 0, mut held)? } catch {
         err => { drop_value_iter(move input); fail err },
     }
     if rows.len() == 0 {
         drop_value_iter(move input)
+        raise_held(mut ast, move held)?
         return
     }
-    let env_parent = ast.cur
-    while rows.len() > 1 {
-        let prev = ast.cur
-        let frame = push_frame(mut ast, env_parent, rows.items.pop(), [])
-        let err_opt: Option<Fault> = try {
-            eval_into(mut ast, body, input, mut out)?;
-            .None
-        } catch { err => .Some(err) }
-        pop_frame(mut ast, frame, prev)
-        if err_opt is .Some(err) {
-            while rows.len() > 0 {
-                let r = rows.items.pop()
-                truncate_vec_values_iter(mut r, 0)
-            }
-            drop_value_iter(move input)
-            fail err
-        }
-    }
     let prev = ast.cur
-    let frame = push_frame(mut ast, env_parent, rows.items.pop(), [])
+    let frame = push_frame(mut ast, prev, rows.items.pop(), [])
     defer { pop_frame(mut ast, frame, prev) }
     eval_owned_into(mut ast, body, move input, mut out)?
 }

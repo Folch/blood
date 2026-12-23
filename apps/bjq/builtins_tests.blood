@@ -607,3 +607,19 @@ test "w33bjq: regex normalize handles duplicate capture names colliding with gen
     assert !f4.pattern.contains("(?<g0>") && f4.pattern.contains("(?<g1>z)")
     assert f4.renamed.get_cloned("g0") is .None
 }
+
+test "map_values takes the first output of its filter and never evaluates past it" {
+    check_eval([
+        ("{a:1, b:2} | map_values(range(1000000000))", "null", "{\"a\":0,\"b\":0}"),
+        ("map_values(empty)", "{\"a\":1,\"b\":2}", "{}"),
+        ("map_values(empty)", "[1,2]", "[]"),
+        ("map_values(1, 2)", "{\"a\":0,\"b\":0}", "{\"a\":1,\"b\":1}"),
+        ("map_values(., error(\"x\"))", "[1,2]", "[1,2]"),
+        ("map_values(if . == 1 then empty else ., error(\"x\") end)", "{\"a\":1,\"b\":2,\"c\":3}", "{\"b\":2,\"c\":3}"),
+        ("map_values(first(repeat(.)))", "[1,2]", "[1,2]"),
+        ("map_values(select(. > 1))", "{\"a\":1,\"b\":2}", "{\"b\":2}"),
+        ("walk(if type == \"number\" then ., error(\"x\") else . end)", "{\"a\":1}", "{\"a\":1}"),
+        ("reduce range(100) as $$_ (1; {a: .}) | walk(if type == \"number\" then ., error(\"x\") else . end) | getpath([range(100) | \"a\"])", "null", "1"),
+        ("try map_values(error(\"x\"), 1) catch .", "[1]", "\"x\""),
+    ])?
+}

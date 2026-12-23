@@ -26,6 +26,54 @@ priv fn take_error_value(mut ast: Ast) -> Option<Value> {
     Option.Some(v)
 }
 
+/// A fault raised partway through a generator, held until the values made before it have run.
+/// Its payload leaves `ast.error_values` meanwhile, so a `catch` that one of those values
+/// reaches cannot take it.
+priv struct HeldFault {
+    priv err: Fault,
+    priv payload: Option<Value>,
+}
+
+priv fn hold_fault(mut ast: Ast, move err: Fault) -> HeldFault {
+    HeldFault { err, payload: take_error_value(mut ast) }
+}
+
+priv fn raise_held(mut ast: Ast, move held: Option<HeldFault>) fails { Fault } {
+    let .Some(HeldFault { err, payload }) = move held else { return }
+    if move payload is .Some(v) { ast.error_values.push(move v) }
+    fail err
+}
+
+/// [[eval_into]] for a caller that collects a generator before using it: `out` keeps the values
+/// made before a fault, and the caller raises the fault once they have run. A generator is
+/// streamed, because [[eval_into]] collects operands of its own that a fault would lose.
+priv fn eval_held(
+    mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_buf(mut ast, id, input, .None, mut out)?
+        } else {
+            eval_into(mut ast, id, input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
+}
+
+/// [[eval_held]] on an owned input.
+priv fn eval_owned_held(
+    mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        } else {
+            eval_owned_into(mut ast, id, move input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
+}
+
 /// The frame `levels` lexically enclosing frames out from the one being evaluated.
 priv fn frame_at(ast: Ast, levels: u64) -> u64 {
     frame_at_from(ast, ast.cur, levels)
@@ -316,9 +364,10 @@ priv fn bind_cell(mut row: Vec<Value>, slot: u64, v: Value) {
 }
 
 /// A computed key may itself be a generator. Each answer binds one independent
-/// row; named fields and array indexes keep the current rows in place.
+/// row; named fields and array indexes keep the current rows in place. A key that
+/// faults ends the rows there: `held` is raised once the ones before it have run.
 priv fn destructure(
-    mut ast: Ast, pattern: Pattern, v: Value, mut rows: Vec<Vec<Value>>,
+    mut ast: Ast, pattern: Pattern, v: Value, mut rows: Vec<Vec<Value>>, mut held: Option<HeldFault>,
 ) needs { QueryHost } fails { Fault } {
     match pattern {
         .Var { slot } => {
@@ -328,7 +377,7 @@ priv fn destructure(
             for i in 0..parts.len() {
                 let got = std.buf.new<Value>()
                 index_into(v, i.to_i64(), false, mut got)?
-                destructure(mut ast, parts[i], got.get(0), mut rows)?
+                destructure(mut ast, parts[i], got.get(0), mut rows, mut held)?
             }
         },
         .Object { fields } => {
@@ -338,22 +387,30 @@ priv fn destructure(
                     .Name { text } => {
                         let got = std.buf.new<Value>()
                         field_into(v, text, false, mut got)?
-                        destructure(mut ast, field.pat, got.get(0), mut rows)?
+                        destructure(mut ast, field.pat, got.get(0), mut rows, mut held)?
                     },
                     .Expr { node } => {
                         let keys = std.buf.new<Value>()
-                        eval_into(mut ast, node, v, mut keys)?
+                        let failed = eval_held(mut ast, node, v, mut keys)
                         let expanded: Vec<Vec<Value>> = []
                         for row in rows {
                             for i in 0..keys.len() {
-                                let got = std.buf.new<Value>()
-                                dyn_index_into(v, keys.get(i), false, mut got)?
                                 let branch: Vec<Vec<Value>> = [row.clone()]
-                                destructure(mut ast, field.pat, got.get(0), mut branch)?
+                                let nested: Option<HeldFault> = .None
+                                try {
+                                    let got = std.buf.new<Value>()
+                                    dyn_index_into(v, keys.get(i), false, mut got)?
+                                    destructure(mut ast, field.pat, got.get(0), mut branch, mut nested)?
+                                } catch {
+                                    err => { branch.clear(); nested = .Some(hold_fault(mut ast, err)) },
+                                }
                                 for answer in branch { expanded.push(answer.clone()) }
+                                if nested is .Some { failed = move nested; break }
                             }
+                            if failed is .Some { break }
                         }
                         rows = move expanded
+                        if failed is .Some { held = move failed }
                     },
                 }
             }
@@ -368,18 +425,18 @@ priv fn pattern_count(pattern: Pattern) -> u64 {
 }
 
 priv fn pattern_rows(
-    mut ast: Ast, pattern: Pattern, item: Value, attempt: u64,
+    mut ast: Ast, pattern: Pattern, item: Value, attempt: u64, mut held: Option<HeldFault>,
 ) -> Vec<Vec<Value>> needs { QueryHost } fails { Fault } {
     let rows: Vec<Vec<Value>> = [[]]
     match pattern {
         .Choice { arms, width } => {
-            destructure(mut ast, arms[attempt], item, mut rows)?
+            destructure(mut ast, arms[attempt], item, mut rows, mut held)?
             for row in mut rows {
                 if row.len() < width { row.reserve(width - row.len()) }
                 while row.len() < width { row.push(.Null) }
             }
         },
-        _ => destructure(mut ast, pattern, item, mut rows)?,
+        _ => destructure(mut ast, pattern, item, mut rows, mut held)?,
     }
     for i in 0..rows.len() / 2 { rows.swap(i, rows.len() - 1 - i) }
     rows
@@ -395,7 +452,12 @@ priv fn bind_pattern(
 ) needs { QueryHost } fails { Fault } {
     let count = pattern_count(pattern)
     for i in 0..count {
-        let rows = try { pattern_rows(mut ast, pattern, v, i)? } catch {
+        let rows = try {
+            let held: Option<HeldFault> = .None
+            let bound = pattern_rows(mut ast, pattern, v, i, mut held)?
+            raise_held(mut ast, move held)?
+            move bound
+        } catch {
             err => { retry_pattern(mut ast, err, i, count)?; continue },
         }
         if rows.len() != 0 { env = rows.items.pop() }
@@ -413,7 +475,7 @@ priv fn eval_reduce_into(
 ) needs { QueryHost } fails { Fault } {
     let .Reduce { expr, init, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
     let inits = std.buf.new<Value>()
-    eval_into(mut ast, init, input, mut inits)?
+    let held = eval_held(mut ast, init, input, mut inits)
     for i in 0..inits.len() {
         let slot = begin_fold(mut ast, clone_value(inits.get(i)))?
         defer { ast.folds.truncate(slot) }
@@ -431,6 +493,7 @@ priv fn eval_reduce_into(
         }
         out.push(end_fold(mut ast, slot)?)
     }
+    raise_held(mut ast, move held)?
 }
 
 priv fn begin_fold(mut ast: Ast, move initial: Value) -> u64 fails { Fault } {
@@ -464,7 +527,8 @@ priv fn reduce_row(mut ast: Ast, id: NodeId, slot: u64, move row: Value) needs {
     let prev = ast.cur
     let frame = push_frame(mut ast, prev, move vars, [])
     defer { pop_frame(mut ast, frame, prev) }
-    let (made, ext_ub, updates_ub) = fold_updates(mut ast, slot, update)?
+    let (made, ext_ub, updates_ub, held) = fold_updates(mut ast, slot, update)?
+    raise_held(mut ast, move held)?
     let next = if made.len() == 0 { Value.Null } else { made.pop() }
     while made.len() > 0 { drop_value_iter(made.pop()) }
     ast.folds[slot].acc_ub = updates_ub

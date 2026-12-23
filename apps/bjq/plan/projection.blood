@@ -14,38 +14,40 @@ priv struct Selection {
     priv rev: Vec<Projection>,
 }
 
+/// Appends the keys one bracket names and answers the fault that ended them.
 priv fn bracket_choices(
-    mut ast: Ast, id: NodeId, input: Value,
-) -> Vec<Projection> needs { QueryHost } fails { Fault } {
-    let choices: Vec<Projection> = []
+    mut ast: Ast, id: NodeId, input: Value, mut choices: Vec<Projection>,
+) -> Option<HeldFault> needs { QueryHost } {
     match ast.nodes[id.raw] {
         .DynIndex { key, optional, .. } => {
             let keys = std.buf.new<Value>()
-            eval_into(mut ast, key, input, mut keys)?
+            let held = eval_held(mut ast, key, input, mut keys)
             for i in 0..keys.len() {
                 choices.push(.At { step: dynamic_step(keys.get(i)), optional })
             }
+            move held
         },
         .DynSlice { from, to, optional, .. } => {
             let starts = std.buf.new<Value>()
-            match from {
-                .Some(f) => eval_into(mut ast, f, input, mut starts)?,
-                .None => starts.push(.Null),
+            let held: Option<HeldFault> = match from {
+                .Some(f) => eval_held(mut ast, f, input, mut starts),
+                .None => { starts.push(.Null); .None },
             }
             for i in 0..starts.len() {
                 let ends = std.buf.new<Value>()
-                match to {
-                    .Some(t) => eval_into(mut ast, t, input, mut ends)?,
-                    .None => ends.push(.Null),
+                let failed: Option<HeldFault> = match to {
+                    .Some(t) => eval_held(mut ast, t, input, mut ends),
+                    .None => { ends.push(.Null); .None },
                 }
                 for j in 0..ends.len() {
                     choices.push(slice_projection(clone_value(starts.get(i)), clone_value(ends.get(j)), optional))
                 }
+                if failed is .Some { return move failed }
             }
+            move held
         },
-        _ => (),
+        _ => .None,
     }
-    choices
 }
 
 priv fn slice_projection(move start: Value, move end: Value, optional: bool) -> Projection {
@@ -57,9 +59,10 @@ priv fn slice_projection(move start: Value, move end: Value, optional: bool) -> 
 
 /// Peel static suffixes too: `[$k].field[$k].field...` alternates two shapes
 /// in the AST, yet is one chain and must never recurse once per bracket.
+/// A bracket that faults ends the chains there, leaving the fault in `held`.
 priv fn selections(
-    mut ast: Ast, id: NodeId, input: Value,
-) -> Vec<Selection> needs { QueryHost } fails { Fault } {
+    mut ast: Ast, id: NodeId, input: Value, mut held: Option<HeldFault>,
+) -> Vec<Selection> needs { QueryHost } {
     let ready: Vec<Selection> = []
     let pending = std.buf.one(Selection { target: id, rev: [] })
     while pending.len() > 0 {
@@ -80,7 +83,12 @@ priv fn selections(
                     target = left
                 },
                 .DynIndex { target: next, .. } | .DynSlice { target: next, .. } => {
-                    let choices = bracket_choices(mut ast, target, input)?
+                    let choices: Vec<Projection> = []
+                    let failed = bracket_choices(mut ast, target, input, mut choices)
+                    if failed is .Some {
+                        pending.truncate(0)
+                        held = move failed
+                    }
                     if choices.len() == 0 { break }
                     while choices.len() > 1 {
                         let branch = rev.clone()
@@ -160,22 +168,27 @@ priv fn projected(
 priv fn dynamic_into(
     mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
-    let chains = selections(mut ast, id, input)?
+    let held: Option<HeldFault> = .None
+    let chains = selections(mut ast, id, input, mut held)
     for chain in chains {
         let bases = std.buf.new<Value>()
-        eval_into(mut ast, chain.target, input, mut bases)?
+        let failed = eval_held(mut ast, chain.target, input, mut bases)
         let hits: Vec<PathBranch> = []
         let n = bases.len()
         for i in 0..n / 2 { bases.swap(i, n - 1 - i) }
         while bases.len() != 0 {
-            projected(bases.pop(), [], chain.rev, mut hits)?
+            try { projected(bases.pop(), [], chain.rev, mut hits)? } catch {
+                err => { drain_buf_iter(mut bases); failed = .Some(hold_fault(mut ast, err)) },
+            }
         }
         for i in 0..hits.len() / 2 { hits.swap(i, hits.len() - 1 - i) }
         while hits.len() > 0 {
             let hit = hits.items.pop()
             out.push(move hit.value)
         }
+        raise_held(mut ast, move failed)?
     }
+    raise_held(mut ast, move held)?
 }
 
 priv fn project_rev_borrowed(
