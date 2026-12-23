@@ -377,9 +377,10 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
             Option.None => Option.None
         }
         let m = v_mark(s)
+        let live = !s.b.is_dead()
         let n = expr(env, mut s, child(r, items[k], h))?
-        let n = if h is .Some(want) && !s.b.is_dead() && !flow_dead(s, n) && !node_open(mut s, n)? {
-            refine_read_known(env, mut s, n, want, blood.Binder.View, items[k], r.scope)?
+        let n = if h is .Some(want) && live && !s.b.is_dead() && !flow_dead(s, n) && !node_open(mut s, n)? {
+            refine_read_known(env, mut s, n, want, .View, items[k], r.scope)?
         } else { n }
         let nt = known_ty(mut s, n, site(items[k]))?
         agg_concrete(env, s.b.g.types, nt, site(items[k]))?
