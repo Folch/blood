@@ -325,6 +325,28 @@ test "HTTP/2 reset, zero window increment and length mismatch only terminate the
     assert !server.draining()
 }
 
+test "HTTP/2 fatal GOAWAY after drain is emitted once" {
+    let (_, server) = h2_pair(H2Config {})?
+    let out = std.bytes.Bytes.new()
+    server.drain(mut out)
+    assert out.len() == 17 && out.byte(3) == H2FrameKind.GoAway.to_u8()
+    assert h2_word(out.view_of(), 13) == h2_number(.NoError)
+
+    out.clear()
+    let wire = std.bytes.Bytes.new()
+    h2_prefix(mut wire, .Ping, H2Flags.none(), 0, 5)
+    wire.push_bytes(b"short")
+    let at: u64 = 0
+    assert (try server.receive(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .FrameSize })
+    assert out.len() == 17 && out.byte(3) == H2FrameKind.GoAway.to_u8()
+    assert h2_word(out.view_of(), 13) == h2_number(.FrameSize)
+    assert server.phase is .Failed && server.sent_goaway
+
+    at = 0
+    assert (try server.receive(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .Protocol })
+    assert out.len() == 17
+}
+
 test "HTTP/2 respects concurrency, cancels cleanly and GOAWAY blocks new work" {
     let (client, server) = h2_pair(H2Config { max_streams: 1 })?
     let a = std.bytes.Bytes.new()

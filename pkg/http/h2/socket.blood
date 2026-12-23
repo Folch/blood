@@ -266,19 +266,22 @@ priv fn h2_socket_abort(mut socket: H2Socket) {
 }
 
 /// Best-effort write of a terminal protocol error's queued GOAWAY before teardown.
-priv fn h2_socket_fail_flush(mut socket: H2Socket, deadline: u64) -> Result<(), FetchError>
+priv fn h2_socket_fail_flush(mut socket: H2Socket, deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let result = try h2_socket_send(mut socket.io, socket.output, deadline)
-    h2_socket_abort(mut socket)
-    result
+    match (try h2_socket_send(mut socket.io, socket.output, deadline)) {
+        .Ok { .. } => h2_socket_abort(mut socket),
+        .Err { .. } => h2_socket_abort(mut socket),
+    }
 }
 
 /// Flush pending frames, handling partial writes. A failed send or exhausted reset budget is terminal.
+/// Retrying after any terminal failure is a protocol error and performs no transport I/O.
 pub fn H2Socket.flush(mut socket: H2Socket, deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
-    if socket.conn.pending_flush && !(socket.conn.phase is .Failed) && !(socket.conn.phase is .Finished) {
+    if socket.conn.phase is .Failed { fail h2_error(0, .Protocol) }
+    if socket.conn.pending_flush && !(socket.conn.phase is .Finished) {
         try { h2_flush(mut socket.conn, mut socket.output)? } catch {
-            err => { let _ = h2_socket_fail_flush(mut socket, deadline); fail err },
+            err => { h2_socket_fail_flush(mut socket, deadline); fail err },
         }
     }
     if socket.output.len() == 0 && socket.io.transport is .Clear { .. } { return }
@@ -361,7 +364,14 @@ pub fn H2Socket.poll_stream(mut s: H2Socket, deadline: u64) -> H2Poll
         .Data => (),
     }
     let event = try { s.conn.receive_stream(s.input.view_of(), mut s.at, mut s.output)? } catch {
-        err => { let _ = h2_socket_fail_flush(mut s, deadline); fail err }
+        err => {
+            if err.stream == 0 || s.conn.phase is .Failed {
+                h2_socket_fail_flush(mut s, deadline)
+            } else {
+                s.flush(deadline)?
+            }
+            fail err
+        }
     }
     match event {
         .Some(ev) => .Event(move ev),

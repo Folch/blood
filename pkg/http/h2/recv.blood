@@ -34,7 +34,7 @@ pub fn H2Conn.receive_stream(mut c: H2Conn, src: [u8], mut at: u64, mut out: std
 @cold
 priv fn h2_fail_recv(mut c: H2Conn, err: H2Error, mut out: std.bytes.Bytes) fails { H2Error } {
     if err.stream == 0 {
-        if !c.sent_goaway && !(c.phase is .Magic { .. }) { h2_goaway(mut c, err.code, mut out) }
+        if !(c.phase is .Magic { .. } | .Failed) { h2_goaway(mut c, err.code, mut out) }
         h2_abort(mut c)
     } else {
         let had_open: bool = h2_find(c, err.stream) is .Some { .. }
