@@ -107,10 +107,10 @@ pub fn BranchKind.needs_hint(k: BranchKind, value_use: ValueUse) -> bool {
 }
 
 /// Anchor strength this branch provides to weaker siblings under `.Synth`.
-pub fn BranchKind.anchor(k: BranchKind, value_use: ValueUse) -> BranchAnchor {
+pub fn BranchKind.anchor(k: BranchKind) -> BranchAnchor {
     match k {
         .Diverge | .NeedOwner | .NeedHint => .None
-        .Defaulted | .DefaultedWithOwnerless => if value_use is .Discard { .Explicit } else { .Default }
+        .Defaulted | .DefaultedWithOwnerless => .Default
         .SelfTyped => .Explicit
     }
 }
@@ -121,8 +121,16 @@ pub fn BranchKind.can_defer_open(k: BranchKind) -> bool {
     k is .NeedHint | .Defaulted
 }
 
+priv fn BranchKind.with_hint(k: BranchKind) -> BranchKind {
+    if k is .Diverge { .NeedHint } else { k }
+}
+
 priv fn BranchKind.with_ownerless(k: BranchKind) -> BranchKind {
     match k { .Defaulted | .DefaultedWithOwnerless => .DefaultedWithOwnerless, _ => .NeedOwner }
+}
+
+priv fn BranchKind.with_defaulted(k: BranchKind) -> BranchKind {
+    match k { .NeedOwner | .DefaultedWithOwnerless => .DefaultedWithOwnerless, _ => .Defaulted }
 }
 
 /// Classify `e`'s non-diverging result expressions via `blood.resolve.expr_result_step`.
@@ -138,28 +146,22 @@ pub fn branch_kind(env: Env, e: std.meta.Expr) -> BranchKind {
             .Next { next } => continue(next, left - 1)
             .Diverge | .Pushed => ()
             .Leaf => if scalar_bare(env, std.meta.Expr { id: cur }) {
-                if acc is .Diverge { acc = .NeedHint }
+                acc = acc.with_hint()
             } else {
                 let id = cur.to_u32()
                 match env.d.exprs[cur] {
-                    .List { items, clause } if items.len() == 0 && clause is .None => if acc is .Diverge { acc = .NeedHint }
+                    .List { items, clause } if items.len() == 0 && clause is .None => acc = acc.with_hint()
                     .EnumInit { ty, type_args, fields, variant } => {
                         if open_implicit(env.open, id) {
                             acc = acc.with_ownerless()
                         } else if type_args.len() == 0 && fields.len() == 0
                             && enum_variant_info(env, ty, variant) is .Some(info)
                             && info.generics_len != 0 && info.fields_len == 0 {
-                            if info.all_defaulted {
-                                acc = match acc { .NeedOwner | .DefaultedWithOwnerless => .DefaultedWithOwnerless, _ => .Defaulted }
-                            } else if acc is .Diverge { acc = .NeedHint }
+                            acc = if info.all_defaulted { acc.with_defaulted() } else { acc.with_hint() }
                         } else { break .SelfTyped }
                     }
-                    .StructInit { .. } | .StructUpdate { .. } if open_implicit(env.open, id) => {
-                        acc = acc.with_ownerless()
-                    }
-                    .Call { has_member: true, .. } if has_open_dot(env.open, id) => {
-                        acc = acc.with_ownerless()
-                    }
+                    .StructInit { .. } | .StructUpdate { .. } if open_implicit(env.open, id) => acc = acc.with_ownerless()
+                    .Call { has_member: true, .. } if has_open_dot(env.open, id) => acc = acc.with_ownerless()
                     _ => break .SelfTyped
                 }
             }
@@ -170,10 +172,10 @@ pub fn branch_kind(env: Env, e: std.meta.Expr) -> BranchKind {
 }
 
 /// Strongest anchor among `arms` for choosing which arm checks first under `.Synth`.
-pub fn max_arm_anchor(env: Env, arms: Vec<std.meta.MatchArm>, value_use: ValueUse) -> BranchAnchor {
+pub fn max_arm_anchor(env: Env, arms: Vec<std.meta.MatchArm>) -> BranchAnchor {
     let best: BranchAnchor = .None
     for arm in arms {
-        let a = branch_kind(env, arm.body).anchor(value_use)
+        let a = branch_kind(env, arm.body).anchor()
         if a > best { best = a }
         if best is .Explicit { break }
     }

@@ -23,6 +23,19 @@ pub fn PatTrail.fresh(trail: PatTrail, p: std.meta.Pat, pats: Vec<std.meta.PatNo
 }
 
 /// Concrete live type joined so far, or `None` while only diverging or open arms have run.
+priv fn match_check_deferred(env: Env, mut s: State, r: Request, body: std.meta.Expr, mut draft: ArmDraft, subject: PatSubject, discard_match: bool, mut discard_all: bool, mut join: blood.TyId) -> VArmEnd fails { blood.Rejected, blood.Unsupported } {
+    let late_from = s.b.defers.len()
+    let hint = join_live_ty(mut s, join)?
+    s.b.at = .Some(draft.block)
+    let deferred_mode = Mode.from_hint(hint, .Slot { site: site(body) })
+    let req = child_scoped(r, body, std.mem.take(mut draft.scope), deferred_mode)
+    if !(r.ctx.value is .Read) && deferred_mode is .Synth { req.ctx.value = r.ctx.value }
+    let end = match_body(env, mut s, req, subject, draft.pattern.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?
+    draft.defer_start = late_from
+    draft.defer_end = s.b.defers.len()
+    end
+}
+
 priv fn join_live_ty(mut s: State, join: blood.TyId) -> Option<blood.TyId> fails { blood.Unsupported } {
     let t = if ty_open(mut s, join) { elab_try_zonk(mut s, join)? ?? join } else { join }
     if ty_open(mut s, t) || ty_is_never(s.b.g.types, t) { .None } else { .Some(t) }
@@ -88,7 +101,17 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let join = ty(mut s, blood.TyNode.Never, at)?
             let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
             let discard_all = false
-            let anchor: BranchAnchor = if r.ctx.elab is .Synth { max_arm_anchor(env, arms, r.ctx.value) } else { .None }
+            let synth = r.ctx.elab is .Synth
+            let arm_kinds: Vec<BranchKind> = if synth { Vec.with_capacity(arms.len()) } else { [] }
+            let anchor: BranchAnchor = .None
+            if synth {
+                for arm in arms {
+                    let k = branch_kind(env, arm.body)
+                    let a = k.anchor()
+                    if a > anchor { anchor = a }
+                    arm_kinds.push(k)
+                }
+            }
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
             for arm in arms {
                 let plan = pat_walk_cols(env, mut s, arm.pat, place, subject.columns, at, PatTrail { ids: [] })?
@@ -102,9 +125,9 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 let guard: Option<ArmGuard> = if arm.has_guard { .Some(pat_arm_guard(env, mut s, r, plan, arm.guard)?) } else { .None }
                 let defers_from = s.b.defers.len()
                 let live_ty = join_live_ty(mut s, join)?
-                let arm_kind: BranchKind = if r.ctx.elab is .Synth { branch_kind(env, arm.body) } else { .SelfTyped }
+                let arm_kind: BranchKind = if synth { arm_kinds[drafts.len()] } else { .SelfTyped }
                 let bare = arm_kind.needs_hint(r.ctx.value)
-                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && arm_kind.anchor(r.ctx.value) < anchor {
+                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && arm_kind.anchor() < anchor {
                     (.None, scope)
                 } else {
                     let arm_mode: Mode = if bare && live_ty is .Some(lt) {
@@ -117,24 +140,20 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 }
                 drafts.push(ArmDraft { plan, pattern: p, scope: saved_scope, guard, block, end, defer_start: defers_from, defer_end: s.b.defers.len(), binds })
             }
-            let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
-            for i in 0..arms.len() {
-                let late_from = s.b.defers.len()
-                let was_deferred = drafts[i].end is .None
-                let end: VArmEnd = match std.mem.take(mut drafts[i].end) {
-                    .Some(value) => value
-                    .None => {
-                        let hint: Option<blood.TyId> = join_live_ty(mut s, join)?
-                        s.b.at = Option.Some(drafts[i].block)
-                        let deferred_mode = Mode.from_hint(hint, ExpectOrigin.Slot { site: site(arms[i].body) })
-                        let req = child_scoped(r, arms[i].body, std.mem.take(mut drafts[i].scope), deferred_mode)
-                        if !(r.ctx.value is ValueUse.Read) && deferred_mode is Mode.Synth { req.ctx.value = r.ctx.value }
-                        match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?
+            // If every syntactically explicit anchor diverged or stayed open, check deferred
+            // `.Default` anchors before `.None` arms so fallback defaults stay order-independent.
+            if synth && anchor is .Explicit && join_live_ty(mut s, join)? is .None {
+                for i in 0..arms.len() {
+                    if drafts[i].end is .None && arm_kinds[i].anchor() is .Default {
+                        drafts[i].end = .Some(match_check_deferred(env, mut s, r, arms[i].body, mut drafts[i], subject, discard_match, mut discard_all, mut join)?)
                     }
                 }
-                if was_deferred {
-                    drafts[i].defer_start = late_from
-                    drafts[i].defer_end = s.b.defers.len()
+            }
+            let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
+            for i in 0..arms.len() {
+                let end: VArmEnd = match std.mem.take(mut drafts[i].end) {
+                    .Some(value) => value
+                    .None => match_check_deferred(env, mut s, r, arms[i].body, mut drafts[i], subject, discard_match, mut discard_all, mut join)?
                 }
                 ends.push(end)
                 sites.push(site(arms[i].body))

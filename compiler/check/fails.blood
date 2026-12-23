@@ -695,8 +695,8 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             // before raising `in_open_let` or opening the handler) when a catch arm provides a
             // stronger anchor, so generic unit variants defer via `PendingInit`. Ownerless and
             // `.DefaultedWithOwnerless` bodies stay in `.Synth` so missing-owner diagnostics and
-            // inner branch flips stay intact. `try`/`catch` always joins arms, so it uses `.Read`.
-            let body_mode: Mode = if defer_body && body_kind.can_defer_open() && body_kind.anchor(.Read) < max_arm_anchor(env, arms, .Read) {
+            // inner branch flips stay intact.
+            let body_mode: Mode = if defer_body && body_kind.can_defer_open() && body_kind.anchor() < max_arm_anchor(env, arms) {
                 let (_, tv) = elab_fresh(mut s, .Branch { site: site(body) }, .General)?
                 .Check { expected: tv, origin: .Branch { site: site(body) } }
             } else { r.ctx.elab }

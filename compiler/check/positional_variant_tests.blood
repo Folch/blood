@@ -285,6 +285,8 @@ fn touch() { }
         ("fn probe(k: u32) -> u64 { let x = match k { 0u32 => DefOpt.None, _ => .None }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
         ("fn probe(k: u32) -> u64 { let x = match k { 0u32 => .None, _ => DefOpt.None }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
         ("fn probe(k: u32) -> u32 { let x = match k { 0u32 => .None, 1u32 => DefOpt.None, _ => DefOpt.Some(true) }; match x { .Some(v) => if v { 1u32 } else { 0u32 }, .None => 0u32 } }", "ok"),
+        ("fn probe(k: u32) -> u64 { let x = match k { 0u32 => .None, 1u32 => DefOpt.None, _ => { return 0u64; () } }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
+        ("fn probe(k: u32) -> u64 { let x = match k { 0u32 => DefOpt.None, 1u32 => .None, _ => { return 0u64; () } }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
         ("fn probe(a: bool, b: bool) -> u64 { let x = if a { .None } else if b { .None } else { DefOpt.None }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
         ("fn probe(k: u32) -> u32 { let x = try { let _ = step(k)?; DefOpt.None } catch { _ => DefOpt.Some(true) }; match x { .Some(v) => if v { 1u32 } else { 0u32 }, .None => 0u32 } }", "ok"),
         ("fn probe(k: u32) -> u64 { let x = try { let _ = step(k)?; DefOpt.None } catch { _ => .None }; match x { .Some(v) => v, .None => 0u64 } }", "ok"),
@@ -328,4 +330,5 @@ fn touch() { }
     assert pv_status("$PV_HEAD${defs}fn probe(k: u32) { let _ = try { let _ = step(k)?; Opt.None } catch { _ => 1u32 } }").starts_with("rej:type_mismatch:")
     assert pv_status("$PV_HEAD${defs}fn probe(c: bool) { let _ = if c { Opt.None } else { DefOpt.None } }").starts_with("rej:type_mismatch:")
     assert pv_status("$PV_HEAD${defs}fn probe(c: bool) { let _ = if c { .Some(1u32) } else { DefOpt.None } }").starts_with("rej:type_mismatch:")
+    assert pv_status("$PV_HEAD${defs}fn probe(c: bool, k: u32) { let _ = try { let _ = step(k)?; if c { .None } else { DefOpt.None } } catch { _ => DefOpt.Some(true) } }").starts_with("rej:type_mismatch:")
 }

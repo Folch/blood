@@ -418,7 +418,7 @@ pub fn condition_if(env: Env, mut s: State, r: Request, cond: std.meta.Expr, the
     let synth = r.ctx.elab is .Synth
     let then_kind: BranchKind = if synth { branch_kind(env, then_branch) } else { .SelfTyped }
     let else_kind: BranchKind = if synth { branch_kind(env, else_branch) } else { .SelfTyped }
-    let flip = synth && then_kind.needs_hint(r.ctx.value) && else_kind.anchor(r.ctx.value) > then_kind.anchor(r.ctx.value)
+    let flip = synth && then_kind.needs_hint(r.ctx.value) && else_kind.anchor() > then_kind.anchor()
     // Each branch is written in its own block; `flip` checks the else side first.
     s.b.at = if flip { .Some(no) } else { then_at }
     let first = if flip { expr(env, mut s, child_as_mode(r, else_branch, .Synth))? } else { pat_arm_expr(env, mut s, child_as_mode(yes, then_branch, r.ctx.elab), c.locals)? }
