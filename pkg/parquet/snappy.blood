@@ -2,15 +2,14 @@
 /// delegating raw Snappy block decompression to `pkg/snappy`.
 namespace parquet
 
-/// Decode a Snappy raw block (with leading varint uncompressed length) into `out`
+/// Decode a Snappy raw block (with leading varint uncompressed length `target_len`) into `out`
 /// via `pkg/snappy`.
 ///
 /// Replaces `out`'s contents with the decoded payload (reusing `out`'s already-initialized
 /// prefix to avoid re-zeroing `0..target_len` on repeated pages; prior bytes never affect
-/// decoded output), enforces `uncompressed_len <= min(max_out, MAX_PAGE_BYTES)` and the
-/// `22 * src.len() + 64` expansion-ratio cap (`.SizeLimit`), verifies
-/// `uncompressed_len == expected` when `has_expected` is true, and clears `out` on every
-/// error path.
+/// decoded output), enforces `target_len <= min(max_out, MAX_PAGE_BYTES)` and the
+/// `22 * src.len() + 64` expansion-ratio cap (`.SizeLimit`), verifies `target_len == expected`
+/// when `has_expected` is true, and clears `out` on every error path.
 priv fn snappy_decompress_into(
     src: [u8],
     max_out: u64,
@@ -24,9 +23,8 @@ priv fn snappy_decompress_into(
     if target_len > limit {
         fail .SizeLimit
     }
-    // Copy-2 expands at most 64/3 bytes per compressed byte. Preserve Parquet's
-    // `.SizeLimit` guard before allocation; `snappy.decompress_slice` does not
-    // preflight expansion ratios.
+    // Snappy expands at most 64/3 bytes per compressed byte (copy-2: 64 B from 3 B);
+    // reject impossible declared lengths as `.SizeLimit` before growing `out`.
     let src_len: u64 = src.len()
     let max_ratio: u64 = if src_len > (std.u64.MAX - 64u64) / 22u64 {
         std.u64.MAX
@@ -44,12 +42,9 @@ priv fn snappy_decompress_into(
     } else {
         out.truncate(target_len)
     }
-    let got: u64 = {
+    {
         let dst: [u8] = out.slice_mut(0u64, target_len)
-        snappy.decompress_slice(src, mut dst) catch { _ => fail .InvalidSnappy }
-    }
-    if got != target_len {
-        fail .InvalidSnappy
+        let _ = snappy.decompress_slice(src, mut dst) catch { _ => fail .InvalidSnappy }
     }
     target_len
 }
