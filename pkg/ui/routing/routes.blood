@@ -3,16 +3,16 @@
 namespace ui.engine
 
 @derive(Copy, Eq)
-enum ActionKind { Primary, Secondary }
+pub enum ActionKind { Primary, Secondary }
 
 @derive(Copy)
-enum SecondaryHit {
+pub enum SecondaryHit {
     Input { pick: ui.authority.Pick, rect: ui.Rect, idx: u64, self_right_click: Option<ui.authority.Pick> }
     Action { pick: ui.authority.Pick }
 }
 
 @derive(Copy)
-struct ActionSlot { key: u64, msg: u32, kind: ActionKind = .Primary }
+pub struct ActionSlot { key: u64, msg: u32, kind: ActionKind = .Primary }
 
 @derive(Copy)
 struct Shortcut { binding: KeyBind, target: Option<ui.authority.Target> }
@@ -38,7 +38,7 @@ pub fn Bindings.reserve<Msg>(cap: u64) -> Vec<Bindings<Msg>> {
 }
 
 @budget(max_heap_allocs: 0)
-fn block_has_right_click<Msg>(b: Bindings<Msg>, key: u64) -> bool {
+pub fn block_has_right_click<Msg>(b: Bindings<Msg>, key: u64) -> bool {
     for action in b.actions {
         if action.kind == .Secondary && action.key == key { return true }
     }
@@ -690,7 +690,7 @@ priv fn has_live_route(table: ui.authority.RouteTable, lane: ui.authority.Lane, 
 }
 
 @budget(max_heap_allocs: 0)
-fn pick_primary_below(table: ui.authority.RouteTable, lane: ui.authority.Lane, x: f32, y: f32, before: u64) -> Option<(ui.authority.Pick, u64)> {
+pub fn pick_primary_below(table: ui.authority.RouteTable, lane: ui.authority.Lane, x: f32, y: f32, before: u64) -> Option<(ui.authority.Pick, u64)> {
     let cursor = before
     loop {
         let (p, idx) = ui.authority.pick_below(table, lane, x, y, cursor)?
@@ -931,7 +931,7 @@ priv fn Scene.next_admitted_control<Msg>(w: Scene<Msg>, x: f32, y: f32, before: 
 }
 
 @budget(max_heap_allocs: 0)
-fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64, mask: u16) -> Option<(ui.authority.Pick, ui.Rect, u64)> {
+pub fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64, mask: u16) -> Option<(ui.authority.Pick, ui.Rect, u64)> {
     let cursor = before
     loop {
         let (picked, idx) = w.next_admitted_control(x, y, cursor, .PrimaryOnly)?
@@ -958,7 +958,7 @@ priv fn Scene.has_active_right_click<Msg>(w: Scene<Msg>, block: Option<u64>, own
 }
 
 @budget(max_heap_allocs: 0)
-fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.InputTarget, button: ui.Button, x: f32, y: f32) -> bool {
+pub fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.InputTarget, button: ui.Button, x: f32, y: f32) -> bool {
     let walk: RouteWalk = if button is .Right { .IncludeSecondary } else { .PrimaryOnly }
     let rc_block: Option<u64> = if walk is .IncludeSecondary { w.right_click_block() } else { .None }
     let cursor = w.pointer_routes_len()
@@ -982,7 +982,7 @@ fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.I
 }
 
 @budget(max_heap_allocs: 0)
-fn Scene.pick_right_button_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64) -> Option<ui.engine.SecondaryHit> {
+pub fn Scene.pick_right_button_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64) -> Option<ui.engine.SecondaryHit> {
     let block = w.right_click_block()
     let cursor = before
     loop {

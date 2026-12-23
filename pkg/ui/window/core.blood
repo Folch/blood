@@ -607,7 +607,7 @@ fn RouteDriver.alive(d: RouteDriver) -> bool {
 
 /// Internal to `pkg/ui`: returns the next pump step after `ui.dispatch_enqueue`, committing
 /// provisional input transitions before entering a chained `.On` without an intervening draw.
-fn RouteDriver.after_on<Msg>(mut d: RouteDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+pub fn RouteDriver.after_on<Msg>(mut d: RouteDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
     d.input.after_on(mut w)
 }
 

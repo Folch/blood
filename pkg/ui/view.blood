@@ -2031,7 +2031,7 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
 
 /// Returns the `View.msgs` slot attached to `node` by `View.on_right_click`, if any.
 @budget(max_heap_allocs: 0)
-fn find_right_click_slot(d: ui.engine.Decl, node: u32) -> Option<u32> {
+pub fn find_right_click_slot(d: ui.engine.Decl, node: u32) -> Option<u32> {
     let n = d.marks.len()
     if n == 0u64 { return .None }
     let i = mark_lower_bound(d, node)

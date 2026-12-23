@@ -617,7 +617,7 @@ pub fn has_any_disabled(decl: ui.engine.Decl) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn has_any_right_click(decl: ui.engine.Decl) -> bool {
+pub fn has_any_right_click(decl: ui.engine.Decl) -> bool {
     for mk in decl.marks { if mk.right_click is .Some(_) { return true } }
     false
 }

@@ -128,7 +128,7 @@ priv fn set_node_editor(mut m: Membership, i: u64, ed: EditorTarget) {
 }
 
 @budget(max_heap_allocs: 0)
-fn is_secondary_only_node(d: Decl, i: u64) -> bool {
+pub fn is_secondary_only_node(d: Decl, i: u64) -> bool {
     d.msg[i] is .None
         && is_right_click_node(d, i)
         && !(d.kind[i] is .Scroll)
@@ -197,12 +197,12 @@ fn is_member_input_handler(m: Membership, owner: ui.authority.Owner) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn member_wants_input(m: Membership, owner: ui.authority.Owner, mask: u16) -> bool {
+pub fn member_wants_input(m: Membership, owner: ui.authority.Owner, mask: u16) -> bool {
     (member_input_mask(m, owner) & mask) != 0u16
 }
 
 @budget(max_heap_allocs: 0)
-fn is_member_right_click(m: Membership, owner: ui.authority.Owner) -> bool {
+pub fn is_member_right_click(m: Membership, owner: ui.authority.Owner) -> bool {
     member(m, owner) is .Some(item) && item.right_click
 }
 
@@ -225,7 +225,7 @@ fn input_owner_live(a: ui.authority.ControlRegistry, m: Membership, tgt: InputTa
 }
 
 @budget(max_heap_allocs: 0)
-fn input_owner_wants(a: ui.authority.ControlRegistry, m: Membership, tgt: InputTarget, mask: u16) -> bool {
+pub fn input_owner_wants(a: ui.authority.ControlRegistry, m: Membership, tgt: InputTarget, mask: u16) -> bool {
     a.right(tgt.owner.key) is .Some(r) && r.enabled
         && r.target.owner == tgt.owner
         && r.target.window == tgt.window

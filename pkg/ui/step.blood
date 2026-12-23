@@ -1633,7 +1633,7 @@ fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
 }
 
 /// Internal to `pkg/ui`: prepares `w.draft` for `draw(app, mut w.draft)`.
-fn start_refresh_draft<Msg>(mut w: ui.Scene<Msg>) {
+pub fn start_refresh_draft<Msg>(mut w: ui.Scene<Msg>) {
     begin_draft(mut w)
     w.draft.clear_simple_field_rollback()
 }
@@ -1646,7 +1646,7 @@ fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
 }
 
 /// Internal to `pkg/ui`: moves `sink`'s effects onto `w.cmd_pending` and returns `sink` to `w`.
-fn dispatch_enqueue<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
+pub fn dispatch_enqueue<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
 }
@@ -1654,7 +1654,7 @@ fn dispatch_enqueue<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
 /// Internal to `pkg/ui`: when the next pending effect above `floor` is `Effect.Send`, pops and
 /// returns `.On { msg }` without opening a refresh draft so consecutive sends coalesce before
 /// `draw`. Otherwise prepares `w.draft` for `draw(app, mut w.draft)` and returns `.Draw`.
-fn dispatch_next_pump<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> ui.engine.Pump<Msg> {
+pub fn dispatch_next_pump<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> ui.engine.Pump<Msg> {
     let n = w.cmd_pending.len()
     if n > floor && w.cmd_pending[n - 1u64] is .Send { .. } {
         let eff = try { w.cmd_pending.pop()? } catch { NotFound {} => {
@@ -1933,7 +1933,7 @@ priv fn commit_input_provisional<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) 
 
 /// Internal to `pkg/ui`: returns the next pump step after `ui.dispatch_enqueue`, committing
 /// provisional input transitions before entering a chained `.On` without an intervening draw.
-fn InputDriver.after_on<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+pub fn InputDriver.after_on<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
     let next = ui.dispatch_next_pump(mut w, d.floor)
     if next is .On { .. } { commit_input_provisional(mut d, mut w) }
     next
@@ -3731,7 +3731,7 @@ fn focus_button(mut eph: ui.engine.Ephemera, id: ui.Id) -> bool {
     editing || moved
 }
 
-fn take_pick_msg<Msg: std.Clone>(mut w: Scene<Msg>, p: ui.authority.Pick, kind: ui.engine.ActionKind) -> Option<Msg> {
+pub fn take_pick_msg<Msg: std.Clone>(mut w: Scene<Msg>, p: ui.authority.Pick, kind: ui.engine.ActionKind) -> Option<Msg> {
     w.hover_only_paint = false
     let is_frozen = w.routing.pointer_frozen && w.routing.pointer_routes.stamp == p.stamp
     if !is_frozen && w.latch.routes().stamp != p.stamp { return .None }
