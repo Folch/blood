@@ -635,19 +635,12 @@ priv fn decode_single_tiny(
                     dcode = dc
                     if dc >= 16u64 + ndirect {
                         let adj: u64 = dc - ndirect - 16u64
-                        if npostfix == 0u64 {
-                            let pk: u64 = DIST0_LUT[adj & 63u64].to_u64()
-                            let nb: u64 = pk & 31u64
-                            dist = (pk >> 5u64) + ndirect + (buffer & ((1u64 << nb) - 1u64))
-                            buffer >>= nb; bp += nb
-                        } else {
-                            let hc: u64 = adj >> npostfix
-                            let lc: u64 = adj & ((1u64 << (npostfix & 63u64)) - 1u64)
-                            let nb: u64 = 1u64 + (hc >> 1u64)
-                            let off: u64 = ((2u64 + (hc & 1u64)) << nb) - 4u64
-                            dist = ((off + (buffer & ((1u64 << (nb & 63u64)) - 1u64))) << npostfix) + lc + ndirect + 1u64
-                            buffer >>= nb; bp += nb
-                        }
+                        let hc: u64 = adj >> npostfix
+                        let lc: u64 = adj & ((1u64 << (npostfix & 63u64)) - 1u64)
+                        let nb: u64 = 1u64 + (hc >> 1u64)
+                        let off: u64 = ((2u64 + (hc & 1u64)) << nb) - 4u64
+                        dist = ((off + (buffer & ((1u64 << (nb & 63u64)) - 1u64))) << npostfix) + lc + ndirect + 1u64
+                        buffer >>= nb; bp += nb
                     } else if dc >= 16u64 {
                         dist = dc - 15u64
                     } else {

@@ -858,19 +858,60 @@ test "brotli fast-path LUTs, ring buffer, TINY_MLEN boundary, and overlap copies
     }
 }
 
-test "brotli DIST0_LUT, dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, and 64B copy" {
-    // 1. DIST0_LUT matches RFC 7932 NPOSTFIX=0 formula for adj 0..48 (and 0 padding 48..64).
-    for adj in 0u64..48u64 {
-        let nb: u64 = 1u64 + (adj >> 1u64)
-        let exp_base: u64 = ((2u64 + (adj & 1u64)) << nb) - 3u64
-        let pk: u64 = DIST0_LUT[adj].to_u64()
-        assert (pk & 31u64) == nb
-        assert (pk >> 5u64) == exp_base
-        assert exp_base >= 1u64
+test "brotli fused commands match sequential reads for all symbols and code widths" {
+    // Start seven bits into a byte: only 57 bits of the first refill are valid.
+    let input: [u8; 24] = b"\x93\x57\x9b\xdf\x24\x68\xac\xf0\xfe\xdc\xba\x98\x76\x54\x32\x10\x13\x57\x9b\xdf\x24\x68\xac\xf0"
+    let table: [u64; 2048] = [0; 2048]
+    let word = peek_bp(input, 7)
+    for width in 0u64..=MAX_BITS {
+        for sym in 0u64..CMD_SYMBOLS {
+            let entry = fuse_cmd((sym << 4) | width)
+            if width <= ROOT_BITS {
+                table[word & ROOT_MASK] = entry
+            } else {
+                table[word & ROOT_MASK] = (ROOT_SIZE << 4) | width
+                table[ROOT_SIZE + ((word >> ROOT_BITS) & bits_mask(width - ROOT_BITS))] = entry
+            }
+            let bp: u64 = 7
+            let buffer = word & ROOT_MASK
+            let limit: u64 = 0
+            let (ins, copy, tag) = decode_cmd_bp(input, table, mut bp, mut buffer, mut limit)
+            let b = Bits.empty()
+            let _ = take(input, mut b, 7 + width)?
+            let meta = CMD_LUT[sym]
+            assert ins == ((meta >> 16) & 0xffff) + take(input, mut b, (meta >> 9) & 31)?
+            assert copy == ((meta >> 32) & 0xffff) + take(input, mut b, (meta >> 4) & 31)?
+            assert tag == (meta >> 48)
+            assert bp == b.at * 8 - b.count && bp <= limit
+            assert (buffer & bits_mask(MAX_BITS)) == take(input, mut b, MAX_BITS)?
+        }
     }
-    for adj in 48u64..64u64 { assert DIST0_LUT[adj] == 0u32 }
+}
 
-    // 2. huff_build_u16 forward-prefix subtables with stale non-zero root_max + promote_lit10.
+test "brotli fast distances match the tail reader for every long code and postfix width" {
+    let input: [u8; 8] = b"\xf0\xde\xbc\x9a\x78\x56\x34\x12"
+    let pool: [u16; 256] = [0; 256]
+    let ring: [u64; 4] = [4, 11, 15, 16]
+    for postfix in 0u64..4 {
+        let direct = 15u64 << postfix
+        for adj in 0u64..(48u64 << postfix) {
+            let code = 16 + direct + adj
+            let bp: u64 = 3
+            let buffer = peek_bp(input, bp)
+            pool[buffer & ROOT_MASK] = ((code << 4) | 6).to_u16()
+            let (dc, dist) = decode_dist_bp(input, pool, ROOT_MASK, 0, postfix, direct, ring, 0, mut bp, mut buffer)
+            let b = Bits.empty()
+            let _ = take(input, mut b, 9)?
+            assert dc == code
+            assert dist == resolve_distance(input, 4, 11, 15, 16, mut b, code, postfix, direct)?
+            assert bp == b.at * 8 - b.count
+            assert (buffer & ROOT_MASK) == take(input, mut b, ROOT_BITS)?
+        }
+    }
+}
+
+test "brotli dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, and 64B copy" {
+    // 1. huff_build_u16 forward-prefix subtables with stale non-zero root_max + promote_lit10.
     // Canonical code with lengths 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,15 (Kraft sum = 1).
     let counts: [u16; 16] = [0u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 2u16]
     let syms: [u16; 16] = [0u16; 16]
@@ -922,7 +963,7 @@ test "brotli DIST0_LUT, dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, a
         assert tbl10[bits].to_u64() == e8
     }
 
-    // 3. build_utf8_ctx matches LUT_UTF8 and l_cmap across all 4*256 entries.
+    // 2. build_utf8_ctx matches LUT_UTF8 and l_cmap across all 4*256 entries.
     let l_cmap: [u32; 64] = [0u32; 64]
     for c in 0u64..64u64 { l_cmap[c] = (c * 256u64 + 128u64).to_u32() }
     let uctx: [u32; 1024] = [0u32; 1024]
@@ -935,7 +976,7 @@ test "brotli DIST0_LUT, dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, a
         }
     }
 
-    // 4. peek_bp / bp_to_bits across all bit offsets 0..7 and EOF boundary.
+    // 3. peek_bp / bp_to_bits across all bit offsets 0..7 and EOF boundary.
     let sample: [u8; 16] = b"\x13\x57\x9b\xdf\x24\x68\xac\xf0\xfe\xdc\xba\x98\x76\x54\x32\x10"
     for bp in 0u64..64u64 {
         let w: u64 = std.bytes.load_u64_le(sample, bp >> 3u64) >> (bp & 7u64)
@@ -948,7 +989,7 @@ test "brotli DIST0_LUT, dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, a
     let (ea, eb, ec): (u64, u64, u64) = bp_to_bits(sample, 128u64)
     assert ea == 16u64 && eb == 0u64 && ec == 0u64
 
-    // 5. copy_match_fast / copy_match_cold across dist 1..=68, clen 1..=70 (incl. 32/33/64 & slack < 64).
+    // 4. copy_match_fast / copy_match_cold across dist 1..=68, clen 1..=70 (incl. 32/33/64 & slack < 64).
     for dist in 1u64..69u64 {
         for clen in 1u64..71u64 {
             let mb: [u8; 256] = [0u8; 256]
@@ -962,7 +1003,7 @@ test "brotli DIST0_LUT, dirty huff_build_u16, promote_lit10, utf8_ctx, bitpos, a
     let tight: [u8; 95] = [0u8; 95]
     assert !copy_match_fast(mut tight, 32u64, 63u64, 32u64, 32u64)
 
-    // 6. Cross-SLICE_CHUNK (140,000 B > 2 * 65,536 B) decompression parity & multi-section stream.
+    // 5. Cross-SLICE_CHUNK (140,000 B > 2 * 65,536 B) decompression parity & multi-section stream.
     let c140: [u8; 49] = b"\x5b\xdf\x22\x02\x40\x0c\xbc\x46\x7a\x03\x8b\xc6\x06\x1a\xd0\xf6\x45\x15\x35\xca\x87\x65\x65\xea\x32\xe2\xcc\x39\x0d\x01\xb4\x73\xfb\x56\x4c\xdb\x0f\xca\xb8\x90\x4a\x1b\xeb\xe0\x43\x4c\xb9\x10\x50"
     let g140: Vec<u8> = decompress(c140, DEFAULT_MAX_OUT)?
     assert g140.len() == 140000u64

@@ -51,22 +51,6 @@ priv fn build_lut_utf8() -> [u16; 256] {
     out
 }
 
-/// Packed `(base << 5) | nbits` for `NPOSTFIX == 0` distance codes (`adj = dc - ndirect - 16 < 48`).
-priv const DIST0_LUT: [u32; 64] = build_dist0_lut()
-
-@overflow(wrap)
-priv fn build_dist0_lut() -> [u32; 64] {
-    let out: [u32; 64] = [0u32; 64]
-    let adj: u64 = 0u64
-    while adj < 48u64 {
-        let nb: u64 = 1u64 + (adj >> 1u64)
-        let base: u64 = ((2u64 + (adj & 1u64)) << nb) - 3u64
-        out[adj] = ((base << 5u64) | nb).to_u32()
-        adj += 1u64
-    }
-    out
-}
-
 /// Ring-buffer offset (`0..=3`) and signed delta (`-3..=3`) for distance codes `0..16`
 /// (RFC 7932 section 4), derived from `SHORT_DELTA` so short distances decode branchlessly.
 priv const DIST_ROFF: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
@@ -86,9 +70,9 @@ priv fn build_dist_delta() -> [i8; 16] {
 
 /// Packed command metadata indexed by `cmd & 1023` (bits 0..3 stay zero for the code length):
 /// bits 4..8 copy extra, 9..13 insert extra, bit 14 explicit distance (`cmd >= 128`), bit 15
-/// mid-refill needed (`i_ex + c_ex > 25`), bits 16..31 insert base, bits 32..47 copy base,
+/// tiny decoder mid-refill (`i_ex + c_ex > 25`), bits 16..31 insert base, bits 32..47 copy base,
 /// bits 48..50 explicit-distance tag (`0` implicit, else `1 + distance_context(c_off)`; valid
-/// because RFC 7932 `COPY_OFF` entries `2, 3, 4` all have `COPY_EXTRA == 0`).
+/// because RFC 7932 `COPY_OFF` entries `2, 3, 4` all have `COPY_EXTRA == 0`). The fused table adds bit offsets in [[fuse_cmd]].
 priv const CMD_LUT: [u64; 1024] = build_cmd_lut()
 
 @overflow(wrap)

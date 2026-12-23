@@ -241,21 +241,25 @@ priv fn decode_cmd_bp(
     } else {
         root
     }
-    let cl: u64 = pack & 15u64
-    buffer >>= cl
-    let iex: u64 = (pack >> 9u64) & 31u64
-    let cex: u64 = (pack >> 4u64) & 31u64
-    let ilen: u64 = ((pack >> 16u64) & 0xffffu64) + (buffer & ((1u64 << (iex & 63u64)) - 1u64))
-    buffer >>= iex
-    bp += cl + iex
-    if (pack & (1u64 << 15u64)) != 0u64 {
-        buffer = peek_bp(input, bp)
-        rlim = bp + 42u64
+    let cl: u64 = pack & 15
+    let iex: u64 = (pack >> 9) & 31
+    let cex: u64 = (pack >> 4) & 31
+    let ilen: u64 = ((pack >> 16) & 0xffff) + ((buffer >> cl) & ((1u64 << iex) - 1))
+    let copy_at: u64 = pack >> 58
+    let total: u64 = (pack >> 52) & 63
+    // A refill supplies at least 57 bits. Leave 15 for the next symbol,
+    // refilling at the copy field only for commands wider than 42 bits.
+    let copy_bits: u64 = buffer >> copy_at
+    if total > 42 {
+        copy_bits = peek_bp(input, bp + copy_at)
+        rlim = bp + copy_at + 42
+        buffer = copy_bits >> cex
+    } else {
+        buffer >>= total
     }
-    let clen: u64 = ((pack >> 32u64) & 0xffffu64) + (buffer & ((1u64 << (cex & 63u64)) - 1u64))
-    buffer >>= cex
-    bp += cex
-    (ilen, clen, pack >> 48u64)
+    let clen: u64 = ((pack >> 32) & 0xffff) + (copy_bits & ((1u64 << cex) - 1))
+    bp += total
+    (ilen, clen, (pack >> 48) & 7)
 }
 
 /// Inline lookup of one explicit distance from power-of-two-sized `pool` (`pmask == pool.len - 1`).
@@ -290,9 +294,10 @@ priv fn decode_dist_bp(
     let dist: u64 = if dc >= 16u64 + ndirect {
         let adj: u64 = dc - ndirect - 16u64
         if npostfix == 0u64 {
-            let pk: u64 = DIST0_LUT[adj & 63u64].to_u64()
-            let nb: u64 = pk & 31u64
-            let d: u64 = (pk >> 5u64) + ndirect + (buffer & ((1u64 << nb) - 1u64))
+            // Derive the width directly so the next symbol doesn't wait on a table load.
+            let nb = 1 + (adj >> 1)
+            let base = ((2 + (adj & 1)) << nb) - 3
+            let d = base + ndirect + (buffer & bits_mask(nb))
             buffer >>= nb
             bp += nb
             d

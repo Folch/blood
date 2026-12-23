@@ -851,6 +851,18 @@ priv fn pool_read_code(
     base.to_u32()
 }
 
+/// The fast reader can extract both lengths and advance the cursor independently.
+/// Bits 52..=57 hold the whole command width and bits 58..=63 the offset of the copy
+/// extra bits. Each fits in six bits (15 code bits plus at most 24 + 24 extra).
+@inline(always)
+@overflow(wrap)
+priv fn fuse_cmd(e: u64) -> u64 {
+    let pack = CMD_LUT[(e >> 4) & 1023] | (e & 15)
+    let copy_at = (e & 15) + ((pack >> 9) & 31)
+    let total = copy_at + ((pack >> 4) & 31)
+    pack | (total << 52) | (copy_at << 58)
+}
+
 /// Fuses a packed `u16` command table (`src[0..sz]`) with `CMD_LUT[sym]` into `dst[0..sz]`,
 /// keeping subtable root links (`low4 > ROOT_BITS`) verbatim.
 @inline
@@ -861,12 +873,12 @@ priv fn fuse_cmd_table(src: [u16], sz: u64, mut dst: [u64]) {
     while i < ROOT_SIZE {
         let e: u64 = src[i].to_u64()
         let low: u64 = e & 15u64
-        dst[i] = if low <= ROOT_BITS { CMD_LUT[(e >> 4u64) & 1023u64] | low } else { e }
+        dst[i] = if low <= ROOT_BITS { fuse_cmd(e) } else { e }
         i += 1u64
     }
     while i < sz {
         let e: u64 = src[i].to_u64()
-        dst[i] = CMD_LUT[(e >> 4u64) & 1023u64] | (e & 15u64)
+        dst[i] = fuse_cmd(e)
         i += 1u64
     }
 }
