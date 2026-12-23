@@ -1472,7 +1472,9 @@ priv fn pull_kind_from_code(code: u8) -> std.json.Kind {
 
 @cold
 priv fn pull_bad_surrogates(src: [u8], surrogates: std.json.Surrogates, move e: std.json.Bad) -> std.json.Bad {
-    if (surrogates is .Reject) && (e.found is .End) && e.at < src.len && src[e.at] == '"' && !json_is_truncated_string(src, e.at, .Reject) {
+    if (surrogates is .Reject) && (e.found is .End) && e.at < src.len()
+        && src[e.at] == '"' && !json_is_truncated_string(src, e.at, .Reject)
+    {
         e.found = .Other
     }
     e

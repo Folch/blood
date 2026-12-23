@@ -3178,6 +3178,11 @@ test "get_str_bytes and get_str match across escapes, surrogates, and raw-byte b
     let rbb = bad_bytes_sig(raw_bad_esc)
     assert !rbs.0 && !rbb.0 && rbs.2 == 0u64 && rbb.2 == 0u64 && rbs.3 == std.json.Token.Str && rbb.3 == std.json.Token.Str
 
+    let raw_trunc: [u8; 2] = ['"', 'a']
+    let rts = bad_str_sig(raw_trunc)
+    let rtb = bad_bytes_sig(raw_trunc)
+    assert !rts.0 && !rtb.0 && rts.2 == 0 && rtb.2 == 0 && rts.3 == std.json.Token.End && rtb.3 == std.json.Token.End
+
     let raw_unclosed: [u8; 2] = ['"', 0xffu8]
     let rus = bad_str_sig(raw_unclosed)
     let rub = bad_bytes_sig(raw_unclosed)

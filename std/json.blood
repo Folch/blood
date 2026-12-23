@@ -73,7 +73,7 @@ priv fn json_utf8_str(bytes: [u8]) -> str {
 
 /// One piece of JSON text. [[std.json.lex]] returns `End` between tokens at end of input
 /// and `Other` for malformed or incomplete tokens. Only [[std.json.Bad]] uses `Missing`
-/// for a required field without a default.
+/// for a required field without a default or an absent array element.
 @derive(std.Eq, std.Show, Copy)
 pub enum std.json.Token {
     Open,
@@ -238,7 +238,13 @@ priv fn put_utf8_scalar(mut dst: [u8], at: u64, c: u32) -> u64 {
 /// quote and `end_q` is the offset past the closing `"`, advancing `at` to `end_q`. On failure
 /// resets `at` to the opening quote.
 @inline(always) @overflow(wrap)
-priv fn scan_quoted_str(bytes: [u8], mut at: u64, start: u64, first_stop: u64, surrogates: std.json.Surrogates) -> (u64, u64) fails { std.json.Bad } {
+priv fn scan_quoted_str(
+    bytes: [u8],
+    mut at: u64,
+    start: u64,
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+) -> (u64, u64) fails { std.json.Bad } {
     let n: u64 = bytes.len
     let first_esc: u64 = std.json.find_escape(bytes, first_stop)
     if first_esc >= n || bytes[first_esc] < ' ' {
@@ -495,7 +501,9 @@ pub fn std.json.get_str(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } 
 /// `ncdu` export names a file by its raw bytes, and refusing them would reject a whole export
 /// over one name. It answers **bytes**, never a `str`: a Blood `str` is always UTF-8, so handing
 /// these bytes out as one would trap the first `std.path` slice over `0x80..0xBF`. A display
-/// layer escapes or replaces them ([[std.bytes.is_valid_utf8]]).
+/// layer escapes or replaces them ([[std.bytes.is_valid_utf8]]). An unclosed string still applies
+/// the same strict UTF-8 prefix rule as [[std.json.get_str]]: valid UTF-8 prefixes report `End`,
+/// while non-UTF-8 bytes in an unclosed string report `Other`.
 @overflow(wrap)
 pub fn std.json.get_str_bytes(bytes: [u8], mut at: u64) -> std.bytes.Bytes fails { std.json.Bad } {
     let n: u64 = bytes.len
@@ -890,7 +898,7 @@ priv fn json_object_next_key(bytes: [u8], mut r: JsonObjectReader) -> Option<str
     if r.empty { return .None }
     let at: u64 = r.at
     let ks = std.json.skip_ws(bytes, at)
-    if ks < bytes.len && bytes[ks] != '"' {
+    if ks < bytes.len() && bytes[ks] != '"' {
         let pos = ks
         let bad = json_bad_punct_at(bytes, mut pos, ks, "str")
         r.at = pos
@@ -986,10 +994,9 @@ impl<T: std.Json> std.Json for std.Map<str, T> {
 
 @inline
 priv fn lex_punct_token(bytes: [u8], mut at: u64) -> std.json.Token fails { std.json.Bad } {
-    let start = at
     let t = std.json.lex(bytes, mut at)
     if t is .End | .Other {
-        fail std.json.Bad { at: std.json.skip_ws(bytes, start), field: .None, expected: "a JSON value", found: t }
+        fail std.json.Bad { at, field: .None, expected: "a JSON value", found: t }
     }
     t
 }

@@ -966,7 +966,7 @@ priv fn pretty_fail_err(bytes: [u8], pos: u64, kind: PrettyErrKind) -> std.json.
     let p: u64 = pos
     match kind {
         .Value | .None => json_bad_at(bytes, mut p, pos, "a JSON value"),
-        .Key => if pos < bytes.len && bytes[pos] == '"' {
+        .Key => if pos < bytes.len() && bytes[pos] == '"' {
             json_bad_str_at(bytes, pos, "str", .Replace)
         } else { json_bad_punct_at(bytes, mut p, pos, "str") },
         .Colon => json_bad_punct_at(bytes, mut p, pos, "`:`"),

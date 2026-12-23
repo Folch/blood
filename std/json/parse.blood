@@ -673,11 +673,13 @@ pub fn std.json.lex(bytes: [u8], mut at: u64) -> std.json.Token {
     lex_with_delim(bytes, mut at, .InContainer)
 }
 
-// Retry only failed scans where a token can start. A prefix is truncated if
-// appending bytes could complete it without changing any byte already read.
+// Separate cold-path truncation scanners: run only after a scan fails where a
+// token can start, keeping hot lex/scan loops free of EOF-prefix tracking. A
+// prefix is truncated if appending bytes could complete it without changing any
+// byte already read.
 @cold @overflow(wrap)
 priv fn std.json.is_truncated_string(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool {
-    let n = bytes.len
+    let n = bytes.len()
     if start >= n || bytes[start] != '"' { return false }
     let i = start + 1
     loop {
@@ -700,17 +702,19 @@ priv fn std.json.is_truncated_string(bytes: [u8], start: u64, surrogates: std.js
             continue
         }
         let d0: u8 = 0
+        let d1: u8 = 0
         for j in 2u64..6 {
             if n - i <= j { return true }
             let d = std.enc.HEX_VALUES[bytes[i + j].to_u64()]
             if d >= 16 { return false }
             if j == 2 { d0 = d }
-            else if j == 3 && (surrogates is .Reject) && d0 == 13 && d >= 12 { return false }
+            else if j == 3 {
+                d1 = d
+                if (surrogates is .Reject) && d0 == 13 && d1 >= 12 { return false }
+            }
         }
-        if surrogates is .Replace { i += 6; continue }
-        let hi = decode_hex4_raw(bytes, i + 2)
         i += 6
-        if hi >= 0xd800 && hi < 0xdc00 {
+        if (surrogates is .Reject) && d0 == 13 && d1 >= 8 && d1 < 12 {
             // A high surrogate must be followed by \uDC00..\uDFFF.
             if i == n { return true }
             if bytes[i] != '\\' { return false }
@@ -728,7 +732,7 @@ priv fn std.json.is_truncated_string(bytes: [u8], start: u64, surrogates: std.js
 
 @cold @overflow(wrap)
 priv fn is_truncated_number(bytes: [u8], start: u64) -> bool {
-    let n = bytes.len
+    let n = bytes.len()
     let i = start
     if i >= n { return false }
     if bytes[i] == '-' {
@@ -760,17 +764,17 @@ priv fn is_truncated_number(bytes: [u8], start: u64) -> bool {
 // The caller already matched the first byte.
 @cold @overflow(wrap)
 priv fn is_literal_prefix(bytes: [u8], start: u64, word: [u8]) -> bool {
-    let rem = bytes.len - start
-    if rem == 0 || rem >= word.len { return false }
-    for i in 1u64..rem {
+    let rem = bytes.len() - start
+    if rem == 0 || rem >= word.len() { return false }
+    for i in 1..rem {
         if bytes[start + i] != word[i] { return false }
     }
     true
 }
 
-@cold @overflow(wrap)
+@cold
 priv fn std.json.is_truncated_token(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool {
-    if start >= bytes.len { return false }
+    if start >= bytes.len() { return false }
     let c = bytes[start]
     if c == '"' { std.json.is_truncated_string(bytes, start, surrogates) }
     else if c == '-' || is_ascii_digit_fast(c) { is_truncated_number(bytes, start) }
@@ -781,10 +785,14 @@ priv fn std.json.is_truncated_token(bytes: [u8], start: u64, surrogates: std.jso
 }
 
 @cold
-priv fn json_is_truncated_string(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool { std.json.is_truncated_string(bytes, start, surrogates) }
+priv fn json_is_truncated_string(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool {
+    std.json.is_truncated_string(bytes, start, surrogates)
+}
 
 @cold
-priv fn json_is_truncated_token(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool { std.json.is_truncated_token(bytes, start, surrogates) }
+priv fn json_is_truncated_token(bytes: [u8], start: u64, surrogates: std.json.Surrogates) -> bool {
+    std.json.is_truncated_token(bytes, start, surrogates)
+}
 
 @cold
 priv fn json_bad_str_at(bytes: [u8], pos: u64, expected: str, surrogates: std.json.Surrogates) -> std.json.Bad {

@@ -3235,6 +3235,9 @@ priv fn check_string_failure(src: [u8], token: std.json.Token) needs { std.test.
     let offset: u64 = 0
     assert try { let _ = std.json.get_str(src, mut offset)?; false }
         catch { e => e.at == 0 && e.found == token }
+    let boff: u64 = 0
+    assert try { let _ = std.json.get_str_bytes(src, mut boff)?; false }
+        catch { e => e.at == 0 && e.found == token }
     assert try { let _ = std.json.Value.parse_bytes(src)?; false }
         catch { e => e.at == 0 && e.found == token }
     // Doc reports invalid UTF-8 as Str when it reaches EOF before any escape.
@@ -3263,6 +3266,7 @@ test "JSON truncated strings require valid escapes and UTF-8 prefixes" {
     // A closing quote before four hex digits makes the escape malformed.
     check_raw_skip_err("\"\\u12\"", 0, .Other)
     check_decode_failure<str>("\"\\u12\"", 0, .Str)
+    check_string_failure(['"', 'a'], .End)
     check_string_failure(['"', 0xc3], .End)
     check_string_failure(['"', 0xe0, 0xa0], .End)
     check_string_failure(['"', 0xe2, 0x82], .End)

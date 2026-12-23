@@ -358,7 +358,7 @@ priv fn json_expect(mut b: std.meta.Builder, cx: JsonCx, token: str, expected: s
             let got: $(tt) = $(cx.lex)($bytes, mut $at);
             match got {
                 $tok.$token => (),
-                $tok.End | $tok.Other => fail $bad { at: $(cx.skip)($bytes, start), field: $fnone, expected: "a JSON value", found: got },
+                $tok.End | $tok.Other => fail $bad { at: $at, field: $fnone, expected: "a JSON value", found: got },
                 other => fail $bad { at: start, field: $fnone, expected: $expected, found: other },
             }
         }
@@ -413,8 +413,8 @@ priv fn json_plain_ascii(s: str) -> bool {
     true
 }
 
-// On Other, retry only a quoted key or variant name. The lexer leaves the
-// reader at the opening quote; the skipper advances a private copy.
+// On Other, reclassify a failed quoted object key via `skip_value` on a local
+// copy of `pos` (returns `End` if truncated, `Other` otherwise).
 priv fn json_fail_str_tok(mut b: std.meta.Builder, cx: JsonCx, pos: std.meta.Expr) -> std.meta.Expr {
     let (u, tok) = (cx.u64_ty, cx.token)
     let bytes = std.meta.param(mut b, 0)
