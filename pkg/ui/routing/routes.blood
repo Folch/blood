@@ -307,7 +307,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     if target.window != r.window { return }
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
-    if h.kind is .Button { r.staged.tabs.push(target) }
+    if h.kind is .Button && target.action != Action.Secondary.to_u32() { r.staged.tabs.push(target) }
     if h.kind is .Scroll {
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
     } else if target.action == Action.Field.to_u32() {
@@ -537,7 +537,14 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
         }
     }
     for overlay in r.overlays { r.scratch.rows.push(overlay) }
-    let hover = if pick_hover { ui.authority.pick(r.scratch, .Control, px, py) } else { .None }
+    let hover: Option<ui.authority.Pick> = if pick_hover {
+        match pick_primary_below(r.scratch, .Control, px, py, r.scratch.rows.len()) {
+            .Some((p, _)) => .Some(p)
+            .None => .None
+        }
+    } else {
+        .None
+    }
     if !latch.prepare(mut r.scratch) {
         r.scratch.rows.clear()
         r.scratch.fields.clear()
@@ -654,6 +661,7 @@ pub fn Scene.confirm_present<Msg>(mut w: Scene<Msg>, receipt: ui.authority.Submi
 @budget(max_heap_allocs: 0)
 pub fn Scene.control<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<ui.authority.Pick> {
     let p = ui.authority.lookup(w.latch.routes(), id.bits)?
+    if p.target.action == ui.engine.Action.Secondary.to_u32() { return .None }
     if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
 }
 
@@ -672,6 +680,19 @@ priv fn has_live_route(table: ui.authority.RouteTable, lane: ui.authority.Lane, 
     false
 }
 
+@budget(max_heap_allocs: 0)
+fn pick_primary_below(table: ui.authority.RouteTable, lane: ui.authority.Lane, x: f32, y: f32, before: u64) -> Option<(ui.authority.Pick, u64)> {
+    let cursor = before
+    loop {
+        let (p, idx) = ui.authority.pick_below(table, lane, x, y, cursor)?
+        if lane == .Control && p.target.action == Action.Secondary.to_u32() {
+            cursor = idx
+            continue
+        }
+        return .Some((p, idx))
+    }
+}
+
 /// Freeze the event's enclosing handlers before the first callback. Only the
 /// front control needs to contain the point: an unclipped child can overflow
 /// its parent. A modal blocker still ends the search in either layer.
@@ -680,7 +701,7 @@ priv fn collect_hover_path(mut path: Vec<InputTarget>, routes: ui.authority.Rout
     frame: FrameData, displayed: ui.authority.RouteTable, a: ui.authority.ControlRegistry, m: Membership, x: f32, y: f32) {
     path.clear()
     if frame.inputs.is_empty() { return }
-    let .Some((top, row)) = ui.authority.pick_below(routes, .Control, x, y, routes.rows.len()) else { return }
+    let .Some((top, row)) = pick_primary_below(routes, .Control, x, y, routes.rows.len()) else { return }
     if ui.authority.admit(a, top) is .None { return }
     let frozen = routes.stamp != displayed.stamp
     if frozen && !has_live_route(displayed, .Control, top.target) { return }
@@ -733,12 +754,13 @@ fn Scene.capture_hover_path<Msg>(mut w: Scene<Msg>, x: f32, y: f32) {
 @budget(max_heap_allocs: 0)
 pub fn Scene.pick<Msg>(w: Scene<Msg>, lane: ui.authority.Lane, x: f32, y: f32) -> Option<ui.authority.Pick> {
     if !w.routing.pointer_frozen {
-        let p = ui.authority.pick(w.latch.routes(), lane, x, y)?
+        let table = w.latch.routes()
+        let .Some((p, _)) = ui.engine.pick_primary_below(table, lane, x, y, table.rows.len()) else { return .None }
         return if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
     }
     // Keep the frozen stamp intact so `dispatch_pick` reads the displayed binding block rather than
     // a newly stepped one, while requiring live authority and a matching route in the same lane.
-    let p = ui.authority.pick(w.routing.pointer_routes, lane, x, y)?
+    let .Some((p, _)) = ui.engine.pick_primary_below(w.routing.pointer_routes, lane, x, y, w.routing.pointer_routes.rows.len()) else { return .None }
     if ui.authority.admit(w.authority, p) is .None { return .None }
     if ui.engine.has_live_route(w.latch.routes(), lane, p.target) { .Some(p) } else { .None }
 }
@@ -879,9 +901,9 @@ fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64, mask:
     let cursor = before
     loop {
         let hit = if w.routing.pointer_frozen {
-            ui.authority.pick_below(w.routing.pointer_routes, .Control, x, y, cursor)
+            ui.engine.pick_primary_below(w.routing.pointer_routes, .Control, x, y, cursor)
         } else {
-            ui.authority.pick_below(w.latch.routes(), .Control, x, y, cursor)
+            ui.engine.pick_primary_below(w.latch.routes(), .Control, x, y, cursor)
         }
         let .Some((picked, idx)) = hit else { return .None }
         if ui.authority.admit(w.authority, picked) is .None { return .None }
@@ -892,6 +914,33 @@ fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64, mask:
             if w.input_rect_for(picked.target.owner.key) is .Some(rect) {
                 return .Some((picked, rect, idx))
             }
+        }
+        cursor = idx
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.InputTarget, x: f32, y: f32) -> bool {
+    let cursor = w.pointer_routes_len()
+    loop {
+        let hit = if w.routing.pointer_frozen {
+            ui.engine.pick_primary_below(w.routing.pointer_routes, .Control, x, y, cursor)
+        } else {
+            ui.engine.pick_primary_below(w.latch.routes(), .Control, x, y, cursor)
+        }
+        let .Some((picked, idx)) = hit else { return false }
+        if ui.authority.admit(w.authority, picked) is .None { return false }
+        if w.routing.pointer_frozen && !ui.engine.has_live_route(w.latch.routes(), .Control, picked.target) {
+            return false
+        }
+        if picked.target.owner == target.owner
+            && picked.target.window == target.window
+            && picked.target.epoch == target.epoch {
+            return w.input_rect_for(target.owner.key) is .Some(_)
+        }
+        if ui.engine.member_wants_input(w.members, picked.target.owner, ui.INPUT_DOWN)
+            && w.input_rect_for(picked.target.owner.key) is .Some(_) {
+            return false
         }
         cursor = idx
     }

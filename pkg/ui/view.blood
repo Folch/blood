@@ -1583,17 +1583,18 @@ pub fn View.on_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
 /// text-field `Button`).
 ///
 /// Calling `on_right_click` again on the same node replaces its message in place without touching
-/// `View.on_click`. Dispatches `msg` directly from the confirmed route projection on a right-button
-/// `Input.Down` without running a scratch `draw` probe (unlike `View.on_input`). When a
-/// `View.on_input` or `View.on_input_masked` handler covering `INPUT_DOWN` lies at or above this
-/// node, it runs first and wins if it returns `.Send` or `.Take`; if it is absent, omits
-/// `INPUT_DOWN`, or returns `.Pass`, this handler fires (stopping at modal blockers and revoked
-/// controls).
+/// `View.on_click`. A right-click-only node does not enter `Tab`/focus order, does not become
+/// clickable in accessibility, and does not intercept primary (left) clicks or hover. Dispatches
+/// `msg` directly from the confirmed route projection on a right-button `Input.Down` without
+/// running a scratch `draw` probe (unlike `View.on_input`). When a `View.on_input` or
+/// `View.on_input_masked` handler covering `INPUT_DOWN` lies at or above this node, it runs first
+/// and wins if it returns `.Send` or `.Take`; if it is absent, omits `INPUT_DOWN`, or returns
+/// `.Pass`, this handler fires (stopping at modal blockers and revoked controls).
 ///
 /// Native desktop shells currently emit only left-button `EV_DOWN`/`EV_UP` (macOS forwards right
 /// clicks to AppKit; X11, Wayland, and Win32 drop non-left buttons); right-button presses reach
 /// this handler whenever delivered on the wire (`InputMeta { button: ui.Button.Right }` or
-/// `EV_DOWN` with `BUTTON_MASK` set to `1`).
+/// `EV_DOWN` with `mods: 1u32 << ui.engine.BUTTON_SHIFT`).
 pub fn View.on_right_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
     let .Some(node) = last_scoped_node(v) else { return }
     let ix = node.to_u64()
@@ -1984,6 +1985,7 @@ pub const INPUT_REPLY_NONE: u8 = 0u8
 pub const INPUT_REPLY_SEND: u8 = 1u8
 pub const INPUT_REPLY_TAKE: u8 = 2u8
 pub const INPUT_REPLY_PASS: u8 = 3u8
+pub const INPUT_REPLY_MASKED: u8 = 4u8
 
 pub struct InputRequest {
     key: u64
@@ -2185,6 +2187,7 @@ pub fn take_input_event<Msg>(mut v: ui.View<Msg>, mask: ui.InputMask) -> Option<
             if mask.intersects(ui.InputMask.for_kind(r.event.kind)) {
                 .Some(move r.event)
             } else {
+                v.input_reply = ui.engine.INPUT_REPLY_MASKED
                 .None
             }
         } else {

@@ -3,7 +3,7 @@
 namespace ui.engine
 
 @derive(Eq, Copy)
-pub enum Action { Scope, Press, Field, Scroll, Shortcut }
+pub enum Action { Scope, Press, Field, Scroll, Shortcut, Secondary }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -14,6 +14,7 @@ pub fn Action.to_u32(a: Action) -> u32 {
         .Field => 2u32
         .Scroll => 3u32
         .Shortcut => 4u32
+        .Secondary => 5u32
     }
 }
 
@@ -131,9 +132,13 @@ fn role_tag(d: Decl, i: u64) -> Action {
     if d.kind[i] is .Scroll { return .Scroll }
     if d.msg[i] is .Some(_) { return .Press }
     if d.kind[i] is .Button {
-        if is_draggable_node(d, i) || is_right_click_node(d, i) { .Press } else { .Field }
-    } else if is_draggable_node(d, i) || is_input_handler_node(d, i) || is_right_click_node(d, i) {
+        if is_draggable_node(d, i) { .Press }
+        else if is_right_click_node(d, i) { .Secondary }
+        else { .Field }
+    } else if is_draggable_node(d, i) || is_input_handler_node(d, i) {
         .Press
+    } else if is_right_click_node(d, i) {
+        .Secondary
     } else {
         .Scope
     }
@@ -691,7 +696,7 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
         && !(p.stamp.rev <= w.image_boundary && w.eph.focus_owner == .Some(p.target.owner))
     // Offscreen controls have no displayed route; read the live lifetime.
     let live = w.authority.right(id.bits)
-    let retired = !(live is .Some(r) && r.enabled)
+    let retired = !(live is .Some(r) && r.enabled && r.target.action != ui.engine.Action.Secondary.to_u32())
     let replaced = live is .Some(r) && w.eph.focus_owner is .Some(o)
         && o.key == id.bits && o != r.target.owner
     if lost || retired || replaced {

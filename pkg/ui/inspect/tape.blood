@@ -202,7 +202,7 @@ pub fn Tape.run_with<A, Msg: std.Clone + std.Storable, S: ui.engine.Backend, T: 
                     let sink = ui.dispatch_prepare(mut w)
                     let sink2 = on(mut app, move msg, move sink)
                     ui.dispatch_enqueue(mut w, move sink2)
-                    pump = ui.dispatch_next_pump(mut w, drv.cmd_floor())
+                    pump = drv.after_on(mut w)
                     continue
                 }
             }

@@ -617,6 +617,12 @@ pub fn has_any_disabled(decl: ui.engine.Decl) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
+fn has_any_right_click(decl: ui.engine.Decl) -> bool {
+    for mk in decl.marks { if mk.right_click is .Some(_) { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
 priv fn node_has_disabled_mark(decl: ui.engine.Decl, node: u64) -> bool {
     for mk in decl.marks {
         if mk.node.to_u64() == node && (mk.flags & ui.DISABLED) != 0u8 { break true }
@@ -647,7 +653,7 @@ fn is_container(k: ui.engine.Kind) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
     !(k is ui.engine.Kind.Scroll) && (k is ui.engine.Kind.Button
-        || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i) || is_right_click_node(decl, i))))
+        || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i))))
 }
 
 /// Point hits already stop at backdrops. Remove buttons hidden entirely behind
@@ -701,7 +707,7 @@ namespace ui
 /// only the enablement filter lifted. Never mutate the window's hit list.
 @budget(max_heap_allocs: 0)
 pub fn Scene.project_controls<Msg>(w: ui.Scene<Msg>, mut out: ui.engine.Projected) {
-    if ui.engine.has_any_disabled(w.slab.v.decl) {
+    if ui.engine.has_any_disabled(w.slab.v.decl) || (w.slab.v.decl.has_routes && ui.engine.has_any_right_click(w.slab.v.decl)) {
         ui.engine.project_frame(w.slab.v.decl, w.slab.shown, ui.engine.Projection.Accessibility, mut out)
     } else {
         out.hits.clear()
@@ -745,7 +751,8 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
         let run = live && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button)
         if live && std.f32.is_finite(alpha) && alpha > 0.0 {
             let clickable = is_clickable(decl, i, k)
-            let interactive = clickable || k is ui.engine.Kind.Scroll
+            let right_only = !(mode is .Accessibility) && !clickable && !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_right_click_node(decl, i)
+            let interactive = clickable || right_only || k is ui.engine.Kind.Scroll
             let backdrop = any_overlay && is_modal_backdrop(decl, i)
             if interactive || backdrop {
                 let clipped = clip_to(clip, at)
@@ -757,7 +764,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
                     let hit_clip = if ui.has_clip_radii(cr) { clip } else { ui.Rect.zero() }
                     let hit_radii = if ui.has_clip_radii(cr) { ui.CornerRadii.from_array(cr) } else { ui.CornerRadii.zero() }
                     if interactive && !disabled {
-                        let hit_kind = if clickable { ui.engine.Kind.Button } else { k }
+                        let hit_kind = if clickable || right_only { ui.engine.Kind.Button } else { k }
                         out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: hit_kind, overlay, blocks: backdrop, clip: hit_clip, clip_radii: hit_radii })
                     } else if backdrop {
                         out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: ui.engine.Kind.Col { align: ui.Align.Start }, overlay: true, blocks: true, clip: hit_clip, clip_radii: hit_radii })

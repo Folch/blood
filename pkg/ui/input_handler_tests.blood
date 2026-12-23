@@ -3473,7 +3473,7 @@ priv fn m2b_drive_meta_with<A, Msg: std.Clone + std.Storable>(
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
                 ui.dispatch_enqueue(mut w, move sink2)
-                pump = ui.dispatch_next_pump(mut w, drv.cmd_floor())
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -3593,11 +3593,11 @@ test "InputMask combinators and on_input_masked empty/duplicate registration" {
     })
     pv.on_input_masked(ui.InputMask.from_bits(ui.INPUT_WHEEL), |move _e| .Send(.Key { tag: 1u8 }))
     assert pv.request_consumed && pv.probe_target_seen
-    assert pv.input_reply == ui.engine.INPUT_REPLY_NONE
+    assert pv.input_reply == ui.engine.INPUT_REPLY_MASKED
     assert pv.reply is .None && pv.input_request is .None
     pv.on_input_masked(ui.InputMask.from_bits(ui.INPUT_MOVE), |move _e| .Send(.Key { tag: 2u8 }))
     assert pv.decl.marks.len() == 1u64 && pv.decl.marks[0u64].input_mask == ui.INPUT_WHEEL
-    assert pv.input_reply == ui.engine.INPUT_REPLY_NONE && pv.reply is .None
+    assert pv.input_reply == ui.engine.INPUT_REPLY_MASKED && pv.reply is .None
     pv.finish_build()
 }
 
@@ -3617,7 +3617,6 @@ test "on_input_masked skips probe draws for unselected events and nested masks" 
     let .Some(wr) = w.rect_of(wheel_id) else { assert false; return }
     let .Some(pr) = w.rect_of(plain_id) else { assert false; return }
     let .Some(ir) = w.rect_of(inner_id) else { assert false; return }
-    let .Some(or) = w.rect_of(outer_id) else { assert false; return }
     let wx = wr.x + wr.w * 0.5
     let wy = wr.y + wr.h * 0.5
     let px = pr.x + pr.w * 0.5
@@ -4446,6 +4445,461 @@ test "consecutive Cmds.send chains drain depth-first before draw and stop at non
     assert happ.order == [1u8, 2u8, 3u8, 4u8]
     assert m2b_box_value(draw_box) == 1u64
     assert m2b_box_value(probe_box) == 0u64
+}
+
+priv struct M2bRcApp {
+    probe_draws: u64 = 0u64
+    memo_runs: u64 = 0u64
+    hits: Vec<u8> = []
+    mode: u8 = 0u8
+    extra_prefix: bool = false
+}
+
+priv fn m2b_rc_on(mut s: M2bRcApp, move msg: M2bRightMsg, move cmds: ui.Cmds<M2bRightMsg>) -> ui.Cmds<M2bRightMsg> {
+    match move msg {
+        .Hit { tag } => {
+            if tag == 4u8 {
+                cmds.focus(ui.key("root").child("parent").child("child"))
+            } else {
+                s.hits.push(tag)
+            }
+        }
+    }
+    cmds
+}
+
+priv fn m2b_rc_node_draw(s: M2bRcApp, mut v: ui.View<M2bRightMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.col("root", ui.Box { w: .Fixed(320.0), h: .Fixed(240.0) }, |mut v| {
+        v.col("parent", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+            v.rect("child", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_right_click(.Hit { tag: 2u8 })
+        })
+        v.on_click(.Hit { tag: 1u8 })
+        v.button_box("btn", "B", .Fixed(80.0), .Fixed(30.0), ui.StyleId.none(), .Hit { tag: 3u8 })
+    })
+}
+
+priv fn m2b_rc_memo_draw(s: M2bRcApp, mut v: ui.View<M2bRightMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.col("root", ui.Box { w: .Fixed(240.0), h: .Fixed(160.0) }, |mut v| {
+        if s.extra_prefix {
+            v.rect("pre", ui.Box { w: .Fixed(100.0), h: .Fixed(30.0) })
+            v.on_click(.Hit { tag: 99u8 })
+        }
+        v.col_rev("memo", 1u64, ui.Box { w: .Fixed(120.0), h: .Fixed(60.0) }, |mut v| {
+            m2b_box_inc(s.memo_runs)
+            v.rect("mhit", ui.Box { w: .Fixed(100.0), h: .Fixed(50.0) })
+            v.on_right_click(.Hit { tag: 77u8 })
+        })
+    })
+}
+
+priv fn m2b_rc_stack_draw(s: M2bRcApp, mut v: ui.View<M2bRightMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.stack("root", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }, |mut v| {
+        if s.mode == 1u8 {
+            v.rect("bot", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_right_click(.Hit { tag: 1u8 })
+            v.rect("mid", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input_masked(ui.InputMask.from_bits(ui.INPUT_DOWN), |move _e| .Send(.Hit { tag: 2u8 }))
+            v.rect("top", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input(|move _e| .Pass)
+        } else if s.mode == 2u8 {
+            v.rect("bot", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_right_click(.Hit { tag: 1u8 })
+            v.rect("mid", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input(|move _e| .Pass)
+            v.rect("top", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input(|move _e| .Pass)
+        } else {
+            v.rect("mid", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input(|move _e| .Send(.Hit { tag: 2u8 }))
+            v.rect("top", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) })
+            v.on_input(|move _e| .Pass)
+            v.on_right_click(.Hit { tag: 3u8 })
+        }
+    })
+}
+
+test "on_right_click-only node is excluded from Tab, focus, and primary clicks" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = M2bRcApp { probe_draws }
+    let w = ui.Scene.open<M2bRightMsg>(64u64, 320.0, 240.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_rc_node_draw)
+    let parent_id = ui.key("root").child("parent")
+    let child_id = parent_id.child("child")
+    let btn_id = ui.key("root").child("btn")
+    assert w.control(child_id) is .None
+    let .Some(cr) = w.rect_of(child_id) else { assert false; return }
+    let cx = cr.x + cr.w * 0.5
+    let cy = cr.y + cr.h * 0.5
+    assert w.pick(.Control, cx, cy) == w.control(parent_id)
+
+    assert w.eph.focus.is_none()
+    w.input_with(mut app, .Focus { id: child_id }, m2b_rc_node_draw, m2b_rc_on)
+    assert w.eph.focus.is_none()
+    app.hits.clear()
+    ui.dispatch_with(mut w, mut app, .Hit { tag: 4u8 }, m2b_rc_node_draw, m2b_rc_on)
+    assert w.eph.focus.is_none()
+    assert w.pending_focus is .None
+    assert app.hits.len() == 0u64
+
+    w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods {} }, m2b_rc_node_draw, m2b_rc_on)
+    assert w.eph.focus == parent_id
+    w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods {} }, m2b_rc_node_draw, m2b_rc_on)
+    assert w.eph.focus == btn_id
+    assert w.eph.focus != child_id
+
+    let .Some(br) = w.rect_of(btn_id) else { assert false; return }
+    let bx = br.x + br.w * 0.5
+    let by = br.y + br.h * 0.5
+    app.hits.clear()
+    let before = m2b_box_value(probe_draws)
+    w.input_with(mut app, .Down { x: cx, y: cy }, m2b_rc_node_draw, m2b_rc_on)
+    w.input_with(mut app, .Up { x: cx, y: cy }, m2b_rc_node_draw, m2b_rc_on)
+    assert app.hits == [1u8]
+    assert m2b_box_value(probe_draws) == before
+
+    w.input_with(mut app, .Down { x: bx, y: by }, m2b_rc_node_draw, m2b_rc_on)
+    assert w.eph.press == btn_id
+    app.hits.clear()
+    before = m2b_box_value(probe_draws)
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: cx, y: cy }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 2u64 },
+        m2b_rc_node_draw, m2b_rc_on
+    )
+    assert app.hits == [2u8]
+    assert m2b_box_value(probe_draws) == before
+    assert w.eph.press == btn_id
+
+    let vu = ui.View.new<M2bRightMsg>(32u64, 200.0, 100.0)
+    vu.rect("anon", ui.Box { w: .Fixed(60.0), h: .Fixed(30.0) })
+    vu.decl.id[0u64] = ui.Id.none()
+    vu.on_right_click(.Hit { tag: 12u8 })
+    assert vu.decl.marks.len() == 0u64 && vu.msgs.len() == 0u64 && !vu.decl.has_routes
+    vu.finish_build()
+}
+
+test "on_right_click inside col_rev shifts message index on memo replay with prefix change" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let memo_runs = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(memo_runs)
+    let app = M2bRcApp { probe_draws, memo_runs }
+    let w = ui.Scene.open<M2bRightMsg>(64u64, 240.0, 160.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_rc_memo_draw)
+    assert m2b_box_value(memo_runs) == 1u64
+    let mhit_id = ui.key("root").child("memo").child("mhit")
+    let .Some(mr) = w.rect_of(mhit_id) else { assert false; return }
+    app.hits.clear()
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: mr.x + mr.w * 0.5, y: mr.y + mr.h * 0.5 }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 1u64 },
+        m2b_rc_memo_draw, m2b_rc_on
+    )
+    assert app.hits == [77u8]
+
+    app.extra_prefix = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, m2b_rc_memo_draw)
+    assert m2b_box_value(memo_runs) == 1u64
+    let .Some(mr2) = w.rect_of(mhit_id) else { assert false; return }
+    app.hits.clear()
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: mr2.x + mr2.w * 0.5, y: mr2.y + mr2.h * 0.5 }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 2u64 },
+        m2b_rc_memo_draw, m2b_rc_on
+    )
+    assert app.hits == [77u8]
+}
+
+priv fn m2b_leave_draw(s: M2bMaskApp, mut v: ui.View<M2bMaskMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.col("outer", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }, |mut v| {
+            v.col("inner", ui.Box { w: .Fixed(100.0), h: .Fixed(60.0) }, |mut v| {
+                v.text("it", "I", ui.StyleId.none())
+            })
+            v.on_input_masked(ui.InputMask.from_bits(ui.INPUT_LEAVE), |move e| m2b_mask_reply(2u8, move e))
+        })
+        v.on_input_masked(ui.InputMask.from_bits(ui.INPUT_LEAVE), |move e| m2b_mask_reply(1u8, move e))
+    })
+}
+
+test "on_input_masked INPUT_LEAVE-only tracks hover and nested exits with zero Move probes" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = M2bMaskApp { probe_draws }
+    let w = ui.Scene.open<M2bMaskMsg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_leave_draw)
+    let outer_id = ui.key("root").child("outer")
+    let inner_id = outer_id.child("inner")
+    let .Some(ir) = w.rect_of(inner_id) else { assert false; return }
+    let .Some(or) = w.rect_of(outer_id) else { assert false; return }
+    let ix = ir.x + ir.w * 0.5
+    let iy = ir.y + ir.h * 0.5
+    let ox = or.x + or.w - 25.0
+    let oy = or.y + or.h - 20.0
+
+    w.input_with(mut app, .Move { x: ix, y: iy }, m2b_leave_draw, m2b_mask_on)
+    w.input_with(mut app, .Move { x: ix + 5.0, y: iy + 5.0 }, m2b_leave_draw, m2b_mask_on)
+    assert m2b_box_value(probe_draws) == 0u64 && app.events.len() == 0u64
+
+    w.input_with(mut app, .Move { x: ox, y: oy }, m2b_leave_draw, m2b_mask_on)
+    assert m2b_box_value(probe_draws) == 1u64
+    assert app.events.len() == 1u64 && app.events[0u64].src == 2u8 && app.events[0u64].ev.kind is .Leave
+
+    app.events.clear()
+    w.input_with(mut app, .Move { x: 260.0, y: 180.0 }, m2b_leave_draw, m2b_mask_on)
+    assert m2b_box_value(probe_draws) == 2u64
+    assert app.events.len() == 1u64 && app.events[0u64].src == 1u8 && app.events[0u64].ev.kind is .Leave
+
+    let _ = w.step_with(app, mut sh, text, m2b_leave_draw)
+    app.events.clear()
+    let before = m2b_box_value(probe_draws)
+    w.input_with(mut app, .Move { x: ix, y: iy }, m2b_leave_draw, m2b_mask_on)
+    assert m2b_box_value(probe_draws) == before && app.events.len() == 0u64
+    w.input_with(mut app, .Move { x: 260.0, y: 180.0 }, m2b_leave_draw, m2b_mask_on)
+    assert m2b_box_value(probe_draws) == before + 2u64
+    assert app.events.len() == 2u64
+    assert app.events[0u64].src == 2u8 && app.events[0u64].ev.kind is .Leave
+    assert app.events[1u64].src == 1u8 && app.events[1u64].ev.kind is .Leave
+}
+
+test "on_right_click stacked on_input Pass chains to intervening INPUT_DOWN handler before right-click" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = M2bRcApp { probe_draws, mode: 1u8 }
+    let w = ui.Scene.open<M2bRightMsg>(64u64, 200.0, 120.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_rc_stack_draw)
+    let top_id = ui.key("root").child("top")
+    let .Some(tr) = w.rect_of(top_id) else { assert false; return }
+    let tx = tr.x + tr.w * 0.5
+    let ty = tr.y + tr.h * 0.5
+
+    app.hits.clear()
+    m2b_box_set(probe_draws, 0u64)
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: tx, y: ty }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 1u64 },
+        m2b_rc_stack_draw, m2b_rc_on
+    )
+    assert app.hits == [2u8]
+    assert m2b_box_value(probe_draws) == 2u64
+
+    m2b_drive_meta_with(
+        mut w, mut app, .Cancel, 0u64,
+        ui.engine.InputMeta { time_ns: 2u64 },
+        m2b_rc_stack_draw, m2b_rc_on
+    )
+    w.input_with(mut app, .Focus { id: ui.Id.none() }, m2b_rc_stack_draw, m2b_rc_on)
+    assert w.eph.input_grip is .None
+
+    app.mode = 2u8
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, m2b_rc_stack_draw)
+    app.hits.clear()
+    m2b_box_set(probe_draws, 0u64)
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: tx, y: ty }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 3u64 },
+        m2b_rc_stack_draw, m2b_rc_on
+    )
+    assert app.hits == [1u8]
+    assert m2b_box_value(probe_draws) == 2u64
+
+    app.mode = 3u8
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, m2b_rc_stack_draw)
+    app.hits.clear()
+    m2b_box_set(probe_draws, 0u64)
+    m2b_drive_meta_with(
+        mut w, mut app, .Down { x: tx, y: ty }, 0u64,
+        ui.engine.InputMeta { button: ui.Button.Right, time_ns: 4u64 },
+        m2b_rc_stack_draw, m2b_rc_on
+    )
+    assert app.hits == [3u8]
+    assert m2b_box_value(probe_draws) == 1u64
+}
+
+priv enum M2bStaleMsg {
+    Move
+    Up
+}
+
+priv struct M2bStaleApp {
+    probe_draws: u64 = 0u64
+    moves: u64 = 0u64
+    ups: u64 = 0u64
+    with_move: bool = true
+}
+
+priv fn m2b_stale_reply(move e: ui.InputEvent) -> ui.Reply<M2bStaleMsg> {
+    match e.kind {
+        .Down { .. } => .Take
+        .Move => .Send(.Move)
+        .Up { .. } => .Send(.Up)
+        _ => .Pass
+    }
+}
+
+priv fn m2b_stale_draw(s: M2bStaleApp, mut v: ui.View<M2bStaleMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.col("root", ui.Box { w: .Fixed(220.0), h: .Fixed(140.0) }, |mut v| {
+        v.col("grip", ui.Box { w: .Fixed(120.0), h: .Fixed(80.0) }, |mut v| {
+            v.text("gt", "G", ui.StyleId.none())
+        })
+        let mask = if s.with_move {
+            ui.InputMask.from_bits(ui.INPUT_DOWN).with(ui.InputMask.from_bits(ui.INPUT_MOVE)).with(ui.InputMask.from_bits(ui.INPUT_UP))
+        } else {
+            ui.InputMask.from_bits(ui.INPUT_DOWN).with(ui.InputMask.from_bits(ui.INPUT_UP))
+        }
+        v.on_input_masked(mask, |move e| m2b_stale_reply(move e))
+    })
+}
+
+priv fn m2b_stale_on(mut s: M2bStaleApp, move msg: M2bStaleMsg, move cmds: ui.Cmds<M2bStaleMsg>) -> ui.Cmds<M2bStaleMsg> {
+    match move msg {
+        .Move => { s.moves += 1u64 }
+        .Up => { s.ups += 1u64 }
+    }
+    cmds
+}
+
+test "stale input mask on MoveCaptured preserves active grip until matching Up" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = M2bStaleApp { probe_draws }
+    let w = ui.Scene.open<M2bStaleMsg>(64u64, 220.0, 140.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_stale_draw)
+    let grip_id = ui.key("root").child("grip")
+    let .Some(gr) = w.rect_of(grip_id) else { assert false; return }
+    let gx = gr.x + gr.w * 0.5
+    let gy = gr.y + gr.h * 0.5
+
+    let before = m2b_box_value(probe_draws)
+    w.input_with(mut app, .Down { x: gx, y: gy }, m2b_stale_draw, m2b_stale_on)
+    assert m2b_box_value(probe_draws) == before + 1u64
+    assert w.eph.input_grip is .Some(_)
+
+    app.with_move = false
+    w.invalidate()
+    let mid_probe = m2b_box_value(probe_draws)
+    w.input_with(mut app, .Move { x: gx + 5.0, y: gy + 5.0 }, m2b_stale_draw, m2b_stale_on)
+    assert m2b_box_value(probe_draws) == mid_probe + 1u64
+    assert w.eph.input_grip is .Some(_)
+    assert app.moves == 0u64
+
+    w.input_with(mut app, .Up { x: gx + 5.0, y: gy + 5.0 }, m2b_stale_draw, m2b_stale_on)
+    assert w.eph.input_grip is .None
+    assert app.ups == 1u64
+    assert m2b_box_value(probe_draws) == mid_probe + 2u64
+}
+
+priv enum M2bAfterOnMsg {
+    First
+    Second
+}
+
+priv struct M2bAfterOnApp {
+    probe_draws: u64 = 0u64
+}
+
+priv fn m2b_after_on_reply(move e: ui.InputEvent) -> ui.Reply<M2bAfterOnMsg> {
+    if e.kind is .Down { .. } || e.kind is .Move {
+        return .Send(.First)
+    }
+    .Pass
+}
+
+priv fn m2b_after_on_draw(s: M2bAfterOnApp, mut v: ui.View<M2bAfterOnMsg>) {
+    if v.is_probe { m2b_box_inc(s.probe_draws) }
+    v.col("root", ui.Box { w: .Fixed(220.0), h: .Fixed(140.0) }, |mut v| {
+        v.col("hit", ui.Box { w: .Fixed(120.0), h: .Fixed(80.0) }, |mut v| {
+            v.text("t", "T", ui.StyleId.none())
+        })
+        v.on_input(|move e| m2b_after_on_reply(move e))
+    })
+}
+
+priv fn m2b_after_on_on(move msg: M2bAfterOnMsg, move cmds: ui.Cmds<M2bAfterOnMsg>) -> ui.Cmds<M2bAfterOnMsg> fails { M2bBoom } {
+    match move msg {
+        .First => { cmds.send(.Second) }
+        .Second => { m2b_maybe_boom(true)? }
+    }
+    cmds
+}
+
+priv fn m2b_after_on_fail(
+    mut w: ui.Scene<M2bAfterOnMsg>,
+    app: M2bAfterOnApp,
+    ev: ui.Input,
+    meta: ui.engine.InputMeta,
+) fails { M2bBoom } {
+    let (drv, pump0) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
+    let pump = pump0
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                m2b_after_on_draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = m2b_after_on_on(move msg, move sink)?
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
+            }
+        }
+    }
+    done = true
+}
+
+test "InputDriver.after_on commits provisional grip and hover before chained on failure" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = M2bAfterOnApp { probe_draws }
+    let w = ui.Scene.open<M2bAfterOnMsg>(64u64, 220.0, 140.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, m2b_after_on_draw)
+    let hit_id = ui.key("root").child("hit")
+    let .Some(hr) = w.rect_of(hit_id) else { assert false; return }
+    let caught = false
+    try {
+        m2b_after_on_fail(
+            mut w, app, .Down { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5 },
+            ui.engine.InputMeta { button: ui.Button.Left, time_ns: 1u64 }
+        )?
+    } catch {
+        M2bBoom {} => { caught = true }
+    }
+    assert caught
+    assert w.eph.input_grip is .Some(_)
+    assert w.eph.input_hover is .Some(_)
+    assert w.eph.input_focused is .Some(_)
 }
 
 namespace ui.engine
