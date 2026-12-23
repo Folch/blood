@@ -3051,8 +3051,8 @@ priv fn memtree_normalize(path: str) -> str {
 }
 
 /// Normalizes trailing and consecutive slashes (and `'\\'` -> `'/'`) on a non-empty `MemTree` path,
-/// failing `NotFound` when `path == ""` and `Invalid` when `path` carries an embedded NUL byte
-/// (matching `SystemFs`).
+/// clamping `..` at `.` for relative paths and `/` for absolute paths. Fails `NotFound` when
+/// `path == ""` and `Invalid` when `path` carries an embedded NUL byte (matching `SystemFs`).
 pub fn std.sim.mem_tree_norm(path: str) -> str fails { std.sys.IoError } {
     if path.len == 0 {
         fail std.sys.io(std.sys.IoKind.NotFound, path)
@@ -3127,19 +3127,16 @@ priv fn memtree_reject_dot_leaf(path: str) fails { std.sys.IoError } {
     }
 }
 
-/// `ResolveWalk` keeps leading `..` on relative paths; consume it here so `.` clamps like `/`.
-priv fn memtree_clamp_parents(mut w: std.path.ResolveWalk) {
-    if w.abs { return }
-    loop {
-        let n = w.queue.len()
-        if n == 0 { break }
-        if w.queue[n - 1] == ".." {
+/// Advances `w` by one component, clamping relative `..` at `.` just as `/` clamps absolute
+/// paths (`push_parts_rev_from` already drops `""` and `.`).
+priv fn memtree_resolve_next(mut w: std.path.ResolveWalk) -> Option<str> {
+    if !w.abs {
+        while !w.queue.is_empty() && w.queue[w.queue.len() - 1] == ".." {
             let _ = w.resolved.try_pop()
-        } else if w.queue[n - 1] != "." {
-            break
+            let _ = w.queue.try_pop()
         }
-        let _ = w.queue.try_pop()
     }
+    std.path.resolve_next(mut w)
 }
 
 /// Follows one required directory component, including those inside a symlink target.
@@ -3178,8 +3175,7 @@ priv fn memtree_walk_links_info(
     let follow_last: bool = mode is .Follow || ends_dot
     let w: std.path.ResolveWalk = std.path.resolve_start("", norm_in)
     loop {
-        memtree_clamp_parents(mut w)
-        match std.path.resolve_next(mut w) {
+        match memtree_resolve_next(mut w) {
             .None => {
                 let fin: str = std.path.resolve_finish(w)
                 if need_existing_dir {
@@ -3795,12 +3791,7 @@ pub fn std.sim.mem_tree_make_dir_all(mut fs: std.sim.MemTree, path: str) fails {
     let w = std.path.resolve_start("", norm)
     // The caller's remaining components sit below the expanded target on the queue.
     let remaining: Option<u64> = .None
-    loop {
-        memtree_clamp_parents(mut w)
-        let cand = match std.path.resolve_next(mut w) {
-            .Some(next) => next,
-            .None => break,
-        }
+    while memtree_resolve_next(mut w) is .Some(cand) {
         if remaining is .Some(base) && w.queue.len() >= base {
             memtree_walk_directory(fs, mut w, path, cand)?
             continue
@@ -3882,8 +3873,7 @@ pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { s
     let need_dir = resolve_needs_dir_in(.Posix, norm_in)
     let missing = false
     loop {
-        memtree_clamp_parents(mut w)
-        match std.path.resolve_next(mut w) {
+        match memtree_resolve_next(mut w) {
             .None => {
                 let fin = std.path.resolve_finish(w)
                 if need_dir && !missing && fs.files.contains(fin) {

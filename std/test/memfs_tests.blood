@@ -233,10 +233,11 @@ test "MemFs clamps parent steps at the working directory" {
         assert std.sys.Fs.stat("a")?.inode != std.sys.Fs.stat("/a")?.inode
         for (path, key) in [("..", "."), ("./..", "."), ("../a", "a"), ("a/b/../../../a", "a"), ("/..", "/"), ("/../a", "/a")] {
             let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-            assert st.kind is std.sys.FileKind.Dir
+            assert st.kind is .Dir
             assert st.inode == std.sys.Fs.stat(key)?.inode
         }
 
+        std.sys.Fs.make_dir_all("..")?
         std.sys.Fs.make_dir_all("..\\..\\shared")?
         std.sys.Fs.write("shared/config", [1])?
         let old = std.sys.Fs.stat("shared/config")?
@@ -247,6 +248,34 @@ test "MemFs clamps parent steps at the working directory" {
         assert std.sys.Fs.resolve("../a/link/config")? == "shared/config"
         std.sys.Fs.symlink("/a", "absolute")?
         assert std.sys.Fs.resolve("../absolute/../..")? == "/"
+        std.sys.Fs.symlink("../../../missing", "a/dangling")?
+        assert std.sys.Fs.resolve("a/dangling")? == "missing"
+        assert try { let _ = std.sys.Fs.resolve("a/dangling/..")?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+        }
+        assert try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("a/dangling"))?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+        }
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("a")?
+        std.sys.Fs.write("a/c", [1])?
+        for blocked in ["a/b/../c", "../a/b/../c"] {
+            assert try { std.sys.Fs.make_dir_all(blocked)?; false } catch {
+                std.sys.IoError { kind, path } => kind is .Exists && path == "a/c",
+            }
+        }
+        assert std.sys.Fs.stat("a/b")?.kind is .Dir
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a", [1])?
+        for blocked in ["a/b/../c", "../a/b/../c"] {
+            assert try { std.sys.Fs.make_dir_all(blocked)?; false } catch {
+                std.sys.IoError { kind, path } => kind is .Exists && path == "a",
+            }
+        }
     }
 }
 
