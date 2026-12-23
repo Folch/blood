@@ -30,34 +30,30 @@ priv fn plan_root_copied(ctx: PlanCopyCtx, root: blood.cfg.Root, mut memo: compi
     }
 }
 
-/// Whether the op that takes loan `li` hands on a text copy of its own: a call's `str` whose
-/// summary has no escape or error-exit origin row (`LoanTable.call_str_dst_only`), or an owned
-/// `StrSlice` or `BufStrView` result.
-priv fn plan_loan_copied_text(ctx: PlanCopyCtx, li: u64) -> bool {
-    let meta = ctx.flow.loans.metas[li]
-    if !(meta.role is LoanRole.Result) { return false }
-    match ctx.g.op_view(meta.site) {
-        blood.cfg.Op.Call { dst, .. } => {
-            let oi = blood.Ordinal.index(meta.site)
-            oi < ctx.flow.loans.call_str_dst_only.len()
-                && ctx.flow.loans.call_str_dst_only[oi]
-                && plan_owns_reg(ctx.p, dst)
-        }
-        blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.StrSlice | blood.intrinsics.IntrinsicId.BufStrView, .. } => plan_owns_reg(ctx.p, dst)
-        _ => false
-    }
-}
-
-/// Whether the op that takes loan `li` hands on a copy, which points into nothing: an owned text
-/// copy (`plan_loan_copied_text`), or a read or binding the plan did not make in place.
+/// Whether the op that takes loan `li` copies the immediate value rather than borrowing in
+/// place: an owned dst-only `str` call result, an owned `StrSlice` or `BufStrView` result, or an
+/// in-place-eligible read, binding, or `BufGet` the plan copied. A copied aggregate read or
+/// `BufGet` still copies inner views bitwise, so this does not claim every copy points into
+/// nothing.
 priv fn plan_loan_copied(ctx: PlanCopyCtx, li: u64) -> bool {
-    if plan_loan_copied_text(ctx, li) { return true }
-    if !flow_in_place_loan(ctx.g, ctx.flow.loans, li) { return false }
     let meta = ctx.flow.loans.metas[li]
     let op = ctx.g.op_view(meta.site)
+    if meta.role is .Result {
+        match op {
+            .Call { dst, .. } => {
+                let oi = blood.Ordinal.index(meta.site)
+                if oi < ctx.flow.loans.call_str_dst_only.len()
+                    && ctx.flow.loans.call_str_dst_only[oi]
+                    && plan_owns_reg(ctx.p, dst) { return true }
+            }
+            .Intrinsic { dst, row: .StrSlice | .BufStrView, .. } => if plan_owns_reg(ctx.p, dst) { return true }
+            _ => ()
+        }
+    }
+    if !flow_in_place_loan(ctx.g, ctx.flow.loans, li) { return false }
     match op {
-        blood.cfg.Op.Bind { local, .. } => !(ctx.p.boundary.slot_own[blood.Ordinal.index(local)] is compiler.BirSlotOwn.LendingTemp)
-        blood.cfg.Op.Read { dst, .. } | blood.cfg.Op.Intrinsic { dst, .. } => !(ctx.p.temps.flags[blood.Ordinal.index(dst)].kind.own is blood.cfg.TempOwn.Borrowed { .. })
+        .Bind { local, .. } => !(ctx.p.boundary.slot_own[blood.Ordinal.index(local)] is .LendingTemp { .. })
+        .Read { dst, .. } | .Intrinsic { dst, .. } => !(ctx.p.temps.flags[blood.Ordinal.index(dst)].kind.own is .Borrowed { .. })
         _ => false
     }
 }
@@ -87,51 +83,47 @@ priv fn plan_loan_copy(ctx: PlanCopyCtx, li: u64, mut memo: compiler.AbiMemo) ->
 priv fn plan_slot_kept(env: blood.cfg.WriteEnv, row: blood.cfg.OpEmit, slot: u32) -> bool {
     let si = slot.to_u64()
     if si >= env.header.slots.len() { return false }
-    if env.header.slots[si].ownership is compiler.BirSlotOwn.CellDrop { return false }
-    !row.step_effects.any(|e| e is blood.cfg.StepEffect.DropSlot { slot: s } && s == slot)
+    if env.header.slots[si].ownership is .CellDrop { return false }
+    !row.step_effects.any({ e => e is .DropSlot { slot: s } && s == slot })
 }
 
 /// Whether `arg` names the temp `temp`, directly or through a place rooted at it.
 priv fn plan_arg_uses_temp(g: blood.cfg.Cfg, arg: blood.cfg.Arg, temp: blood.cfg.TempId) -> bool {
     match arg {
-        blood.cfg.Arg.Temp { temp: t } => t == temp
-        blood.cfg.Arg.Site { site } => g.place_view(g.use_site(site).place).root == blood.cfg.Root.Temp { temp }
+        .Temp { temp: t } => t == temp
+        .Site { site } => g.place_view(g.use_site(site).place).root == .Temp { temp }
     }
 }
 
 /// Whether argument `index` of call `oi` matches loan `from`: a use site whose use loan is `from`,
-/// or an argument path that overlaps (in either direction) one of the loan's lenders. Missing rows
-/// and empty lender paths fail closed as matching.
+/// or an argument path that overlaps one of the loan's lenders. Missing rows, invalid lender
+/// paths, and empty lender paths fail closed as matching.
 priv fn plan_call_arg_matches_loan(ctx: PlanCopyCtx, oi: u64, from: u64, index: u64) -> bool {
     if oi >= ctx.g.ops.rows.len() || from >= ctx.flow.loans.metas.len() { return true }
     let meta = ctx.flow.loans.metas[from]
     let args = match ctx.g.ops.rows[oi] {
-        blood.cfg.Op.Call { args, .. } => args
+        .Call { args, .. } => args
         _ => return true
     }
     if index >= args.len() { return true }
-    if meta.role is LoanRole.Use {
+    if meta.role is .Use {
         let arg = args[index]
-        if arg is blood.cfg.Arg.Site { site } {
+        if arg is .Site { site } {
             let si = blood.Ordinal.index(site)
             if si >= ctx.flow.loans.use_loan.len() { return true }
-            return ctx.flow.loans.use_loan[si] is Option.Some(lid) && blood.Ordinal.index(lid) == from
+            return ctx.flow.loans.use_loan[si] is .Some(lid) && blood.Ordinal.index(lid) == from
         }
         return false
     }
     if meta.lender_len == 0 { return true }
     let arg_path = match flow_arg_path(ctx.g, ctx.domains, args[index]) {
-        Option.Some(path) => path
-        Option.None => return true
+        .Some(path) => path
+        .None => return true
     }
     let off = meta.lender_off.to_u64()
-    for k in 0..meta.lender_len.to_u64() {
-        let li = off + k
-        if li >= ctx.flow.loans.lender_pool.len() { return true }
-        let lender = ctx.flow.loans.lender_pool[li]
-        if own_path_covers(ctx.domains.tree, arg_path, lender) || own_path_covers(ctx.domains.tree, lender, arg_path) { return true }
-    }
-    false
+    let len = meta.lender_len.to_u64()
+    if !check_lender_paths_valid(ctx.flow.loans, ctx.domains, off, len, .PathsOnly) { return true }
+    check_overlap(ctx.domains, ctx.flow, from, arg_path)
 }
 
 /// Whether op `oi` leaves the copy in register `temp` in a scratch slot that only the return, or
@@ -140,7 +132,7 @@ priv fn plan_call_arg_matches_loan(ctx: PlanCopyCtx, oi: u64, from: u64, index: 
 priv fn plan_stage_kept(ctx: PlanCopyCtx, oi: u64, from: u64, temp: blood.cfg.TempId) -> bool {
     if oi >= ctx.env.ops.len() || oi >= ctx.out.ops.rows.len() || oi >= ctx.g.ops.rows.len() || from >= ctx.flow.loans.metas.len() { return false }
     let row = ctx.env.ops[oi]
-    if ctx.out.ops.rows[oi] is blood.cfg.Op.Call { args, .. } {
+    if ctx.out.ops.rows[oi] is .Call { args, .. } {
         let matched = false
         for j in 0..args.len() {
             if !plan_arg_uses_temp(ctx.out, args[j], temp) || !plan_call_arg_matches_loan(ctx, oi, from, j) { continue }
@@ -148,7 +140,7 @@ priv fn plan_stage_kept(ctx: PlanCopyCtx, oi: u64, from: u64, temp: blood.cfg.Te
             let found = false
             for sa in row.staged {
                 if sa.index != j { continue }
-                if !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[j]) is Option.Some(t) && t == temp) || !plan_slot_kept(ctx.env, row, sa.slot) { return false }
+                if !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[j]) is .Some(t) && t == temp) || !plan_slot_kept(ctx.env, row, sa.slot) { return false }
                 found = true
             }
             if !found { return false }
@@ -156,21 +148,21 @@ priv fn plan_stage_kept(ctx: PlanCopyCtx, oi: u64, from: u64, temp: blood.cfg.Te
         return matched
     }
     let slot: Option<u32> = match ctx.out.ops.rows[oi] {
-        blood.cfg.Op.Intrinsic { args, .. } => {
-            if args.len() == 0 { Option.None }
-            else if !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[0]) is Option.Some(t) && t == temp) { Option.None }
+        .Intrinsic { args, .. } => {
+            if args.len() == 0 { .None }
+            else if !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[0]) is .Some(t) && t == temp) { .None }
             else {
                 let clash = false
                 for j in 1..args.len() { if plan_arg_uses_temp(ctx.out, args[j], temp) { clash = true } }
-                if clash { Option.None } else { row.slot }
+                if clash { .None } else { row.slot }
             }
         }
-        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => {
-            if ctx.out.place_view(ctx.out.use_site(site).place).root is blood.cfg.Root.Temp { temp: t } && t == temp { row.slot } else { Option.None }
+        .Read { site, .. } | .Bind { site, .. } => {
+            if ctx.out.place_view(ctx.out.use_site(site).place).root is .Temp { temp: t } && t == temp { row.slot } else { .None }
         }
-        _ => Option.None
+        _ => .None
     }
-    if slot is Option.Some(kept) { plan_slot_kept(ctx.env, row, kept) } else { false }
+    if slot is .Some(kept) { plan_slot_kept(ctx.env, row, kept) } else { false }
 }
 
 /// Whether loan `li` is active in `row` of the `live` table `bits`; a missing row counts as active.
@@ -203,33 +195,6 @@ priv fn plan_loan_outlives_copy(ctx: PlanCopyCtx, li: u64, from: u64, root: bloo
     false
 }
 
-/// Whether loan `start` reaches loan `target` through `parents` without entering a severed loan.
-/// Out-of-range indices and a short `severs` table fail closed as reaching.
-priv fn plan_loan_reaches_uncopied(loans: LoanTable, severs: Vec<bool>, start: u64, target: u64, mut seen: Vec<u64>, mut stack: Vec<u64>) -> bool {
-    let n = loans.metas.len()
-    if start >= n || target >= n || severs.len() < n { return true }
-    if start == target { return true }
-    if severs[start] { return false }
-    let w = (n + 63) / 64
-    if seen.len() != w { seen = Vec.filled(w, 0u64) } else { for k in 0..w { seen[k] = 0u64 } }
-    stack.clear()
-    own_set(mut seen, 0, start)
-    stack.push(start)
-    while stack.len() > 0 {
-        let cur = stack.pop() ?? break
-        for p in loans.metas[cur].parents {
-            let pi = blood.Ordinal.index(p)
-            if pi >= n { return true }
-            if pi == target { return true }
-            if severs[pi] { continue }
-            if own_bit(seen, 0, pi) { continue }
-            own_set(mut seen, 0, pi)
-            stack.push(pi)
-        }
-    }
-    false
-}
-
 /// Refuses a body that keeps a view into a copy longer than the copy. What is read out of a lent
 /// value (`xs` of `.Some(xs)`, `w.xs`) is lent too, so the checker lets a view into it live as long
 /// as that value. Where the plan could not read it in place it copied it, and the copy dies here.
@@ -239,28 +204,14 @@ priv fn plan_refuse_outlived_copies(ctx: PlanCopyCtx, mut memo: compiler.AbiMemo
     let copies: Vec<(u64, blood.cfg.Root)> = []
     for li in 0..n { if plan_loan_copy(ctx, li, mut memo) is .Some(root) { copies.push((li, root)) } }
     if copies.len() == 0 { return }
-    // Only an independent owned-text copy severs reachability; a copied aggregate read or `BufGet`
-    // can still carry bitwise-copied inner views pointing into `from`.
-    let severs: Vec<bool> = []
-    for li in 0..n {
-        if plan_loan_copied_text(ctx, li) {
-            if severs.len() == 0 { severs = Vec.filled(n, false) }
-            severs[li] = true
-        }
-    }
     let w = ctx.flow.slabs.loan_words_stride.to_u64()
     let pw_ok = check_parent_words_valid(n, w, ctx.flow.loans.parent_words.len())
-    let seen: Vec<u64> = []
-    let stack: Vec<u64> = []
     for li in 0..n {
         if flow_in_place_loan(ctx.g, ctx.flow.loans, li) || plan_loan_copied(ctx, li) { continue }
         for (from, root) in copies {
-            if from != li && pw_ok {
-                if !own_bit(ctx.flow.loans.parent_words, li * w, from) { continue }
-                if severs.len() > 0 && !plan_loan_reaches_uncopied(ctx.flow.loans, severs, li, from, mut seen, mut stack) { continue }
-            }
+            if from != li && pw_ok && !own_bit(ctx.flow.loans.parent_words, li * w, from) { continue }
             if !plan_loan_outlives_copy(ctx, li, from, root) { continue }
-            let local: Option<u32> = if root is blood.cfg.Root.Local { local } { ctx.g.locals.rows[blood.Ordinal.index(local)].pres_local } else { Option.None }
+            let local: Option<u32> = if root is .Local { local } { ctx.g.locals.rows[blood.Ordinal.index(local)].pres_local } else { .None }
             fail own_ownership_gap(ctx.g.op_site(ctx.flow.loans.metas[li].site), blood.PartialGap.CopyOutlived, local)
         }
     }

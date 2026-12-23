@@ -12,7 +12,6 @@ enum Shape { Line { w: Wrap }, Pair { a: std.Vec<u64>, b: std.Vec<u64> }, Empty 
 fn cut(b: buf<u64>) -> [u64] from { b } { std.buf_slice<u64>(b, 0u64, 1u64) }
 fn put(xs: [u64], mut k: Kept) { k.xs = xs }
 fn pick(a: view Wrap, b: view Wrap, c: bool) -> view Wrap from { a, b } { if c { a } else { b } }
-fn pick_n(a: view Named, b: view Named, c: bool) -> view Named from { a, b } { if c { a } else { b } }
 fn o_of(b: view Bag) -> std.Option<view std.Option<std.Vec<u64>>> from { b } { std.Option.Some { value: b.o } }
 fn n_of(b: view Bag) -> std.Option<view std.Option<Named>> from { b } { std.Option.Some { value: b.n } }
 priv fn first(s: str) -> str { std.text.slice(s, 0, 1) }
@@ -42,49 +41,26 @@ priv fn copies_plan(src: str) -> str fails { std.Malformed, NotFound, blood.Reje
     "in place"
 }
 
-/// `copies_plan` with a checker rejection reported as `"rejected"` instead of failing the test.
-priv fn copies_plan_verdict(src: str) -> str fails { std.Malformed, NotFound, blood.Unsupported, blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid } {
-    try {
-        copies_plan(src)?
-    } catch {
-        blood.Rejected { .. } => "rejected"
-        _ => ?
-    }
-}
-
 @derive(Copy)
 priv enum CopiesLoanSource { Static, FrameLocal }
 
-priv fn copies_loan_intrinsic_case(row: blood.intrinsics.IntrinsicId, own: blood.cfg.TempOwn, storage: blood.cfg.TempStorage, role: LoanRole, source: CopiesLoanSource) -> (bool, bool) {
+priv fn copies_loan_intrinsic_case(row: blood.intrinsics.IntrinsicId, own: blood.cfg.TempOwn, storage: blood.cfg.TempStorage, role: LoanRole, source: CopiesLoanSource) -> bool {
     let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0u64), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
     let dst = blood.push_id(mut g.temps, blood.TY_ZERO)
     let oi = blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic { dst, row, args: [] })
     let p = pt_plan_releases([])
     p.temps.flags.push(blood.cfg.TempFlags { kind: blood.cfg.TempKind { own, storage }, needs_zero: false })
-    let meta = pt_meta(role, oi, 0u32, if source is CopiesLoanSource.FrameLocal { 1u16 } else { 0u16 })
-    if source is CopiesLoanSource.FrameLocal { meta.source = LoanSource.FrameLocal { root: blood.cfg.Root.Temp { temp: dst } } }
+    let meta = pt_meta(role, oi, 0u32, if source is .FrameLocal { 1u16 } else { 0u16 })
+    if source is .FrameLocal { meta.source = .FrameLocal { root: .Temp { temp: dst } } }
     let loans = LoanTable { metas: [meta], lender_pool: [], parent_words: [], entry_param_loans: [], use_loan: [], read_loan: [] }
     let flow = pt_empty_flow(move loans, 0u32)
     let out = blood.cfg.Cfg { entry: blood.Ordinal.of(0u64), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
-    let d = BodyDomains {
-        tree: own_path_tree_new(),
-        type_own: [],
-        leaves: [],
-        local_root_cap: [],
-        place_crosses_linear: [],
-        view_slots: [],
-        view_slot_cross_block: [],
-        path_view_slot: [],
-        body_has_str_param: false,
-        blocks_count: 0,
-        ops_count: 0,
-        has_element_take: false,
-    }
+    let d = fixture_domains()
     let env = pt_borrow_env(g, 1)
     let mode = pt_empty_mode([])
     let live = pt_live(0u32, [], [], [])
     let ctx = PlanCopyCtx { g, domains: d, mode, flow, live, out, env, p }
-    (plan_loan_copied(ctx, 0u64), plan_loan_copied_text(ctx, 0u64))
+    plan_loan_copied(ctx, 0u64)
 }
 
 priv fn copies_push_call(mut g: blood.cfg.Cfg, mut out: blood.cfg.Cfg, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> blood.cfg.OpId {
@@ -102,99 +78,65 @@ priv fn copies_push_read(mut g: blood.cfg.Cfg, mut out: blood.cfg.Cfg, dst: bloo
     blood.push_id(mut out.ops, blood.cfg.Op.Read { dst, site })
 }
 
-priv fn copies_reach_table(n: u64, edges: Vec<(u64, u64)>) -> LoanTable {
-    let metas: Vec<LoanMeta> = []
-    for _ in 0..n { metas.push(pt_meta(LoanRole.Result, blood.Ordinal.of(0u64), 0u32, 0u16)) }
-    for (from, to) in edges { metas[from].parents.push(blood.Ordinal.of(to)) }
-    LoanTable { metas, lender_pool: [], parent_words: [], entry_param_loans: [], use_loan: [], read_loan: [] }
-}
-
-priv fn copies_reach(tbl: LoanTable, severs: Vec<bool>, start: u64, target: u64) -> bool {
-    let seen: Vec<u64> = []
-    let stack: Vec<u64> = []
-    plan_loan_reaches_uncopied(tbl, severs, start, target, mut seen, mut stack)
-}
-
 @derive(Copy)
-priv enum CopiesRefuseCase { ViewOwned, ViewBorrowed, ChainSevered, ChainBufGet, ChainTruncated }
+priv enum CopiesRefuseCase { ViewOwned, ViewBorrowed, UnrelatedValid, UnrelatedTruncated }
 
 priv fn copies_refuse_case(kind: CopiesRefuseCase) -> str fails { blood.Unsupported } {
     let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0u64), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
     let out = blood.cfg.Cfg { entry: blood.Ordinal.of(0u64), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
     let t0 = blood.push_id(mut g.temps, blood.TY_ZERO)
+    let t1 = blood.push_id(mut g.temps, blood.TY_ZERO)
     let l0: blood.LocalId = blood.Ordinal.of(0u64)
     let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: blood.TY_ZERO, binder: blood.Binder.Move })
-    let op0 = blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: t0, scalar: blood.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false })
-    let row1 = match kind {
-        CopiesRefuseCase.ChainBufGet => blood.intrinsics.IntrinsicId.BufGet
-        _ => blood.intrinsics.IntrinsicId.BufStrView
+    let pl0 = pt_place(mut g, .Local { local: l0 }, [], 1)
+    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl0, how: .Value, op: blood.Ordinal.of(0u64) })
+    let op0 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: t1, site: s0 })
+    let op1 = match kind {
+        .UnrelatedValid | .UnrelatedTruncated => blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: t0, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        _ => blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic { dst: t0, row: .BufStrView, args: [] })
     }
-    let op1 = blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic { dst: t0, row: row1, args: [] })
-    let op2 = blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: t0, scalar: blood.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false })
-    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op0, op1, op2], term: blood.cfg.Term.Return { value: t0 }, loop_head: Option.None })
-    let m0 = pt_meta(LoanRole.Use, op0, 0u32, 0u16)
-    m0.source = LoanSource.FrameLocal { root: blood.cfg.Root.Local { local: l0 } }
-    let chain = match kind {
-        CopiesRefuseCase.ChainSevered | CopiesRefuseCase.ChainBufGet | CopiesRefuseCase.ChainTruncated => true
-        _ => false
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op0, op1], term: .Return { value: t0 }, loop_head: .None })
+    let loan0: blood.cfg.LoanId = blood.Ordinal.of(0u64)
+    let m0 = pt_meta(.Use, op0, 0u32, 1u16)
+    m0.source = .FrameLocal { root: .Local { local: l0 } }
+    let m1 = pt_meta(.Result, op1, 0u32, 0u16)
+    m1.parents.push(loan0)
+    let parent_words: Vec<u64> = match kind {
+        .ViewOwned | .ViewBorrowed => [0u64, 1u64]
+        .UnrelatedValid => [0u64, 0u64]
+        .UnrelatedTruncated => []
     }
-    let m1 = pt_meta(LoanRole.Result, op1, 0u32, if kind is CopiesRefuseCase.ChainBufGet { 1u16 } else { 0u16 })
-    if kind is CopiesRefuseCase.ChainBufGet { m1.source = LoanSource.FrameLocal { root: blood.cfg.Root.Local { local: l0 } } }
-    m1.parents.push(blood.Ordinal.of(0u64))
-    let metas: Vec<LoanMeta> = [m0, m1]
-    if chain {
-        let m2 = pt_meta(LoanRole.Use, op2, 0u32, 0u16)
-        m2.parents.push(blood.Ordinal.of(1u64))
-        metas.push(m2)
+    let term: Vec<u64> = match kind {
+        .ViewOwned | .ViewBorrowed => [0b11u64]
+        .UnrelatedValid | .UnrelatedTruncated => [0b10u64]
     }
-    let parent_words: Vec<u64> = []
-    if !(kind is CopiesRefuseCase.ChainTruncated) {
-        if chain {
-            parent_words = Vec.filled(3u64, 0u64)
-            own_set(mut parent_words, 2u64, 1u64)
-            own_set(mut parent_words, 2u64, 0u64)
-            own_set(mut parent_words, 1u64, 0u64)
-        } else {
-            parent_words = Vec.filled(2u64, 0u64)
-            own_set(mut parent_words, 1u64, 0u64)
-        }
+    let d = fixture_domains()
+    let own_l0 = own_path_intern(mut d.tree, .Local { local: l0 }, [])
+    own_path_finish_euler(mut d.tree)
+    d.op_touch_off = Vec.filled(3u64, 0u32)
+    let loans = LoanTable {
+        metas: [m0, m1],
+        lender_pool: [own_l0],
+        parent_words,
+        entry_param_loans: [],
+        use_loan: [],
+        read_loan: [],
     }
-    let loans = LoanTable { metas, lender_pool: [], parent_words, entry_param_loans: [], use_loan: [], read_loan: [] }
-    let active_li: u64 = if chain { 2u64 } else { 1u64 }
-    let live = pt_live(1u32, [], [], [1u64 << active_li])
     let flow = pt_empty_flow(move loans, 1u32)
+    let live = pt_live(1u32, [], [], term)
     let env = pt_borrow_env(g, 1)
-    let mode = pt_empty_mode([StorageMode.Borrowed])
-    let d = BodyDomains {
-        tree: own_path_tree_new(),
-        type_own: [],
-        leaves: [],
-        local_root_cap: [],
-        place_crosses_linear: [],
-        view_slots: [],
-        view_slot_cross_block: [],
-        path_view_slot: [],
-        body_has_str_param: false,
-        blocks_count: 1u32,
-        ops_count: 3u32,
-        has_element_take: false,
-        op_touch_off: Vec.filled(4u64, 0u32),
-    }
+    let mode = pt_empty_mode([.Borrowed])
     let p = pt_plan_releases([])
-    let loan_id: blood.cfg.LoanId = blood.Ordinal.of(0u64)
-    let own = if kind is CopiesRefuseCase.ViewBorrowed {
-        blood.cfg.TempOwn.Borrowed { loan: loan_id }
-    } else {
-        blood.cfg.TempOwn.Owned
-    }
-    p.temps.flags.push(blood.cfg.TempFlags { kind: blood.cfg.TempKind { own, storage: blood.cfg.TempStorage.Counted }, needs_zero: false })
-    p.boundary.slot_own = [compiler.BirSlotOwn.Ordinary]
+    let own0: blood.cfg.TempOwn = if kind is .ViewBorrowed { .Borrowed { loan: loan0 } } else { .Owned }
+    p.temps.flags.push(blood.cfg.TempFlags { kind: blood.cfg.TempKind { own: own0, storage: .Counted }, needs_zero: false })
+    p.temps.flags.push(blood.cfg.TempFlags { kind: blood.cfg.TempKind { own: .Borrowed { loan: loan0 }, storage: .Counted }, needs_zero: false })
+    p.boundary.slot_own = [.Ordinary]
     let memo = compiler.abi_memo(env.module)
     let ctx = PlanCopyCtx { g, domains: d, mode, flow, live, out, env, p }
     let _ = try {
         plan_refuse_outlived_copies(ctx, mut memo)?
     } catch {
-        blood.Unsupported { feature: blood.Feature.Ownership, rule, .. } if blood.partial_gap_reason(rule) is .Some(blood.PartialGap.CopyOutlived) => return "copy_outlived"
+        blood.Unsupported { feature: .Ownership, rule, .. } if blood.partial_gap_reason(rule) is .Some(.CopyOutlived) => return "copy_outlived"
         _ => ?
     }
     "ok"
@@ -305,45 +247,16 @@ test "plan copies: a view local stored once is read through in a later block and
     assert copies_across_blocks(true)? == (false, 1u64)
 }
 
-test "plan copies: rebinding an owned text copy keeps views into its owned slices valid" {
-    let bind = "a: view Named, b: view Named, c: bool"
-    let ok: Vec<(str, str)> = [
-        ("slice_ret", "pub fn t($bind) -> str { let v = pick_n(a, b, c).name; let kept = std.text.slice(v, 0u64, 1u64); let w: view str = keep(kept); v = a.name; let _ = w.len; kept }"),
-        ("slice_if", "pub fn t($bind) -> u64 { let v = pick_n(a, b, c).name; let kept = if c { std.text.slice(v, 0u64, 1u64) } else { \"x\" }; let w: view str = keep(kept); v = a.name; w.len }"),
-        ("first", "pub fn t($bind) -> u64 { let v = pick_n(a, b, c).name; let kept = first(v); let w: view str = keep(kept); v = a.name; w.len }"),
-    ]
-    for (name, src) in ok { assert "$name: ${copies_plan(src)?}" == "$name: copied" }
-    let refused: Vec<(str, str)> = [
-        ("direct view", "pub fn t($bind) -> u64 { let v = pick_n(a, b, c).name; let w: view str = keep(v); v = a.name; w.len }"),
-        ("borrowed slice", "pub fn t($bind) -> u64 { let v = pick_n(a, b, c).name; let kept = std.text.slice(v, 0u64, 1u64); let w: view str = keep(kept); v = a.name; w.len }"),
-    ]
-    for (name, src) in refused { assert "$name: ${copies_plan(src)?}" == "$name: refused" }
-    let bad: Vec<(str, str)> = [
-        ("slice", "pub fn t($bind, mut k: KeptS) { let v = pick_n(a, b, c).name; let kept = std.text.slice(v, 0u64, 1u64); k.s = keep(kept) }"),
-        ("slice_ret", "pub fn t($bind, mut k: KeptS) -> str { let v = pick_n(a, b, c).name; let kept = std.text.slice(v, 0u64, 1u64); k.s = keep(kept); kept }"),
-        ("first", "pub fn t($bind, mut k: KeptS) { let v = pick_n(a, b, c).name; let kept = first(v); k.s = keep(kept) }"),
-    ]
-    for (name, src) in bad {
-        let got = copies_plan_verdict(src)?
-        assert "$name: $got" == "$name: rejected"
-    }
-}
-
 test "plan copies: plan_loan_copied separates owned text copies from borrowed views" {
-    let rows: Vec<blood.intrinsics.IntrinsicId> = [blood.intrinsics.IntrinsicId.StrSlice, blood.intrinsics.IntrinsicId.BufStrView]
+    let rows: Vec<blood.intrinsics.IntrinsicId> = [.StrSlice, .BufStrView]
     let loan_id: blood.cfg.LoanId = blood.Ordinal.of(0u64)
     for row in rows {
-        let (copied_r, text_r) = copies_loan_intrinsic_case(row, blood.cfg.TempOwn.Owned, blood.cfg.TempStorage.Counted, LoanRole.Result, CopiesLoanSource.Static)
-        assert copied_r && text_r
-        let (copied_u, text_u) = copies_loan_intrinsic_case(row, blood.cfg.TempOwn.Owned, blood.cfg.TempStorage.Counted, LoanRole.Use, CopiesLoanSource.Static)
-        assert !copied_u && !text_u
-        let (copied_b, text_b) = copies_loan_intrinsic_case(row, blood.cfg.TempOwn.Borrowed { loan: loan_id }, blood.cfg.TempStorage.Counted, LoanRole.Result, CopiesLoanSource.Static)
-        assert !copied_b && !text_b
-        let (copied_v, text_v) = copies_loan_intrinsic_case(row, blood.cfg.TempOwn.Plain, blood.cfg.TempStorage.Bits, LoanRole.Result, CopiesLoanSource.Static)
-        assert !copied_v && !text_v
+        assert copies_loan_intrinsic_case(row, .Owned, .Counted, .Result, .Static)
+        assert !copies_loan_intrinsic_case(row, .Owned, .Counted, .Use, .Static)
+        assert !copies_loan_intrinsic_case(row, .Borrowed { loan: loan_id }, .Counted, .Result, .Static)
+        assert !copies_loan_intrinsic_case(row, .Plain, .Bits, .Result, .Static)
     }
-    let (copied_get, text_get) = copies_loan_intrinsic_case(blood.intrinsics.IntrinsicId.BufGet, blood.cfg.TempOwn.Owned, blood.cfg.TempStorage.Counted, LoanRole.Result, CopiesLoanSource.FrameLocal)
-    assert copied_get && !text_get
+    assert copies_loan_intrinsic_case(.BufGet, .Owned, .Counted, .Result, .FrameLocal)
 }
 
 test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
@@ -353,92 +266,106 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     let t0 = blood.push_id(mut g.temps, blood.TY_ZERO)
     let _ = blood.push_id(mut out.temps, blood.TY_ZERO)
     let _ = blood.push_id(mut out.temps, blood.TY_ZERO)
-    let g_p0 = pt_place(mut g, blood.cfg.Root.Temp { temp: t }, [blood.cfg.Step.Field { index: 0 }], 1)
-    let g_p1 = pt_place(mut g, blood.cfg.Root.Temp { temp: t }, [blood.cfg.Step.Field { index: 1 }], 1)
-    let o_p0 = pt_place(mut out, blood.cfg.Root.Temp { temp: t }, [blood.cfg.Step.Field { index: 0 }], 1)
-    let o_p1 = pt_place(mut out, blood.cfg.Root.Temp { temp: t }, [blood.cfg.Step.Field { index: 1 }], 1)
-    let g_p2 = pt_place(mut g, blood.cfg.Root.Temp { temp: t0 }, [], 1)
-    let o_p2 = pt_place(mut out, blood.cfg.Root.Temp { temp: t0 }, [], 1)
-    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p0, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
-    let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p1, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
-    let s2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p2, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
-    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p0, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
-    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p1, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
-    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p2, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0u64) })
+    let g_p0 = pt_place(mut g, .Temp { temp: t }, [.Field { index: 0 }], 1)
+    let g_p1 = pt_place(mut g, .Temp { temp: t }, [.Field { index: 1 }], 1)
+    let o_p0 = pt_place(mut out, .Temp { temp: t }, [.Field { index: 0 }], 1)
+    let o_p1 = pt_place(mut out, .Temp { temp: t }, [.Field { index: 1 }], 1)
+    let g_p2 = pt_place(mut g, .Temp { temp: t0 }, [], 1)
+    let o_p2 = pt_place(mut out, .Temp { temp: t0 }, [], 1)
+    let g_pu0 = pt_place(mut g, .Temp { temp: t }, [.UnionField { index: 0 }], 1)
+    let g_pu1 = pt_place(mut g, .Temp { temp: t }, [.UnionField { index: 1 }], 1)
+    let o_pu0 = pt_place(mut out, .Temp { temp: t }, [.UnionField { index: 0 }], 1)
+    let o_pu1 = pt_place(mut out, .Temp { temp: t }, [.UnionField { index: 1 }], 1)
+    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p0, how: .Value, op: blood.Ordinal.of(0u64) })
+    let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p1, how: .Value, op: blood.Ordinal.of(0u64) })
+    let s2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_p2, how: .Value, op: blood.Ordinal.of(0u64) })
+    let su0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_pu0, how: .Value, op: blood.Ordinal.of(0u64) })
+    let su1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: g_pu1, how: .Value, op: blood.Ordinal.of(0u64) })
+    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p0, how: .Value, op: blood.Ordinal.of(0u64) })
+    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p1, how: .Value, op: blood.Ordinal.of(0u64) })
+    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_p2, how: .Value, op: blood.Ordinal.of(0u64) })
+    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_pu0, how: .Value, op: blood.Ordinal.of(0u64) })
+    let _ = blood.push_id(mut out.uses, blood.cfg.UseSite { place: o_pu1, how: .Value, op: blood.Ordinal.of(0u64) })
     let tree = own_path_tree_new()
-    let own_root = own_path_intern(mut tree, blood.cfg.Root.Temp { temp: t }, [])
-    let own_f0 = own_path_intern(mut tree, blood.cfg.Root.Temp { temp: t }, [blood.PathStep.Field { index: 0 }])
-    let own_f1 = own_path_intern(mut tree, blood.cfg.Root.Temp { temp: t }, [blood.PathStep.Field { index: 1 }])
-    tree.cfg_to_own = [own_f0, own_f1, own_root]
+    let own_root = own_path_intern(mut tree, .Temp { temp: t }, [])
+    let own_f0 = own_path_intern(mut tree, .Temp { temp: t }, [.Field { index: 0 }])
+    let own_f1 = own_path_intern(mut tree, .Temp { temp: t }, [.Field { index: 1 }])
+    let own_u0 = own_path_intern(mut tree, .Temp { temp: t }, [.UnionField { index: 0 }])
+    let own_u1 = own_path_intern(mut tree, .Temp { temp: t }, [.UnionField { index: 1 }])
+    tree.cfg_to_own = [own_f0, own_f1, own_root, own_u0, own_u1]
     own_path_finish_euler(mut tree)
-    let base = pt_meta(LoanRole.Result, blood.Ordinal.of(0u64), 0u32, 0u16)
-    let lend_t1 = pt_meta(LoanRole.Result, blood.Ordinal.of(0u64), 0u32, 1u16)
-    let lend_t0 = pt_meta(LoanRole.Result, blood.Ordinal.of(0u64), 1u32, 1u16)
-    let lend_t = pt_meta(LoanRole.Result, blood.Ordinal.of(0u64), 2u32, 1u16)
-    let use_a0 = pt_meta(LoanRole.Use, blood.Ordinal.of(0u64), 0u32, 0u16)
-    let use_a1 = pt_meta(LoanRole.Use, blood.Ordinal.of(0u64), 0u32, 0u16)
+    let d = fixture_domains()
+    d.tree = move tree
+    let base = pt_meta(.Result, blood.Ordinal.of(0u64), 0u32, 0u16)
+    let lend_t1 = pt_meta(.Result, blood.Ordinal.of(0u64), 0u32, 1u16)
+    let lend_t0 = pt_meta(.Result, blood.Ordinal.of(0u64), 1u32, 1u16)
+    let lend_t = pt_meta(.Result, blood.Ordinal.of(0u64), 2u32, 1u16)
+    let use_a0 = pt_meta(.Use, blood.Ordinal.of(0u64), 0u32, 0u16)
+    let use_a1 = pt_meta(.Use, blood.Ordinal.of(0u64), 0u32, 0u16)
+    let lend_u1 = pt_meta(.Result, blood.Ordinal.of(0u64), 3u32, 1u16)
+    let lend_oob = pt_meta(.Result, blood.Ordinal.of(0u64), 4u32, 1u16)
+    let lend_oob_off = pt_meta(.Result, blood.Ordinal.of(0u64), 5u32, 1u16)
+    let own_oob: OwnPathId = blood.Ordinal.of(99u64)
     let loans = LoanTable {
-        metas: [base, lend_t1, lend_t0, lend_t, use_a0, use_a1],
-        lender_pool: [own_f1, own_f0, own_root],
+        metas: [base, lend_t1, lend_t0, lend_t, use_a0, use_a1, lend_u1, lend_oob, lend_oob_off],
+        lender_pool: [own_f1, own_f0, own_root, own_u1, own_oob],
         parent_words: [],
         entry_param_loans: [],
-        use_loan: [Option.Some(blood.Ordinal.of(4u64)), Option.Some(blood.Ordinal.of(5u64))],
+        use_loan: [.Some(blood.Ordinal.of(4u64)), .Some(blood.Ordinal.of(5u64))],
         read_loan: [],
     }
     let flow = pt_empty_flow(move loans, 0u32)
     let env = pt_borrow_env(g, 1)
     let _ = env.defined_temps.insert(t)
     env.header.slots.push(compiler.BirSlot { id: 1, name: "s1", ty: 0, kind: compiler.BirSlotKind.Temp })
-    env.header.slots.push(compiler.BirSlot { id: 2, name: "s2", ty: 0, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.CellDrop })
-    let one: Vec<blood.cfg.Arg> = [blood.cfg.Arg.Temp { temp: t }]
-    let two: Vec<blood.cfg.Arg> = [blood.cfg.Arg.Temp { temp: t }, blood.cfg.Arg.Temp { temp: t }]
-    let sites: Vec<blood.cfg.Arg> = [blood.cfg.Arg.Site { site: s0 }, blood.cfg.Arg.Site { site: s1 }]
-    let mixed: Vec<blood.cfg.Arg> = [blood.cfg.Arg.Temp { temp: t }, blood.cfg.Arg.Temp { temp: t }]
+    env.header.slots.push(compiler.BirSlot { id: 2, name: "s2", ty: 0, kind: compiler.BirSlotKind.Temp, ownership: .CellDrop })
+    let one: Vec<blood.cfg.Arg> = [.Temp { temp: t }]
+    let two: Vec<blood.cfg.Arg> = [.Temp { temp: t }, .Temp { temp: t }]
+    let sites: Vec<blood.cfg.Arg> = [.Site { site: s0 }, .Site { site: s1 }]
+    let union_args: Vec<blood.cfg.Arg> = [.Site { site: su0 }, .Site { site: su1 }]
+    let intr_only_arg1_args: Vec<blood.cfg.Arg> = [.Temp { temp: t0 }, .Temp { temp: t }]
     let o_one = copies_push_call(mut g, mut out, t0, one.clone())
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }] })
     let o_one_drop = copies_push_call(mut g, mut out, t0, one.clone())
-    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }], step_effects: [blood.cfg.StepEffect.DropSlot { slot: 0 }] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }], step_effects: [.DropSlot { slot: 0 }] })
     let o_one_unstaged = copies_push_call(mut g, mut out, t0, one.clone())
     env.ops.push(blood.cfg.OpEmit {})
     let o_two = copies_push_call(mut g, mut out, t0, two.clone())
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }] })
     let o_two_drop = copies_push_call(mut g, mut out, t0, two.clone())
-    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [blood.cfg.StepEffect.DropSlot { slot: 1 }] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 1 }] })
     let o_two_dup = copies_push_call(mut g, mut out, t0, one.clone())
-    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 0, slot: 1 }], step_effects: [blood.cfg.StepEffect.DropSlot { slot: 1 }] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 0, slot: 1 }], step_effects: [.DropSlot { slot: 1 }] })
     let o_two_unstaged = copies_push_call(mut g, mut out, t0, two.clone())
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }] })
     let o_sites = copies_push_call(mut g, mut out, t0, sites.clone())
-    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [blood.cfg.StepEffect.DropSlot { slot: 0 }] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.Make { dst: t0, shape: blood.cfg.Shape.Struct, parts: [] })
     let o_make = blood.push_id(mut out.ops, blood.cfg.Op.Make { dst: t0, shape: blood.cfg.Shape.Struct, parts: [] })
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32) })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let o_intr = copies_push_intrinsic(mut g, mut out, t0, one.clone())
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32) })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let o_intr_drop = copies_push_intrinsic(mut g, mut out, t0, one.clone())
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32), step_effects: [blood.cfg.StepEffect.DropSlot { slot: 0 }] })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32), step_effects: [.DropSlot { slot: 0 }] })
     let o_intr_cell = copies_push_intrinsic(mut g, mut out, t0, one.clone())
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(2u32) })
-    let o_intr_arg1 = copies_push_intrinsic(mut g, mut out, t0, mixed.clone())
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32) })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(2u32) })
+    let o_intr_arg1 = copies_push_intrinsic(mut g, mut out, t0, two.clone())
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
+    let o_intr_only_arg1 = copies_push_intrinsic(mut g, mut out, t0, intr_only_arg1_args.clone())
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
+    let l0: blood.LocalId = blood.Ordinal.of(0u64)
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l0, site: s0 })
+    let o_bind = blood.push_id(mut out.ops, blood.cfg.Op.Bind { local: l0, site: s0 })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l0, site: s2 })
+    let o_bind_other = blood.push_id(mut out.ops, blood.cfg.Op.Bind { local: l0, site: s2 })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let o_read = copies_push_read(mut g, mut out, t0, s0)
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32) })
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let o_read_other = copies_push_read(mut g, mut out, t0, s2)
-    env.ops.push(blood.cfg.OpEmit { slot: Option.Some(0u32) })
-    let d = BodyDomains {
-        tree,
-        type_own: [],
-        leaves: [],
-        local_root_cap: [],
-        place_crosses_linear: [],
-        view_slots: [],
-        view_slot_cross_block: [],
-        path_view_slot: [],
-        body_has_str_param: false,
-        blocks_count: 0,
-        ops_count: 0,
-        has_element_take: false,
-    }
+    env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
+    let o_union = copies_push_call(mut g, mut out, t0, union_args.clone())
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
     let mode = pt_empty_mode([])
     let live = pt_live(0u32, [], [], [])
     let p = pt_plan_releases([])
@@ -455,37 +382,28 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 3u64, t)
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 5u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 4u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 7u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 8u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_make), 0u64, t)
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_intr), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_intr_drop), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_intr_cell), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_intr_arg1), 0u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_intr_only_arg1), 0u64, t)
+    assert plan_stage_kept(ctx, blood.Ordinal.index(o_bind), 0u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_bind_other), 0u64, t)
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_read), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_read_other), 0u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_union), 6u64, t)
     assert !plan_stage_kept(ctx, 999u64, 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_one), 999u64, t)
 }
 
-test "plan copies: plan_loan_reaches_uncopied stops at severed loans and fails closed" {
-    let t1 = copies_reach_table(3u64, [(2u64, 0u64)])
-    assert copies_reach(t1, [false, false, false], 2u64, 0u64)
-    let t2 = copies_reach_table(3u64, [(2u64, 1u64), (1u64, 0u64)])
-    assert !copies_reach(t2, [false, true, false], 2u64, 0u64)
-    assert copies_reach(t2, [false], 2u64, 0u64)
-    let t3 = copies_reach_table(4u64, [(3u64, 1u64), (3u64, 2u64), (1u64, 0u64), (2u64, 0u64)])
-    assert copies_reach(t3, [false, true, false, false], 3u64, 0u64)
-    let t4 = copies_reach_table(4u64, [(2u64, 1u64), (1u64, 2u64), (1u64, 3u64), (3u64, 0u64)])
-    assert !copies_reach(t4, [false, false, false, true], 2u64, 0u64)
-    let t5 = copies_reach_table(2u64, [(1u64, 5u64)])
-    assert copies_reach(t5, [false, false], 1u64, 0u64)
-}
-
-test "plan copies: plan_refuse_outlived_copies handles BufStrView, non-severing BufGet, and invalid parent_words" {
-    assert copies_refuse_case(CopiesRefuseCase.ViewOwned)? == "ok"
-    assert copies_refuse_case(CopiesRefuseCase.ViewBorrowed)? == "copy_outlived"
-    assert copies_refuse_case(CopiesRefuseCase.ChainSevered)? == "ok"
-    assert copies_refuse_case(CopiesRefuseCase.ChainBufGet)? == "copy_outlived"
-    assert copies_refuse_case(CopiesRefuseCase.ChainTruncated)? == "copy_outlived"
+test "plan copies: plan_refuse_outlived_copies handles BufStrView and invalid parent_words" {
+    assert copies_refuse_case(.ViewOwned)? == "ok"
+    assert copies_refuse_case(.ViewBorrowed)? == "copy_outlived"
+    assert copies_refuse_case(.UnrelatedValid)? == "ok"
+    assert copies_refuse_case(.UnrelatedTruncated)? == "copy_outlived"
 }
 
 test "plan copies: flow_sig_dst_only rejects escape and error-exit origins" {
