@@ -20,6 +20,18 @@ pub fn std.slice.swap<T: ?Discard>(mut xs: [T], i: u64, j: u64) {
     slice_swap_raw<T>(xs, i, j)
 }
 
+/// Divides `xs` into two disjoint mutable slices at index `mid`, returning
+/// `(xs[0..mid], xs[mid..xs.len()])`. Traps `bounds_check` when `mid > xs.len()`. Allocates
+/// nothing and performs no copies or drops, so non-`Copy` and linear elements work directly.
+pub fn std.slice.split_at_mut<T: ?Discard>(mut xs: [T], mid: u64) -> ([T], [T]) = @intrinsic("slice_split_at_mut");
+
+/// Divides `xs` into two read-only slices at index `mid`, returning
+/// `(xs[0..mid], xs[mid..xs.len()])`. Traps `bounds_check` when `mid > xs.len()`. Allocates
+/// nothing and performs no copies or drops, so non-`Copy` and linear elements work directly.
+pub fn std.slice.split_at<T: ?Discard>(xs: [T], mid: u64) -> ([T], [T]) {
+    (xs[0u64..mid], xs[mid..xs.len()])
+}
+
 /// Sets every element of `xs` to a clone of `x` without allocating a new backing buffer, matching
 /// [[std.buf.fill]]. Works on `mut [T]` slices and fixed `[T; N]` arrays (auto-borrowed).
 pub fn std.slice.fill<T: std.Clone>(mut xs: [T], x: T) {

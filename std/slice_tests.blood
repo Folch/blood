@@ -433,6 +433,11 @@ priv fn lin_drop(move tok: LinTok) -> u64 {
     id
 }
 
+priv fn split_bump_pair(mut a: [u64], mut b: [u64]) {
+    if a.len() > 0 { a[0] += 1 }
+    if b.len() > 0 { b[0] += 1 }
+}
+
 priv fn hash_via_trait<K: std.Hash>(k: K) -> u64 { std.Hash.hash(k) }
 
 priv fn found_u64(xs: [u64], x: u64) -> Option<u64> { (try xs.binary_search_by({ y => y.cmp(x) })).ok() }
@@ -1332,6 +1337,155 @@ test "chunks_mut_each partitions random slices into expected chunk sizes" (seed:
         assert len_ok
         assert vis == n
         for i in 0..n { assert v[i] == (i / k) * 1000 + (i % k) + 1 }
+    }
+}
+
+test "split_at and split_at_mut divide slices across empty, boundary, owning, unit, and linear items" {
+    provide { std.mem.Arena } {
+        let empty = std.slice.new<u64>(0, 0)
+        {
+            let (l, r) = std.slice.split_at(empty, 0)
+            assert l.len() == 0
+            assert r.len() == 0
+        }
+        {
+            let (l, r) = empty.split_at(0)
+            assert l.len() == 0
+            assert r.len() == 0
+        }
+        {
+            let (l, r) = std.slice.split_at_mut(mut empty, 0)
+            assert l.len() == 0
+            assert r.len() == 0
+        }
+        {
+            let (l, r) = empty.split_at_mut(0)
+            assert l.len() == 0
+            assert r.len() == 0
+        }
+    }
+    let base: Vec<u64> = [10, 20, 30, 40, 50]
+    for mid in 0..=5u64 {
+        let (l, r) = std.slice.split_at(base.view_of(), mid)
+        assert l.len() == mid
+        assert r.len() == 5 - mid
+        for i in 0..mid { assert l[i] == base[i] }
+        for j in 0..r.len() { assert r[j] == base[mid + j] }
+    }
+    for mid in 0..=5u64 {
+        let v: Vec<u64> = [0, 0, 0, 0, 0]
+        {
+            let s = v.slice_mut(0, 5)
+            let (l, r) = std.slice.split_at_mut(mut s, mid)
+            for i in 0..l.len() { l[i] = 100 + i }
+            for j in 0..r.len() { r[j] = 200 + j }
+        }
+        for i in 0..mid { assert v[i] == 100 + i }
+        for j in 0..(5 - mid) { assert v[mid + j] == 200 + j }
+    }
+    let nv: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    {
+        let s = nv.slice_mut(0, 9)
+        let (left, rest) = std.slice.split_at_mut(mut s, 3)
+        let (middle, right) = std.slice.split_at_mut(mut rest, 3)
+        split_bump_pair(mut left, mut middle)
+        split_bump_pair(mut middle, mut right)
+        left[0] = left[0] + 10
+        right[1] = right[1] + 100
+    }
+    assert nv[0] == 12
+    assert nv[1] == 2
+    assert nv[2] == 3
+    assert nv[3] == 6
+    assert nv[4] == 5
+    assert nv[5] == 6
+    assert nv[6] == 8
+    assert nv[7] == 108
+    assert nv[8] == 9
+    let tag = 42u64
+    let sv: Vec<str> = [
+        "split-left-heap-payload-${tag}-0123456789",
+        "split-left-two-heap-payload-${tag}-0123456789",
+        "split-right-heap-payload-${tag}-0123456789",
+        "split-right-two-heap-payload-${tag}-0123456789"
+    ]
+    {
+        let s = sv.slice_mut(0, 4)
+        let (l, r) = s.split_at_mut(2)
+        l[0] = "split-left-mutated-heap-payload-${tag}-0123456789"
+        l[1] = "split-left-two-mutated-heap-payload-${tag}-0123456789"
+        r[0] = "split-right-mutated-heap-payload-${tag}-0123456789"
+        r[1] = "split-right-two-mutated-heap-payload-${tag}-0123456789"
+    }
+    {
+        let (l, r) = std.slice.split_at(sv.view_of(), 2)
+        assert l.len() == 2
+        assert r.len() == 2
+        assert l[0] == "split-left-mutated-heap-payload-${tag}-0123456789"
+        assert l[1] == "split-left-two-mutated-heap-payload-${tag}-0123456789"
+        assert r[0] == "split-right-mutated-heap-payload-${tag}-0123456789"
+        assert r[1] == "split-right-two-mutated-heap-payload-${tag}-0123456789"
+    }
+    let zv: Vec<()> = [(), (), ()]
+    for mid in [0u64, 1, 3] {
+        {
+            let (l, r) = std.slice.split_at(zv.view_of(), mid)
+            assert l.len() == mid
+            assert r.len() == 3 - mid
+        }
+        {
+            let zs = zv.slice_mut(0, 3)
+            let (l, r) = std.slice.split_at_mut(mut zs, mid)
+            assert l.len() == mid
+            assert r.len() == 3 - mid
+        }
+    }
+    let lin = lin_vec(10, 20, 30, 40)
+    {
+        let s = lin.view_of()
+        let (l, r) = std.slice.split_at(s, 2)
+        assert l.len() == 2
+        assert r.len() == 2
+        assert l[0].id == 10
+        assert l[1].id == 20
+        assert r[0].id == 30
+        assert r[1].id == 40
+    }
+    {
+        let (left, right) = std.slice.split_at_mut(mut lin[0..4], 2)
+        std.slice.swap(mut left, 0, 1)
+        std.slice.swap(mut right, 0, 1)
+    }
+    {
+        let s = lin.view_of()
+        assert s[0].id == 20
+        assert s[1].id == 10
+        assert s[2].id == 40
+        assert s[3].id == 30
+    }
+    let total = 0u64
+    Vec.drain_with<LinTok>(move lin, { move tok: LinTok => total += lin_drop(move tok) })
+    assert total == 100
+}
+
+test "split_at and split_at_mut trap bounds_check when mid exceeds len" {
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        for (n, mid) in [(0u64, 1u64), (0u64, std.u64.MAX), (4u64, 5u64), (4u64, std.u64.MAX)] {
+            std.r#test.expect_trap_msg("bounds_check", { =>
+                provide { std.mem.Arena } {
+                    let xs = std.slice.new<u64>(n, 0)
+                    let (a, b) = std.slice.split_at(xs, mid)
+                    assert a.len() + b.len() == n
+                }
+            })
+            std.r#test.expect_trap_msg("bounds_check", { =>
+                provide { std.mem.Arena } {
+                    let xs = std.slice.new<u64>(n, 0)
+                    let (a, b) = std.slice.split_at_mut(mut xs, mid)
+                    assert a.len() + b.len() == n
+                }
+            })
+        }
     }
 }
 
