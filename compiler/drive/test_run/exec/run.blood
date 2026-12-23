@@ -557,16 +557,7 @@ fn k2_prepare_choice_cohort(
         k2_release_session_for_emit(mut cs)
         session_state = .Released
     }
-    let cohort_shrink: Option<(str, blood.runner.ValidatedNativeCase, blood.runner.SelectedTest)> =
-        if from_cohort && session_state is .Active && blood.runner.may_shrink_native_prop(t, h.policy) {
-            if exec is .Binary(bin_path, v) { .Some((bin_path.clone(), v, t.clone())) } else { .None }
-        } else { .None }
     let obs = k2_observe(mut disk, env.owner, env.pin, mut h, env.cold, mut native_memo, env.path, move exec, move t, cut, mut prof, mut phase)?
-    if move cohort_shrink is .Some((bin_path, v, snap_t)) && obs.stop is .Failed && obs.reduced == "" {
-        if (try cs.closed_cohort_member(env.prod, env.hit.id)).ok() is .Some(prog) {
-            blood.runner.shrink_native_prop_failure(prog, snap_t, h.policy, v, bin_path, mut obs)
-        }
-    }
     if move replay_witness is .Some(sw) {
         if k2_witness_finish_attempt(mut h, env.hit.id, env.hit.name, sw, obs, base_engine, non_native || (has_tape && sw.kind is .StrictDraws), cacheable) {
             if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }

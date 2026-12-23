@@ -440,10 +440,7 @@ fn k2_build_cohort_in_session(
     if !k2_record_cohort_release_dbg(mut cs, env.prod, env.picked_ids, eligible_ids.view_of(), batch.link, closed, rep, mut h.release_dbg) {
         return K2PreparedCohort.singleton()
     }
-    let keep_for_prop_shrink = for st in eligible_tests {
-        if blood.runner.may_shrink_native_prop(st, h.policy) { break true }
-    } else { false }
-    if env.session_lifetime is .ReleaseBeforeEmit && !keep_for_prop_shrink && k2_all_remaining_eligible(env.pick_ids, env.pick_pos, eligible_ids) {
+    if env.session_lifetime is .ReleaseBeforeEmit && k2_all_remaining_eligible(env.pick_ids, env.pick_pos, eligible_ids) {
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
         batch.products = []
         k2_clear_link_inputs(mut batch.link)

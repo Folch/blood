@@ -1109,16 +1109,12 @@ priv struct RuntimeRootScope {
     priv group_uses_extra: Vec<bool>
 }
 
-priv fn rt_root_in_scope(ri: u64, base_len: u64, uses_extra: bool) -> bool {
-    uses_extra || ri < base_len
-}
-
 priv fn RuntimeRootScope.uses_extra(s: RuntimeRootScope, gi: u64) -> bool {
     gi < s.group_uses_extra.len() && s.group_uses_extra[gi]
 }
 
 priv fn RuntimeRootScope.includes_rt(s: RuntimeRootScope, gi: u64, ri: u64) -> bool {
-    rt_root_in_scope(ri, s.base_len, s.uses_extra(gi))
+    s.uses_extra(gi) || ri < s.base_len
 }
 
 priv fn RuntimeRootScope.has_split(s: RuntimeRootScope, total_rt: u64, root_groups: Vec<Vec<blood_core.DefId>>) -> bool {
@@ -2188,12 +2184,14 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
         all_rt_nodes.push(node)
         eff_target.runtime.push(rt.clone())
     }
-    let use_props: Vec<bool> = if has_prop { test_uses_prop } else { Vec.filled<bool>(g_ids.len(), false) }
+    let scope = RuntimeRootScope {
+        base_len: rt_nodes.len()
+        group_uses_extra: if has_prop { test_uses_prop } else { Vec.filled<bool>(g_ids.len(), false) }
+    }
     let has_split = false
     for k in 0..g_split_rt.len() {
-        let use_prop = use_props[k]
         for (ri, _) in g_split_rt[k] {
-            if ri >= all_rt_nodes.len() || !rt_root_in_scope(ri, rt_nodes.len(), use_prop) {
+            if ri >= all_rt_nodes.len() || !scope.includes_rt(k, ri) {
                 fail blood_core.ReadFault.Inconsistent
             }
             has_split = true
@@ -2291,7 +2289,7 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
     for k in 0..g_ids.len() {
         let id = g_ids[k]
         let lin = g_lins[k]
-        let use_prop = use_props[k]
+        let use_prop = scope.uses_extra(k)
         if raw_cones[k].test_def != lin { fail blood_core.ReadFault.Inconsistent }
         let plan = plans.get_cloned(id) ?? fail blood_core.ReadFault.Inconsistent
         plan.uses_fibers = vm_flags[k].uses_fibers
@@ -2548,7 +2546,6 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
     // Partition tests by their exact singleton `step_cone_ids` digest so indirect-call expansion
     // (`CallFn` -> `MakeFn`) in one test can never mutate another test's `cone_obj_digest`.
     if !prop_checked {
-        prop_checked = true
         cohort_ensure_dev_rows(mut ctx, reach, mut cached, [(ti, false) for ti in 0..n])?
         let (tapes, any_tape) = cohort_collect_taped_tests(cached, n)?
         if any_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {

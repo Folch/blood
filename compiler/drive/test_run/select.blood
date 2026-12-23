@@ -831,7 +831,7 @@ priv fn k2_cone_run_private(
 /// .None`); otherwise it returns `.Rejected`. On that store it recovers the exact reverse closure
 /// of `ask.named ∪ ask.files` without checking the entire workspace whenever the syntactic
 /// reverse-slot cone is provably closed against implicit incoming edges:
-/// - no runtime root (`rt_roots` / `rt_print_roots`) enters the cone;
+/// - no runtime root (`rt_roots` / `rt_print_roots` / `RT_PROP_HELPERS`) enters the cone;
 /// - every cone member is `.Closed` or `.Owner { id }` under `reach_member_exposure` (rejecting
 ///   traits, trait helpers/ops, services, layers, bundles, ambient `std` hooks, exported fns/consts,
 ///   builtin companions, blanket/non-nominal impls, and any deriver whose owning trait enters the cone);
