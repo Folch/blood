@@ -235,10 +235,46 @@ priv struct StateCursor {
     priv parent_edge_words: Vec<u64> = []
     priv parent_reads: Vec<blood.cfg.LoanId> = []
 }
-@inline
-priv fn flow_push_parent_edge(mut cur: StateCursor, lid: blood.cfg.LoanId, bits: Vec<u64>) {
+@derive(Copy)
+priv enum ParentEdge {
+    /// Physical-storage inheritance (`flow_inherited_words`, `flow_inherited_ancestors`, or a
+    /// `flow_sigma` `Storage` edge whose argument cannot hold a handle via `flow_elem_ty_can_hold`):
+    /// drops a `MoveParamStorage { param }` loan's own `BlockEntry` `External` `Entry`
+    /// parents while keeping other parameters' `Entry` loans, `.Static` bounds, and copy taint.
+    Storage
+    /// Exact semantic provenance (`flow_sigma` on ref-capable or `Held` sources,
+    /// `flow_frame_alias_parents`, `SliceSplitAtMut`): keeps every bit so descendant handles
+    /// covered by a summary (e.g. `from { h }`) stay linked.
+    Direct
+}
+
+priv fn flow_push_parent_edge(mut cur: StateCursor, loans: LoanTable, lid: blood.cfg.LoanId, bits: Vec<u64>, edge: ParentEdge) {
     cur.parent_edge_lids.push(lid)
-    for k in 0..bits.len() { cur.parent_edge_words.push(bits[k]) }
+    let li = blood.Ordinal.index(lid)
+    let n = loans.metas.len()
+    let strip_param: Option<u32> = if edge is .Storage && li < n && loans.metas[li].source is .MoveParamStorage { param } {
+        .Some(param)
+    } else {
+        .None
+    }
+    for wi in 0..bits.len() {
+        let word = bits[wi]
+        if strip_param is .Some(param) {
+            let rem = word
+            while rem != 0 {
+                let b = rem.trailing_zeros()
+                let p = wi * 64 + b
+                if p >= n { break }
+                if loans.metas[p].starts is .BlockEntry && loans.metas[p].role is .Entry
+                    && loans.metas[p].source is .External { origin }
+                    && origin.input() == .Some(param) {
+                    word = word & ~(1u64 << b)
+                }
+                rem = rem & (rem - 1)
+            }
+        }
+        cur.parent_edge_words.push(word)
+    }
 }
 priv fn origin_scratch_new(num_slots: u32, word_stride: u32) -> OriginScratch {
     OriginScratch { word_stride, slot_off: Vec.filled(num_slots.to_u64(), std.u32.MAX), touched: [], words: [] }

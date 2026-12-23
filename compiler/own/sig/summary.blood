@@ -26,17 +26,9 @@ priv fn sg_is_self_storage(domains: BodyDomains, role: LoanRole, src: blood.Orig
 /// body, while callers still treat it as `Held` (and not `Mut`) so ref-free instantiations such
 /// as `T = Vec<u64>` do not inherit the slice's borrow on `.clone()`.
 priv fn sg_moved_held_entry(g: blood.cfg.Cfg, domains: BodyDomains, loans: LoanTable, li: u64) -> bool {
-    let meta = loans.metas[li]
-    if !(meta.role is .Entry) || meta.lender_len == 0 || meta.lender_off.to_u64() >= loans.lender_pool.len() { return false }
-    let lender = loans.lender_pool[meta.lender_off.to_u64()]
-    let ix = blood.Ordinal.index(lender)
-    if ix >= domains.tree.paths.len() { return false }
-    let .Local { local } = domains.tree.paths[ix].root else { return false }
-    let i = blood.Ordinal.index(local)
-    i < g.header.param_count.to_u64() && i < g.locals.rows.len()
-        && g.locals.rows[i].binder is .Move
-        && path_handle(domains, lender) == .Storage
-        && flow_behind_handle(domains, lender)
+    if !(loans.metas[li].kind is .Mut) || !flow_entry_move_formal(g, domains, loans, li) { return false }
+    let lender = loans.lender_pool[loans.metas[li].lender_off.to_u64()]
+    path_handle(domains, lender) == .Storage && flow_behind_handle(domains, lender)
 }
 
 /// Caller-visible sources of the loans in `words`: an `External` loan's own origin, a frame
@@ -60,13 +52,13 @@ priv fn sg_sources(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, wor
                     let callable_read = check_callable_place_marker(g, domains, flow.loans, li)
                     let moved_held = sg_moved_held_entry(g, domains, flow.loans, li)
                     let src = match origin.param() {
-                        Option.Some { value: p } => if own_entry_held(g, domains, flow.loans, li) || callable_read || moved_held { blood.OriginSource.Held { input: p.input, steps: p.steps.clone() } } else { sg_param_source(domains, meta.kind, p.input, p.steps, slot_addr) }
+                        .Some(p) => if own_entry_held(g, domains, flow.loans, li) || callable_read || moved_held { blood.OriginSource.Held { input: p.input, steps: p.steps.clone() } } else { sg_param_source(domains, meta.kind, p.input, p.steps, slot_addr) }
                         Option.None => origin.clone()
                     }
                     let same = origin.input() is Option.Some { value: input } && skip_param is Option.Some { value: sp } && sp == input.to_u64()
                     if !same || sg_is_self_storage(domains, meta.role, src, slot_addr) {
                         sg_note_source(mut srcs, src)
-                        if !moved_held && meta.kind is blood.LoanKind.Mut { is_mut = true }
+                        if !moved_held && meta.kind is .Mut { is_mut = true }
                     }
                 }
                 // Memory this body bumped from the arena its caller lent: the caller maps the slot to
