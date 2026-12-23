@@ -1531,13 +1531,13 @@ test "Bytes safe mutators, views, zeroed/resize, and zeroize/truncate_zeroize pr
     // zeroize wipes full backing capacity even after consume left stale bytes past len, in part or all
     // the way to an empty buffer.
     let cap: u64 = b.cap();
-    for used in [5u64, 10u64] {
-        b.resize(10u64, 42u8);
-        b.consume(used);
-        assert b.len() == 10u64 - used;
-        b.zeroize();
-        assert b.is_empty() && b.cap() == cap;
-        for i in 0u64..cap { assert b.data.get(i) == 0u8 }
+    for used in [5u64, 10] {
+        b.resize(10, 42)
+        b.consume(used)
+        assert b.len() == 10 - used
+        b.zeroize()
+        assert b.is_empty() && b.cap() == cap
+        for i in 0..cap { assert b.data.get(i) == 0 }
     }
 }
 

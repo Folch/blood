@@ -979,10 +979,10 @@ test "the numbers ui_clips.h repeats are the ones Blood uses" {
         defer std.r#test.TempDir.close_quiet(move td)
         let path: str = td.join("numbers.c")?
         std.sys.write_text(path, source)?
-        let cmd = std.sys.command(if std.os.target_os() == 0u8 { "clang-23" } else { "clang" })
+        let cmd = std.sys.command(if std.os.target_os() == 0 { "clang-23" } else { "clang" })
         for a in ["-std=c23", "-fsyntax-only", "-I.", path] { std.sys.arg(mut cmd, a) }
         let out = std.sys.Process.run_status(cmd)?
-        std.r#test.assert_msg(out.status is std.sys.Exit.Code { code: 0 }, out.stderr)
+        std.r#test.assert_msg(out.status is .Code(0), out.stderr)
     }
 }
 

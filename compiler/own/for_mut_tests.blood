@@ -59,7 +59,10 @@ test "for mut: continue keeps an edit made before it, break stops the walk" {
 test "for mut: an empty walk touches nothing" {
     let v: Vec<u64> = []
     let steps: u64 = 0
-    for x in mut v { x = x + 1; steps += 1 }
+    for x in mut v {
+        x = x + 1
+        steps += 1
+    }
     assert steps == 0 && v.is_empty()
 }
 /// A block literal passed as an argument runs where it is called; it reads the bound element.
