@@ -66,6 +66,20 @@ test "dt civil helpers round trip a 400 year cycle and i64 extremes" {
     assert dt_civil_is(std.i64.MAX, 25252734927768524, 7, 27)
 }
 
+test "date modifiers preserve whitespace outside the unit separator" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT quote(date('2024-01-01',' +1 day')), quote(date('2024-01-01','+1 day ')), date('2024-01-01','+1  day')")? ==
+            "NULL\tNULL\t2024-01-02\n"
+        assert drop_sql("SELECT date('2024-01-01','+1'||char(11)||'day'), date('2024-01-01','weekday 1'||char(11)), quote(date('2024-01-01','weekday'||char(9)||'1'))")? ==
+            "2024-01-02\t2024-01-01\tNULL\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday  2.0'), quote(date('2024-01-01','weekday 2.5'))")? == "2024-01-02\tNULL\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday  -0'), date('2024-01-01','weekday -2'), date('2024-01-01','weekday -1')")? ==
+            "2023-12-31\t2023-12-26\t2024-01-01\n"
+        assert drop_sql("SELECT quote(date(0,' auto')), quote(date(0,'unixepoch ')), quote(date('2024-01-01','start of year '))")? ==
+            "NULL\tNULL\tNULL\n"
+    }
+}
+
 test "julianday modifier accepts numbers and numeric text before other modifiers" {
     provide { std.sys.MemFs } {
         assert drop_sql(
@@ -184,6 +198,9 @@ test "schema datetime determinism rejects blob now literals and runtime values" 
         let db = Database.open_writer("/dt-det", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE base(a INT)")?
+        let _ = db.exec("CREATE TABLE padded(a TEXT, b AS (date(a)) STORED, c AS (date(' now')), d AS (date('2024-01-01','utc ')))")?
+        let _ = db.exec("INSERT INTO padded(a) VALUES(' now')")?
+        assert integer_cell(db.query("SELECT b IS NULL AND c IS NULL AND d IS NULL FROM padded")?.rows[0].vals[0])? == 1
         // Positive DDL controls confirm the exact BLOB datetime shapes are accepted when deterministic.
         let _ = db.exec("CREATE TABLE g_ok(a INT, b INT GENERATED ALWAYS AS (unixepoch(x'323032342d30312d3031')) VIRTUAL)")?
         let _ = db.exec("CREATE TABLE g_ok2(a INT, b TEXT GENERATED ALWAYS AS (datetime(x'323032342d30312d3031')) STORED)")?

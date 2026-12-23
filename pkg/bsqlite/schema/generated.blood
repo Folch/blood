@@ -39,10 +39,8 @@ priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
     let .Lit(v) = q.exprs[arg.raw].kind else { return true }
     if v is .Null || is_num(v) { return true }
     let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
-    let s: str = std.text.from_utf8_slice(until_nul(val_bytes(v, buf))) ?? ""
-    let t: str = s.trim()
-    if timestring { return !name_eq(t, "now") }
-    !(name_eq(t, "localtime") || name_eq(t, "utc") || name_eq(t, "subsec"))
+    if timestring { return !dt_is_now_val(v, buf) }
+    !nondeterministic_modifier(until_nul(val_bytes(v, buf)))
 }
 
 priv fn schema_call_allowed(q: Query, c: Call) -> bool {
