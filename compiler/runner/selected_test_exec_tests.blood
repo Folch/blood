@@ -2228,7 +2228,9 @@ test "K2 native prop campaign batching, host isolation, backoff, and dispatch gu
         let slot_err_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), prop_policy)?
         let slot_err_obs = run_prop_stub(slot_err_t, prop_policy, 19u32, stub_abs, cwd)
         assert slot_err_obs.stop is .Gap && slot_err_obs.seed is .None && slot_err_obs.ran == 0u64 && slot_err_obs.detail.contains("publish its progress slot")
-        let bad_flag_obs = run_prop_stub(slot_err_t, prop_policy, 21u32, stub_abs, cwd)
+        let bad_flag_policy = TestPolicy { engine: .Native, trusted_tape: true, output: true, source: .Seeds(SimSpan { start: 20u64, count: 3u64 }) }
+        let bad_flag_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), bad_flag_policy)?
+        let bad_flag_obs = run_prop_stub(bad_flag_t, bad_flag_policy, 21u32, stub_abs, cwd)
         assert bad_flag_obs.stop is .Failed && bad_flag_obs.seed is .None && bad_flag_obs.detail.contains("no progress slot written")
     }
 }
