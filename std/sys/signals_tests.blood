@@ -678,7 +678,7 @@ test "a watcher preserves full sigaction flags and mask across open and close" {
     }
 }
 
-/// The raw-address helpers are `priv fn` in `pal_win_signals.blood`, and a sibling file's private
+/// The raw-address helpers are `priv fn` in `pal/win/signals.blood`, and a sibling file's private
 /// short name is home only in its own namespace, hence the `namespace std.sys;` above. The table
 /// and cursors are plain host cells, so this runs on every host, not just Windows.
 test "Windows per-signal monotonic sequences deliver independently to multiple watchers without stealing" {
