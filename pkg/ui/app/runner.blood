@@ -2458,7 +2458,7 @@ pub fn Runner.end_on_pump<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>
         .Shell => ui.dispatch_next_pump(mut r.live[slot].session.scene, r.shell_cmd_floor)
         .ShellDraw => r.shell_input.after_on(mut r.live[slot].session.scene)
         .RouteEvent => r.route.after_on(mut r.live[slot].session.scene)
-        _ => ui.dispatch_next_pump(mut r.live[slot].session.scene, r.live[slot].session.cmd_floor())
+        _ => { ui.start_refresh_draft(mut r.live[slot].session.scene); .Draw }
     }
     r.invalidate_others(slot)
     match move next {

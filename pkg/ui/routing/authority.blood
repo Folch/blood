@@ -128,12 +128,22 @@ priv fn set_node_editor(mut m: Membership, i: u64, ed: EditorTarget) {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn is_secondary_only_node(d: Decl, i: u64) -> bool {
+    !(d.kind[i] is .Scroll)
+        && d.msg[i] is .None
+        && !(d.kind[i] is .Button && field_flags(d, i).1)
+        && !is_draggable_node(d, i)
+        && !is_input_handler_node(d, i)
+        && is_right_click_node(d, i)
+}
+
+@budget(max_heap_allocs: 0)
 fn role_tag(d: Decl, i: u64) -> Action {
     if d.kind[i] is .Scroll { return .Scroll }
     if d.msg[i] is .Some(_) { return .Press }
     if d.kind[i] is .Button {
-        if is_draggable_node(d, i) { .Press }
-        else if is_right_click_node(d, i) { .Secondary }
+        if is_draggable_node(d, i) || (is_input_handler_node(d, i) && !field_flags(d, i).1) { .Press }
+        else if is_secondary_only_node(d, i) { .Secondary }
         else { .Field }
     } else if is_draggable_node(d, i) || is_input_handler_node(d, i) {
         .Press
@@ -174,7 +184,7 @@ priv fn member(m: Membership, owner: ui.authority.Owner) -> Option<Managed> {
 }
 
 @budget(max_heap_allocs: 0)
-fn member_input_mask(m: Membership, owner: ui.authority.Owner) -> u16 {
+priv fn member_input_mask(m: Membership, owner: ui.authority.Owner) -> u16 {
     match member(m, owner) {
         .Some(item) => item.input_mask
         .None => 0u16
@@ -670,6 +680,7 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
     }
     if w.eph.input_grip is .Some(ig) && !ui.engine.input_grip_live(w.authority, w.members, ig) {
         w.eph.input_grip = .None
+        w.input_down_passed.clear()
     }
     if w.eph.input_hover is .Some(ih) && !ui.engine.input_owner_live(w.authority, w.members, ih) {
         w.eph.input_hover = .None

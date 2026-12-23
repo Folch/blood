@@ -37,7 +37,7 @@ pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
 pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     let cleared_press = w.eph.press_to(ui.Id.none())
     let cleared_grip = w.eph.input_grip is .Some(_)
-    if cleared_grip { w.eph.input_grip = .None }
+    if cleared_grip { w.eph.input_grip = .None; w.input_down_passed.clear() }
     if cleared_press || cleared_grip { w.pending = w.pending.join(.Paint) }
 }
 

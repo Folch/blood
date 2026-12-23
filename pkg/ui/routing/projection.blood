@@ -652,7 +652,7 @@ fn is_container(k: ui.engine.Kind) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
-    !(k is ui.engine.Kind.Scroll) && (k is ui.engine.Kind.Button
+    !(k is .Scroll) && !(decl.has_routes && is_secondary_only_node(decl, i)) && (k is .Button
         || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i))))
 }
 
@@ -702,9 +702,10 @@ enum Projection { Paint, Input, Accessibility }
 namespace ui
 
 /// Mirror controls without turning disabled controls into input targets.
-/// Most views just reuse the committed list. A disabled row needs the same
-/// clip, alpha and modal filtering, so project into host-owned scratch with
-/// only the enablement filter lifted. Never mutate the window's hit list.
+/// Most views just reuse the committed list. When disabled controls or routed
+/// right-click controls are present, project into host-owned scratch under
+/// `Projection.Accessibility`: that lifts the enablement filter while still
+/// excluding right-click-only hits. Never mutate the window's hit list.
 @budget(max_heap_allocs: 0)
 pub fn Scene.project_controls<Msg>(w: ui.Scene<Msg>, mut out: ui.engine.Projected) {
     if ui.engine.has_any_disabled(w.slab.v.decl) || (w.slab.v.decl.has_routes && ui.engine.has_any_right_click(w.slab.v.decl)) {
@@ -751,7 +752,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
         let run = live && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button)
         if live && std.f32.is_finite(alpha) && alpha > 0.0 {
             let clickable = is_clickable(decl, i, k)
-            let right_only = !(mode is .Accessibility) && !clickable && !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_right_click_node(decl, i)
+            let right_only = !(mode is .Accessibility) && decl.has_routes && is_secondary_only_node(decl, i)
             let interactive = clickable || right_only || k is ui.engine.Kind.Scroll
             let backdrop = any_overlay && is_modal_backdrop(decl, i)
             if interactive || backdrop {
@@ -820,7 +821,8 @@ priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn is_focusable_node(d: Decl, i: u64) -> bool {
-    d.kind[i] is .Button || (!(d.kind[i] is .Scroll) && d.has_routes && is_input_handler_node(d, i))
+    (d.kind[i] is .Button && !(d.has_routes && is_secondary_only_node(d, i)))
+        || (!(d.kind[i] is .Scroll) && d.has_routes && is_input_handler_node(d, i))
 }
 
 /// Choose a focus ring against the same clipped button and modal rules as

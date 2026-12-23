@@ -1598,8 +1598,8 @@ pub fn View.on_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
 pub fn View.on_right_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
     let .Some(node) = last_scoped_node(v) else { return }
     let ix = node.to_u64()
-    if v.decl.kind[ix] is ui.engine.Kind.Scroll || v.decl.id[ix].is_none() { return }
-    if v.decl.kind[ix] is ui.engine.Kind.Button && v.decl.msg[ix] is .None && ui.engine.field_flags(v.decl, ix).1 {
+    if v.decl.kind[ix] is .Scroll || v.decl.id[ix].is_none() { return }
+    if v.decl.kind[ix] is .Button && v.decl.msg[ix] is .None && ui.engine.field_flags(v.decl, ix).1 {
         return
     }
     match ui.engine.find_right_click_slot(v.decl, node) {
@@ -1889,16 +1889,10 @@ pub fn InputMask.for_kind(kind: ui.InputKind) -> ui.InputMask {
 /// descendant `Id` via `v.scope_id().child(...)` / `v.id_at(...)`).
 @inline
 pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+    // Cannot delegate directly to `on_input_masked`: `@inline` rejects forwarding a block formal.
     if ui.engine.mark_input_last(mut v, ui.InputMask.all()) {
         if ui.engine.take_input_event(mut v, ui.InputMask.all()) is .Some(ev) {
-            match send(move ev) {
-                .Send(msg) => {
-                    v.reply = .Some(move msg)
-                    v.input_reply = ui.engine.INPUT_REPLY_SEND
-                }
-                .Take => { v.input_reply = ui.engine.INPUT_REPLY_TAKE }
-                .Pass => { v.input_reply = ui.engine.INPUT_REPLY_PASS }
-            }
+            ui.engine.record_input_reply(mut v, send(move ev))
         }
     }
 }
@@ -1914,14 +1908,7 @@ pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.
 pub fn View.on_input_masked<Msg>(mut v: ui.View<Msg>, mask: ui.InputMask, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
     if ui.engine.mark_input_last(mut v, mask) {
         if ui.engine.take_input_event(mut v, mask) is .Some(ev) {
-            match send(move ev) {
-                .Send(msg) => {
-                    v.reply = .Some(move msg)
-                    v.input_reply = ui.engine.INPUT_REPLY_SEND
-                }
-                .Take => { v.input_reply = ui.engine.INPUT_REPLY_TAKE }
-                .Pass => { v.input_reply = ui.engine.INPUT_REPLY_PASS }
-            }
+            ui.engine.record_input_reply(mut v, send(move ev))
         }
     }
 }
@@ -2054,7 +2041,7 @@ fn find_right_click_slot(d: ui.engine.Decl, node: u32) -> Option<u32> {
 
 /// Returns `true` if `d.marks` marks `node` with a `View.on_right_click` message.
 @budget(max_heap_allocs: 0)
-fn is_right_click_node(d: ui.engine.Decl, node: u64) -> bool {
+priv fn is_right_click_node(d: ui.engine.Decl, node: u64) -> bool {
     node <= std.u32.MAX.to_u64() && find_right_click_slot(d, node.to_u32()) is .Some(_)
 }
 
@@ -2195,6 +2182,18 @@ pub fn take_input_event<Msg>(mut v: ui.View<Msg>, mask: ui.InputMask) -> Option<
             .None
         }
         .None => .None
+    }
+}
+
+/// Stores a `View.on_input` / `View.on_input_masked` callback reply on `v` during a probe draw.
+pub fn record_input_reply<Msg>(mut v: ui.View<Msg>, move reply: ui.Reply<Msg>) {
+    match move reply {
+        .Send(msg) => {
+            v.reply = .Some(move msg)
+            v.input_reply = ui.engine.INPUT_REPLY_SEND
+        }
+        .Take => { v.input_reply = ui.engine.INPUT_REPLY_TAKE }
+        .Pass => { v.input_reply = ui.engine.INPUT_REPLY_PASS }
     }
 }
 
@@ -3135,7 +3134,7 @@ pub struct Mark {
     decorative: bool = false
     draggable: bool = false
     input_mask: u16 = 0u16
-    right_click: Option<u32> = Option.None
+    right_click: Option<u32> = .None
     flags: u8
     value_at: u32
     value_len: u32
