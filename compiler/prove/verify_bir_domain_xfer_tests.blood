@@ -3269,7 +3269,7 @@ test "field_val FIFO index, sibling copy, and freshen field chain epoch handoff"
         Option.None => false
     }
 
-    // (d) Reject n == 0, n == 9, and out-of-range field_idx == 65536.
+    // (d) Reject n == 0, n == 9, reserved FIELD_IDX_DEREF (65535), and field_idx == 65536.
     let pd = bir_pool_new()
     let ed = vbx_env(0, 1)
     let empty_projs: Vec<compiler.BirProj> = []
@@ -3277,8 +3277,10 @@ test "field_val FIFO index, sibling copy, and freshen field chain epoch handoff"
     let nine_projs: Vec<compiler.BirProj> = []
     for _: u64 in 0..9u64 { nine_projs.push(compiler.BirProj.Field { field_idx: 0, field_ty: 3 }) }
     assert !vb_freshen_field_chain(types, f, mut pd, mut ed, 0, nine_projs, Option.None)
-    let wide_projs: Vec<compiler.BirProj> = [compiler.BirProj.Field { field_idx: 65536u64, field_ty: 3 }]
-    assert !vb_freshen_field_chain(types, f, mut pd, mut ed, 0, wide_projs, Option.None)
+    let res_projs: Vec<compiler.BirProj> = [.Field { field_idx: FIELD_IDX_DEREF, field_ty: 3 }]
+    assert !vb_freshen_field_chain(types, f, mut pd, mut ed, 0, res_projs, .None)
+    let wide_projs: Vec<compiler.BirProj> = [.Field { field_idx: 65536, field_ty: 3 }]
+    assert !vb_freshen_field_chain(types, f, mut pd, mut ed, 0, wide_projs, .None)
 
     // (e) Depth-8 chain freshens successfully, preserving a depth-7 sibling and updating the leaf.
     let pe = bir_pool_new()
@@ -5854,4 +5856,180 @@ test "vb_mark_lent_exposed fails closed on OOB slot roots during seeding" {
     ], ret0)])
     let wi_nl = vb_build_write_info_with(ts, f_nl, vb_cap_map(ts, f_nl), true, true, [])
     assert wi_nl.addr_exposed[0] && !wi_nl.addr_exposed[1] && wi_nl.addr_exposed[2]
+}
+
+priv fn vbx_deref_buf_fn(mutable_deref: bool, mid: Option<compiler.BirInst>, guard: bool, bounds: compiler.Bounds) -> compiler.BirFunction {
+    // vbx_types() extended with 17 = view Struct(0), 18 = mut Struct(0).
+    // Slots: 0 = b (view/mut Struct(0)), 1 = idx (u64), 2 = m (mut Struct(0)), 3 = other (view Struct(0)).
+    let b_ty: u32 = if mutable_deref { 18 } else { 17 }
+    let p_buf = compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 12, mutable: mutable_deref }, .Field { field_idx: 0, field_ty: 6 }] }
+    let b0: Vec<compiler.BirInst> = [
+        vt_inst(.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 0 } }),
+        vt_inst(.BufLen { dst: 1, source: .Place(p_buf.clone()) }),
+        vt_inst(.LoadPlace { dst: 2, place: vt_place_of(1) }),
+        vt_inst(.Binary { dst: 3, operand_ty: 3, op: .Lt, lhs: 2, rhs: 1 }),
+    ]
+    let b1: Vec<compiler.BirInst> = []
+    if mid is .Some(inst) { b1.push(inst.clone()) }
+    b1.push(vt_inst(.BufGet { dst: 4, source: .Place(p_buf), index: 2, bounds, take: false }))
+    let term0: compiler.BirTerminator = if guard {
+        .Branch { cond: 3, then_bb: 1, else_bb: 2, weights: .None }
+    } else {
+        .Jump { target: 1 }
+    }
+    let f = vt_fn(
+        [
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, b_ty) },
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(1, 3) },
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(2, 18) },
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(3, 17) },
+        ],
+        [2, 3, 3, 1, 2, 17, 2],
+        [
+            vt_blk(0, b0, term0),
+            vt_blk(1, b1, .Return { value: 4, origin: .None }),
+            vt_blk(2, [], .Return { value: 0, origin: .None }),
+        ],
+    )
+    f.return_type = 2
+    f
+}
+
+priv fn vbx_deref_slice_idx(index: u32, bounds: compiler.Bounds) -> compiler.BirPlace {
+    compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 12, mutable: false }, .Field { field_idx: 1, field_ty: 4 }, .Index { index, elem_ty: 2, bounds }] }
+}
+
+test "immutable deref preserves buf and slice lengths and rejects mutable deref, writes, and hazards" {
+    let types = vbx_types()
+    types.push(.View(12))
+    types.push(.Mut(12))
+
+    // 1. Guarded immutable deref proves BufGet under Infer and passes Check.
+    let f_ok = vbx_deref_buf_fn(false, .None, true, .Checked)
+    let inf_ok = walk_bir(types, f_ok, .Infer)? ?? move f_ok
+    assert inf_ok.blocks[1].insts[0].op is .BufGet { bounds: .Proved, .. }
+    assert vt_unit_err(types, inf_ok) is .None
+
+    // 2. Negative cases: unguarded, mutable deref, mut-deref pop, opaque call, and CellLoad.
+    let p_mut_buf = compiler.BirPlace { root: 2, projections: [.Deref { elem_ty: 12, mutable: true }, .Field { field_idx: 0, field_ty: 6 }] }
+    let neg_cases: Vec<(bool, Option<compiler.BirInst>, bool, u32)> = [
+        (false, .None, false, 0),
+        (true, .None, true, 0),
+        (false, .Some(vt_inst(.BufPop { dst: 6, place: p_mut_buf, bounds: .Checked })), true, 1),
+        (false, .Some(vt_inst(.Call { dst: 6, callee: 99, args: [.ByPlace { place: vt_place_of(2), convention: .Inout }] })), true, 1),
+        (false, .Some(vt_inst(.CellLoad { dst: 6, addr: 2 })), true, 1),
+    ]
+    for (md, mid, grd, get_ii) in neg_cases {
+        let f_ck = vbx_deref_buf_fn(md, mid, grd, .Checked)
+        let inf_ck = walk_bir(types, f_ck, .Infer)? ?? move f_ck
+        assert inf_ck.blocks[1].insts[get_ii.to_u64()].op is .BufGet { bounds: .Checked, .. }
+        let f_bad = vbx_deref_buf_fn(md, mid, grd, .Proved)
+        assert vt_unit_err(types, f_bad) is .Some(ProofInvalid { block: 1, inst, kind: .IndexBounds, .. }) && inst == get_ii
+    }
+
+    // 3. Repointing the view slot (StorePlace slot 0) drops the previous target's length.
+    let p_buf = compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 12, mutable: false }, .Field { field_idx: 0, field_ty: 6 }] }
+    let f_repoint = vbx_deref_buf_fn(false, .Some(vt_inst(.LoadPlace { dst: 5, place: vt_place_of(3) })), true, .Checked)
+    f_repoint.blocks[1].insts[1] = vt_inst(.StorePlace { place: vt_place_of(0), src: 5 })
+    f_repoint.blocks[1].insts.push(vt_inst(.BufGet { dst: 4, source: .Place(p_buf.clone()), index: 2, bounds: .Checked, take: false }))
+    let inf_rp = walk_bir(types, f_repoint, .Infer)? ?? move f_repoint
+    assert inf_rp.blocks[1].insts[2].op is .BufGet { bounds: .Checked, .. }
+    inf_rp.blocks[1].insts[2] = vt_inst(.BufGet { dst: 4, source: .Place(p_buf), index: 2, bounds: .Proved, take: false })
+    assert vt_unit_err(types, inf_rp) is .Some(ProofInvalid { block: 1, inst: 2, kind: .IndexBounds, .. })
+
+    // 4. field_alias_hazard (e.g. interior mutability or raw-address op) disables deref stepping.
+    let f_haz = vbx_deref_buf_fn(false, .None, true, .Checked)
+    let cfg_haz = vbx_cfg(f_haz)
+    cfg_haz.flags.has_field_alias_hazard = true
+    assert walk_bir_cfg(types, f_haz, cfg_haz, .Infer)? is .None
+    let f_haz_p = vbx_deref_buf_fn(false, .None, true, .Proved)
+    let cfg_haz_p = vbx_cfg(f_haz_p)
+    cfg_haz_p.flags.has_field_alias_hazard = true
+    assert (try { let _ = walk_bir_cfg(types, f_haz_p, cfg_haz_p, .Check)?; false } catch { ProofInvalid { block, inst, kind, .. } => block == 1 && inst == 0 && kind is .IndexBounds })
+
+    // 5. SliceLen + LoadPlace index and vb_seed_checked_place share the immutable deref chain.
+    let p_sl = compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 12, mutable: false }, .Field { field_idx: 1, field_ty: 4 }] }
+    let f_sl = vt_fn(
+        [compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 17) }, compiler.BirSlot { kind: .ParamValue, ..vt_slot(1, 3) }],
+        [2, 3, 3, 1, 2],
+        [
+            vt_blk(0, [
+                vt_inst(.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 0 } }),
+                vt_inst(.SliceLen { dst: 1, place: p_sl }),
+                vt_inst(.LoadPlace { dst: 2, place: vt_place_of(1) }),
+                vt_inst(.Binary { dst: 3, operand_ty: 3, op: .Lt, lhs: 2, rhs: 1 }),
+            ], .Branch { cond: 3, then_bb: 1, else_bb: 2, weights: .None }),
+            vt_blk(1, [
+                vt_inst(.LoadPlace { dst: 4, place: vbx_deref_slice_idx(2, .Checked) }),
+            ], .Return { value: 4, origin: .None }),
+            vt_blk(2, [], .Return { value: 0, origin: .None }),
+        ],
+    )
+    f_sl.return_type = 2
+    let inf_sl = walk_bir(types, f_sl, .Infer)? ?? move f_sl
+    let .LoadPlace { place: slp, .. } = inf_sl.blocks[1].insts[0].op else { assert false; return }
+    assert slp.projections[2] is .Index { bounds: .Proved, .. }
+    assert vt_unit_err(types, inf_sl) is .None
+
+    let f_seed = vt_fn(
+        [compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 17) }, compiler.BirSlot { kind: .ParamValue, ..vt_slot(1, 3) }],
+        [3, 2, 2],
+        [vt_blk(0, [
+            vt_inst(.LoadPlace { dst: 0, place: vt_place_of(1) }),
+            vt_inst(.LoadPlace { dst: 1, place: vbx_deref_slice_idx(0, .Checked) }),
+            vt_inst(.LoadPlace { dst: 2, place: vbx_deref_slice_idx(0, .Checked) }),
+        ], .Return { value: 2, origin: .None })],
+    )
+    f_seed.return_type = 2
+    let inf_seed = walk_bir(types, f_seed, .Infer)? ?? move f_seed
+    let .LoadPlace { place: sp1, .. } = inf_seed.blocks[0].insts[1].op else { assert false; return }
+    let .LoadPlace { place: sp2, .. } = inf_seed.blocks[0].insts[2].op else { assert false; return }
+    assert sp1.projections[2] is .Index { bounds: .Checked, .. } && sp2.projections[2] is .Index { bounds: .Proved, .. }
+    assert vt_unit_err(types, inf_seed) is .None
+    inf_seed.blocks[0].insts[1] = vt_inst(.LoadPlace { dst: 1, place: vbx_deref_slice_idx(0, .Proved) })
+    assert vt_unit_err(types, inf_seed) is .Some(ProofInvalid { block: 0, inst: 1, kind: .IndexBounds, .. })
+}
+
+test "immutable deref re-anchors field-local slots, blocks hazard loop preservation, and reserves FIELD_IDX_DEREF" {
+    let types = vbx_types()
+    types.push(.View(12))
+    let pool = bir_pool_new()
+    pool.slot_field_local = [true]
+    let env = vbx_env(1, 1)
+    let r0 = vb_mint(mut pool, mut env, .None)
+    env.slot_val[0] = .Some(vbx_aff(r0, 0))
+    let p_fld: Vec<compiler.BirProj> = [.Field { field_idx: 0, field_ty: 17 }]
+    let p_deref: Vec<compiler.BirProj> = [.Field { field_idx: 0, field_ty: 17 }, .Deref { elem_ty: 12, mutable: false }]
+    let fld_before = vb_place_cur(types, mut pool, mut env, 0, p_fld, 1)
+    let drf_before = vb_place_cur(types, mut pool, mut env, 0, p_deref, 2)
+    vb_new_field_epoch(mut pool, mut env)
+    let fld_after = vb_place_cur(types, mut pool, mut env, 0, p_fld, 1)
+    let drf_after = vb_place_cur(types, mut pool, mut env, 0, p_deref, 2)
+    let (.Some((fb, _)), .Some((fa, _)), .Some((db, _)), .Some((da, _))) = (fld_before, fld_after, drf_before, drf_after) else { assert false; return }
+    assert fb == fa && db != da
+
+    // vb_head_inv_aff skips BufLen through Deref across field_hazard even if slot_field_local is set.
+    let f_lp = vt_fn([vt_slot(0, 12)], [3, 3], [vt_blk(0, [
+        vt_inst(.BufLen { dst: 0, source: .Place(compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 17 }, .Deref { elem_ty: 12, mutable: false }, .Field { field_idx: 0, field_ty: 6 }] }) }),
+        vt_inst(.BufLen { dst: 1, source: .Place(compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 6 }] }) }),
+    ], .Jump { target: 0 })])
+    let cfg_lp = vbx_cfg(f_lp)
+    let written = Vec.filled(1, false)
+    assert vb_head_inv_aff(types, f_lp, cfg_lp, 0, written, mut pool, mut env, 0, true) is .None
+    assert vb_head_inv_aff(types, f_lp, cfg_lp, 0, written, mut pool, mut env, 0, false) is .Some(_)
+    assert vb_head_inv_aff(types, f_lp, cfg_lp, 0, written, mut pool, mut env, 1, true) is .Some(_)
+
+    // FIELD_IDX_DEREF is distinct from Field(0), rejects 65535 (accepts 65534), and is skipped by sibling copy.
+    let p_k = bir_pool_new()
+    let e_k = vbx_env(0, 1)
+    let rk = vb_mint(mut p_k, mut e_k, .None)
+    let .Some(v_drf) = vb_proj_step(types, mut p_k, mut e_k, 0, .Some(rk), .Deref { elem_ty: 12, mutable: false }) else { assert false; return }
+    let .Some(v_f0) = vb_proj_step(types, mut p_k, mut e_k, 0, .Some(rk), .Field { field_idx: 0, field_ty: 3 }) else { assert false; return }
+    assert v_drf != v_f0
+    assert vb_proj_step(types, mut p_k, mut e_k, 0, .Some(rk), .Field { field_idx: FIELD_IDX_DEREF - 1, field_ty: 3 }) is .Some(_)
+    assert vb_proj_step(types, mut p_k, mut e_k, 0, .Some(rk), .Field { field_idx: FIELD_IDX_DEREF, field_ty: 3 }) is .None
+    let rn = vb_mint(mut p_k, mut e_k, .None)
+    vb_copy_sibling_fields(mut p_k, rk, rn, 1, .None)
+    assert vb_field_val_get(p_k, rn, 0) is .Some(c0) && c0 == v_f0
+    assert vb_field_val_get(p_k, rn, FIELD_IDX_DEREF) is .None
 }

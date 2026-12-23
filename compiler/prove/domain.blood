@@ -648,44 +648,67 @@ priv fn vb_plain_field_root(mut pool: BirPool, mut env: BirEnv, root: u32) -> Op
     Option.Some { value: vb_field_root_at(mut pool, mut env, ra.root, ep) }
 }
 
-/// One `Field` step from a field-chain root: the field's shared variable and type, or `None` when
-/// the chain has already left the fields or the field index is out of the packed key's range.
-priv fn vb_field_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, base: Option<u32>, field_idx: u64, field_ty: u32) -> Option<u32> {
-    let Option.Some { value: b } = base else { return Option.None }
-    if field_idx >= 65536u64 { return Option.None }
-    match vb_field_val_get(pool, b, field_idx) {
-        Option.Some { value: v } => { vb_sync_ranges(pool, mut env); Option.Some { value: v } }
-        Option.None => { let v = vb_mint(mut pool, mut env, vb_ty_span(types, field_ty)); vb_field_val_push(mut pool, b, field_idx, v); Option.Some { value: v } }
+/// Reserved low 16-bit tag in `BirPool.field_val` keys for an immutable `BirProj.Deref` edge.
+/// Real `BirProj.Field` indices stay strictly below this value (`0..65535`).
+priv const FIELD_IDX_DEREF: u64 = 0xFFFF
+
+priv fn vb_field_edge(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, base: u32, key: u64, elem_ty: u32) -> u32 {
+    match vb_field_val_get(pool, base, key) {
+        .Some(v) => { vb_sync_ranges(pool, mut env); v }
+        .None => {
+            let v = vb_mint(mut pool, mut env, vb_ty_span(types, elem_ty))
+            vb_field_val_push(mut pool, base, key, v)
+            v
+        }
+    }
+}
+
+/// One projection step along a `Field` (`field_idx < FIELD_IDX_DEREF`) or immutable `Deref`
+/// chain rooted at slot `root`. Stepping `Deref { mutable: false }` is disabled under
+/// `pool.field_alias_hazard` (covering `@interior_mut` slots and raw-address/opaque ops) and
+/// re-anchors through `env.field_epoch` for `slot_field_local` roots so epoch-bumping writes
+/// always invalidate it.
+priv fn vb_proj_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, base: Option<u32>, proj: compiler.BirProj) -> Option<u32> {
+    let .Some(b) = base else { return .None }
+    match proj {
+        .Field { field_idx, field_ty } if field_idx < FIELD_IDX_DEREF =>
+            .Some(vb_field_edge(types, mut pool, mut env, b, field_idx, field_ty))
+        .Deref { elem_ty, mutable: false } if !pool.field_alias_hazard => {
+            let base_root = if vb_slot_is_field_local(pool, root) { vb_field_root(mut pool, mut env, b) } else { b }
+            .Some(vb_field_edge(types, mut pool, mut env, base_root, FIELD_IDX_DEREF, elem_ty))
+        }
+        _ => .None
     }
 }
 
 /// `(root, ty)` reached by `root` followed by its first `upto` projections when every one is a
-/// `Field`, so a caller never mistakes an index or deref for a field step.
+/// `Field` or an immutable `Deref`, else `None`.
 priv fn vb_place_cur(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<(u32, u32)> {
     let cur = vb_plain_field_root(mut pool, mut env, root)
     let ty: u32 = 0
     let k: u64 = 0
     while k < upto && k < projs.len() {
-        let compiler.BirProj.Field { field_idx, field_ty } = projs[k] else { return Option.None }
-        cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
-        ty = field_ty
-        k = k + 1
+        let proj = projs[k]
+        let .Some(next) = vb_proj_step(types, mut pool, mut env, root, cur, proj) else { return .None }
+        cur = .Some(next)
+        ty = compiler.proj_ty(proj)
+        k += 1
     }
-    match cur { Option.Some { value: c } => Option.Some { value: (c, ty) }, Option.None => Option.None }
+    match cur { .Some(c) => .Some((c, ty)), .None => .None }
 }
 
-/// The field-chain root of `root` + `projs` when every projection is a `Field`, else `None`.
+/// The chain root of `root` + `projs` when every projection is a `Field` or immutable `Deref`,
+/// else `None`.
 priv fn vb_field_chain(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>) -> Option<u32> {
-    let cur = vb_plain_field_root(mut pool, mut env, root)
-    for p in projs {
-        let compiler.BirProj.Field { field_idx, field_ty } = p else { return Option.None }
-        cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
+    match vb_place_cur(types, mut pool, mut env, root, projs, projs.len()) {
+        .Some((c, _)) => .Some(c)
+        .None => .None
     }
-    cur
 }
 
-/// The length of the place `root` + `projs[0..upto]`, so an index behind a field prefix
-/// (`v.items[i]`, `arena[id]`) proves against the same length its `len()` call mints.
+/// The length of the place `root` + `projs[0..upto]`, so an index behind a field or immutable
+/// deref prefix (`v.items[i]`, `arena[id]`, `(*b).recs[i]`) proves against the same length its
+/// `len()` call mints.
 priv fn vb_place_len_upto(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<Aff> {
     if upto == 0 { return vb_slot_len(types, f, mut pool, mut env, root) }
     let Option.Some { value: (cur, ty) } = vb_place_cur(types, mut pool, mut env, root, projs, upto) else { return Option.None }
@@ -701,8 +724,9 @@ priv fn vb_place_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, 
     vb_place_len_upto(types, f, mut pool, mut env, place.root, place.projections, place.projections.len())
 }
 
-/// The `Aff` a whole-place field read names (`hdr.count`, `arena.items`), or `None` when the
-/// place steps through an index or deref. Two reads of one field in one epoch name one variable,
+/// The `Aff` a whole-place field or immutable-deref read names (`hdr.count`, `(*b).count`), or
+/// `None` when the place steps through an index, variant, union field, or mutable deref. Two reads
+/// of one place in one epoch name one variable,
 /// so a `i < hdr.count` guard proves the `data[hdr.count]` sites that read it again.
 priv fn vb_load_field(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, place: compiler.BirPlace) -> Option<Aff> {
     if dst.to_u64() >= f.reg_types.len() || place.root.to_u64() >= f.slots.len() { return Option.None }

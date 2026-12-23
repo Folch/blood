@@ -347,9 +347,9 @@ priv fn vb_projs_have_bounds(projs: Vec<compiler.BirProj>, mode: Mode) -> bool {
 
 priv fn vb_projs_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, mode: Mode, root: u32, start_ty: Option<u32>, base: Vec<compiler.BirProj>, projs: Vec<compiler.BirProj>, bi: u32, ii: u32) -> Option<Vec<compiler.BirProj>> fails { ProofInvalid } {
     if !vb_projs_have_bounds(projs, mode) { return Option.None }
-    // The place the next projection applies to, as a `Field` chain: `cur_len` is the length root a
-    // `len()` call on that prefix mints, so `v.items[i]` and `arena[id]` prove against the very
-    // length their own `len()` mints. An index or deref ends the chain for good.
+    // The place the next projection applies to, as a `Field` / immutable-`Deref` chain: `cur_len`
+    // is the length root a `len()` call on that prefix mints. An index, variant, union field, or
+    // mutable deref ends the chain for good.
     let cur_len: Option<u32> = if base.len() == 0 {
         match (if root.to_u64() < env.slot_val.len() { env.slot_val[root.to_u64()] } else { Option<Aff>.None }) {
             Option.Some { value: a } => Option.Some { value: a.root }, Option.None => Option.None
@@ -372,19 +372,14 @@ priv fn vb_projs_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut e
                 if cur_ty is Option.Some { cur_ty = Option.Some { value: elem_ty } }
                 cur_len = Option.None
             }
-            compiler.BirProj.Field { field_idx, field_ty } => {
-                cur_len = vb_field_step(types, mut pool, mut env, if stepped { cur_len } else { plain_len }, field_idx, field_ty)
-                if cur_ty is Option.Some { cur_ty = Option.Some { value: field_ty } }
+            .Field { field_ty: next_ty, .. } | .Deref { elem_ty: next_ty, .. } => {
+                cur_len = vb_proj_step(types, mut pool, mut env, root, if stepped { cur_len } else { plain_len }, proj)
+                if cur_ty is .Some(_) { cur_ty = .Some(next_ty) }
                 if changed { out.push(proj) }
             }
-            compiler.BirProj.Variant { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } => {
-                cur_len = Option.None
-                if cur_ty is Option.Some { cur_ty = Option.Some { value: field_ty } }
-                if changed { out.push(proj) }
-            }
-            compiler.BirProj.Deref { elem_ty, .. } => {
-                cur_len = Option.None
-                if cur_ty is Option.Some { cur_ty = Option.Some { value: elem_ty } }
+            .Variant { field_ty, .. } | .UnionField { field_ty, .. } => {
+                cur_len = .None
+                if cur_ty is .Some(_) { cur_ty = .Some(field_ty) }
                 if changed { out.push(proj) }
             }
         }

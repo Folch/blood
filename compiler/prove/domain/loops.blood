@@ -300,7 +300,7 @@ priv fn vb_head_inv_aff(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
         compiler.BirOp.SliceLen { place, .. } if place.projections.len() == 0 =>
             if !(field_hazard && pool.field_alias_hazard) && place.root.to_u64() < written.len() && !written[place.root.to_u64()] { vb_slot_len(types, f, mut pool, mut j_env, place.root) } else { Option.None }
         compiler.BirOp.BufLen { source: compiler.BirBufRead.Place { place }, .. } =>
-            if !(field_hazard && pool.field_alias_hazard) && place.root.to_u64() < written.len() && !written[place.root.to_u64()] && (place.projections.len() == 0 || !field_hazard || vb_slot_is_field_local(pool, place.root)) { vb_place_len(types, f, mut pool, mut j_env, place) } else { Option.None }
+            if !(field_hazard && pool.field_alias_hazard) && place.root.to_u64() < written.len() && !written[place.root.to_u64()] && (place.projections.len() == 0 || !field_hazard || (vb_slot_is_field_local(pool, place.root) && !vb_place_has_indirect_proj(place))) { vb_place_len(types, f, mut pool, mut j_env, place) } else { Option.None }
         compiler.BirOp.Const { .. } => match vb_const_reg_span(f, cfg, reg) {
             Option.Some { value: sp } => Option.Some { value: Aff { root: vb_mint(mut pool, mut j_env, Option.Some { value: sp }), offset: 0 } }
             Option.None => Option.None

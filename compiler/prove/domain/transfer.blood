@@ -11,7 +11,7 @@ priv fn vb_copy_sibling_fields(mut pool: BirPool, old_b: u32, new_b: u32, skip_i
         let nxt = pool.field_val_next.items.get(i)
         let (key, fv) = pool.field_val.items.get(i)
         let fj = key & 0xFFFFu64
-        if (key >> 16) == old_hi && fj != skip_idx {
+        if (key >> 16) == old_hi && fj != skip_idx && fj != FIELD_IDX_DEREF {
             vb_field_val_push(mut pool, new_b, fj, fv)
         }
         cur = nxt
@@ -29,7 +29,7 @@ priv fn vb_freshen_field_chain(types: Vec<compiler.BirTypeNode>, f: compiler.Bir
     let n = projs.len()
     if n == 0 || n > 8 || root.to_u64() >= f.slots.len() { return false }
     for i: u64 in 0..n {
-        if !(projs[i] is compiler.BirProj.Field { field_idx, .. } && field_idx < 65536u64) { return false }
+        if !(projs[i] is .Field { field_idx, .. } && field_idx < FIELD_IDX_DEREF) { return false }
     }
     let ri = root.to_u64(); if ri >= env.slot_val.len() { return false }
     let Option.Some { value: ra } = env.slot_val[ri] else { return false }
@@ -81,8 +81,8 @@ priv fn vb_freshen_field_chain(types: Vec<compiler.BirTypeNode>, f: compiler.Bir
 /// via zero or more `Field` projections (no `Deref` or `Downcast` before that `Index`). Writing
 /// through such a place mutates an element (or a field of an element) and cannot change
 /// `place.root`'s header, non-element fields, or any outer sequence length; any `DerefMut` after
-/// the `Index` still sets `op_opaque` / `own_opaque` at the call site. `vb_place_cur` stops at the
-/// first non-`Field` projection, so element values are never tracked through `field_val`.
+/// the `Index` still sets `op_opaque` / `own_opaque` at the call site. `vb_place_cur` stops at
+/// `Index`, so element values are never tracked through `field_val`.
 priv fn vb_is_field_elem_write(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
     if vb_is_elem_write(types, f, place) { return true }
     let n = place.projections.len()
@@ -364,11 +364,11 @@ priv fn vb_seed_checked_place(types: Vec<compiler.BirTypeNode>, f: compiler.BirF
                 }
                 return ()
             }
-            compiler.BirProj.Field { field_idx, field_ty } => {
-                cur_len = vb_field_step(types, mut pool, mut env, if stepped { cur_len } else { plain_len }, field_idx, field_ty)
-                cur_ty = field_ty
+            .Field { field_ty: next_ty, .. } | .Deref { elem_ty: next_ty, mutable: false } => {
+                cur_len = vb_proj_step(types, mut pool, mut env, root, if stepped { cur_len } else { plain_len }, proj)
+                cur_ty = next_ty
             }
-            compiler.BirProj.Variant { .. } | compiler.BirProj.UnionField { .. } | compiler.BirProj.Deref { .. } => return ()
+            .Variant { .. } | .UnionField { .. } | .Deref { mutable: true, .. } => return ()
         }
         stepped = true
     }
@@ -841,7 +841,7 @@ priv fn vb_transfer_inst_fast(types: Vec<compiler.BirTypeNode>, f: compiler.BirF
             // slot cannot cause `ExtractField` to reuse a stale slot field at epoch 0, and C union
             // `MakeStruct` literals (which lack `REG_EP_TUPLE` and are not `Tuple`) are excluded.
             let btu = base_ty.to_u64()
-            if btu < types.len() && types[btu] is compiler.BirTypeNode.Tuple && field_idx < 65536u64 && dst.to_u64() < f.reg_types.len() {
+            if btu < types.len() && types[btu] is .Tuple && field_idx < FIELD_IDX_DEREF && dst.to_u64() < f.reg_types.len() {
                 let dt = f.reg_types[dst.to_u64()]
                 let dtu = dt.to_u64()
                 let code = vb_reg_ep(env, base)
