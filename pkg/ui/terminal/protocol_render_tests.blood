@@ -458,6 +458,31 @@ test "extended OSC selection colors, iTerm2 cwd/copy, Kitty notifications, and t
     assert saw_cwd && s_back.snap_cwd == "/work/demo"
     assert copy_count == 1u64 && copied_hello
 
+    // OSC 52 write decodes into CopyText; query (?) stays forwarded as OscExt; malformed is dropped.
+    let a52: Vec<PaneAction> = Vec.new<PaneAction>()
+    prt_feed_str(
+        mut s_back,
+        "\x1b]52;c;d29ybGQ=\x07\x1b]52;c;?\x1b\\\x1b]52;c;!!!\x07\x1b]52;c;/+8=\x07",
+        45u64,
+        mut a52,
+    )
+    let c52: u64 = 0u64
+    let got_world: bool = false
+    let q52: u64 = 0u64
+    for act in move a52 {
+        match move act {
+            .CopyText(t) => {
+                c52 += 1u64
+                if t == "world" { got_world = true }
+            }
+            .OscExt(.Clipboard { selection, data: .None, term: .St }) => {
+                if selection == "c" { q52 += 1u64 }
+            }
+            _ => {}
+        }
+    }
+    assert c52 == 1u64 && got_world && q52 == 1u64
+
     // OSC 99 notification and tmux -CC control event are forwarded.
     let a5: Vec<PaneAction> = Vec.new<PaneAction>()
     prt_feed_str(mut s_back, "\x1b]99;i=n1:d=1:p=title;Build done\x1b\\\x1bP1000p%output %1 hi\r\n\x1b\\", 50u64, mut a5)

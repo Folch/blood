@@ -1,5 +1,6 @@
-/// Extended OSC sequence parsers and reply formatters (OSC 17/19/21/50/66/99/117/119,
-/// 1337, 3008, 5522, 7501, and optional OSC 133 metadata) matching `libghostty-vt` 1.1.0.
+/// Extended OSC sequence parsers and reply formatters (OSC 17/19/21/22/50/52/66/99/117/119,
+/// 777, 1337, 3008, 5522, 7501, plus OSC 9;4/9;msg, Custom passthrough, and optional OSC 133
+/// metadata) matching `libghostty-vt` 1.1.0.
 ///
 /// Pure, zero-FFI, zero-`unsafe`, and allocation-free when idle/empty. OSC numbers
 /// dispatched directly by `ops.blood` (0/1/2/4/7/8/9;9/10/11/12/104/110/111/112/133)
@@ -270,6 +271,16 @@ pub struct Osc133Meta {
     pub exit_code: Option<i32>,
 }
 
+/// ConEmu / Windows Terminal / Ghostty `OSC 9;4` progress bar state.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgressState {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
 /// Unified event returned by `osc_ext_parse` for extended OSC commands.
 pub enum OscExtEvent {
     KittyColor { ops: Vec<KittyColorOp>, term: OscTerminator },
@@ -281,6 +292,16 @@ pub enum OscExtEvent {
     KittyClipboard { clipboard: KittyClipboard, term: OscTerminator },
     SelectionColor { op: SelectionColorOp, term: OscTerminator },
     Font { op: FontOp, term: OscTerminator },
+    /// `OSC 52 ; Pc ; Pd` clipboard write (raw base64 bytes) or query (`.None` for `?`).
+    Clipboard { selection: str, data: Option<std.bytes.Bytes>, term: OscTerminator },
+    /// `OSC 9 ; 4 ; state [; progress]` progress indicator (`progress` clamped to `0..=100`).
+    Progress { state: ProgressState, progress: Option<u8> },
+    /// `OSC 9 ; <body>` (excluding `9;9`/`9;4`) or `OSC 777 ; notify ; <title> ; <body>`.
+    Notification { title: str, body: str },
+    /// `OSC 22 ; <name>` requested mouse pointer shape.
+    PointerShape(str),
+    /// Unrecognized numeric OSC with `;` payload (`cmd < 1_000_000`, e.g. `OSC 7577`).
+    Custom { cmd: u64, body: std.bytes.Bytes, term: OscTerminator },
 }
 
 impl std.Eq for OscExtEvent {
@@ -318,6 +339,31 @@ impl std.Eq for OscExtEvent {
             },
             .Font { op: oa, term: ta } => {
                 if b is .Font { op: ob, term: tb } { oa == ob && ta == tb } else { false }
+            },
+            .Clipboard { selection: sa, data: da, term: ta } => {
+                if b is .Clipboard { selection: sb, data: db, term: tb } {
+                    let deq: bool = match da {
+                        .None => db is .None,
+                        .Some(ba) => if db is .Some(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
+                    }
+                    sa == sb && deq && ta == tb
+                } else {
+                    false
+                }
+            },
+            .Progress { state: sa, progress: pa } => {
+                if b is .Progress { state: sb, progress: pb } { sa == sb && pa == pb } else { false }
+            },
+            .Notification { title: ta, body: ba } => {
+                if b is .Notification { title: tb, body: bb } { ta == tb && ba == bb } else { false }
+            },
+            .PointerShape(pa) => if b is .PointerShape(pb) { pa == pb } else { false },
+            .Custom { cmd: ca, body: ba, term: ta } => {
+                if b is .Custom { cmd: cb, body: bb, term: tb } {
+                    ca == cb && std.bytes.eq(ba.view_of(), bb.view_of()) && ta == tb
+                } else {
+                    false
+                }
             },
         }
     }
@@ -379,6 +425,43 @@ impl std.Show for OscExtEvent {
             .Font { op, term } => {
                 s.push("Font { op: ")
                 std.Show.show(op, mut s)
+                s.push(", term: ")
+                std.Show.show(term, mut s)
+                s.push(" }")
+            },
+            .Clipboard { selection, data, term } => {
+                s.push("Clipboard { selection: ")
+                std.Show.show(selection, mut s)
+                s.push(", has_data: ")
+                std.Show.show(data is .Some(_), mut s)
+                s.push(", term: ")
+                std.Show.show(term, mut s)
+                s.push(" }")
+            },
+            .Progress { state, progress } => {
+                s.push("Progress { state: ")
+                std.Show.show(state, mut s)
+                s.push(", progress: ")
+                std.Show.show(progress, mut s)
+                s.push(" }")
+            },
+            .Notification { title, body } => {
+                s.push("Notification { title: ")
+                std.Show.show(title, mut s)
+                s.push(", body: ")
+                std.Show.show(body, mut s)
+                s.push(" }")
+            },
+            .PointerShape(name) => {
+                s.push("PointerShape(")
+                std.Show.show(name, mut s)
+                s.push(")")
+            },
+            .Custom { cmd, body, term } => {
+                s.push("Custom { cmd: ")
+                std.Show.show(cmd, mut s)
+                s.push(", len: ")
+                std.Show.show(body.len(), mut s)
                 s.push(", term: ")
                 std.Show.show(term, mut s)
                 s.push(" }")
@@ -1710,12 +1793,47 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
 // 9. Unified dispatcher
 // ============================================================================
 
+priv fn ox_copy_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn ox_parse_osc52(rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
+    let semi: u64 = ox_find_byte(rest, 0u64, ';')
+    if semi >= rest.len() { return .None }
+    let .Some(selection) = ox_to_str_opt(rest[0u64..semi]) else { return .None }
+    let pd: [u8] = rest[semi + 1u64..rest.len()]
+    let data: Option<std.bytes.Bytes> = if ox_is_query_mark(pd) {
+        .None
+    } else {
+        .Some(ox_copy_bytes(pd))
+    }
+    .Some(.Clipboard { selection, data: move data, term })
+}
+
+priv fn ox_parse_osc22(rest: [u8]) -> Option<OscExtEvent> {
+    let .Some(name) = ox_to_str_opt(rest) else { return .None }
+    .Some(.PointerShape(name))
+}
+
+priv fn ox_parse_osc777(rest: [u8]) -> Option<OscExtEvent> {
+    let s1: u64 = ox_find_byte(rest, 0u64, ';')
+    if s1 >= rest.len() { return .None }
+    if !ox_eq_ascii_ci(rest[0u64..s1], b"notify") { return .None }
+    let s2: u64 = ox_find_byte(rest, s1 + 1u64, ';')
+    if s2 >= rest.len() { return .None }
+    let .Some(title) = ox_to_str_opt(rest[s1 + 1u64..s2]) else { return .None }
+    let .Some(body) = ox_to_str_opt(rest[s2 + 1u64..rest.len()]) else { return .None }
+    .Some(.Notification { title, body })
+}
+
 /// Fast predicate reporting whether `osc_ext_parse` handles OSC number `cmd`.
 @inline(always)
 pub fn osc_ext_handles_cmd(cmd: u64) -> bool {
     match cmd {
-        17u64 | 19u64 | 21u64 | 50u64 | 66u64 | 99u64
-        | 117u64 | 119u64 | 1337u64 | 3008u64 | 5522u64 | 7501u64 => true,
+        17u64 | 19u64 | 21u64 | 22u64 | 50u64 | 52u64 | 66u64 | 99u64
+        | 117u64 | 119u64 | 777u64 | 1337u64 | 3008u64 | 5522u64 | 7501u64 => true,
         _ => false,
     }
 }
@@ -1729,7 +1847,9 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
             let .Some(ops) = osc_ext_parse_kitty_color(rest) else { return .None }
             .Some(.KittyColor { ops: move ops, term })
         },
+        22u64 => ox_parse_osc22(rest),
         50u64 => ox_parse_font(rest, term),
+        52u64 => ox_parse_osc52(rest, term),
         66u64 => {
             let .Some(ts) = osc_ext_parse_text_sizing(rest) else { return .None }
             .Some(.TextSizing(move ts))
@@ -1740,6 +1860,7 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
         },
         117u64 => .Some(.SelectionColor { op: .Reset(.Background), term }),
         119u64 => .Some(.SelectionColor { op: .Reset(.Foreground), term }),
+        777u64 => ox_parse_osc777(rest),
         1337u64 => {
             let .Some(ic) = osc_ext_parse_iterm2(rest) else { return .None }
             .Some(.Iterm2(move ic))

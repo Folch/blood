@@ -1317,6 +1317,23 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                 }
             }
         }
+        .Clipboard { selection, data, term } => {
+            match move data {
+                .Some(b64_bytes) => {
+                    let b64_opt: Option<str> = try {
+                        .Some(std.bytes.to_str(b64_bytes.view_of())?)
+                    } catch { std.Malformed { .. } => .None }
+                    if b64_opt is .Some(b64_str) {
+                        if se_decode_b64_utf8_bounded(b64_str, se_MAX_ITERM2_COPY_B64_BYTES) is .Some(text) {
+                            actions.push(.CopyText(move text))
+                        }
+                    }
+                }
+                .None => {
+                    actions.push(.OscExt(.Clipboard { selection, data: .None, term }))
+                }
+            }
+        }
         other => {
             actions.push(PaneAction.OscExt(move other))
         }

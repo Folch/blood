@@ -90,25 +90,25 @@ test "osc_ext idle paths allocate zero heap" {
     assert ox_t_idle_zero_alloc()
 }
 
-test "osc_ext_handles_cmd matches exact 12 extended OSC numbers" {
-    let handled: [u64; 12] = [
-        17u64, 19u64, 21u64, 50u64, 66u64, 99u64,
-        117u64, 119u64, 1337u64, 3008u64, 5522u64, 7501u64,
+test "osc_ext_handles_cmd matches exact 15 extended OSC numbers" {
+    let handled: [u64; 15] = [
+        17u64, 19u64, 21u64, 22u64, 50u64, 52u64, 66u64, 99u64,
+        117u64, 119u64, 777u64, 1337u64, 3008u64, 5522u64, 7501u64,
     ]
     assert osc_ext_handles_cmd(21u64)
     assert !osc_ext_handles_cmd(0u64)
     let i: u64 = 0u64
-    while i < 12u64 {
+    while i < 15u64 {
         assert osc_ext_handles_cmd(handled[i])
         i += 1u64
     }
 
-    let skipped: [u64; 19] = [
+    let skipped: [u64; 16] = [
         0u64, 1u64, 2u64, 4u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64,
-        22u64, 52u64, 104u64, 110u64, 111u64, 112u64, 133u64, 777u64, 99999u64,
+        104u64, 110u64, 111u64, 112u64, 133u64, 99999u64,
     ]
     let j: u64 = 0u64
-    while j < 19u64 {
+    while j < 16u64 {
         assert !osc_ext_handles_cmd(skipped[j])
         assert osc_ext_parse(skipped[j], b"?", .St) is .None
         j += 1u64
@@ -1087,4 +1087,29 @@ test "OSC 133 metadata parses prompt options, exit codes, and rejects malformed 
 
     let m_dempty: Osc133Meta = osc_ext_parse_133_meta(b"D;;err=boom")
     assert m_dempty.exit_code is .None && m_dempty.err == "boom"
+}
+
+test "OSC 52, 22, 777, 9;4, 9 notification, and Custom passthrough emit OscExtEvent" {
+    let t: Terminal = Terminal.new(2u64, 16u64)
+    t.feed_str("\x1b]52;c;aGk=\x07\x1b]52;p;?\x1b\\\x1b]22;pointer\x07\x1b]777;notify;Hi;Body\x07\x1b]9;4;1;150\x07\x1b]9;4;0\x07\x1b]9;4;9\x07\x1b]9;hello\x07\x1b]9;9\x07\x1b]7577;tok=abc\x1b\\")
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 8u64
+    assert evs[0u64] is .OscExt(.Clipboard { selection: "c", data: .Some(_), term: .Bel })
+    assert evs[1u64] is .OscExt(.Clipboard { selection: "p", data: .None, term: .St })
+    assert evs[2u64] == .OscExt(.PointerShape("pointer"))
+    assert evs[3u64] == .OscExt(.Notification { title: "Hi", body: "Body" })
+    assert evs[4u64] == .OscExt(.Progress { state: .Set, progress: .Some(100u8) })
+    assert evs[5u64] == .OscExt(.Progress { state: .Remove, progress: .None })
+    assert evs[6u64] == .OscExt(.Notification { title: "", body: "hello" })
+    assert evs[7u64] is .OscExt(.Custom { cmd: 7577u64, term: .St, .. })
+    // Oversized OSC 52 payload exceeding MAX_OSC_BYTES is discarded cleanly without desyncing.
+    let big: str = "\x1b]52;c;"
+    for _ in 0..20000 { big.push("A") }
+    big.push("\x07ok")
+    t.feed_str(big)
+    evs.clear()
+    t.drain_events(mut evs)
+    assert evs.len() == 0u64
+    assert t.row_text(0u64) == "ok"
 }
