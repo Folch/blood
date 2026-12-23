@@ -1235,12 +1235,11 @@ test "qv2_check_pgo_use_build_collisions: Windows junction folds dotdot lexicall
         provide { std.sys.SystemEnv } { std.r#test.make_dir_link(jdir_win.clone(), raw_dir_win)? }
         defer { let _ = try std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "rmdir \"${jdir_win}\"")) }
         assert match (profdata_stat_follow("${link_oth}\\..\\jdir"), profdata_stat_follow(raw_dir), profdata_stat_follow(other_jdir)) {
-            (.Ok(js), .Ok(rs), .Ok(os)) => js.file_id() is .Some(jf) && rs.file_id() == .Some(jf) && os.file_id() != .Some(jf)
+            (.Ok(js), .Ok(rs), .Ok(os)) => js.file_id() is .Some(jf) && rs.file_id() == .Some(jf) && os.file_id() is .Some(ofid) && ofid != jf
             _ => false
         }
         let dres_j = profile_merge_standalone("${root}/merged-dup-j.profdata", .None, ["${link_oth}\\..\\jdir", raw_in], [], .Json)
         assert dres_j.code != 0u8 && dres_j.text.contains("duplicate merge input")
-        // Also cover a final file symlink when `try_make_file_link` returns `true` and `std.os.link` succeeds.
         let sym_win = std.path.normalize_in(.Windows, "${root}/raw-sym.profraw")
         let dummy_win = std.path.normalize_in(.Windows, raw_dummy)
         let made_sym = provide { std.sys.SystemEnv } { std.r#test.try_make_file_link(sym_win.clone(), dummy_win)? }
