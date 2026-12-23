@@ -12,7 +12,7 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 | [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | The program won't start on older CPUs | `BLOOD_CPU=generic` |
 | [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.0` |
 | [Budgets](#budgets) | Compile-time code stops at 50 million steps or 1 million allocations | A long computation is refused | `@budget` |
-| [What a package may do](#what-a-package-may-do) | A fetched package that needs more than you grant is refused | You grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
+| [What a package may do](#what-a-package-may-do) | A fetched package may need only what you grant | You grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
 | [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
 | [Standard library](#the-prebuilt-standard-library) | A compiled copy ships with `blood` | None: it saves building `std` in each project | `BLOOD_STD_STORE` |
 
@@ -95,14 +95,14 @@ iOS and the other Apple systems ignore this variable.
   `buffer_copy_budget_exceeded`. Only the paths that run are checked. Memory from
   `provide { std.mem.Arena }` doesn't count.
 
-A budget can keep a function from being inlined, so put it on a small private test wrapper `fn` that calls your hot function,
-not on the hot function itself.
+A budget can keep a function from being inlined, so put it on a small private test wrapper, not
+on the hot function itself.
 
 ## What a package may do
 
-Your package may use any host access unless `caps` in `package.blood` limits what it can `provide`,
-`main` can need and dependencies can get. `test_caps` adds more for tests. Workspace packages work the
-same way, but callers can pass in more: `needs { std.sys.Env }` works even with `caps: []`.
+Your own packages may use any host access unless `caps` in `package.blood` limits what they can
+`provide`, `main` can need and dependencies can get. `test_caps` adds more for tests. In a workspace,
+a caller can pass in more: `needs { std.sys.Env }` works even with `caps: []`.
 
 Blood refuses a fetched package that needs more than you grant:
 
@@ -118,7 +118,7 @@ Blood refuses a fetched package that needs more than you grant:
 `package.lock` pins the contents of every fetched package. Blood refuses a copy in `.blood/pkgs/`
 if any pinned file changes or disappears. If the only difference is extra files, such as
 `.DS_Store`, Blood can replace the whole copy from the verified cache on macOS and Linux.
-Keep your own files outside these directories.
+Keep your own files elsewhere.
 
 ### Using a dependency's C service
 
