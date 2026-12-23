@@ -162,30 +162,20 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let group = ch.group
     let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
     let share = client_msg[offered.at..offered.end]
-    let private: [u8; 32] = [0; 32]
-    hs_private_into(hello.seed, group, .Server, mut private)
-    let public_buf: [u8; 65] = [0; 65]
-    let public_len: u64 = hs_share_into(private, group, mut public_buf)
-    let shared = Secret32.from_array([0u8; 32])
-    try {
-        hs_shared_into(mut private, group, share, mut shared)?
-    } catch {
-        err => {
-            shared.wipe()
-            fail err
-        }
-    }
+    let public_buf: [u8; 1120] = [0; 1120]
+    let shared: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut shared)
+    let (public_len, shared_len): (u64, u64) = hs_server_agree_into(hello.seed, group, share, mut public_buf, mut shared)?
     let tx_mark: u64 = tx.len()
     let session_len: u64 = hs_left(ch.session_id)
-    tx.reserve(RECORD_HEADER_LEN + 96 + session_len + group.share_len())
+    tx.reserve(RECORD_HEADER_LEN + 96 + session_len + group.server_share_len())
     tx.push_byte(RecordKind.Handshake.code())
     push_be16(mut tx, HS_LEGACY_VERSION)
     let sh_body: u64 = hs_open_len(mut tx, 2)
     srv_push_server_hello(ch, client_msg[ch.session_id.at..ch.session_id.end], srv_random(hello.seed), public_buf[0..public_len], mut tx)
     if tx.len() - sh_body > RECORD_MAX_PLAIN {
         tx.truncate(tx_mark)
-        shared.wipe()
-        fail RuleBroken { rule: Rule.InternalError }
+        fail RuleBroken { rule: .InternalError }
     }
     hs_close_len(mut tx, sh_body, 2)
     let transcript = Sha2.new(suite.hash())
@@ -193,8 +183,7 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     transcript.update(client_msg)
     transcript.update(tx.view_of()[sh_body..tx.len()])
     let schedule = KeySchedule.early(suite.hash())
-    hs_enter_handshake(mut schedule, mut shared)
-    shared.wipe()
+    hs_enter_handshake_bytes(mut schedule, mut shared[0..shared_len])
 
     let client_hs_secret: [u8; 48] = [0; 48]
     let server_hs_secret: [u8; 48] = [0; 48]

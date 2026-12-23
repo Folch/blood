@@ -244,7 +244,7 @@ test "configured group order and SNI name validation are enforced" {
     let shared: SharedServerConfig = srv_share_config(move cfg)
     let shares = ServerShares { x25519: .Some(HsReader { at: 0, end: 32 }), p256: .Some(HsReader { at: 32, end: 97 }) }
     let chosen: (Group, Option<HsReader>) = try {
-        srv_choose_group(shared, true, true, shares)?
+        srv_choose_group(shared, [false, true, true], shares)?
     } catch {
         err => {
             srv_wipe_shared_config(move shared)
@@ -402,15 +402,19 @@ priv fn sct_config_with_groups(move groups: Vec<Group>) -> ServerConfig {
     cfg
 }
 
-priv fn sct_group_outcome(move cfg: ServerConfig, x: bool, p: bool, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
+priv fn sct_group_outcome_all(move cfg: ServerConfig, supported: [bool; 3], shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
     let shared: SharedServerConfig = srv_share_config(move cfg)
     let result: Result<(Group, Option<HsReader>), RuleBroken> = try {
-        Result.Ok(srv_choose_group(shared, x, p, shares)?)
+        .Ok(srv_choose_group(shared, supported, shares)?)
     } catch {
-        err => Result.Err(err)
+        err => .Err(err)
     }
     srv_wipe_shared_config(move shared)
     result
+}
+
+priv fn sct_group_outcome(move cfg: ServerConfig, x: bool, p: bool, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
+    sct_group_outcome_all(move cfg, [false, x, p], shares)
 }
 
 test "group selection matches values and honors config order for every share shape" {
@@ -797,4 +801,19 @@ test "srv_read_server_name validates SNI in place and ServerSchemes preserves fi
     srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha384)
     srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha256)
     assert srv_pick_scheme(ServerKeyKind.Rsa, sc) == .Some(SigScheme.RsaPssRsaeSha384)
+}
+
+test "srv_choose_group handles X25519MLKEM768 preference, HRR, and fallback" {
+    let pq = HsReader { at: 0, end: 1216 }
+    let x = HsReader { at: 1216, end: 1248 }
+    // Default server prefers X25519MLKEM768 when client sends both shares.
+    let both = ServerShares { x25519_mlkem768: .Some(pq), x25519: .Some(x) }
+    assert sct_group_outcome_all(sct_config(), [true, true, false], both) is .Ok((.X25519MLKEM768, .Some(sel))) && hs_left(sel) == 1216
+    // When client supports PQ but only sent an X25519 share, server picks X25519 to avoid HRR.
+    let x_only = ServerShares { x25519: .Some(x) }
+    assert sct_group_outcome_all(sct_config(), [true, true, false], x_only) is .Ok((.X25519, .Some(sel))) && hs_left(sel) == 32
+    // PQ-only server triggers HRR for X25519MLKEM768 when client sent no PQ share.
+    assert sct_group_outcome_all(sct_config_with_groups([.X25519MLKEM768]), [true, true, false], x_only) is .Ok((.X25519MLKEM768, .None))
+    // PQ-only server rejects classical-only client.
+    assert sct_group_outcome_all(sct_config_with_groups([.X25519MLKEM768]), [false, true, true], x_only) is .Err(RuleBroken { rule: .NoCommonGroup })
 }

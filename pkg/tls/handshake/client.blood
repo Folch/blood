@@ -172,7 +172,8 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 /// the dummy change_cipher_spec (§D.4) if it has not yet been sent. The peer's own alert is
 /// never answered.
 ///
-/// `Start`: writes ClientHello with a share for `GROUPS[0]`, as one record of version 0x0301.
+/// `Start`: writes ClientHello with a share for the first offered group (`cfg.groups[0]` when
+/// non-empty, else `GROUPS[0]`), as one record of version 0x0301.
 ///
 /// `WaitServerHello` (§4.1.3): a ServerHello whose random is the HelloRetryRequest value
 /// (§4.1.3) is one. Either way the whole message must parse before anything in it is judged,
@@ -187,9 +188,9 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 /// in a HelloRetryRequest, cookie is `UnsupportedExtension`, and one of those three sent twice
 /// is `IllegalParameter` (§4.2).
 ///   HelloRetryRequest (§4.1.4): a second one is `SecondHelloRetry`. Its key_share, when it
-///   has one, names `Group.Secp256r1`, the one group offered without a share, and it may carry
-///   a cookie; one with neither, or naming any other group, would change nothing in the
-///   ClientHello and is `IllegalParameter`, and so is a request whose cookie the second
+///   has one, names a group offered in `supported_groups` without a share in the first
+///   ClientHello, and it may carry a cookie; one with neither, or naming any unoffered or
+///   already-sent group, is `IllegalParameter`, and so is a request whose cookie the second
 ///   ClientHello has no room for, its extensions being counted in 16 bits. Nothing follows it
 ///   in its record, because the server has nothing to say until it is answered
 ///   (`UnexpectedMessage`). The transcript
@@ -198,9 +199,9 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 ///   share when none was) and the cookie, as a record of version 0x0303.
 ///   ServerHello: carries key_share (`MissingExtension`) for the group a share was sent for
 ///   (`IllegalParameter`), after a retry repeats its suite (`IllegalParameter`), and must end
-///   its record (`KeyBoundary`). `x25519_shared` or `p256_shared` gives the secret
-///   (`BadKeyShare`), the key schedule enters the Handshake Secret, and both handshake traffic
-///   secrets and their keys are derived over ClientHello..ServerHello.
+///   its record (`KeyBoundary`). `X25519MLKEM768`, `X25519`, or `Secp256r1` gives the shared
+///   secret (`BadKeyShare`), the key schedule enters the Handshake Secret, and both handshake
+///   traffic secrets and their keys are derived over ClientHello..ServerHello.
 ///
 /// From here every record is protected. Before and after, a change_cipher_spec whose content is
 /// the one byte of `DUMMY_CCS` is dropped (§5), whatever its legacy_record_version (§5.1); any

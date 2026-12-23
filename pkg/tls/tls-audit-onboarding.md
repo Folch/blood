@@ -256,12 +256,12 @@ matches across `/`, so `pkg/tls/handshake/` and `pkg/tls/x509/` belong to the `t
 
 | Component | Files | Raw LOC | Code LOC | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `pkg/tls` — client-only subset | 20 | 10,326 | 7,522 | Full `pkg/tls` minus the 6 server/issuance files below |
-| `pkg/tls` — server and issuance subset | 6 | 3,326 | 2,855 | `handshake/server`, `handshake/server_wire`, `server_config`, `rsa_sign`, `sign`, `x509/write` |
-| **`pkg/tls` total (non-test)** | **26** | **13,652** | **10,377** | Plus 30 test files (16,550 raw / 14,329 code, 485 tests), `README.md`, `package.blood` |
+| `pkg/tls` (client-only subset) | 21 | 10,905 | 7,988 | Full `pkg/tls` minus the 6 server/issuance files below (includes `mlkem768.blood`) |
+| `pkg/tls` (server and issuance subset) | 6 | 3,326 | 2,855 | `handshake/server`, `handshake/server_wire`, `server_config`, `rsa_sign`, `sign`, `x509/write` |
+| **`pkg/tls` total (non-test)** | **27** | **14,231** | **10,843** | Plus 31 test files (including `mlkem768_tests.blood`), `README.md`, `package.blood` |
 | `pkg/tls/io` (non-test) | 2 | 653 | 443 | `stream.blood`, `wire.blood`; plus 2 test files (1,514 raw / 1,381 code, 37 tests) |
-| `std/crypto/` — TLS-used files | 12 | 7,990 | 6,523 | Excludes the 8 files in the next row (`hmac.blood` still references `sha1`) |
-| `std/crypto/` — remaining files | 8 | 4,041 | 3,049 | `argon2`, `blake2b`, `blake2s`, `md5`, `redacted`, `sha1`, `sha3`, `siphash` (all 20 non-test: 12,031 raw / 9,572 code; 20 test files, 230 tests) |
+| `std/crypto/` (TLS-used files) | 13 | 9,078 | 7,298 | Excludes the 7 files in the next row (`sha3.blood` backs `mlkem768.blood`; `hmac.blood` still references `sha1`) |
+| `std/crypto/` (remaining files) | 7 | 2,953 | 2,274 | `argon2`, `blake2b`, `blake2s`, `md5`, `redacted`, `sha1`, `siphash` (all 20 non-test: 12,031 raw / 9,572 code; 20 test files, 230 tests) |
 | `std/rand.blood` | 1 | 298 | 200 | `std.sys.Random` (`getentropy` / `BCryptGenRandom`) and non-crypto SplitMix64 `Rng` |
 | `std/sys/{tls_roots,darwin_tls_roots,pal/win/tls_roots}.blood` | 3 | 1,681 | 1,296 | `tls_roots`, `darwin_tls_roots`, `pal/win/tls_roots` |
 | `compiler/llvm/` TLS crypto IR files | 3 | 1,063 | 875 | `aes_gcm`, `sha256_avx2`, `sha512`; plus SHA-256 emitter in `compiler/llvm/crypto/sha256.blood` and shared probe helpers in `compiler/llvm/crypto/probes.blood` |
@@ -323,7 +323,9 @@ Cumulative non-test `.blood` totals for common engagement scopes:
 
 **Implemented surface:** TLS 1.3 (RFC 8446); cipher suites `TLS_AES_128_GCM_SHA256`,
 `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` (16,384-byte max plaintext, 16,640-byte
-max ciphertext, 16,385-byte max inner plaintext); key exchange `X25519` and `Secp256r1` (P-256); at
+max ciphertext, 16,385-byte max inner plaintext); key exchange `X25519MLKEM768` (0x11ec, hybrid
+FIPS 203 ML-KEM-768 plus X25519 per draft-ietf-tls-ecdhe-mlkem), `X25519`, and `Secp256r1` (P-256),
+with configurable `ClientConfig.groups` and `ServerConfig.groups` defaulting to `GROUPS`; at
 most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at 2^23 records, read-side
 request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation (RFC 5280) with SAN DNS/IP
 matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
@@ -337,9 +339,11 @@ verification only).
 - Session resumption (`NewSessionTicket` is parsed and discarded) and 0-RTT early data.
 - Client-certificate authentication (mTLS).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
-- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA), `X448`, and `secp384r1` ECDHE
-  negotiation (`p384_public_into` and `p384_shared` exist in `pkg/tls`, but `Group` in
-  `pkg/tls/types.blood` offers only `X25519` and `Secp256r1`).
+- Post-quantum signatures (ML-DSA), standalone ML-KEM groups, `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`, `X448`, and `secp384r1` ECDHE negotiation (`p384_public_into` and
+  `p384_shared` exist in `pkg/tls`, but `GROUPS` in `pkg/tls/types.blood` offers only
+  `X25519MLKEM768`, `X25519`, and `Secp256r1`). Note that `pkg/tls/mlkem768.blood` is unaudited
+  and is not yet covered by `tools/ctgrind` or `tools/binsec` Valgrind/BINSEC taint suites.
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
 - `rsa_pss_pss_*` server signing.
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).
@@ -347,7 +351,7 @@ verification only).
   `pkg/tls`).
 - `std/hash.blood` (BLAKE3 and Xxh64), `std/bigint.blood`, and unused `std/crypto/` modules
   (`argon2.blood`, `blake2b.blood`, `blake2s.blood`, `md5.blood`, `redacted.blood`, `sha1.blood`,
-  `sha3.blood`, `siphash.blood`).
+  `siphash.blood`).
 - Unoptimized `--dev` binaries, unoptimized LLVM `--opt 0` builds, and the BIR VM.
 
 **Known limitations on `dev`:**
@@ -417,9 +421,9 @@ math (`mont`, `p256`, `ecdsa`, `rsa`), (4) DER and X.509 (`der`, `x509`, `x509/n
 scope (`server_config`, `sign`, `rsa_sign`, `x509/write`, `handshake/server_wire`,
 `handshake/server`).
 
-### 3.1 `pkg/tls/` (26 Non-Test Files)
+### 3.1 `pkg/tls/` (27 Non-Test Files)
 
-Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 30 `pkg/tls/*_tests.blood` files.
+Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 31 `pkg/tls/*_tests.blood` files.
 
 | File | Subset | Raw LOC | Code LOC | Role |
 | --- | --- | ---: | ---: | --- |
@@ -432,6 +436,7 @@ Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 30 `pkg/tls/*_te
 | `pkg/tls/aead.blood` | Client + server | 224 | 162 | Inline `AeadKey` (`AesGcmKey` + ChaCha20-Poly1305) behind `WipeGuard` |
 | `pkg/tls/mont.blood` | Client + server | 366 | 271 | Shared constant-time 64-bit-limb CIOS Montgomery and bignum helpers |
 | `pkg/tls/p256.blood` | Client + server | 860 | 714 | Constant-time 4-limb (radix-2^64) Montgomery arithmetic and scalar mul for P-256 |
+| `pkg/tls/mlkem768.blood` | Client + server | 579 | 466 | Division-free FIPS 203 ML-KEM-768 (keygen, modulus-checked encaps, implicit-rejection decaps) |
 | `pkg/tls/ecdsa.blood` | Client + server | 1,239 | 971 | ECDSA verification (P-256, P-384) and P-256/P-384 ECDHE helpers |
 | `pkg/tls/rsa.blood` | Client + server | 380 | 285 | RSA-PSS and RSA PKCS#1 v1.5 verification |
 | `pkg/tls/der.blood` | Client + server | 337 | 226 | Strict DER reader |
@@ -460,10 +465,10 @@ and `pkg/tls/io/l1_tlsio_fast_tests.blood`.
 | `pkg/tls/io/stream.blood` | 488 | 334 | Non-blocking TLS handshakes and record streams over an owned socket |
 | `pkg/tls/io/wire.blood` | 165 | 109 | Buffered non-blocking socket I/O shared by handshakes and established streams |
 
-### 3.3 TLS-Used `std/crypto/` (12 Non-Test Files)
+### 3.3 TLS-Used `std/crypto/` (13 Non-Test Files)
 
 Excluded `std/crypto/` files not called by `pkg/tls`: `argon2.blood`, `blake2b.blood`,
-`blake2s.blood`, `md5.blood`, `redacted.blood`, `sha1.blood`, `sha3.blood`, and `siphash.blood`.
+`blake2s.blood`, `md5.blood`, `redacted.blood`, `sha1.blood`, and `siphash.blood`.
 
 | File | Raw LOC | Code LOC | Role |
 | --- | ---: | ---: | --- |
@@ -477,6 +482,7 @@ Excluded `std/crypto/` files not called by `pkg/tls`: `argon2.blood`, `blake2b.b
 | `std/crypto/hmac.blood` | 771 | 612 | RFC 2104 HMAC (SHA-1/256/384/512; `pkg/tls` uses SHA-256/384/512 only) |
 | `std/crypto/secret.blood` | 309 | 194 | `Wipe`, `SecretBytes`, `SecretStruct`, `Secret<T>`; declares `atomic_addr` and `buf_grow_u8` |
 | `std/crypto/sha256.blood` | 199 | 141 | Streaming and one-shot SHA-256; declares `crypto_sha256_blocks` |
+| `std/crypto/sha3.blood` | 1088 | 775 | Streaming and one-shot SHA3-256/512 and SHAKE128/256 backing `mlkem768.blood` |
 | `std/crypto/sha512.blood` | 712 | 562 | Streaming and one-shot SHA-384/512; declares `try_crypto_sha512_blocks` |
 | `std/crypto/x25519.blood` | 178 | 131 | RFC 7748 X25519 Montgomery ladder over GF(2^255 - 19) in five radix-2^51 limbs |
 

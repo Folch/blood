@@ -84,31 +84,43 @@ pub fn CipherSuite.from_code(code: u16) -> Option<CipherSuite> {
     .None
 }
 
-/// A key-exchange group (RFC 8446 §4.2.7). `X25519MLKEM768` (0x11ec) joins here with its module:
-/// nothing may assume a share is at most 65 bytes (its is 1,216). `Secp384r1` is exposed for
-/// standalone `p384_shared` / `BadKeyShare` and is not yet listed in `GROUPS` or negotiated by the
-/// handshake.
+/// A key-exchange group (RFC 8446 §4.2.7; draft-ietf-tls-ecdhe-mlkem). `Secp384r1` is exposed
+/// for standalone `p384_shared` / `BadKeyShare` and is not yet listed in `GROUPS` or negotiated
+/// by the handshake.
 @derive(Eq, Show, Copy)
-pub enum Group { X25519, Secp256r1, Secp384r1 }
+pub enum Group { X25519MLKEM768, X25519, Secp256r1, Secp384r1 }
 
-/// The groups in the order `supported_groups` lists them. ClientHello carries a share for the
-/// first only; a server that wants another says so with HelloRetryRequest (§4.1.4).
-pub const GROUPS: [Group; 2] = [Group.X25519, Group.Secp256r1]
+/// The default groups in the order `supported_groups` lists them. ClientHello carries a share for
+/// the first only; a server that wants another says so with HelloRetryRequest (§4.1.4).
+pub const GROUPS: [Group; 3] = [.X25519MLKEM768, .X25519, .Secp256r1]
 
 pub fn Group.code(g: Group) -> u16 {
     match g {
-        Group.X25519 => 0x001d
-        Group.Secp256r1 => 0x0017
-        Group.Secp384r1 => 0x0018
+        .X25519MLKEM768 => 0x11ec
+        .X25519 => 0x001d
+        .Secp256r1 => 0x0017
+        .Secp384r1 => 0x0018
     }
 }
 
-/// Bytes of a KeyShareEntry's `key_exchange` (§4.2.8.2): a u-coordinate, or an uncompressed point.
+/// Bytes of a client KeyShareEntry's `key_exchange` (§4.2.8.2; draft-ietf-tls-ecdhe-mlkem): a
+/// hybrid `mlkem768_ek (1,184) || x25519_pub (32)`, a u-coordinate, or an uncompressed point.
+/// For ECDHE groups this matches `server_share_len()`; for `X25519MLKEM768` the server sends 1,120.
 pub fn Group.share_len(g: Group) -> u64 {
     match g {
-        Group.X25519 => 32
-        Group.Secp256r1 => 65
-        Group.Secp384r1 => 97
+        .X25519MLKEM768 => 1216
+        .X25519 => 32
+        .Secp256r1 => 65
+        .Secp384r1 => 97
+    }
+}
+
+/// Bytes of a server KeyShareEntry's `key_exchange`. For `X25519MLKEM768` this is
+/// `mlkem768_ct (1,088) || x25519_pub (32)`; for ECDHE groups it equals `share_len()`.
+pub fn Group.server_share_len(g: Group) -> u64 {
+    match g {
+        .X25519MLKEM768 => 1120
+        _ => g.share_len()
     }
 }
 
@@ -335,8 +347,8 @@ pub enum Rule {
     NoCommonGroup
     /// §4.1.4: a second HelloRetryRequest.
     SecondHelloRetry
-    /// §4.2.8: a key share of the wrong length, off its curve, at infinity, or whose X25519
-    /// result is all zero.
+    /// §4.2.8: a key share of the wrong length, off its curve, at infinity, whose X25519
+    /// result is all zero, or whose ML-KEM-768 encapsulation key has a coefficient `>= 3329`.
     BadKeyShare
     /// §4.2.11: a pre-shared key or early data selected; neither is ever offered.
     UnsupportedPsk
@@ -951,6 +963,19 @@ pub struct ClientConfig {
     /// Signature schemes offered in `signature_algorithms`, most preferred first; empty offers
     /// `SIG_SCHEMES` in order.
     pub sig_schemes: Vec<SigScheme> = []
+    /// Key-exchange groups offered in `supported_groups`, most preferred first; empty offers
+    /// `GROUPS` in order. The first entry gets the initial `key_share`. Unsupported groups
+    /// (such as `Secp384r1`) and duplicates are refused before sending ClientHello.
+    pub groups: Vec<Group> = []
+}
+
+/// Inline validated client `supported_groups` list so `Client.handshake` stays zero-alloc for
+/// groups while still rejecting unsupported, duplicate, or oversized lists in `hs_start`.
+@derive(Copy)
+priv enum ClientGroups {
+    Default
+    List { items: [Group; 3], len: u8 }
+    Invalid
 }
 
 /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
@@ -960,6 +985,7 @@ priv struct ClientHandshakeConfig {
     priv roots: std.sync.Shared<TrustStore>
     priv alpn: Vec<str>
     priv sig_schemes: Vec<SigScheme>
+    priv groups: ClientGroups
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying

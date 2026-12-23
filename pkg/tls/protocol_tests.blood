@@ -4,7 +4,7 @@ namespace tls
 test "both roles agree and clear the private scalar on success, bad length and invalid point" {
     let seed: [u8; 32] = [0x29; 32]
     let zeros: [u8; 65] = [0; 65]
-    for group in GROUPS {
+    for group in [Group.X25519, Group.Secp256r1] {
         let client: [u8; 32] = [0; 32]
         let server: [u8; 32] = [0; 32]
         hs_private_into(seed, group, .Client, mut client)
@@ -52,6 +52,52 @@ test "both roles agree and clear the private scalar on success, bad length and i
             assert refused && std.crypto.ct_eq(private, zeros[0..32])
         }
     }
+
+    // X25519MLKEM768 hybrid agreement: client 1,216 B share, server 1,120 B share, 64 B secret.
+    let c_share = std.bytes.Bytes.new()
+    hs_push_client_share(seed, .X25519MLKEM768, mut c_share)
+    assert c_share.len() == 1216
+    let s_pub: [u8; 1120] = [0; 1120]
+    let s_sec: [u8; 64] = [0; 64]
+    let (s_pub_len, s_sec_len) = hs_server_agree_into([0x53; 32], .X25519MLKEM768, c_share.view_of(), mut s_pub, mut s_sec) ?? fail RuleBroken { rule: .BadKeyShare }
+    assert s_pub_len == 1120 && s_sec_len == 64
+    let c_sec: [u8; 64] = [0; 64]
+    let c_sec_len = hs_client_agree_into(seed, .X25519MLKEM768, s_pub, mut c_sec) ?? fail RuleBroken { rule: .BadKeyShare }
+    assert c_sec_len == 64
+    assert std.crypto.ct_eq(c_sec, s_sec)
+
+    // Client X25519 key in X25519MLKEM768 is domain-separated from standalone X25519.
+    let x_share = std.bytes.Bytes.new()
+    hs_push_client_share(seed, .X25519, mut x_share)
+    assert !std.crypto.ct_eq(c_share.view_of()[1184..1216], x_share.view_of())
+
+    // Low-order X25519 tail and wrong lengths fail closed and wipe secret outputs.
+    let z64: [u8; 64] = [0; 64]
+    let bad_c: Vec<u8> = c_share.into_vec()
+    for i in 1184..1216 { bad_c[i] = 0 }
+    let s_bad: [u8; 64] = [0xaa; 64]
+    let s_bad_pub: [u8; 1120] = [0; 1120]
+    let s_refused: bool = try {
+        let _ = hs_server_agree_into([0x53; 32], .X25519MLKEM768, bad_c.view_of(), mut s_bad_pub, mut s_bad)?
+        false
+    } catch { RuleBroken { rule } => rule == .BadKeyShare }
+    assert s_refused && std.crypto.ct_eq(s_bad, z64)
+
+    let bad_s: [u8; 1120] = s_pub
+    for i in 1088..1120 { bad_s[i] = 0 }
+    let c_bad: [u8; 64] = [0xbb; 64]
+    let c_refused: bool = try {
+        let _ = hs_client_agree_into(seed, .X25519MLKEM768, bad_s, mut c_bad)?
+        false
+    } catch { RuleBroken { rule } => rule == .BadKeyShare }
+    assert c_refused && std.crypto.ct_eq(c_bad, z64)
+
+    let c_short: [u8; 64] = [0xcc; 64]
+    let short_refused: bool = try {
+        let _ = hs_client_agree_into(seed, .X25519MLKEM768, s_pub[0..1119], mut c_short)?
+        false
+    } catch { RuleBroken { rule } => rule == .BadKeyShare }
+    assert short_refused && std.crypto.ct_eq(c_short, z64)
 }
 
 test "TLSInnerPlaintext counts its padding toward 16385 even under the ciphertext ceiling" {

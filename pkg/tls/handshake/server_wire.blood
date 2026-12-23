@@ -66,8 +66,8 @@ priv fn srv_padding(src: [u8], body: HsReader) fails { RuleBroken } {
     }
 }
 
-@derive(Copy)
 priv struct ServerShares {
+    priv x25519_mlkem768: Option<HsReader> = .None
     priv x25519: Option<HsReader> = .None
     priv p256: Option<HsReader> = .None
 }
@@ -99,7 +99,10 @@ priv fn srv_read_shares(src: [u8], body: HsReader, offered: HsReader, retrying: 
         if hs_left(share) == 0 { fail RuleBroken { rule: .Decode } }
         if retrying && list.at != list.end { fail RuleBroken { rule: .IllegalParameter } }
         srv_take_group(src, mut cursor, group)?
-        if group == Group.X25519.code() {
+        if group == Group.X25519MLKEM768.code() {
+            if hs_left(share) != Group.X25519MLKEM768.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.x25519_mlkem768 = .Some(share)
+        } else if group == Group.X25519.code() {
             if hs_left(share) != Group.X25519.share_len() { fail RuleBroken { rule: .BadKeyShare } }
             shares.x25519 = .Some(share)
         } else if group == Group.Secp256r1.code() {
@@ -332,16 +335,18 @@ priv fn srv_choose_suite(cfg: SharedServerConfig, offered: [bool; 3]) -> CipherS
 
 /// Pick the first configured share. Save the first mutually supported group for a
 /// HelloRetryRequest only if the client supplied no usable share.
-priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
+/// `supported` is indexed in `GROUPS` order (`X25519MLKEM768`, `X25519`, `Secp256r1`).
+priv fn srv_choose_group(cfg: SharedServerConfig, supported: [bool; 3], shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
     let configured: [Group] = if cfg.groups.len() == 0 { GROUPS } else { cfg.groups }
     let retry: Option<Group> = .None
     for group in configured {
-        let (supported, share) = match group {
-            .X25519 => (supported_x, shares.x25519)
-            .Secp256r1 => (supported_p, shares.p256)
+        let (ok, share) = match group {
+            .X25519MLKEM768 => (supported[0], shares.x25519_mlkem768)
+            .X25519 => (supported[1], shares.x25519)
+            .Secp256r1 => (supported[2], shares.p256)
             .Secp384r1 => (false, Option<HsReader>.None)
         }
-        if !supported { continue }
+        if !ok { continue }
         if share is .Some(_) { return (group, share) }
         if retry is .None { retry = .Some(group) }
     }
@@ -382,8 +387,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let versions = false
     let tls13 = false
     let offered_groups: Option<HsReader> = .None
-    let supported_x: bool = false
-    let supported_p: bool = false
+    let supported_groups: [bool; 3] = [false; 3]
     let signatures: bool = false
     let schemes: ServerSchemes = ServerSchemes {}
     let share_body: Option<HsReader> = .None
@@ -412,8 +416,9 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
                 offered_groups = .Some(list)
                 while list.at < list.end {
                     let group = hs_u16(mut list, msg)?
-                    if group == Group.X25519.code() { supported_x = true }
-                    if group == Group.Secp256r1.code() { supported_p = true }
+                    for i in 0..GROUPS.len {
+                        if GROUPS[i].code() == group { supported_groups[i] = true }
+                    }
                 }
             }
             .Some(.SignatureAlgorithms) => {
@@ -469,7 +474,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     if psk_body is .Some(_) && !psk_modes { fail RuleBroken { rule: .MissingExtension } }
     if early_data && psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
     let suite = srv_choose_suite(cfg, offered)?
-    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, shares)?
+    let (group, share) = srv_choose_group(cfg, supported_groups, shares)?
     let save_fp: bool = retry is .None && share is .None
     let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, exts_init, fp_ext_len)? } else { [] }
     let psk_fingerprint: Vec<u8> = match psk_body {

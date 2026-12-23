@@ -14,7 +14,7 @@ priv enum Role {
 /// established session.
 priv enum RoleStep {
     NeedMore { role: Role }
-    Established { session: tls.Session, alpn: Option<str> }
+    Established { session: tls.Session, alpn: Option<str>, group: tls.Group, peer: Option<tls.PeerInfo> }
 }
 
 pub struct Handshake {
@@ -29,6 +29,10 @@ pub struct Stream {
     priv peer_closed: bool,
     /// Negotiated protocol for the lifetime of this stream; absent if ALPN was omitted.
     priv alpn: Option<str> = .None,
+    /// Negotiated key-exchange group when established by `Handshake`, else `.None`.
+    priv group: Option<tls.Group> = .None,
+    /// Negotiated client peer info when established by a client `Handshake`, else `.None`.
+    priv peer: Option<tls.PeerInfo> = .None,
 }
 
 @derive(Eq, Show, Copy)
@@ -52,11 +56,15 @@ priv fn step_role(move role: Role, mut rx: std.bytes.Bytes, mut tx: std.bytes.By
     match role {
         Role.Server { hs } => match hs.step(mut rx, mut tx)? {
             tls.ServerProgress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Server { hs: next } }
-            tls.ServerProgress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
+            tls.ServerProgress.Established { session, peer } => .Established { session, alpn: peer.alpn, group: peer.group, peer: .None }
         }
-        Role.Client { hs } => match hs.step(mut rx, mut tx)? {
-            tls.Progress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Client { hs: next } }
-            tls.Progress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
+        .Client { hs } => match hs.step(mut rx, mut tx)? {
+            .NeedMore { hs: next } => .NeedMore { role: .Client { hs: next } }
+            .Established { session, peer } => {
+                let alpn: Option<str> = peer.alpn.clone()
+                let group: tls.Group = peer.group
+                .Established { session, alpn, group, peer: .Some(peer) }
+            }
         }
     }
 }
@@ -123,6 +131,26 @@ pub fn Stream.from_session(move wire: Wire, move session: tls.Session, alpn: Opt
 
 /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
 pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
+
+/// Negotiated key-exchange group for the lifetime of this stream, or `.None` when wrapped via
+/// `Stream.from_session`.
+pub fn Stream.group(s: Stream) -> Option<tls.Group> { s.group }
+
+/// Negotiated client peer details when established by a client `Handshake`, or `.None` for server
+/// streams and streams wrapped via `Stream.from_session`.
+pub fn Stream.peer_info(s: Stream) -> Option<tls.PeerInfo> {
+    match s.peer {
+        .Some(p) => .Some(tls.PeerInfo {
+            suite: p.suite,
+            group: p.group,
+            scheme: p.scheme,
+            alpn: p.alpn.clone(),
+            chain_len: p.chain_len,
+            not_after: p.not_after,
+        })
+        .None => .None
+    }
+}
 
 /// True while the underlying TLS session has not failed closed.
 pub fn Stream.is_alive(s: Stream) -> bool { s.session.is_alive() }
@@ -217,8 +245,8 @@ pub fn Handshake.advance(move state: Handshake) -> Drive needs { std.sys.Net } f
                 }
                 break Drive.Waiting { hs: next }
             }
-            RoleStep.Established { session, alpn } => {
-                let stream: Stream = Stream.from_session(move wire, move session, alpn)
+            .Established { session, alpn, group, peer } => {
+                let stream: Stream = Stream { wire, session, peer_closed: false, alpn, group: .Some(group), peer }
                 if stream.flush() is Flush.Failed { error } {
                     stream.close()
                     fail error

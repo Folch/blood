@@ -14,8 +14,11 @@ widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the mani
 permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
 service).
 
-Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
-ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
+Both roles support all three RFC 8446 §B.4 suites, X25519MLKEM768 (0x11ec, hybrid ML-KEM-768 plus
+X25519 per draft-ietf-tls-ecdhe-mlkem and FIPS 203), X25519, and P-256, at most one
+HelloRetryRequest, and ALPN. Both `ClientConfig.groups` and `ServerConfig.groups` default to
+`GROUPS` (`[X25519MLKEM768, X25519, Secp256r1]`) when empty; unsupported entries (such as
+`Secp384r1`) and duplicates on `ClientConfig.groups` are rejected before sending ClientHello. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
 exhaustion, failed `r * r^-1 == 1 mod n`, malformed packed RSA keys, mismatched key/scheme pairs)
@@ -167,7 +170,7 @@ To verify a `pkg/tls` server against OpenSSL 3 on loopback, run a `pkg/tls/io` `
 
 ```sh
 for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
-  for group in X25519 P-256 P-384:P-256; do
+  for group in X25519MLKEM768 X25519 P-256 P-384:P-256; do
     timeout 5s openssl s_client -connect 127.0.0.1:8443 -tls1_3 \
       -ciphersuites "$suite" -groups "$group" -alpn http/1.1 \
       -servername example.test -verify_hostname example.test \

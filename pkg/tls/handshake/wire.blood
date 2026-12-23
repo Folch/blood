@@ -89,18 +89,20 @@ priv enum HsRead {
     Stop { error: Error }
 }
 
-/// Writes the first ClientHello, with a share for `GROUPS[0]`, as one record. Refuses an invalid
-/// `ServerName.Dns` or `alpn` list before writing anything to `tx`, wiping `plan`'s seed.
+/// Writes the first ClientHello, with a share for the first offered group, as one record.
+/// Refuses an invalid `ServerName.Dns`, `alpn`, or `groups` list before writing anything to
+/// `tx`, wiping `plan`'s seed.
 priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fails { Error } {
-    if !hs_cfg_valid(plan.cfg, GROUPS[0]) {
+    if !hs_cfg_valid(plan.cfg) {
         hs_wipe_plan(mut plan)
         hs_end_plan(move plan)
-        fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
+        fail Error.Protocol { rule: .IllegalParameter, at: .ClientHello }
     }
-    let transcript = std.bytes.Bytes.with_capacity(384)
-    client_hello(plan, GROUPS[0], "", mut transcript)
-    push_plain_record(RecordKind.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
-    HelloSent { plan, group: GROUPS[0], transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
+    let first_group: Group = hs_first_group(plan.cfg)
+    let transcript = std.bytes.Bytes.with_capacity(384 + first_group.share_len())
+    client_hello(plan, first_group, "", mut transcript)
+    push_plain_record(.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
+    HelloSent { plan, group: first_group, transcript, retry: .None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
 }
 
 /// A ServerHello or HelloRetryRequest that parsed and passed the checks the two share (§4.1.3).
@@ -206,8 +208,10 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
         .Some(body) => {
             // KeyShareHelloRetryRequest: the selected group and nothing else (§4.2.8).
             if hs_left(body) != 2 { fail RuleBroken { rule: Rule.Decode } }
-            let asked: Group = Group.from_code(be16(msg, body.at)) ?? fail RuleBroken { rule: Rule.IllegalParameter }
-            if asked == st.group { fail RuleBroken { rule: Rule.IllegalParameter } }
+            let asked: Group = Group.from_code(be16(msg, body.at)) ?? fail RuleBroken { rule: .IllegalParameter }
+            if asked == st.group || !hs_group_is_offered(st.plan.cfg, asked) {
+                fail RuleBroken { rule: .IllegalParameter }
+            }
             asked
         }
         .None => st.group
@@ -257,23 +261,14 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     if st.retry is .Some(chosen) && chosen != suite { fail RuleBroken { rule: Rule.IllegalParameter } }
     // The keys change after ServerHello, so nothing may follow it in its record (§5.1).
     if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
-    let scalar: [u8; 32] = [0; 32]
-    hs_private_into(st.plan.seed, st.group, .Client, mut scalar)
-    let shared = Secret32.from_array([0u8; 32])
-    try {
-        hs_shared_into(mut scalar, st.group, msg[share.at..share.end], mut shared)?
-    } catch {
-        err => {
-            shared.wipe()
-            fail err
-        }
-    }
+    let shared: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut shared)
+    let shared_len: u64 = hs_client_agree_into(st.plan.seed, st.group, msg[share.at..share.end], mut shared)?
     // The seed's last use: every private key and random byte of this handshake came from it.
     zeroize_bytes(mut st.plan.seed)
     st.transcript.push_bytes(msg)
     let schedule = KeySchedule.early(suite.hash())
-    hs_enter_handshake(mut schedule, mut shared)
-    shared.wipe()
+    hs_enter_handshake_bytes(mut schedule, mut shared[0..shared_len])
     HsKeyed { suite, schedule }
 }
 

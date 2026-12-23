@@ -336,48 +336,95 @@ priv fn seed_bytes(seed: [u8; 32], label: str) -> [u8; 32] {
 
 priv fn hs_group_offered(ok: bool) requires ok { () }
 
+/// Whether `group` is a single-scalar 32-byte ECDHE group negotiated by the handshake.
+priv fn hs_is_ecdhe(group: Group) -> bool {
+    group is .X25519 || group is .Secp256r1
+}
+
+/// Packs `ClientConfig.groups` into an inline `Copy` form, marking unsupported entries
+/// (anything outside `GROUPS`) or duplicates as `.Invalid`.
+priv fn hs_pack_groups(groups: Vec<Group>) -> ClientGroups {
+    let n: u64 = groups.len()
+    if n == 0 { return .Default }
+    if n > GROUPS.len { return .Invalid }
+    let items: [Group; 3] = GROUPS
+    for i in 0..n {
+        let g: Group = groups[i]
+        let supported: bool = for allowed in GROUPS { if allowed == g { break true } } else { false }
+        if !supported { return .Invalid }
+        for j in 0..i {
+            if items[j] == g { return .Invalid }
+        }
+        items[i] = g
+    }
+    .List { items, len: n.to_u8() }
+}
+
+/// First group the client advertises and sends an initial key share for.
+priv fn hs_first_group(cfg: ClientHandshakeConfig) -> Group {
+    match cfg.groups {
+        .Default | .Invalid => GROUPS[0]
+        .List { items, .. } => items[0]
+    }
+}
+
+/// Whether `group` appears in the client's offered `supported_groups` list.
+priv fn hs_group_is_offered(cfg: ClientHandshakeConfig, group: Group) -> bool {
+    match cfg.groups {
+        .Default => {
+            for g in GROUPS { if g == group { return true } }
+            false
+        }
+        .List { items, len } => {
+            for i in 0..len.to_u64() { if items[i] == group { return true } }
+            false
+        }
+        .Invalid => false
+    }
+}
+
 /// Writes the ephemeral X25519 or P-256 private scalar directly into the caller's `out` slot
 /// (which the caller wipes), avoiding unwiped return-slot or loop-local copies. Both roles use
 /// the same rejection sampling for P-256 with distinct labels, zeroizing rejected candidates in
 /// place. The client can derive its scalar again on receipt of ServerHello.
 priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut out: [u8; 32])
-    requires group != Group.Secp384r1 {
+    requires hs_is_ecdhe(group) {
     match group {
-        .X25519 => hkdf_expand(HashAlg.Sha256, seed, if role is .Client { "x25519" } else { "server x25519" }, mut out)
+        .X25519 => hkdf_expand(.Sha256, seed, if role is .Client { "x25519" } else { "server x25519" }, mut out)
         .Secp256r1 => {
             loop (i: u64 = 0) {
                 let label = if role is .Client { "p256 $i" } else { "server p256 $i" }
-                hkdf_expand(HashAlg.Sha256, seed, label, mut out)
+                hkdf_expand(.Sha256, seed, label, mut out)
                 if p256_scalar_valid(out) { break }
                 zeroize_bytes(mut out)
                 continue(i + 1)
             }
         }
-        .Secp384r1 => hs_group_offered(false)
+        .X25519MLKEM768 | .Secp384r1 => hs_group_offered(false)
     }
 }
 
-/// Writes the public key_exchange (§4.2.8.2) into `out` and returns its length (32 or 65).
-priv fn hs_share_into(k: [u8; 32], group: Group, mut out: [u8; 65]) -> u64 requires group != Group.Secp384r1 {
+/// Writes the public ECDHE key_exchange (§4.2.8.2) into `out` and returns its length (32 or 65).
+priv fn hs_share_into(k: [u8; 32], group: Group, mut out: [u8; 65]) -> u64 requires hs_is_ecdhe(group) {
     match group {
-        .X25519 => { let p = std.crypto.x25519_public(k); let _ = std.slice.copy_bytes(mut out[0..32], p); 32u64 }
-        .Secp256r1 => { p256_public_into(k, mut out); 65u64 }
-        .Secp384r1 => { hs_group_offered(false); 0u64 }
+        .X25519 => { let p = std.crypto.x25519_public(k); let _ = std.slice.copy_bytes(mut out[0..32], p); 32 }
+        .Secp256r1 => { p256_public_into(k, mut out); 65 }
+        .X25519MLKEM768 | .Secp384r1 => { hs_group_offered(false); 0 }
     }
 }
 
-/// Append the public key_exchange (§4.2.8.2); the caller still owns the scalar.
-priv fn hs_push_share(k: [u8; 32], group: Group, mut out: std.bytes.Bytes) requires group != Group.Secp384r1 {
+/// Append the public ECDHE key_exchange (§4.2.8.2); the caller still owns the scalar.
+priv fn hs_push_share(k: [u8; 32], group: Group, mut out: std.bytes.Bytes) requires hs_is_ecdhe(group) {
     let buf: [u8; 65] = [0; 65]
     let n = hs_share_into(k, group, mut buf)
     out.push_bytes(buf[0..n])
 }
 
-/// Check the peer's share (§7.4), write the secret directly into `out`, and retire the scalar
+/// Check the peer's ECDHE share (§7.4), write the secret directly into `out`, and retire the scalar
 /// in the caller's slot on both exits. `out` is wiped on every failure path.
 priv fn hs_shared_into(mut k: [u8; 32], group: Group, peer: [u8], mut out: Secret32) fails { RuleBroken } {
     defer zeroize_bytes(mut k)
-    if peer.len != group.share_len() {
+    if !hs_is_ecdhe(group) || peer.len() != group.share_len() {
         out.zeroize()
         fail RuleBroken { rule: .BadKeyShare }
     }
@@ -387,11 +434,11 @@ priv fn hs_shared_into(mut k: [u8; 32], group: Group, peer: [u8], mut out: Secre
                 try {
                     std.crypto.x25519_shared_into(k, array32(peer), mut out.bytes)?
                 } catch {
-                    std.crypto.X25519Error.LowOrderPoint => fail BadKeyShare { group: Group.X25519 }
+                    std.crypto.X25519Error.LowOrderPoint => fail BadKeyShare { group: .X25519 }
                 }
             }
             .Secp256r1 => p256_shared_into(k, peer, mut out)?
-            .Secp384r1 => fail BadKeyShare { group: Group.Secp384r1 }
+            .X25519MLKEM768 | .Secp384r1 => fail BadKeyShare { group }
         }
     } catch {
         BadKeyShare { .. } => {
@@ -399,6 +446,136 @@ priv fn hs_shared_into(mut k: [u8; 32], group: Group, peer: [u8], mut out: Secre
             fail RuleBroken { rule: .BadKeyShare }
         }
     }
+}
+
+/// Appends the client's `key_exchange` payload for `group`, derived from `seed`.
+/// `X25519MLKEM768` uses domain-separated labels distinct from standalone `X25519` so a
+/// HelloRetryRequest falling back from hybrid to classical `X25519` derives a fresh X25519 key.
+priv fn hs_push_client_share(seed: [u8; 32], group: Group, mut out: std.bytes.Bytes)
+    requires group != .Secp384r1 {
+    if group is .X25519MLKEM768 {
+        let d: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut d)
+        hkdf_expand(.Sha256, seed, "mlkem768 d", mut d)
+        let ek: [u8; 1184] = [0; 1184]
+        mlkem768_keygen_ek_into(d, mut ek)
+        let x_priv: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut x_priv)
+        hkdf_expand(.Sha256, seed, "x25519mlkem768 x25519", mut x_priv)
+        let x_pub: [u8; 32] = std.crypto.x25519_public(x_priv)
+        out.push_bytes(ek)
+        out.push_bytes(x_pub)
+        return
+    }
+    let scalar: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut scalar)
+    hs_private_into(seed, group, .Client, mut scalar)
+    hs_push_share(scalar, group, mut out)
+}
+
+/// Completes client-side key agreement against the server's `key_exchange` payload, writing the
+/// shared secret into `out[0..n]` (64 bytes for `X25519MLKEM768`, 32 for ECDHE) and returning `n`.
+/// Wipes `out` on every failure path and all ephemeral secret buffers on every exit.
+priv fn hs_client_agree_into(seed: [u8; 32], group: Group, peer: [u8], mut out: [u8; 64]) -> u64 fails { RuleBroken } {
+    if peer.len() != group.server_share_len() {
+        zeroize_bytes(mut out)
+        fail RuleBroken { rule: .BadKeyShare }
+    }
+    if group is .X25519MLKEM768 {
+        let d: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut d)
+        let z: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut z)
+        let x_priv: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut x_priv)
+        hkdf_expand(.Sha256, seed, "mlkem768 d", mut d)
+        hkdf_expand(.Sha256, seed, "mlkem768 z", mut z)
+        hkdf_expand(.Sha256, seed, "x25519mlkem768 x25519", mut x_priv)
+        mlkem768_decaps_from_seed_into(d, z, peer[0..MLKEM768_CT_LEN], mut out[0..32])
+        try {
+            std.crypto.x25519_shared_into(x_priv, array32(peer[MLKEM768_CT_LEN..1120]), mut out[32..64])?
+        } catch {
+            std.crypto.X25519Error.LowOrderPoint => {
+                zeroize_bytes(mut out)
+                fail RuleBroken { rule: .BadKeyShare }
+            }
+        }
+        return 64
+    }
+    let scalar: [u8; 32] = [0; 32]
+    hs_private_into(seed, group, .Client, mut scalar)
+    let shared = Secret32.from_array([0; 32])
+    try {
+        hs_shared_into(mut scalar, group, peer, mut shared)?
+    } catch {
+        err => {
+            shared.wipe()
+            zeroize_bytes(mut out)
+            fail err
+        }
+    }
+    copy_array_exact(mut out[0..32], shared.bytes)
+    shared.zeroize()
+    shared.wipe()
+    32
+}
+
+/// Completes server-side key agreement against the client's `key_exchange` payload, writing the
+/// server's share into `pub_out[0..pub_len]` and the shared secret into `shared_out[0..sec_len]`,
+/// returning `(pub_len, sec_len)`. Wipes `shared_out` on failure and all ephemeral secrets on exit.
+priv fn hs_server_agree_into(seed: [u8; 32], group: Group, peer: [u8], mut pub_out: [u8; 1120], mut shared_out: [u8; 64]) -> (u64, u64) fails { RuleBroken } {
+    if peer.len() != group.share_len() {
+        zeroize_bytes(mut shared_out)
+        fail RuleBroken { rule: .BadKeyShare }
+    }
+    if group is .X25519MLKEM768 {
+        let m: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut m)
+        let x_priv: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut x_priv)
+        hkdf_expand(.Sha256, seed, "server mlkem768 m", mut m)
+        hkdf_expand(.Sha256, seed, "server x25519mlkem768 x25519", mut x_priv)
+        try {
+            mlkem768_encaps_into(peer[0..MLKEM768_EK_LEN], m, mut pub_out[0..MLKEM768_CT_LEN], mut shared_out[0..32])?
+        } catch {
+            BadKeyShare { .. } => {
+                zeroize_bytes(mut pub_out)
+                zeroize_bytes(mut shared_out)
+                fail RuleBroken { rule: .BadKeyShare }
+            }
+        }
+        try {
+            std.crypto.x25519_shared_into(x_priv, array32(peer[MLKEM768_EK_LEN..1216]), mut shared_out[32..64])?
+        } catch {
+            std.crypto.X25519Error.LowOrderPoint => {
+                zeroize_bytes(mut pub_out)
+                zeroize_bytes(mut shared_out)
+                fail RuleBroken { rule: .BadKeyShare }
+            }
+        }
+        let x_pub: [u8; 32] = std.crypto.x25519_public(x_priv)
+        let _ = std.slice.copy_bytes(mut pub_out[MLKEM768_CT_LEN..1120], x_pub)
+        return (1120, 64)
+    }
+    let private: [u8; 32] = [0; 32]
+    hs_private_into(seed, group, .Server, mut private)
+    let ecdhe_pub: [u8; 65] = [0; 65]
+    let pub_len: u64 = hs_share_into(private, group, mut ecdhe_pub)
+    let _ = std.slice.copy_bytes(mut pub_out[0..pub_len], ecdhe_pub[0..pub_len])
+    let shared = Secret32.from_array([0; 32])
+    try {
+        hs_shared_into(mut private, group, peer, mut shared)?
+    } catch {
+        err => {
+            shared.wipe()
+            zeroize_bytes(mut shared_out)
+            fail err
+        }
+    }
+    copy_array_exact(mut shared_out[0..32], shared.bytes)
+    shared.zeroize()
+    shared.wipe()
+    (pub_len, 32)
 }
 
 /// Appends the ClientHello handshake message (§4.1.2), header included, with a share for `group`
@@ -414,7 +591,7 @@ priv fn hs_shared_into(mut k: [u8; 32], group: Group, peer: [u8], mut out: Secre
 ///   extensions: uint16 length, then in this order, each as type, uint16 length, body:
 ///     server_name (0), only for `ServerName.Dns`: uint16 list length, 00, uint16 name length, name (RFC 6066 §3)
 ///     supported_versions (43): 02 03 04
-///     supported_groups (10): uint16 list length, `GROUPS` in order
+///     supported_groups (10): uint16 list length, `cfg.groups` when non-empty else `GROUPS` in order
 ///     signature_algorithms (13): uint16 list length, `cfg.sig_schemes` when non-empty else
 ///       `SIG_SCHEMES` in order, then `SIG_CERT_ONLY`
 ///     key_share (51): uint16 list length, `group.code()`, uint16 length, the share:
@@ -465,9 +642,13 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     push_be16(mut out, HS_TLS13)
     hs_close_len(mut out, offered, 1)
     hs_close_len(mut out, versions, 2)
-    let groups: u64 = hs_open_ext(mut out, HsExt.SupportedGroups)
+    let groups: u64 = hs_open_ext(mut out, .SupportedGroups)
     let named: u64 = hs_open_len(mut out, 2)
-    for g in GROUPS { push_be16(mut out, g.code()) }
+    match plan.cfg.groups {
+        .Default => for g in GROUPS { push_be16(mut out, g.code()) }
+        .List { items, len } => for i in 0..len.to_u64() { push_be16(mut out, items[i].code()) }
+        .Invalid => hs_group_offered(false)
+    }
     hs_close_len(mut out, named, 2)
     hs_close_len(mut out, groups, 2)
     let sigs: u64 = hs_open_ext(mut out, HsExt.SignatureAlgorithms)
@@ -484,10 +665,7 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     let shares: u64 = hs_open_len(mut out, 2)
     push_be16(mut out, group.code())
     let share: u64 = hs_open_len(mut out, 2)
-    let scalar: [u8; 32] = [0; 32]
-    hs_private_into(plan.seed, group, .Client, mut scalar)
-    hs_push_share(scalar, group, mut out)
-    zeroize_bytes(mut scalar)
+    hs_push_client_share(plan.seed, group, mut out)
     hs_close_len(mut out, share, 2)
     hs_close_len(mut out, shares, 2)
     hs_close_len(mut out, key_share, 2)
@@ -511,10 +689,11 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     }
 }
 
-/// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
-/// host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN
-/// protocol is 1..=255 bytes (RFC 7301 §3.1), and the total extensions fit in 16 bits (§4.1.2).
-priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
+/// Whether `cfg` yields a valid ClientHello: a `ServerName.Dns` is a non-empty DNS host of at
+/// most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN protocol is
+/// 1..=255 bytes (RFC 7301 §3.1), every configured group is in `GROUPS` without duplicates
+/// (§4.2.7), and the total extensions fit in 16 bits (§4.1.2).
+priv fn hs_cfg_valid(cfg: ClientHandshakeConfig) -> bool {
     let sni_ext: u64 = match cfg.server_name {
         ServerName.Dns { name } => {
             let raw: [u8] = name
@@ -544,7 +723,13 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     let scheme_count: u64 = if cfg.sig_schemes.len() == 0 { SIG_SCHEMES.len } else { cfg.sig_schemes.len() }
     let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
     if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
-    let fixed: u64 = 7 + (6 + 2 * GROUPS.len) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len())
+    let group_count: u64 = match cfg.groups {
+        .Default => GROUPS.len
+        .List { len, .. } => len.to_u64()
+        .Invalid => return false
+    }
+    let first_group: Group = hs_first_group(cfg)
+    let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + first_group.share_len())
     sni_ext + fixed + alpn_ext <= 0xffff
 }
 
@@ -640,18 +825,24 @@ priv fn hs_next_stage(mut ks: KeySchedule, ikm: [u8]) {
 /// Advances `ks` to the handshake stage using `shared` and zeroes `shared` in place.
 /// Callers that already borrowed `shared` into a non-leaf callee (such as `hs_shared_into`)
 /// call this before `shared.wipe()` so the caller's slot is wiped directly rather than copied.
-priv fn hs_enter_handshake(mut ks: KeySchedule, mut shared: Secret32) {
+/// Advances `ks` to the handshake stage using raw shared-secret bytes (32 for ECDHE, 64 for
+/// `X25519MLKEM768`) and zeroes `shared` in place.
+priv fn hs_enter_handshake_bytes(mut ks: KeySchedule, mut shared: [u8]) {
     if ks.is_early {
         ks.is_early = false
         match ks.hash {
-            HashAlg.Sha256 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA256, shared.bytes, mut ks.secret)
-            HashAlg.Sha384 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA384, shared.bytes, mut ks.secret)
-            HashAlg.Sha512 => assert false
+            .Sha256 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA256, shared, mut ks.secret)
+            .Sha384 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA384, shared, mut ks.secret)
+            .Sha512 => assert false
         }
     } else {
-        hs_next_stage(mut ks, shared.bytes)
+        hs_next_stage(mut ks, shared)
     }
-    shared.zeroize()
+    zeroize_bytes(mut shared)
+}
+
+priv fn hs_enter_handshake(mut ks: KeySchedule, mut shared: Secret32) {
+    hs_enter_handshake_bytes(mut ks, mut shared.bytes)
 }
 
 /// Handshake Secret = HKDF-Extract(Derive-Secret(Early Secret, "derived", Transcript-Hash("")),
@@ -792,9 +983,9 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, groups } = cfg
     ClientHandshakeConfig {
-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes,
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups: hs_pack_groups(groups),
     }
 }
 
@@ -804,6 +995,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         roots: std.sync.Shared.share<TrustStore>(cfg.roots),
         alpn: cfg.alpn.clone(),
         sig_schemes: cfg.sig_schemes.clone(),
+        groups: cfg.groups,
     }
 }
 
@@ -826,13 +1018,12 @@ pub fn Client.from_shared(
     move alpn: Vec<str>,
     move sig_schemes: Vec<SigScheme>,
 ) -> Client {
-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes } }
+    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups: .Default } }
 }
 
 /// Takes ownership of a reusable client configuration without cloning its trust store.
 pub fn Client.from_config(move config: ClientConfig) -> Client {
-    let ClientConfig { server_name, roots, alpn, sig_schemes } = config
-    Client.from_shared(server_name, std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes)
+    Client { cfg: hs_config(move config) }
 }
 
 /// Starts a handshake that shares this client's trust store. The client remains usable for more

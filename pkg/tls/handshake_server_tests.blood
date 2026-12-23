@@ -29,12 +29,17 @@ priv fn sht_server_p256(move suites: Vec<CipherSuite>, move groups: Vec<Group>) 
     })?
 }
 
+priv fn sht_default_cfg(roots: Vec<str>) -> ClientConfig {
+    let cfg: ClientConfig = hs_plain_cfg(roots)
+    ClientConfig { server_name: cfg.server_name, roots: cfg.roots, alpn: cfg.alpn }
+}
+
 priv fn sht_client_p256() -> TlsHandshake {
-    TlsHandshake.client(hs_plain_cfg([SHT_P256_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
+    TlsHandshake.client(sht_default_cfg([SHT_P256_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
 }
 
 priv fn sht_client() -> TlsHandshake {
-    TlsHandshake.client(hs_plain_cfg([SHT_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
+    TlsHandshake.client(sht_default_cfg([SHT_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
 }
 
 /// Drives one server handshake with its peer bytes arriving chunk bytes at a time.
@@ -202,7 +207,7 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
 }
 
 priv fn sht_exchange(chunk: u64) needs { std.test.Asserts } fails { Error, ServerConfigError } {
-    sht_exchange_with(chunk, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, false, 0)?
+    sht_exchange_with(chunk, [], [], .Aes128GcmSha256, .X25519MLKEM768, false, 0)?
 }
 
 test "a Blood client and server complete a fragmented TLS 1.3 handshake" {
@@ -214,7 +219,7 @@ test "a Blood client and server exchange application data" {
 }
 
 test "a server refuses a client NewSessionTicket" {
-    sht_exchange_with(100000, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, true, 0)?
+    sht_exchange_with(100000, [], [], .Aes128GcmSha256, .X25519MLKEM768, true, 0)?
 }
 
 test "an in-repo P-256 handshake uses HRR and ECDSA" {
@@ -1393,4 +1398,113 @@ test "srv_ee_len and srv_protected_cap match encoded EncryptedExtensions across 
     assert cap_p256 == 6 + 8 + 5 + 400 + 80 + 4 + 32
     let cap_p384 = srv_protected_cap(true, .None, .EcdsaP384Sha384, 48, 1, 400)
     assert cap_p384 == 10 + 8 + 5 + 400 + 112 + 4 + 48
+}
+
+priv fn sht_exchange_groups(move client_groups: Vec<Group>, move server_groups: Vec<Group>) -> Result<(Group, Group, u64), Error> fails { ServerConfigError } {
+    let listener: TlsServer = sht_server_with([.Aes128GcmSha256], move server_groups)?
+    let srv_hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let base: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    let cfg: ClientConfig = ClientConfig { server_name: base.server_name, roots: base.roots, alpn: base.alpn, groups: client_groups }
+    let cli = Client.from_config(move cfg)
+    let cli_hs: TlsHandshake = cli.handshake(hex32(SHT_CLIENT_SEED), sht_now())
+    cli.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let ch_count: u64 = 0
+    try {
+        let c1: Progress = try { cli_hs.step(mut rx_c, mut tx_c)? } catch {
+            err => { let _ = srv_hs.abort(); fail err }
+        }
+        ch_count += 1
+        let c_wait: TlsHandshake = match c1 {
+            .NeedMore { hs } => hs
+            .Established { session, .. } => { session.abort(); let _ = srv_hs.abort(); fail Error.Truncated { at: .ServerHello } }
+        }
+        let s1: ServerProgress = try { sht_drive(move srv_hs, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? } catch {
+            err => { let _ = c_wait.abort(); fail err }
+        }
+        let s_wait: ServerHandshake = match s1 {
+            .NeedMore { hs } => hs
+            .Established { session, .. } => { session.abort(); let _ = c_wait.abort(); fail Error.Truncated { at: .Connected } }
+        }
+        tx_c.clear()
+        let c2: Progress = try { hs_drive(move c_wait, tx_s.view_of(), 100000, mut rx_c, mut tx_c)? } catch {
+            err => { let _ = s_wait.abort(); fail err }
+        }
+        let (c_sess, c_peer): (Session, PeerInfo) = match c2 {
+            .Established { session, peer } => (session, peer)
+            .NeedMore { hs: c_retry } => {
+                ch_count += 1
+                tx_s.clear()
+                let s2: ServerProgress = try { sht_drive(move s_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? } catch {
+                    err => { let _ = c_retry.abort(); fail err }
+                }
+                s_wait = match s2 {
+                    .NeedMore { hs } => hs
+                    .Established { session, .. } => { session.abort(); let _ = c_retry.abort(); fail Error.Truncated { at: .Connected } }
+                }
+                tx_c.clear()
+                let c3: Progress = try { hs_drive(move c_retry, tx_s.view_of(), 100000, mut rx_c, mut tx_c)? } catch {
+                    err => { let _ = s_wait.abort(); fail err }
+                }
+                match c3 {
+                    .Established { session, peer } => (session, peer)
+                    .NeedMore { hs } => { let at: Phase = hs.abort(); let _ = s_wait.abort(); fail Error.Truncated { at } }
+                }
+            }
+        }
+        let s_fin: ServerProgress = try { sht_drive(move s_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)? } catch {
+            err => { c_sess.abort(); fail err }
+        }
+        let (s_sess, s_peer): (Session, ServerPeer) = match s_fin {
+            .Established { session, peer } => (session, peer)
+            .NeedMore { hs } => { let at: Phase = hs.abort(); c_sess.abort(); fail Error.Truncated { at } }
+        }
+        c_sess.abort()
+        s_sess.abort()
+        .Ok((c_peer.group, s_peer.group, ch_count))
+    } catch {
+        err => .Err(err)
+    }
+}
+
+test "X25519MLKEM768 client and server group policies enforce 1-RTT, HRR, and rejection" {
+    // Default (empty) negotiates X25519MLKEM768 in 1 RTT.
+    assert sht_exchange_groups([], [])? == .Ok((.X25519MLKEM768, .X25519MLKEM768, 1))
+    // PQ-only client succeeds against default server in 1 RTT.
+    assert sht_exchange_groups([.X25519MLKEM768], [])? == .Ok((.X25519MLKEM768, .X25519MLKEM768, 1))
+    // Default client falls back via HRR to X25519-only server.
+    assert sht_exchange_groups([], [.X25519])? == .Ok((.X25519, .X25519, 2))
+    // Client preferring X25519 upgrades via HRR against PQ-only server.
+    assert sht_exchange_groups([.X25519, .X25519MLKEM768], [.X25519MLKEM768])? == .Ok((.X25519MLKEM768, .X25519MLKEM768, 2))
+    // Disjoint policies fail with NoCommonGroup.
+    assert sht_exchange_groups([.X25519MLKEM768], [.X25519, .Secp256r1])? == .Err(.Protocol { rule: .NoCommonGroup, at: .ClientHello })
+    assert sht_exchange_groups([.X25519, .Secp256r1], [.X25519MLKEM768])? == .Err(.Protocol { rule: .NoCommonGroup, at: .ClientHello })
+}
+
+test "server rejects X25519MLKEM768 share with non-canonical ML-KEM-768 encapsulation key" {
+    let base: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    let cfg: ClientConfig = ClientConfig { server_name: base.server_name, roots: base.roots, alpn: base.alpn, groups: [.X25519MLKEM768] }
+    let plan = HelloPlan { cfg: hs_config(move cfg), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }
+    let hello = std.bytes.Bytes.new()
+    client_hello(plan, .X25519MLKEM768, "", mut hello)
+    hs_end_plan(move plan)
+    // Locate the 0x11ec 0x04c0 (1216) KeyShareEntry header and corrupt coefficient 0 to 3329 (0x0d01).
+    let raw: Vec<u8> = hello.into_vec()
+    let found: Option<u64> = .None
+    for i in 0..raw.len() - 4 {
+        if raw[i] == 0x11 && raw[i + 1] == 0xec && raw[i + 2] == 0x04 && raw[i + 3] == 0xc0 {
+            found = .Some(i + 4)
+            break
+        }
+    }
+    let .Some(ek_off) = found else { assert false; return }
+    raw[ek_off] = 0x01
+    raw[ek_off + 1] = (raw[ek_off + 1] & 0xf0) | 0x0d
+    let rec = std.bytes.Bytes.new()
+    push_plain_record(.Handshake, HS_FIRST_RECORD_VERSION, raw.view_of(), mut rec)
+    assert sht_share_outcome([.X25519MLKEM768], rec.into_vec())? == .Protocol { rule: .BadKeyShare, at: .ClientHello }
 }

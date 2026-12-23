@@ -1176,6 +1176,9 @@ test "sealed Wire, Handshake, and Stream accessors track buffers and release fds
 
         let (client, server) = connected()?
         assert client.is_alive() && !client.peer_closed() && client.alpn() == .Some("h2")
+        assert client.group() == .Some(.X25519MLKEM768) && server.group() == .Some(.X25519MLKEM768)
+        assert client.peer_info() is .Some(info) && info.group == .X25519MLKEM768
+        assert server.peer_info() is .None
         assert client.pending_write() == 0 && client.sent_bytes() == 0 && client.buffered_read() == 0
         assert client.needs_recv() && (client.readable() ?? 1) == 0
 

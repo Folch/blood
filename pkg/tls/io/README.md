@@ -17,7 +17,7 @@ If your event loop owns the deadline, construct with `Handshake.client_manual` o
 
 `advance` returns the same `Drive` states and fails with the original `tls.Error`. `Io { fault }` carries the socket's `std.sys.IoError`, `Truncated { at }` identifies the phase interrupted by EOF, and `Protocol { rule, at }` keeps the rejected rule and phase.
 
-On `Waiting`, watch for writes if `Handshake.wants_write()` is true, otherwise reads. On `Open`, `Stream.alpn()` retains the selected protocol for the lifetime of the stream (`None` if none was negotiated).
+On `Waiting`, watch for writes if `Handshake.wants_write()` is true, otherwise reads. On `Open`, `Stream.alpn()` retains the selected protocol (`None` if none was negotiated), `Stream.group()` retains the negotiated `tls.Group` for both client and server streams, and `Stream.peer_info()` retains the full client `tls.PeerInfo` (`None` on server streams or streams wrapped directly with `Stream.from_session`).
 
 Use `Handshake.borrow_fd` or `Stream.borrow_fd` to register the socket with `std.sys.Poll`. A borrowed descriptor is valid only while its owner is alive. Borrow again from the `Stream` after `Drive.Open`.
 

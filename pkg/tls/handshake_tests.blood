@@ -17,7 +17,8 @@ pub fn hs_cfg(move name: ServerName, roots: Vec<str>, move alpn: Vec<str>) -> Cl
         } catch { CertRejected { .. } => false }
         hs_anchor_added(added)
     }
-    ClientConfig { server_name: name, roots: store, alpn }
+    // Pin classical [X25519, Secp256r1] so recorded OpenSSL transcript fixtures stay byte-exact.
+    ClientConfig { server_name: name, roots: store, alpn, groups: [.X25519, .Secp256r1] }
 }
 
 /// An anchor of the test PKI that does not parse is a mistake in the test itself, and stops it.
@@ -1639,7 +1640,7 @@ test "wipes both directions' keys, IVs and traffic secrets in place with hs_kill
 
 test "wipes out when hs_shared_into rejects a bad key share" {
     let zeros: [u8; 65] = [0; 65]
-    for group in GROUPS {
+    for group in [Group.X25519, Group.Secp256r1] {
         let out = Secret32.from_array([0xaa; 32])
         let k: [u8; 32] = [0; 32]
         hs_private_into([0x29; 32], group, .Client, mut k)
@@ -2553,4 +2554,64 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
 priv fn hs_end_flight(move f: Flight) {
     hs_wipe_flight(mut f)
     hs_disarm_flight(move f)
+}
+
+priv fn hs_cfg_with_groups(move groups: Vec<Group>) -> ClientConfig {
+    ClientConfig { server_name: .Dns { name: "example.test" }, roots: TrustStore.new(), groups }
+}
+
+priv fn hs_hrr_for_group(session_id: [u8], code: u16) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    push_be16(mut body, HS_LEGACY_VERSION)
+    body.push_bytes(HS_RETRY_RANDOM)
+    body.push_byte(32)
+    body.push_bytes(session_id)
+    push_be16(mut body, CipherSuite.Aes128GcmSha256.code())
+    body.push_byte(0)
+    // Extensions: supported_versions (6 B) + key_share selected_group (6 B) = 12 B.
+    push_be16(mut body, 12)
+    push_be16(mut body, 43); push_be16(mut body, 2); push_be16(mut body, HS_TLS13)
+    push_be16(mut body, 51); push_be16(mut body, 2); push_be16(mut body, code)
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(HS_SERVER_HELLO)
+    push_be24(mut msg, body.len().to_u32())
+    msg.push_bytes(body.view_of())
+    let rec = std.bytes.Bytes.new()
+    push_plain_record(.Handshake, HS_LEGACY_VERSION, msg.view_of(), mut rec)
+    rec.into_vec()
+}
+
+test "ClientConfig.groups rejects unsupported, duplicate, and oversized lists before writing" {
+    let want: Error = .Protocol { rule: .IllegalParameter, at: .ClientHello }
+    assert hs_bad_cfg_outcome(hs_cfg_with_groups([.Secp384r1])) == want
+    assert hs_bad_cfg_outcome(hs_cfg_with_groups([.X25519MLKEM768, .Secp384r1])) == want
+    assert hs_bad_cfg_outcome(hs_cfg_with_groups([.X25519, .X25519])) == want
+    assert hs_bad_cfg_outcome(hs_cfg_with_groups([.X25519MLKEM768, .X25519, .X25519MLKEM768])) == want
+    assert hs_bad_cfg_outcome(hs_cfg_with_groups([.X25519MLKEM768, .X25519, .Secp256r1, .X25519])) == want
+}
+
+test "ClientHello default groups advertise X25519MLKEM768 first and reject unoffered HRR groups" {
+    let seed: [u8; 32] = hex32(HS_B_SEED)
+    let sid: [u8; 32] = seed_bytes(seed, "session id")
+    // Default empty groups emit supported_groups [0x11ec, 0x001d, 0x0017] and 1,216-byte 0x11ec share.
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    match TlsHandshake.client(hs_cfg_with_groups([]), seed, hs_now()).step(mut rx, mut tx)? {
+        .NeedMore { hs } => {
+            assert hs.abort() == .ServerHello
+        }
+        .Established { session, .. } => { session.abort(); assert false }
+    }
+    let ch: [u8] = tx.view_of()[RECORD_HEADER_LEN..tx.len()]
+    assert ch.len() > 1300
+    // Rejects HRR requesting an unoffered classical group when client pins X25519MLKEM768 only.
+    let hrr_x: Vec<u8> = hs_hrr_for_group(sid, Group.X25519.code())
+    let hrr_p: Vec<u8> = hs_hrr_for_group(sid, Group.Secp256r1.code())
+    let hrr_pq: Vec<u8> = hs_hrr_for_group(sid, Group.X25519MLKEM768.code())
+    let illegal: Error = .Protocol { rule: .IllegalParameter, at: .ServerHello }
+    assert hs_ends(hs_cfg_with_groups([.X25519MLKEM768]), HS_B_SEED, hrr_x.view_of()) == illegal
+    assert hs_ends(hs_cfg_with_groups([.X25519MLKEM768]), HS_B_SEED, hrr_p.view_of()) == illegal
+    assert hs_ends(hs_cfg_with_groups([.X25519MLKEM768]), HS_B_SEED, hrr_pq.view_of()) == illegal
+    // Rejects HRR requesting X25519MLKEM768 when client pins classical groups only.
+    assert hs_ends(hs_cfg_with_groups([.X25519, .Secp256r1]), HS_B_SEED, hrr_pq.view_of()) == illegal
 }
