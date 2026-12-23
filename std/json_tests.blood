@@ -24,10 +24,10 @@ priv const BAD_CONTAINERS: [str; 17] = ["[}", "{]", "[1}", "{\"a\":1]", "{1 2 3}
 
 priv const SWAR_U64: [str; 15] = ["1", "12", "123", "1234", "1234567", "12345678", "123456789", "1234567890", "12345678901", "123456789012345", "1234567890123456", "12345678901234567", "505874924095815681", "9999999999999999999", "18446744073709551615"]
 
-priv const STR_ROUNDTRIP: [(str, str); 13] = [
+priv const STR_ROUNDTRIP: [(str, str); 12] = [
     ("\"user1234\"", "\"user1234\""), ("\"\"", "\"\""), ("\"abcdefghijklmnop\"", "\"abcdefghijklmnop\""), ("\"héllo wörld\"", "\"héllo wörld\""),
     ("\"a\\nb\"", "\"a\\nb\""), ("\"\\u00e9\"", "\"é\""), ("\"\\ud83d\\ude00\"", "\"😀\""), ("\"a\\\"b\"", "\"a\\\"b\""),
-    ("\"\\b\\f\\n\\r\\t\\/\\\"\\\\\"", "\"\\b\\f\\n\\r\\t/\\\"\\\\\""), ("\"\\u0000\\u0001\\u001f\"", "\"\\u0000\\u0001\\u001f\""), ("\"\\x\"", "<bad>"),
+    ("\"\\b\\f\\n\\r\\t\\/\\\"\\\\\"", "\"\\b\\f\\n\\r\\t/\\\"\\\\\""), ("\"\\u0000\\u0001\\u001f\"", "\"\\u0000\\u0001\\u001f\""),
     ("\"prefix_0123456789_é_ö_😀_suffix\"", "\"prefix_0123456789_é_ö_😀_suffix\""), ("\"prefix_0123456789_\\n_é_\\u00e9_\\ud83d\\ude00_tail\"", "\"prefix_0123456789_\\n_é_é_😀_tail\""),
 ]
 
@@ -294,9 +294,8 @@ priv fn join_arr(n: u64, f: u64 -> str) -> std.bytes.Bytes {
     b
 }
 
-priv fn back(text: str) -> str {
-    let v = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return "<bad>" }
-    std.json.encode(v)
+priv fn back(text: str) -> str fails { std.json.Bad } {
+    std.json.encode(std.json.decode<std.json.Value>(text)?)
 }
 
 priv fn lex_at(bytes: [u8], start: u64, want_end: u64) -> std.json.Token needs { std.r#test.Asserts } {
@@ -403,12 +402,13 @@ priv fn assert_fits_cap<T: std.Json>(v: T, want: str, cap: u64) needs { std.r#te
     }
 }
 
-priv fn assert_wire(v: std.json.Value) needs { std.r#test.Asserts } {
+priv fn assert_wire(v: std.json.Value) -> str needs { std.r#test.Asserts } {
     let text = std.json.encode<std.json.Value>(v)
     assert text.len() > 0
     assert std.bytes.is_valid_utf8(text)
     assert_fits_cap(v, text, 0)
     assert_fits_cap(v, text, text.len())
+    text
 }
 
 priv struct StrErrSig {
@@ -678,7 +678,7 @@ test "scanners match bytewise references on random byte buffers and alignments" 
 test "RFC 8259 whitespace, control bytes, and literal boundaries hold across decoders" {
     assert std.json.skip_ws([32, 9, 10, 13, 32, 120], 0) == 5
     assert std.json.decode<i64>(" \t\r\n42 \t\r\n")? == 42
-    assert back("[1,\t2]") == "[1,2]"
+    assert back("[1,\t2]")? == "[1,2]"
     for b in BAD_WS {
         let ln = wrap_b("", b, "1")
         let tn = wrap_b("1", b, "")
@@ -753,10 +753,11 @@ test "lex, bool fast path, skip_value, and OOB cursors reject malformed inputs w
 }
 
 test "strings decode, validate UTF-8 and hex escapes, and keep get_str/key_str offset parity" {
-    for (src, want) in STR_ROUNDTRIP { std.r#test.assert_eq_str(src, back(src), want) }
+    for (src, want) in STR_ROUNDTRIP { std.r#test.assert_eq_str(src, back(src)?, want) }
+    bad_dec<std.json.Value>("\"\\x\"")
     let s = "0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"
-    for p in ["\"${s}\"", "\"${s}\\n${s}\"", "\"${s}\\\"${s}\"", "\"${s}é${s}\"", "\"a\\nb\""] { std.r#test.assert_eq_str(p, back(p), p) }
-    std.r#test.assert_eq_str("pretty", back("{\n  \"a\": 1.25,\n  \"b\": -3.5e-2,\n  \"c\": [true, false, null]\n}"), "{\"a\":1.25,\"b\":-3.5e-2,\"c\":[true,false,null]}")
+    for p in ["\"${s}\"", "\"${s}\\n${s}\"", "\"${s}\\\"${s}\"", "\"${s}é${s}\"", "\"a\\nb\""] { std.r#test.assert_eq_str(p, back(p)?, p) }
+    std.r#test.assert_eq_str("pretty", back("{\n  \"a\": 1.25,\n  \"b\": -3.5e-2,\n  \"c\": [true, false, null]\n}")?, "{\"a\":1.25,\"b\":-3.5e-2,\"c\":[true,false,null]}")
     let edges = std.json.decode<str>("\"\\u007f\\u0080\\u07ff\\u0800\\ud7ff\\ue000\\uffff\\ud800\\udc00\\udbff\\udfff\\n€😀\"")?
     let nul_s = std.json.decode<str>("\"a\\u0000b\\/c\"")?
     assert edges.len() == 33
@@ -1015,8 +1016,8 @@ priv fn check_f64_lit(lit: str) needs { std.r#test.Asserts } fails { std.Malform
 }
 
 test "integers, Number.text, negative zero, and SWAR Pull paths enforce bounds and digits" {
-    for s in OK_NUMS { std.r#test.assert_eq_str(s, back(s), s) }
-    for s in BAD_NUMS { std.r#test.assert_eq_str(s, back(s), "<bad>") }
+    for s in OK_NUMS { std.r#test.assert_eq_str(s, back(s)?, s) }
+    for s in BAD_NUMS { bad_dec<std.json.Value>(s) }
     assert std.json.decode<std.json.Number>("123456789012345678")?.text == "123456789012345678"
     assert std.json.decode<std.json.Number>("1.10")?.text == "1.10"
     assert std.json.decode<i64>("-0")? == 0
@@ -1039,7 +1040,7 @@ test "integers, Number.text, negative zero, and SWAR Pull paths enforce bounds a
     for s in ["9223372036854775808", "-9223372036854775809"] { bad_dec_is<i64>(s, .None, .None, .Some(.Number)) }
     for (s, tok) in [("184467440737095516150", std.json.Token.Number), ("-18446744073709551615", .Number), ("18446744073709551615x", .Other)] { bad_dec_is<u64>(s, .None, .None, .Some(tok)) }
     let huge = rep("9", 1000)
-    assert back(huge) == huge
+    assert back(huge)? == huge
     bad_dec_is<u64>(huge, .None, .None, .Some(.Number))
     bad_dec_is<i64>("-${huge}", .None, .None, .Some(.Number))
     for lit in SWAR_U64 {
@@ -1113,7 +1114,7 @@ test "float decoders match IEEE-754 bits, fraction lanes, ties, and reject non-f
     let cb = std.json.Cursor.new("1e309")
     assert big.text == "1e309"
     assert std.json.encode(big) == "1e309"
-    assert back("-1e309") == "-1e309"
+    assert back("-1e309")? == "-1e309"
     assert (cb.kind()? is .Number)
     assert std.bytes.eq(cb.raw()?, "1e309")
     for x in [std.f64.NAN, std.f64.from_bits(0xfff8_0000_0000_0001), std.f64.INFINITY, std.f64.NEG_INFINITY] { assert std.json.encode<f64>(x) == "null" }
@@ -1190,7 +1191,7 @@ test "random numbers and floats match std.num parsers and round-trip" (seed: u64
     for _ in 0..120 {
         let lit = rand_num(mut t, 350)?
         assert std.json.decode<std.json.Number>(lit)?.text == lit
-        assert back(lit) == lit
+        assert back(lit)? == lit
         let pf = std.num.parse_f64_bytes(lit)?
         if std.f64.is_finite(pf) { check_f64_one(lit, pf.to_bits())? } else { bad_dec<f64>(lit) }
         let b64 = t.uint_span(0, std.u64.MAX)
@@ -1316,18 +1317,18 @@ test "Value decodes leaves, reserve hints, SSO lanes, growth, templates, and exa
         "[{\"\":1},{\"\":2},{\"\":3}]", "[{\"abcde\":1,\"fghij\":2},{\"abcde\":3,\"fghij\":4},{\"abcde\":5,\"fghij\":6}]", "[{\"abcdef\":1},{\"abcdef\":2}]",
         "[{\"a\":1,\"a\":2},{\"a\":3,\"a\":4}]", "[${k8},${k8}]", "[${k9},${k9}]", "[{\"a\\\"b\":1},{\"a\\\"b\":2}]", "[{\"a\\\\b\":1},{\"a\\\\b\":2}]",
         "[{\"a\\nb\":1},{\"a\\nb\":2}]", "[{\"é\":1},{\"é\":2}]", "[{\"a\":1},{\"b\":2},{\"c\":3},{\"d\":4},{\"e\":5},{\"f\":6},{\"a\":7},{\"a\":8}]",
-    ] { std.r#test.assert_eq_str(s, back(s), s) }
+    ] { std.r#test.assert_eq_str(s, back(s)?, s) }
     let big = join_arr(20, { i => "{\"id\":${i},\"s\":\"u${i}\",\"ok\":${if i % 2 == 0 { "true" } else { "false" }},\"n\":null}" })
-    assert back("[{\"a\\u0062\":1},{\"ab\":2},{\"a\\u0062\":3}]") == "[{\"ab\":1},{\"ab\":2},{\"ab\":3}]"
-    assert back("[{\"a\":\"hi\",\"b\":1},{\"a\":\"lo\" ,\"b\":2},{\"a\":\"end\" }]") == "[{\"a\":\"hi\",\"b\":1},{\"a\":\"lo\",\"b\":2},{\"a\":\"end\"}]"
+    assert back("[{\"a\\u0062\":1},{\"ab\":2},{\"a\\u0062\":3}]")? == "[{\"ab\":1},{\"ab\":2},{\"ab\":3}]"
+    assert back("[{\"a\":\"hi\",\"b\":1},{\"a\":\"lo\" ,\"b\":2},{\"a\":\"end\" }]")? == "[{\"a\":\"hi\",\"b\":1},{\"a\":\"lo\",\"b\":2},{\"a\":\"end\"}]"
     assert std.json.encode(std.json.decode_bytes<std.json.Value>(big.view_of())?) == big.to_str()?
     let mix_tpl = "[{\"a\":1,\"b\":\"ok\",\"c\":true},{\"a\":2},{\"a\":3,\"b\":\"x\",\"c\":false,\"d\":null},{\"c\":true,\"a\":4},{},{\"a\": 5 , \"b\" : \"hi\" , \"c\": null },{\"a\":-1.5e2,\"b\":\"long_string_exceeding_15_bytes_here\",\"c\":[{\"x\":1},{\"x\":2}]},{\"a\":1234567890,\"b\":\"esc\\nval\",\"c\":{\"k\":\"v\"}}]"
     let mix_want = "[{\"a\":1,\"b\":\"ok\",\"c\":true},{\"a\":2},{\"a\":3,\"b\":\"x\",\"c\":false,\"d\":null},{\"c\":true,\"a\":4},{},{\"a\":5,\"b\":\"hi\",\"c\":null},{\"a\":-1.5e2,\"b\":\"long_string_exceeding_15_bytes_here\",\"c\":[{\"x\":1},{\"x\":2}]},{\"a\":1234567890,\"b\":\"esc\\nval\",\"c\":{\"k\":\"v\"}}]"
-    std.r#test.assert_eq_str("mix_tpl", back(mix_tpl), mix_want)
+    std.r#test.assert_eq_str("mix_tpl", back(mix_tpl)?, mix_want)
     let _ = std.json.decode<std.json.Value>(nest_arr(127, "{\"a\":1},{\"a\":2}"))?
     assert_bad_is("a128", try std.json.decode<std.json.Value>(nest_arr(128, "{\"a\":1},{\"a\":2}")), .None, .Some(DEPTH_MSG), .Some(.Open))
-    for t in ["{\"a\":1,\"b\":2,}", "{\"a\":1,}", "{\"a\":1,\"b\":01}", "{\"a\":-1 x}", "{\"a\":1,\"c\" 2}", "{\"a\":\"heap_owned_string_longer_than_24_bytes_ok\",\"b\":bad}"] { assert back("[{\"a\":1,\"b\":2},${t}]") == "<bad>" }
-    for s in ["[{\"a\":1},{\"a\":", "[{\"a\":1},{\"a\":1", "[{\"a\":1},{", "[{\"a\":\"hi\",\"b\":1},{\"a\":\"yo\"x}]", "\"\\uD83D\\u12\"", "1 2", "{}x", "[] 0", "truefalse", "\"a\"\"b\"", "null,"] { assert back(s) == "<bad>" }
+    for t in ["{\"a\":1,\"b\":2,}", "{\"a\":1,}", "{\"a\":1,\"b\":01}", "{\"a\":-1 x}", "{\"a\":1,\"c\" 2}", "{\"a\":\"heap_owned_string_longer_than_24_bytes_ok\",\"b\":bad}"] { bad_dec<std.json.Value>("[{\"a\":1,\"b\":2},${t}]") }
+    for s in ["[{\"a\":1},{\"a\":", "[{\"a\":1},{\"a\":1", "[{\"a\":1},{", "[{\"a\":\"hi\",\"b\":1},{\"a\":\"yo\"x}]", "\"\\uD83D\\u12\"", "1 2", "{}x", "[] 0", "truefalse", "\"a\"\"b\"", "null,"] { bad_dec<std.json.Value>(s) }
     bad_dec<std.json.Value>(wrap_b("[{\"a\":\"ok\"},{\"a\":\"x", 1, "y\"}]").view_of())
     assert_bad_is("tpl", try std.json.decode<std.json.Value>("[{\"a\":\"hi\"},{\"a\":\"yo\"x}]"), .Some(21), .Some("`,` or `}`"), .None)
     for (src, bat, end_at, exp, tok) in [("{12 :1}", 1u64, 3u64, "str", std.json.Token.Number), ("{\"a\"  1}", 6, 7, "`:`", .Number), ("{\"a\":1]", 6, 7, "`,` or `}`", .CloseList), ("[true}", 5, 6, "`,` or `]`", .Close), ("{\"\\x\":1}", 1, 5, "str", .Str), ("{\"abc", 1, 1, "str", .Other)] { bad_from<std.json.Value>(src, 0, .None, end_at, bat, exp, tok) }
@@ -1352,7 +1353,7 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     for ok in ["0", "-0", "42", "1.10", "-3.14e+10", "1e400", "999999999999999999999999999999", "-65.613616999999977", "123456789012345678901234567890"] {
         assert std.json.encode(std.json.Number { text: ok.clone() }) == ok
         assert std.json.encode(num_val(ok)) == ok
-        assert_wire(num_val(ok))
+        let _ = assert_wire(num_val(ok))
     }
     let mk = std.buf.new<str>()
     mk.push("a")
@@ -1427,16 +1428,16 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     let esc = "q\"b\\n\nt\tc\u{1}d\u{1f}e\u{7f}é😀中"
     for (v, w) in [(std.json.Value.Null, "null"), (.Bool(true), "true"), (.Bool(false), "false"), (str_val(""), "\"\""), (str_val(esc), "\"q\\\"b\\\\n\\nt\\tc\\u0001d\\u001fe\u{7f}é😀中\""), (.List(std.buf.new<std.json.Value>()), "[]"), (std.json.object().finish(), "{}"), (one_obj("a", num_val("1")), "{\"a\":1}"), (std.json.decode<std.json.Value>("[1,true,null,\"é\"]")?, "[1,true,null,\"é\"]")] {
         std.r#test.assert_eq_str(w, std.json.encode(v), w)
-        assert_wire(v)
+        let _ = assert_wire(v)
     }
     let obj_e = one_obj(esc, str_val("${esc}0123456789abcdefghijklmnopqrstuvwxyz${esc}"))
-    assert_wire(obj_e)
+    let _ = assert_wire(obj_e)
     assert std.json.decode<std.json.Value>(std.json.encode(obj_e))? == obj_e
     for n in 252u64..257 {
         let v = str_val(ascii_run(n)?)
         assert std.json.encode(v).len() == n + 2
-        assert_wire(v)
-        assert_wire(str_val(rep("中", n / 3)))
+        let _ = assert_wire(v)
+        let _ = assert_wire(str_val(rep("中", n / 3)))
     }
     let rich = std.json.decode<std.json.Value>("{\"a\":[null,true,false,12345,\"esc\\n😀\"],\"b\":{\"k\":-0.5}}")?
     let full = std.json.encode(rich)
@@ -1448,21 +1449,23 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     for cap in 0..=(full.len() + 1) { assert_fits_cap(rich, full, cap) }
     let bb = join_arr(1500, { i => "{\"id\":${i},\"name\":\"user_${i} \\\"quoted\\\"\\n😀 中文\",\"ok\":${if i % 2 == 0 { "true" } else { "false" }},\"none\":null,\"nested\":[-1.5e3,[],{\"k\\\\${i}\":{}}]}" })
     let big = std.json.decode_bytes<std.json.Value>(bb.view_of())?
-    let big_txt = std.json.encode(big)
+    let big_txt = assert_wire(big)
     assert big_txt.len() > 65_536
     assert std.json.decode<std.json.Value>(big_txt)? == big
-    assert_wire(big)
 }
 
 test "random Values match to_json wire bytes, round-trip, and fit capacities" (seed: u64) {
     let t = std.tape.fresh(seed)
     for _ in 0..80 {
         let v = rand_value(mut t, 0)?
-        assert_wire(v)
-        let enc = std.json.encode(v)
+        let enc = assert_wire(v)
         assert std.json.decode<std.json.Value>(enc)? == v
         ok_skip(enc)?
-        for cap in [0u64, enc.len() / 2, enc.len() - 1, enc.len(), enc.len() + 1] { assert_fits_cap(v, enc, cap) }
+        let mid = enc.len() / 2
+        let prev = enc.len() - 1
+        if mid > 0 { assert_fits_cap(v, enc, mid) }
+        if prev > mid { assert_fits_cap(v, enc, prev) }
+        assert_fits_cap(v, enc, enc.len() + 1)
     }
 }
 
@@ -1715,8 +1718,8 @@ test "MAX_DEPTH 128 and 129 hold across skip_value, check_depth_at, Value, Vec, 
     assert std.json.decode<Vec<std.json.Value>>("  ${arr128}")?.len() == 1
     assert std.json.decode<Vec<Vec<str>>>("[[\"${rep("[", 160)}\"]]")?[0][0].len() == 160
     assert ok_from_end<Vec<std.json.Value>>(ok_doc, 0)?.len() == 1
-    assert back(obj128) == obj128
-    assert back("{\"a\":${obj128}}") == "<bad>"
+    assert back(obj128)? == obj128
+    bad_dec<std.json.Value>("{\"a\":${obj128}}")
     assert ok_from_end<Vec<std.json.Value>>("xx${arr128}", 2)?.len() == 1
     assert (ok_from_end<FastEnumWrap>("xx{\"Hold\":{\"v\":${arr126}}}", 2)? is .Hold { .. })
     let _: FastValWrap = ok_from_end("{\"v\":1}\n{\"v\":${arr127}}", 8)?
@@ -1931,9 +1934,9 @@ test "Cursor matches Value trees and agrees across skip_value, raw, and next_doc
         let v = rand_value(mut t, 0)?
         check_cursor_eq(std.json.Cursor.new(std.json.encode(v)), v)?
     }
-    let base = "{\"users\":[{\"id\":1,\"name\":\"a\\nb\\uD83D\\uDE00\",\"ok\":true,\"v\":-3.5e-2},{\"id\":2,\"empty\":{},\"arr\":[]}]}"
+    let base: [u8] = "{\"users\":[{\"id\":1,\"name\":\"a\\nb\\uD83D\\uDE00\",\"ok\":true,\"v\":-3.5e-2},{\"id\":2,\"empty\":{},\"arr\":[]}]}"
     for _ in 0..120 {
-        let v = std.bytes.of_str(std.bytes.to_str(base[0..t.pick(base.len() + 1)])?)
+        let v = std.slice.to_vec(base[0..t.pick(base.len() + 1)])
         if v.len() > 0 { v[t.pick(v.len())] = t.pick(256).to_u8() }
         let sl = v.view_of()
         let cur = std.json.Cursor.new(sl)
