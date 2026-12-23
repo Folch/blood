@@ -445,10 +445,10 @@ pub fn receipt_stream_logged(
 
 priv fn receipt_spawn_exit_code(kind: std.sys.IoKind) -> u64 {
     match kind {
-        .NotFound => 127u64,
-        .Denied => 126u64,
-        .Other { code } => if code == std.os.EPERM { 126u64 } else { 1u64 },
-        _ => 1u64,
+        .NotFound => 127,
+        .Denied => 126,
+        .Other { code } => if code == std.os.EPERM { 126 } else { 1 },
+        _ => 1,
     }
 }
 

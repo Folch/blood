@@ -5299,13 +5299,13 @@ priv layer IgnoreOpenFaultFs(suffix: str, code: i32): std.sys.Fs needs { std.sys
 }
 
 test "optional ignore files skip EPERM silently in Walk and raw errno_to_read_res" {
-    assert errno_to_read_res(std.os.EPERM, true, false) is ReadFileRes.Skip
-    assert errno_to_read_res(std.os.EPERM, false, false) is ReadFileRes.Err
-    assert errno_to_read_res(std.os.EIO, true, false) is ReadFileRes.Err
+    assert errno_to_read_res(std.os.EPERM, true, false) is .Skip
+    assert errno_to_read_res(std.os.EPERM, false, false) is .Err
+    assert errno_to_read_res(std.os.EIO, true, false) is .Err
 
     provide { std.os.Libc, std.sys.SystemFs } {
         let root: str = std.os.temp_dir("/tmp", "b2_walk_ignore_eperm")?
-        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        defer { std.os.remove_all(root) ?? () }
         std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
         std.sys.Fs.write(std.path.join(root, ".git/info/exclude"), bytes("*.tmp\n"))?
         std.sys.Fs.write(std.path.join(root, "keep.txt"), bytes("ok\n"))?
@@ -5315,17 +5315,17 @@ test "optional ignore files skip EPERM silently in Walk and raw errno_to_read_re
             let w: Walk = Walk.new(opts_eperm)
             let seen: Vec<str> = []
             while w.next() is .Some(e) {
-                if e.kind is std.sys.FileKind.File { seen.push(e.rel) }
+                if e.kind is .File { seen.push(e.rel) }
             }
             assert same(seen, ["keep.txt"])
-            assert w.bad is .None && w.all_errors().len == 0u64
+            assert w.bad is .None && w.all_errors().len == 0
         }
 
         let opts_eio: Options = one_root(root)
         provide { IgnoreOpenFaultFs("exclude", std.os.EIO) } {
             let w: Walk = Walk.new(opts_eio)
             while w.next() is .Some(_) {}
-            assert w.all_errors().len == 1u64
+            assert w.all_errors().len == 1
         }
     }
 }

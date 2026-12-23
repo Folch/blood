@@ -1830,7 +1830,7 @@ priv layer StatusListFaultFs(suffix: str, code: i32): std.sys.Fs needs { std.sys
 test "status skips EPERM on child directories on sorted and unsorted index paths but propagates EIO" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-status-eperm")?
-        defer { let _: bool = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
         let d: str = std.path.join(tmp.path(), "repo")
         std.sys.Fs.make_dir_all(d)?
         let _ = git_ok(d, ["init", "-q", "-b", "main"])?
@@ -1845,7 +1845,7 @@ test "status skips EPERM on child directories on sorted and unsorted index paths
         let repo: Repo = open(d)?
         provide { StatusListFaultFs("locked", std.os.EPERM) } {
             let st: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
-            assert st.len() == 1u64 && st[0u64].path == "ok.txt" && st[0u64].xy() == "??"
+            assert st.len() == 1 && st[0].path == "ok.txt" && st[0].xy() == "??"
         }
         provide { StatusListFaultFs("locked", std.os.EIO) } {
             let err_kind: Option<std.sys.IoKind> = try {
@@ -1859,17 +1859,17 @@ test "status skips EPERM on child directories on sorted and unsorted index paths
         }
 
         // Exercise the unsorted index fallback path (walk_untracked_fallback) as well.
-        let oid_a: Oid = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, b"a\n")
-        let oid_b: Oid = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, b"b\n")
+        let oid_a: Oid = Oid.hash_object(.Sha1, .Blob, b"a\n")
+        let oid_b: Oid = Oid.hash_object(.Sha1, .Blob, b"b\n")
         let uns_ix: Vec<u8> = build_test_index_v2(
             [test_raw_bytes(b"b.txt"), test_raw_bytes(b"a.txt")],
-            [0x81A4u32, 0x81A4u32],
+            [0x81A4, 0x81A4],
             [oid_b, oid_a],
         )
         std.sys.Fs.write(std.path.join(d, ".git/index"), uns_ix)?
         provide { StatusListFaultFs("locked", std.os.EPERM) } {
             let st_uns: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
-            assert st_uns.len() == 1u64 && st_uns[0u64].path == "ok.txt" && st_uns[0u64].xy() == "??"
+            assert st_uns.len() == 1 && st_uns[0].path == "ok.txt" && st_uns[0].xy() == "??"
         }
     }
 }

@@ -3667,12 +3667,10 @@ test "K2 verdicts: unsafe search prefixes fail closed and skip notes drop home p
     }
 }
 
-priv layer KvRevOpenFaultFs(target: str, code: i32, fail_when_exists: bool): std.sys.Fs needs { std.sys.Fs } {
+priv layer KvRevOpenFaultFs(target: str, code: i32): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path == target {
-            if !fail_when_exists || (std.sys.Fs.exists(path) ?? false) {
-                fail std.sys.io_of(code, path)
-            }
+        if path == target && (std.sys.Fs.exists(path) ?? false) {
+            fail std.sys.io_of(code, path)
         }
         std.sys.Fs.open(path, how)?
     }
@@ -3695,23 +3693,24 @@ test "k2_run_truncate_revocation and fallback treat EPERM like Denied but keep E
         std.sys.Fs.make_dir_all(runs_dir)?
         std.sys.Fs.write(rev_path, std.bytes.of_str("occupied"))?
 
-        provide { KvRevOpenFaultFs(rev_path, std.os.EPERM, false) } {
+        provide { KvRevOpenFaultFs(rev_path, std.os.EPERM) } {
             assert k2_run_truncate_revocation(rev_path) == .Denied
         }
         provide { KvRevTruncFaultFs(std.os.EPERM) } {
             assert k2_run_truncate_revocation(rev_path) == .Denied
         }
-        provide { KvRevOpenFaultFs(rev_path, std.os.EIO, false) } {
+        provide { KvRevOpenFaultFs(rev_path, std.os.EIO) } {
             assert k2_run_truncate_revocation(rev_path) == .OtherFail
             assert !k2_run_invalidate_fallback(runs_dir)
         }
-        assert (std.sys.Fs.read(rev_path)?).len() == 8u64
+        assert (std.sys.Fs.read(rev_path)?).len() == 8
 
-        // When open fails with EPERM on the existing file, fallback unlinks it and re-creates a 0-byte sentinel.
-        provide { KvRevOpenFaultFs(rev_path, std.os.EPERM, true) } {
+        // When open fails with EPERM on the existing file, fallback unlinks it and re-creates
+        // a 0-byte sentinel.
+        provide { KvRevOpenFaultFs(rev_path, std.os.EPERM) } {
             assert k2_run_invalidate_fallback(runs_dir)
         }
-        assert (std.sys.Fs.read(rev_path)?).len() == 0u64
+        assert (std.sys.Fs.read(rev_path)?).len() == 0
         assert k2_run_revocation_state(runs_dir) is .Invalid
     }
 }

@@ -583,6 +583,15 @@ pub fn read_ignore_file_fs(path: str) -> IgnoreRead needs { std.sys.Fs } {
     }
 }
 
+/// `EISDIR` means a *directory* wears an ignore file's name. `ripgrep` (`quiet_dir`) walks it
+/// like any other directory without a word; `fd` reports it, so `quiet_dir` is the tool's call.
+priv fn io_kind_to_read_res(kind: std.sys.IoKind, optional: bool, quiet_dir: bool) -> ReadFileRes {
+    if quiet_dir && kind is .IsDir { return .Skip }
+    if !optional { return .Err }
+    if kind is .NotFound | .NotDir | .Denied { return .Skip }
+    if kind is .Other { code } && code == std.os.EPERM { .Skip } else { .Err }
+}
+
 /// Reads one ignore file at `tier`. `quiet_dir` is the tool's `EISDIR` policy: `ripgrep` walks a
 /// *directory* named `.ignore`/`.gitignore`/`.rgignore` without a word, while `fd` reports it.
 priv fn fs_load_file_tier(
@@ -595,12 +604,9 @@ priv fn fs_load_file_tier(
         .None => { if !optional { note_walk_err(mut bad, mut errors, lossy_path_bytes(path)) }; return },
     }
     let res: ReadFileRes = match read_ignore_file_fs(s) {
-        IgnoreRead.Ok { data } => ReadFileRes.Ok { data },
-        IgnoreRead.Skipped => ReadFileRes.Skip,
-        IgnoreRead.Io { kind } => {
-            let quiet: bool = (quiet_dir && kind is .IsDir) || (optional && (kind is .NotFound || kind is .NotDir || kind is .Denied || (kind is .Other { code } && code == std.os.EPERM)))
-            if quiet { ReadFileRes.Skip } else { ReadFileRes.Err }
-        },
+        IgnoreRead.Ok { data } => .Ok { data },
+        IgnoreRead.Skipped => .Skip,
+        IgnoreRead.Io { kind } => io_kind_to_read_res(kind, optional, quiet_dir),
     }
     apply_read_res_opt(mut ig, base, bkind, res, tier, path, report_non_utf8, mut bad, mut errors)
 }

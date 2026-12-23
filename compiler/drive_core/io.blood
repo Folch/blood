@@ -18,9 +18,9 @@ priv fn io_detail_with_errno(code: i32) -> str {
     }
 }
 
-/// Human-readable description of `kind`. `Denied` merges `EACCES` and `EPERM` and
-/// `UnexpectedEof` has no OS errno, so both keep `kind.message()` without fabricating a
-/// potentially wrong errno; every exact OS kind uses the errno table for consistent wording.
+/// Human-readable description of `kind`. `Denied` (plain permission text) and `UnexpectedEof`
+/// (no OS errno) keep `kind.message()`; every other OS kind (including `Other { code }` such as
+/// `EPERM`) uses the errno table for consistent wording.
 priv fn io_kind_text(kind: std.sys.IoKind) -> str {
     if kind is .Denied | .UnexpectedEof {
         return kind.message()
