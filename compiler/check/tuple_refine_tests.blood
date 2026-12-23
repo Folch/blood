@@ -1,9 +1,9 @@
 /// Tuple literal elements checked against closed expected element types refine like every other
 /// read into an expected type: widening a refined value to its base, checking narrowing against
 /// the rule, and aligning text-to-byte lending with `let`, struct fields, arrays, and branches.
-namespace blood.check;
+namespace blood.check
 
-priv const TUPLE_REFINE_HEAD: str = "namespace std.text;\nfn push(mut s: str, x: str) = @intrinsic(\"str_push\");\nnamespace t;\ntype Small = u32 where self <= 1000u32;\ntype Tiny = Small where self <= 10u32;\ntype NonEmpty = str where self.len > 0u64;\nstruct Dec { c: Small, n: u64 }\nstruct Bad {}\nstruct Outer {}\nfn boom() fails { Bad } { fail Bad {} }\nfn mk_str() -> str { \"hi\" }\nfn may_fail() -> u64 fails { Bad } { 1u64 }\nfn bump(mut d: Dec) -> u64 { d.c = Small(0u32); d.n }\n"
+priv const TUPLE_REFINE_HEAD: str = "namespace std.text;\nfn push(mut s: str, x: str) = @intrinsic(\"str_push\");\nnamespace t;\ntype Small = u32 where self <= 1000;\ntype Tiny = Small where self <= 10;\ntype NonEmpty = str where self.len > 0;\nstruct Dec { c: Small, n: u64 }\nstruct Bad {}\nstruct Outer {}\nfn boom() fails { Bad } { fail Bad {} }\nfn mk_str() -> str { \"hi\" }\nfn may_fail() -> u64 fails { Bad } { 1 }\nfn bump(mut d: Dec) -> u64 { d.c = Small(0); d.n }\n"
 
 @derive(Copy)
 priv enum TupleRefineEntry { Live, Dead }
@@ -24,10 +24,10 @@ priv fn tuple_refine_lend_count(g: blood.cfg.Cfg) -> u64 {
     count
 }
 
-priv fn tuple_refine_make_count(g: blood.cfg.Cfg) -> u64 {
+priv fn tuple_refine_tuple_make_count(g: blood.cfg.Cfg) -> u64 {
     let count: u64 = 0
     for op in g.ops.rows {
-        if op is .Make { .. } { count += 1 }
+        if op is .Make { shape: .Tuple, .. } { count += 1 }
     }
     count
 }
@@ -35,9 +35,23 @@ priv fn tuple_refine_make_count(g: blood.cfg.Cfg) -> u64 {
 priv fn tuple_refine_callee_is_bump(env: blood.Sigs, callee: blood.Callee) -> bool {
     match callee {
         .Slot { slot } => match blood.row_at(env, blood.SlotPath { slots: [slot] }) {
-            .Some(row) => if row.to_u64() < env.sigs.len() {
-                env.sigs[row.to_u64()].node is .Fn { params, .. } && params.len() == 1 && params[0].binder is .Mut
-            } else { false }
+            .Some(row) => {
+                let idx = row.to_u64()
+                if idx >= env.sigs.len() || env.sigs[idx].generics.len() != 0 { false } else {
+                    match env.sigs[idx].node {
+                        .Fn { params, ret, .. } => {
+                            if params.len() != 1 || !(params[0].binder is .Mut) { false } else {
+                                let p = blood.Ordinal.index(params[0].ty)
+                                let r = blood.Ordinal.index(ret)
+                                p < env.sigs[idx].types.nodes.len() && r < env.sigs[idx].types.nodes.len()
+                                    && env.sigs[idx].types.nodes[p] is .Named { .. }
+                                    && env.sigs[idx].types.nodes[r] is .Int { signed: false, bits: 64 }
+                            }
+                        }
+                        _ => false
+                    }
+                }
+            }
             .None => false
         }
         _ => false
@@ -75,7 +89,7 @@ priv fn tuple_refine_agg_state(fn_src: str, entry: TupleRefineEntry) -> (State, 
     let src = "namespace w;\nstruct Outer {}\nfn mk_str() -> str { \"hi\" }\n${fn_src}"
     let (d, sigs) = wf_source(src, [0, 1, 2])?
     let own = sig_of(d.def, sigs)?
-    let env = Env { d: d.def, sigs, own }
+    let env = Env { d: d.def, sigs, own, open: open_set_new(move d.open, move d.dots) }
     let s = state_for(env)
     let outer = s.b.new_block()
     s.b.enter(outer)?
@@ -83,7 +97,8 @@ priv fn tuple_refine_agg_state(fn_src: str, entry: TupleRefineEntry) -> (State, 
     match (env.d.kind, env.own.node) {
         (.Fn { func }, .Fn { params, ret, fails: row, .. }) => {
             s.ret = import_ty(env, mut s, env.own.types, none, ret, .Whole)?
-            stage_params(mut s, params.len())
+            assert params.len() == 0
+            stage_params(mut s, 0)
             s.b.g.header.fails = row.clone()
             let items = match env.d.exprs[func.body.id] {
                 .Tuple { items } => items.clone()
@@ -104,39 +119,39 @@ test "tuple elements widen refined values to their base in lets, returns, and vi
     assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c, d.n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(d: view Dec) -> (u32, u64) { (d.c, d.n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(c: Small, n: u64) -> (u32, u64) { (c, n) }", ".f")? == "accepted"
-    assert tuple_refine_verdict("fn f() -> (u32, u64) { let c: Small = Small(5u32); (c, 1u64) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f() -> (u32, u64) { let c: Small = Small(5); (c, 1) }", ".f")? == "accepted"
 }
 
 test "tuple elements follow chained refinements and nested tuples" {
     assert tuple_refine_verdict("fn f(a: Tiny, n: u64) -> (Small, u64) { (a, n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(a: Tiny, n: u64) -> (u32, u64) { (a, n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(a: Small, n: u64) -> (Tiny, u64) { (a, n) }", ".f")? == "check:type_mismatch"
-    assert tuple_refine_verdict("fn f(d: Dec) -> ((u32, u32), u64) { ((d.c, 1u32), d.n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(d: Dec) -> ((u32, u32), u64) { ((d.c, 1), d.n) }", ".f")? == "accepted"
 }
 
 test "tuple elements check constants and range-proved narrowing" {
     assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (5u32, d.n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (5, d.n) }", ".f")? == "accepted"
     assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (2000u32, d.n) }", ".f")? == "check:contract_violation_static"
-    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { (x, 1u64) }", ".f")? == "check:type_mismatch"
-    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { if x <= 1000u32 { (x, 1u64) } else { (0u32, 0u64) } }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { (x, 1) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { if x <= 1000 { (x, 1) } else { (0, 0) } }", ".f")? == "accepted"
 }
 
 test "tuple elements widen refined text and lend text as bytes" {
-    assert tuple_refine_verdict("fn f(move s: NonEmpty) -> (str, u64) { (s, 1u64) }", ".f")? == "accepted"
-    assert tuple_refine_verdict("fn f(s: NonEmpty) -> u64 { let t: (str, u64) = (s, 1u64); t.0.len }", ".f")? == blood.code_name(.MovedReadParam)
-    let lent = tuple_refine_probe("fn f(s: str) -> ([u8], u64) { let t: ([u8], u64) = (s, 1u64); t }", ".f")?
+    assert tuple_refine_verdict("fn f(move s: NonEmpty) -> (str, u64) { (s, 1) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(s: NonEmpty) -> u64 { let t: (str, u64) = (s, 1); t.0.len }", ".f")? == blood.code_name(.MovedReadParam)
+    let lent = tuple_refine_probe("fn f(s: str) -> ([u8], u64) { let t: ([u8], u64) = (s, 1); t }", ".f")?
     assert lent.verdict == "accepted"
     assert tuple_refine_lend_count(lent.cfg) == 1
-    let local = tuple_refine_probe("fn f() -> u64 { let s: str = std.text.concat(\"a\", \"b\"); let t: ([u8], u64) = (s, 1u64); t.0.len }", ".f")?
+    let local = tuple_refine_probe("fn f() -> u64 { let s: str = std.text.concat(\"a\", \"b\"); let t: ([u8], u64) = (s, 1); t.0.len }", ".f")?
     assert local.verdict == "accepted"
     assert tuple_refine_lend_count(local.cfg) == 1
-    assert tuple_refine_verdict("fn f(s: str) -> ([u8], u64) { (s, 1u64) }", ".f")? == "accepted"
-    assert tuple_refine_verdict("fn f(xs: [u8]) -> (str, u64) { (xs, 1u64) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(s: str) -> ([u8], u64) { (s, 1) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(xs: [u8]) -> (str, u64) { (xs, 1) }", ".f")? == "check:type_mismatch"
 }
 
 test "tuple text lending handles spilled temps and sibling control flow" {
-    let spilled = tuple_refine_probe("fn f() -> u64 { let t: ([u8], u64) = (mk_str(), 1u64); t.0.len }", ".f")?
+    let spilled = tuple_refine_probe("fn f() -> u64 { let t: ([u8], u64) = (mk_str(), 1); t.0.len }", ".f")?
     assert spilled.verdict == "accepted"
     assert tuple_refine_lend_count(spilled.cfg) == 1
     let fallible = tuple_refine_probe("fn f() -> u64 fails { Bad } { let t: ([u8], u64) = (mk_str(), may_fail()?); t.0.len }", ".f")?
@@ -146,12 +161,12 @@ test "tuple text lending handles spilled temps and sibling control flow" {
 }
 
 test "tuple text lending obeys ownership like a let binding" {
-    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, 1u64); std.text.push(mut s, \"!\"); t.0.len }", ".f")? == blood.code_name(.LiveView)
-    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, { std.text.push(mut s, \"!\"); 1u64 }); t.0.len }", ".f")? == blood.code_name(.LiveView)
-    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, 1u64); t.0[0] = 1u8; t.0.len }", ".f")? == blood.code_name(.CannotMutateImmutableBorrow)
-    let dangling_local = tuple_refine_verdict("fn f() -> ([u8], u64) { let local = std.text.concat(\"he\", \"llo\"); (local, 1u64) }", ".f")?
+    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, 1); std.text.push(mut s, \"!\"); t.0.len }", ".f")? == blood.code_name(.LiveView)
+    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, { std.text.push(mut s, \"!\"); 1 }); t.0.len }", ".f")? == blood.code_name(.LiveView)
+    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, 1); t.0[0] = 1; t.0.len }", ".f")? == blood.code_name(.CannotMutateImmutableBorrow)
+    let dangling_local = tuple_refine_verdict("fn f() -> ([u8], u64) { let local = std.text.concat(\"he\", \"llo\"); (local, 1) }", ".f")?
     assert dangling_local == blood.code_name(.ViewEscapes)
-    let dangling_temp = tuple_refine_verdict("fn f() -> ([u8], u64) { (mk_str(), 1u64) }", ".f")?
+    let dangling_temp = tuple_refine_verdict("fn f() -> ([u8], u64) { (mk_str(), 1) }", ".f")?
     assert dangling_temp == blood.code_name(.ViewEscapes)
 }
 
@@ -171,27 +186,37 @@ test "a dead tuple builder skips lending and spilling an emitting sibling" {
     let (dead, dead_before) = tuple_refine_agg_state("fn f() -> (u64, [u8]) fails { Outer } { (fail Outer {}, mk_str()) }", .Live)?
     assert dead.b.is_dead()
     assert tuple_refine_lend_count(dead.b.g) == 0
+    assert tuple_refine_tuple_make_count(dead.b.g) == 0
     assert dead.b.g.locals.rows.len() == dead_before
     let (triple, triple_before) = tuple_refine_agg_state("fn f() -> (u64, u64, [u8]) fails { Outer } { (fail Outer {}, 1, mk_str()) }", .Live)?
     assert triple.b.is_dead()
     assert tuple_refine_lend_count(triple.b.g) == 0
+    assert tuple_refine_tuple_make_count(triple.b.g) == 0
     assert triple.b.g.locals.rows.len() == triple_before
     let (pair, pair_before) = tuple_refine_agg_state("fn f() -> (u64, [u8], [u8]) fails { Outer } { (fail Outer {}, mk_str(), mk_str()) }", .Live)?
     assert pair.b.is_dead()
     assert tuple_refine_lend_count(pair.b.g) == 0
+    assert tuple_refine_tuple_make_count(pair.b.g) == 0
     assert pair.b.g.locals.rows.len() == pair_before
     let (block, block_before) = tuple_refine_agg_state("fn f() -> (u64, [u8]) fails { Outer } { ({ fail Outer {}; 1 }, mk_str()) }", .Live)?
     assert block.b.is_dead()
     assert tuple_refine_lend_count(block.b.g) == 0
+    assert tuple_refine_tuple_make_count(block.b.g) == 0
     assert block.b.g.locals.rows.len() == block_before
+    let (dead_let, dead_let_before) = tuple_refine_agg_state("fn f() -> (u64, [u8]) fails { Outer } { ({ let x = (fail Outer {}) + 1u64; 1 }, mk_str()) }", .Live)?
+    assert dead_let.b.is_dead()
+    assert tuple_refine_lend_count(dead_let.b.g) == 0
+    assert tuple_refine_tuple_make_count(dead_let.b.g) == 0
+    assert dead_let.b.g.locals.rows.len() == dead_let_before + 1
     let (cold, cold_before) = tuple_refine_agg_state("fn f() -> (u64, [u8]) { (1, mk_str()) }", .Dead)?
     assert cold.b.is_dead()
     assert tuple_refine_lend_count(cold.b.g) == 0
-    assert tuple_refine_make_count(cold.b.g) == 0
+    assert tuple_refine_tuple_make_count(cold.b.g) == 0
     assert cold.b.g.locals.rows.len() == cold_before
     let (live, live_before) = tuple_refine_agg_state("fn f() -> ([u8], u64) fails { Outer } { (mk_str(), fail Outer {}) }", .Live)?
     assert live.b.is_dead()
     assert tuple_refine_lend_count(live.b.g) == 1
+    assert tuple_refine_tuple_make_count(live.b.g) == 0
     assert live.b.g.locals.rows.len() == live_before + 1
 }
 
@@ -205,7 +230,7 @@ test "tuple element refinement evaluates with a later mutation of its source str
 }
 
 test "tuple element refinement keeps unrelated mismatches and arity errors" {
-    assert tuple_refine_verdict("fn f() -> (u32, u64) { (true, 1u64) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f() -> (u32, u64) { (true, 1) }", ".f")? == "check:type_mismatch"
     assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c, d.n, 1u64) }", ".f")? == "check:type_mismatch"
     assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c,) }", ".f")? == "check:type_mismatch"
 }

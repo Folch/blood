@@ -379,7 +379,7 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
         }
         let m = v_mark(s)
         let n = expr(env, mut s, child(r, items[k], h))?
-        if !live || s.b.is_dead() || flow_dead(s, n) {
+        if !live || s.b.is_dead() || flow_dead(s, n) || v_is_dead(s, n) {
             live = false
             s.b.at = .None
         }
@@ -392,7 +392,6 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
         ts.push(nt)
     }
     let t = ty(mut s, blood.TyNode.Tuple { items: ts }, site(r.expr))?
-    if !live || s.b.is_dead() { s.b.at = .None }
     v_make_args(env, mut s, blood.cfg.Shape.Tuple, ns, [], t, r.expr)?
 }
 
