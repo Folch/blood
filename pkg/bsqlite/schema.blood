@@ -465,7 +465,8 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
 
 /// Parses the value after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
 /// x'..' blob, a parenthesized constant, or a parenthesized SQL expression
-/// (`Dflt.Expr`). Returns the value and the offset just past it.
+/// (`Dflt.Expr`). Returns the value and the offset just past it. Top-level
+/// callers pass `depth = 0`.
 priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
     let parsed = parse_default_inner(b, at, to, depth)
     (parsed.value, parsed.next)

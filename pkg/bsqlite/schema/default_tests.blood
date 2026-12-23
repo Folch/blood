@@ -16,7 +16,7 @@ test "parse_default preserves hex provenance and rejects negated parenthesized i
         assert (try write_table_with_key_mode(bad, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
     }
     let pks_ok: Vec<IndexKey> = []
-    let ok_sql = "CREATE TABLE t(a DEFAULT (-(-9223372036854775808)), b DEFAULT (-(-(-9223372036854775808))), c DEFAULT (-(+9223372036854775808)), d DEFAULT (0x8000000000000000), e DEFAULT (+0x8000000000000000), f DEFAULT (+(0x8000000000000000)), g DEFAULT (0X8000000000000000), h DEFAULT (-(0x0000000000000001)), i DEFAULT (-(0x7fffffffffffffff)), j DEFAULT (-(-0x7fffffffffffffff)))"
+    let ok_sql = "CREATE TABLE t(a DEFAULT (-(-9223372036854775808)), b DEFAULT (-(-(-9223372036854775808))), c DEFAULT (-(+9223372036854775808.0)), d DEFAULT (0x8000000000000000), e DEFAULT (+0x8000000000000000), f DEFAULT (+(0x8000000000000000)), g DEFAULT (0X8000000000000000), h DEFAULT (-(0x0000000000000001)), i DEFAULT (-(0x7fffffffffffffff)), j DEFAULT (-(-0x7fffffffffffffff)))"
     let ok_cols = table_columns(ok_sql, mut pks_ok)
     assert ok_cols.len() == 10
     assert ok_cols[0].dflt is .Real(v) && v == 9223372036854775808.0
@@ -78,18 +78,48 @@ test "parse_stored_call accepts ORDER BY in stored defaults and views while keep
         assert (try write_table(rejected)) is .Err(.Sql { .. } | .Unsupported)
         assert (try write_table_with_key_mode(rejected, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
     }
-    // Stored view validation (.StoredRead) shares parse_stored_call.
+    // Stored view and trigger validation (.StoredRead) shares parse_stored_call.
     for view_sql in [
         "CREATE VIEW v AS SELECT count(ORDER BY 1)",
         "CREATE VIEW v AS SELECT group_concat('a' ORDER BY 1)",
         "CREATE VIEW v AS SELECT my_udf(1, 2 ORDER BY 1 DESC)",
         "CREATE VIEW v AS SELECT my_udf(1 ORDER BY x) FROM (SELECT 1 AS x)",
         "CREATE VIEW v AS SELECT my_udf(1 ORDER BY sum(1) OVER ())",
+        "CREATE VIEW v AS SELECT count(ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT count(ALL ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT count(1 ORDER BY 1) OVER FROM t",
+        "CREATE VIEW v AS SELECT count(1 ORDER BY 1) FILTER (WHERE 1)",
+        "CREATE VIEW v AS SELECT my_udf(DISTINCT 1)",
+        "CREATE VIEW v AS SELECT my_udf(1 ORDER BY count(DISTINCT 1))",
     ] {
         let _ = bind_view(view_sql)?
     }
-    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(1 ORDER BY)")) is .Err(.Sql { .. })
-    assert (try bind_view("CREATE VIEW v AS SELECT count(* ORDER BY 1)")) is .Err(.Sql { .. })
+    for bad_view in [
+        "CREATE VIEW v AS SELECT my_udf(1 ORDER BY)",
+        "CREATE VIEW v AS SELECT count(* ORDER BY 1)",
+        "CREATE VIEW v AS SELECT sum(1 ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT count(1 ORDER BY 1) OVER w FROM t WINDOW w AS ()",
+        "CREATE VIEW v AS SELECT count(1 ORDER BY 1) FILTER (WHERE 1) OVER ()",
+        "CREATE VIEW v AS SELECT my_udf(1, 2 ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT my_udf(1 ORDER BY sum(1 ORDER BY 2) OVER ())",
+        "CREATE VIEW v AS SELECT count(DISTINCT ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT count(DISTINCT ORDER BY 1) OVER w FROM t WINDOW w AS ()",
+        "CREATE VIEW v AS SELECT count(DISTINCT 1) OVER ()",
+        "CREATE VIEW v AS SELECT count(DISTINCT) OVER ()",
+        "CREATE VIEW v AS SELECT my_udf(DISTINCT 1 ORDER BY 1) OVER ()",
+        "CREATE VIEW v AS SELECT my_udf(1 ORDER BY count(DISTINCT 1) OVER ())",
+    ] {
+        assert (try bind_view(bad_view)) is .Err(.Sql { .. })
+    }
+    let tid = ObjectRef { rowid: 1 }
+    let _ = trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT count(ORDER BY 1) OVER (); END", tid, tid)?
+    for bad_trig in [
+        "CREATE TRIGGER tr_w1 AFTER INSERT ON t WHEN count(1 ORDER BY 1) OVER () BEGIN SELECT 1; END",
+        "CREATE TRIGGER tr_w2 AFTER INSERT ON t WHEN count(DISTINCT ORDER BY 1) OVER () BEGIN SELECT 1; END",
+        "CREATE TRIGGER tr_b1 AFTER INSERT ON t BEGIN SELECT count(1 ORDER BY 1) OVER (); END",
+    ] {
+        assert (try trigger_header(bad_trig, tid, tid)) is .Err(.Sql { .. })
+    }
     // Direct ss_default_exprs(.DeferUnsupported) also rejects malformed stored ORDER BY.
     let bad_t = write_table("CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT 1)")?.table
     bad_t.cols[1].dflt = .Expr("my_udf(1 ORDER BY x)")
