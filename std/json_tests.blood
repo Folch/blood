@@ -1435,8 +1435,9 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     for n in 252u64..257 {
         let v = str_val(ascii_run(n)?)
         assert assert_wire(v).len() == n + 2
-        let _ = assert_wire(str_val(rep("中", n / 3)))
     }
+    // 84 and 85 three-byte CJK chars encode to 254 and 257 bytes, straddling the 256-byte boundary.
+    for count in [84u64, 85] { let _ = assert_wire(str_val(rep("中", count))) }
     let rich = std.json.decode<std.json.Value>("{\"a\":[null,true,false,12345,\"esc\\n😀\"],\"b\":{\"k\":-0.5}}")?
     let full = std.json.encode(rich)
     provide { std.mem.Arena } {
@@ -1488,9 +1489,10 @@ test "format_pretty and encode_pretty format, escape_non_ascii, clamp indent, an
     assert std.json.format_pretty_with("{\"a\":{\"b\":{\"c\":[1,2]}}}", std.json.PrettyOptions { indent: 0 })? == "{\n\"a\": {\n\"b\": {\n\"c\": [\n1,\n2\n]\n}\n}\n}"
     assert std.json.format_pretty_with("{\"a\":{\"b\":{\"c\":[1,2]}}}", std.json.PrettyOptions { indent: 80 })? == "{\n${rep(" ", 80)}\"a\": {\n${rep(" ", 160)}\"b\": {\n${rep(" ", 240)}\"c\": [\n${rep(" ", 320)}1,\n${rep(" ", 320)}2\n${rep(" ", 240)}]\n${rep(" ", 160)}}\n${rep(" ", 80)}}\n}"
     let pd = PrettyDoc { id: 7, name: "a b", tags: ["x", "y"], meta: PrettyMeta { ok: false, note: .Some("z") } }
-    assert std.json.encode(pd) == "{\"id\":7,\"name\":\"a b\",\"tags\":[\"x\",\"y\"],\"meta\":{\"ok\":false,\"note\":\"z\"}}"
+    let c1 = std.json.encode(pd)
+    assert c1 == "{\"id\":7,\"name\":\"a b\",\"tags\":[\"x\",\"y\"],\"meta\":{\"ok\":false,\"note\":\"z\"}}"
     assert std.json.encode_pretty(pd) == "{\n  \"id\": 7,\n  \"name\": \"a b\",\n  \"tags\": [\n    \"x\",\n    \"y\"\n  ],\n  \"meta\": {\n    \"ok\": false,\n    \"note\": \"z\"\n  }\n}"
-    assert std.json.encode_pretty_with(pd, std.json.PrettyOptions { indent: 4 }) == ref_pretty_str(std.json.decode<std.json.Value>(std.json.encode(pd))?, 4)?
+    assert std.json.encode_pretty_with(pd, std.json.PrettyOptions { indent: 4 }) == ref_pretty_str(std.json.decode<std.json.Value>(c1)?, 4)?
     let pd2 = PrettyDoc { id: 1, name: "", tags: [], meta: PrettyMeta { ok: true, note: .None } }
     check_encode_pretty_into(pd2, "pre:", std.json.PrettyOptions {}, std.json.encode_pretty(pd2))?
     let o2 = make_b("[")
@@ -1514,8 +1516,11 @@ test "format_pretty and encode_pretty format, escape_non_ascii, clamp indent, an
         assert oo.byte(oo.len() - 1) == '}'
     }
     for s in [nest_arr(129, ""), nest_obj(129, "1")] { assert_bad_is("p129", try std.json.format_pretty(s), .None, .Some(DEPTH_MSG), .None) }
-    for raw in BAD_CONTAINERS { assert_bad(try std.json.format_pretty(raw)) }
-    for raw in ["   ", "{} x", "123true", "123,", "[1] [2]", "\"abc", "{\"k\":\"a\u{0001}b\"}", "{\"k\":\"\\z\"}", "{\"a\":1}}", "{\"a\":[1,2}", "nul", "tru", "-", "1.", "01", "[,]", "{,}", "{\"a\":}", "{\"a\":1,}", "[}", ""] {
+    for raw in BAD_CONTAINERS {
+        assert_bad(try std.json.format_pretty(raw))
+        assert_pretty_kept(raw, std.json.PrettyOptions {}, .None)?
+    }
+    for raw in ["   ", "{} x", "123true", "123,", "[1] [2]", "\"abc", "{\"k\":\"a\u{0001}b\"}", "{\"k\":\"\\z\"}", "{\"a\":1}}", "{\"a\":[1,2}", "nul", "tru", "-", "1.", "01", "[,]", "{,}", "{\"a\":}"] {
         assert_bad(try std.json.format_pretty(raw))
         assert_pretty_kept(raw, std.json.PrettyOptions {}, .None)?
     }
