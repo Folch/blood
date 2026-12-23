@@ -1,0 +1,318 @@
+/// Split-footer scrollback state and transition escapes, ported from OpenTUI's
+/// `split-scrollback.zig` and the split footer helpers in `renderer.zig`.
+///
+/// The state machine tracks how many rows have been emitted into the scrolling pane above a split
+/// footer and how many cells the last row holds. Callers update this state before writing terminal
+/// I/O so footer repaint and append decisions stay deterministic.
+namespace terminal
+
+/// Scrollback state for a split footer: `published_rows` counts rows published above the footer,
+/// seeded with the pinned surface rows, and `tail_column` is the occupied cell count on the last
+/// published row (`0` at a line start). The last row wraps only on the next printed cell, not on an
+/// explicit newline or viewport scroll.
+@derive(std.Eq, std.Show, Copy)
+pub struct SplitScrollback {
+    /// Rows published into scrollback, including rows seeded by `reset`.
+    pub published_rows: u32 = 0
+    /// Occupied cells on the last published row, `0` when the tail is at a line start.
+    pub tail_column: u32 = 0
+}
+
+/// Returns empty split scrollback state with no published rows and no tail column.
+pub fn SplitScrollback.new() -> SplitScrollback {
+    SplitScrollback {}
+}
+
+/// Resets the state to `seed_rows` published rows and a clear tail column.
+pub fn SplitScrollback.reset(mut s: SplitScrollback, seed_rows: u32) {
+    s.published_rows = seed_rows
+    s.tail_column = 0u32
+}
+
+/// Returns the split output offset for `surface_offset`: `0` when the offset is `0`, otherwise
+/// the lesser of `published_rows` and `surface_offset`. A gap created by growth is preserved until
+/// output fills it. When a nonzero `footer_height` is passed, `surface_offset` is treated as the
+/// viewport height and the footer height is subtracted (saturating at `0`) before clamping.
+pub fn SplitScrollback.render_offset(
+    s: SplitScrollback,
+    surface_offset: u32,
+    footer_height: u32 = 0u32,
+) -> u32 {
+    let pinned: u32 = if footer_height == 0u32 {
+        surface_offset
+    } else if footer_height >= surface_offset {
+        0u32
+    } else {
+        surface_offset - footer_height
+    }
+    if pinned == 0u32 {
+        return 0u32
+    }
+    if s.published_rows < pinned {
+        return s.published_rows
+    }
+    pinned
+}
+
+/// Removes up to `lines` published rows after a viewport scroll and clears the tail column when
+/// no published rows remain.
+pub fn SplitScrollback.note_viewport_scroll(mut s: SplitScrollback, lines: u32) {
+    let removed: u32 = if lines < s.published_rows { lines } else { s.published_rows }
+    s.published_rows -= removed
+    if s.published_rows == 0u32 {
+        s.tail_column = 0u32
+    }
+}
+
+/// Advances to a new line. Starting from empty first seeds one published row and then adds the new
+/// row, yielding two published rows with a clear tail column.
+pub fn SplitScrollback.note_newline(mut s: SplitScrollback) {
+    if s.published_rows == 0u32 {
+        s.published_rows = 1u32
+    }
+    s.published_rows += 1u32
+    s.tail_column = 0u32
+}
+
+/// Publishes `row_count` snapshot rows of `row_columns` cells against `terminal_width`. Every
+/// row except the last ends in a newline; the last row ends in a newline only when
+/// `trailing_newline` is true. A zero `row_count` does nothing.
+pub fn SplitScrollback.publish_snapshot_rows(
+    mut s: SplitScrollback,
+    row_count: u32,
+    row_columns: u32,
+    terminal_width: u32,
+    trailing_newline: bool,
+) {
+    if row_count == 0u32 {
+        return
+    }
+    let row: u32 = 0u32
+    while row < row_count {
+        let last_row: bool = row + 1u32 >= row_count
+        s.publish_row(row_columns, terminal_width, !last_row || trailing_newline)
+        row += 1u32
+    }
+}
+
+/// Publishes one row of `columns` cells against `width`, then emits a newline when
+/// `trailing_newline` is true.
+pub fn SplitScrollback.publish_row(
+    mut s: SplitScrollback,
+    columns: u32,
+    width: u32,
+    trailing_newline: bool,
+) {
+    s.publish_columns(columns, width)
+    if trailing_newline {
+        s.note_newline()
+    }
+}
+
+/// Publishes `columns` cells against `width`, wrapping to the next row only when another cell
+/// still needs publishing. A zero `width` is treated as `1`, and zero `columns` does nothing.
+pub fn SplitScrollback.publish_columns(mut s: SplitScrollback, columns: u32, width: u32) {
+    if columns == 0u32 {
+        return
+    }
+    let safe_width: u32 = if width == 0u32 { 1u32 } else { width }
+    let remaining: u32 = columns
+    while remaining > 0u32 {
+        if s.published_rows == 0u32 {
+            s.published_rows = 1u32
+        }
+        if s.tail_column >= safe_width {
+            s.published_rows += 1u32
+            s.tail_column = 0u32
+        }
+        let available_width: u32 = safe_width - s.tail_column
+        let step: u32 = if remaining < available_width { remaining } else { available_width }
+        s.tail_column += step
+        remaining -= step
+        if remaining > 0u32 && s.tail_column >= safe_width {
+            s.published_rows += 1u32
+            s.tail_column = 0u32
+        }
+    }
+}
+
+/// Largest terminal row count; moving here and emitting LF keeps scrolled rows in scrollback on
+/// terminals such as xterm.js that delete them on `CSI S`.
+pub const SPLIT_FOOTER_BOTTOM_ROW: u32 = 65535u32;
+
+/// Appends `CSI n T` (SD) to scroll `lines` rows down. Does nothing when `lines` is `0`.
+pub fn write_split_scroll_down(mut out: std.bytes.Bytes, lines: u32) {
+    if lines == 0u32 {
+        return
+    }
+    out.push_str("\u{1b}[")
+    out.push_u64(lines.to_u64())
+    out.push_byte('T')
+}
+
+/// Appends `CSI 65535 H` followed by `lines` line feeds to scroll rows up into scrollback without
+/// `CSI S` (which xterm.js treats as deleting the top rows). Does nothing when `lines` is `0`.
+pub fn write_split_linefeeds_at_bottom(mut out: std.bytes.Bytes, lines: u32) {
+    if lines == 0u32 {
+        return
+    }
+    out.push_str("\u{1b}[")
+    out.push_u64(SPLIT_FOOTER_BOTTOM_ROW.to_u64())
+    out.push_byte('H')
+    out.resize(out.len() + lines.to_u64(), 10u8)
+}
+
+/// Appends `CSI 2K` to clear the whole current line.
+pub fn write_split_clear_line(mut out: std.bytes.Bytes) {
+    out.push_str("\u{1b}[2K")
+}
+
+/// Moves to column 1 of 1-based `row` (`CSI row ; 1 H`) and appends `CSI 2K` to clear it.
+pub fn write_split_clear_row(mut out: std.bytes.Bytes, row: u32) {
+    out.push_str("\u{1b}[")
+    out.push_u64(row.to_u64())
+    out.push_str(";1H")
+    write_split_clear_line(mut out)
+}
+
+/// Appends the escape sequence for a split footer viewport-scroll transition. Moving the source
+/// top line down (`source_top_line < target_top_line`) uses `CSI n T`; moving it up uses line
+/// feeds at row `65535`. Nothing is appended when `scroll_lines` is `0` or the top lines match.
+pub fn write_split_viewport_scroll(
+    mut out: std.bytes.Bytes,
+    source_top_line: u32,
+    target_top_line: u32,
+    scroll_lines: u32,
+) {
+    if scroll_lines == 0u32 || source_top_line == target_top_line {
+        return
+    }
+    if source_top_line < target_top_line {
+        write_split_scroll_down(mut out, scroll_lines)
+    } else {
+        write_split_linefeeds_at_bottom(mut out, scroll_lines)
+    }
+}
+
+test "split scrollback starts empty" {
+    let s: SplitScrollback = SplitScrollback.new()
+    assert s.published_rows == 0u32
+    assert s.tail_column == 0u32
+    assert s.render_offset(6u32) == 0u32
+    assert s.render_offset(10u32, 2u32) == 0u32
+}
+
+test "split scrollback reset seeds pinned rows" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.reset(6u32)
+    assert s.published_rows == 6u32
+    assert s.tail_column == 0u32
+    assert s.render_offset(6u32) == 6u32
+    s.publish_snapshot_rows(1u32, 1u32, 40u32, false)
+    assert s.render_offset(6u32) == 6u32
+    assert s.tail_column == 1u32
+}
+
+test "split scrollback render offset preserves growth-created gap" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.reset(7u32)
+    s.note_viewport_scroll(5u32)
+    assert s.render_offset(2u32) == 2u32
+    assert s.render_offset(7u32) == 2u32
+    s.note_newline()
+    s.note_newline()
+    assert s.render_offset(7u32) == 4u32
+    assert s.render_offset(9u32, 2u32) == 4u32
+    assert s.render_offset(4u32, 4u32) == 0u32
+}
+
+test "split scrollback snapshot rows start at line boundary" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_snapshot_rows(1u32, 4u32, 20u32, false)
+    assert s.published_rows == 1u32 && s.tail_column == 4u32
+    s.note_newline()
+    s.publish_snapshot_rows(2u32, 8u32, 20u32, true)
+    assert s.published_rows == 4u32 && s.tail_column == 0u32
+}
+
+test "split scrollback snapshot rows wrap visible columns" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_snapshot_rows(1u32, 6u32, 4u32, true)
+    assert s.published_rows == 3u32 && s.tail_column == 0u32
+}
+
+test "split scrollback snapshot rows can omit trailing newline" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_snapshot_rows(1u32, 6u32, 4u32, false)
+    assert s.published_rows == 2u32 && s.tail_column == 2u32
+}
+
+test "split scrollback tail wraps on the next cell, not on exact width" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_row(4u32, 4u32, false)
+    assert s.published_rows == 1u32 && s.tail_column == 4u32
+    s.publish_columns(1u32, 4u32)
+    assert s.published_rows == 2u32 && s.tail_column == 1u32
+}
+
+test "split scrollback zero width clamps and zero columns is a no-op" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_columns(0u32, 4u32)
+    assert s.published_rows == 0u32 && s.tail_column == 0u32
+    s.publish_row(3u32, 0u32, false)
+    assert s.published_rows == 3u32 && s.tail_column == 1u32
+}
+
+test "split scrollback viewport scroll clamps and clears tail at zero" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.reset(2u32)
+    s.publish_columns(3u32, 10u32)
+    s.note_viewport_scroll(5u32)
+    assert s.published_rows == 0u32 && s.tail_column == 0u32
+    s.note_viewport_scroll(5u32)
+    assert s.published_rows == 0u32 && s.tail_column == 0u32
+}
+
+test "split scrollback newline from empty publishes two rows" {
+    let s: SplitScrollback = SplitScrollback.new()
+    s.publish_columns(3u32, 10u32)
+    s.note_newline()
+    assert s.published_rows == 2u32 && s.tail_column == 0u32
+}
+
+test "split footer transition helpers match renderer sequences" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_split_scroll_down(mut out, 1u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[1T"
+    out.clear()
+    write_split_scroll_down(mut out, 3u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[3T"
+    out.clear()
+    write_split_scroll_down(mut out, 0u32)
+    assert out.len() == 0u64
+
+    out.clear()
+    write_split_linefeeds_at_bottom(mut out, 2u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[65535H\n\n"
+    out.clear()
+    write_split_linefeeds_at_bottom(mut out, 0u32)
+    assert out.len() == 0u64
+
+    out.clear()
+    write_split_clear_line(mut out)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[2K"
+    out.clear()
+    write_split_clear_row(mut out, 5u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[5;1H\u{1b}[2K"
+
+    out.clear()
+    write_split_viewport_scroll(mut out, 4u32, 5u32, 1u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[1T"
+    out.clear()
+    write_split_viewport_scroll(mut out, 7u32, 3u32, 2u32)
+    assert std.text.from_utf8_lossy(out.view_of()) == "\u{1b}[65535H\n\n"
+    out.clear()
+    write_split_viewport_scroll(mut out, 3u32, 3u32, 2u32)
+    write_split_viewport_scroll(mut out, 4u32, 5u32, 0u32)
+    assert out.len() == 0u64
+}

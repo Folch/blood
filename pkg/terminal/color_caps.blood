@@ -39,6 +39,18 @@ pub enum Mux { None, Tmux, Screen, Zellij }
 @derive(std.Eq, std.Show, Copy)
 pub enum NotifyProto { None, Osc9, Osc777, Osc99 }
 
+/// Tri-state capability answer from a direct terminal query.
+@derive(std.Eq, std.Show, Copy)
+pub enum Support { Unknown, Supported, Unsupported }
+
+/// Image rendering protocol requested or resolved for the terminal.
+@derive(std.Eq, std.Show, Copy)
+pub enum ImageProtocol { Auto, Kitty, Sixel, Blocks }
+
+/// Synchronized output (DEC mode 2026) bracketing policy.
+@derive(std.Eq, std.Show, Copy)
+pub enum SyncOutputMode { Auto, Always, Never }
+
 /// Parses a terminal emulator name (from XTVERSION or `TERM_PROGRAM`, ASCII case-insensitive).
 pub fn term_kind_from_name(name: str) -> Kind {
     match name.len {
@@ -144,12 +156,27 @@ pub struct Env {
     pub force_hyperlink: Option<bool> = Option<bool>.None,
     pub force_truecolor: bool = false,
     pub force_width: Option<ui.tokens.WidthMethod> = Option<ui.tokens.WidthMethod>.None,
+    /// Explicit width override from `OPENTUI_FORCE_EXPLICIT_WIDTH`.
+    pub force_explicit_width: Option<bool> = Option<bool>.None,
+    /// Raw `OPENTUI_GRAPHICS` value.
+    pub graphics: Option<str> = Option<str>.None,
+    /// Raw `OPENTUI_IMAGE_PROTOCOL` value.
+    pub image_protocol: Option<str> = Option<str>.None,
+    /// Raw `OPENTUI_NOTIFICATION_PROTOCOL` value.
+    pub notification_protocol: Option<str> = Option<str>.None,
+    /// Raw `OPENTUI_NOTIFICATIONS` value.
+    pub notifications: Option<str> = Option<str>.None,
+    /// Raw `TERM_FEATURES` value.
+    pub term_features: Option<str> = Option<str>.None,
+    /// Raw `VTE_VERSION` value (used for the VTE >= 0.52.2 hyperlink check).
+    pub vte_version: Option<str> = Option<str>.None,
+    /// Internal marker for `caps_from_remote_env()`: read the isolated remote snapshot from the process environment.
+    pub from_process: bool = false,
 }
 
 /// Sentinel for `Caps.mode_2027` before any valid DECRPM 2027 reply (0..=4) is received.
 priv const MODE_2027_UNKNOWN: u8 = 255u8;
 
-@derive(Copy)
 pub struct Caps {
     pub color: ColorDepth,
     pub glyphs: Glyphs,
@@ -198,6 +225,56 @@ pub struct Caps {
     pub force_truecolor: bool = false,
     /// Explicit override for `osc8` hyperlinks (from `FORCE_HYPERLINK`).
     pub force_hyperlink: Option<bool> = Option<bool>.None,
+    /// OSC 66 explicit-width text support was detected or forced.
+    pub explicit_width: bool = false,
+    /// Scaled text (OSC 66 `s=2`) support was detected.
+    pub scaled_text: bool = false,
+    /// SGR pixel-coordinate mouse mode (DEC 1016) was reported.
+    pub sgr_pixels: bool = false,
+    /// Kitty graphics protocol support was detected or inferred.
+    pub kitty_graphics: bool = false,
+    /// Sixel graphics support was detected or inferred.
+    pub sixel: bool = false,
+    /// Synchronized output (DEC 2026) is supported.
+    pub sync: bool = false,
+    /// Bracketed paste mode is available or assumed.
+    pub bracketed_paste: bool = false,
+    /// Focus reporting is available or assumed.
+    pub focus_tracking: bool = false,
+    /// Color-scheme update notifications (DEC 2031) are supported.
+    pub color_scheme_updates: bool = false,
+    /// The terminal answered the OSC 7501 program status query.
+    pub program_status: bool = false,
+    /// A desktop notification protocol was selected.
+    pub notifications: bool = false,
+    /// Result of the XTGETTCAP `Ms` clipboard query.
+    pub osc52_support: Support = Support.Unknown,
+    /// Image protocol selected by override or auto-detection.
+    pub image_protocol: ImageProtocol = ImageProtocol.Auto,
+    /// Graphics queries are disabled by `OPENTUI_GRAPHICS`.
+    pub graphics_disabled: bool = false,
+    /// The Kitty graphics query received a matching reply (survives XTVERSION identity resets).
+    pub kitty_graphics_queried: bool = false,
+    /// The DA1 Sixel query reported parameter 4 (survives XTVERSION identity resets).
+    pub sixel_queried: bool = false,
+    /// The startup probe batch reached its DA1 sentinel.
+    pub reply_settled: bool = false,
+    /// Terminal name retained from an XTVERSION reply or environment identity.
+    pub term_name: str = "",
+    /// Terminal version retained from an XTVERSION reply or environment identity.
+    pub term_version: str = "",
+    /// Synchronized-output bracketing policy.
+    pub sync_mode: SyncOutputMode = SyncOutputMode.Auto,
+    /// Explicit notification protocol override from the environment.
+    pub notify_override: Option<NotifyProto> = Option<NotifyProto>.None,
+    /// Notifications were explicitly disabled by the environment.
+    pub notifications_disabled: bool = false,
+    /// `OPENTUI_FORCE_EXPLICIT_WIDTH=false` suppressed version-based inference.
+    pub explicit_width_disabled: bool = false,
+    /// The startup cursor report was consumed before OSC 66 probe reports.
+    pub cpr_startup_seen: bool = false,
+    /// First row-2 column of the two-probe OSC 66 CPR pair.
+    pub explicit_width_probe_first_col: u16 = 0u16,
 }
 
 priv fn cap_parse_bool_override(val: Option<str>) -> Option<bool> {
@@ -238,6 +315,267 @@ priv fn cap_kind_width_class(c: Caps) -> u8 {
     }
 }
 
+priv fn cap_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn cap_bytes_eq_str(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len { return false }
+    for i in 0..a.len {
+        if a[i] != bb[i] { return false }
+    }
+    true
+}
+
+priv fn cap_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn cap_find_bytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if from > hay.len { return Option<u64>.None }
+    if needle.len == 0u64 { return Option<u64>.Some(from) }
+    if hay.len - from < needle.len { return Option<u64>.None }
+    let i: u64 = from
+    while i + needle.len <= hay.len {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return Option<u64>.Some(i) }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn cap_find_str(hay: [u8], from: u64, needle: str) -> Option<u64> {
+    let nb: [u8] = needle
+    cap_find_bytes(hay, from, nb)
+}
+
+priv fn cap_starts_str(hay: [u8], at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len > hay.len { return false }
+    for i in 0..nb.len {
+        if hay[at + i] != nb[i] { return false }
+    }
+    true
+}
+
+priv fn cap_contains_ignore_ascii(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hay.len < nb.len { return false }
+    let start: u64 = 0u64
+    while start + nb.len <= hay.len {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len {
+            if cap_ascii_lower(hay[start + j]) != cap_ascii_lower(nb[j]) { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return true }
+        start = start + 1u64
+    }
+    false
+}
+
+priv fn cap_str_starts_ignore(s: view str, prefix: view str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len < pb.len { return false }
+    for i in 0..pb.len {
+        if cap_ascii_lower(sb[i]) != cap_ascii_lower(pb[i]) { return false }
+    }
+    true
+}
+
+priv fn cap_parse_decimal_u32(s: view str) -> Option<u32> {
+    let sb: [u8] = s
+    if sb.len == 0u64 { return Option<u32>.None }
+    let acc: u32 = 0u32
+    for i in 0..sb.len {
+        let b: u8 = sb[i]
+        if b < 48u8 || b > 57u8 { return Option<u32>.None }
+        if acc > 429_496_729u32 { return Option<u32>.Some(429_496_729u32) }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 999_999_999u32 { return Option<u32>.Some(999_999_999u32) }
+    }
+    Option<u32>.Some(acc)
+}
+
+/// Whether a capability value means an explicit disable (`0`, `false`, `off`, or `none`).
+pub fn cap_value_disabled(value: view str) -> bool {
+    value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none")
+}
+
+/// Whether a capability value means an explicit enable (`1`, `true`, or `on`).
+pub fn cap_value_enabled(value: view str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on")
+}
+
+/// Whether terminal name `value` is known to support OSC 8 hyperlinks.
+pub fn term_name_is_hyperlink(value: view str) -> bool {
+    let bytes: [u8] = value
+    cap_contains_ignore_ascii(bytes, "ghostty")
+        || cap_contains_ignore_ascii(bytes, "kitty")
+        || cap_contains_ignore_ascii(bytes, "wezterm")
+        || cap_contains_ignore_ascii(bytes, "alacritty")
+        || cap_contains_ignore_ascii(bytes, "foot")
+        || cap_contains_ignore_ascii(bytes, "iterm")
+        || cap_contains_ignore_ascii(bytes, "xterm.js")
+        || cap_contains_ignore_ascii(bytes, "terminology")
+        || value.eq_ignore_ascii_case("rex")
+        || value.eq_ignore_ascii_case("xterm-rex")
+}
+
+/// Whether terminal name `value` is known to support OSC 52 clipboard.
+pub fn term_name_is_osc52(value: view str) -> bool {
+    let bytes: [u8] = value
+    cap_contains_ignore_ascii(bytes, "iterm")
+        || cap_contains_ignore_ascii(bytes, "kitty")
+        || cap_contains_ignore_ascii(bytes, "alacritty")
+        || cap_contains_ignore_ascii(bytes, "wezterm")
+        || cap_contains_ignore_ascii(bytes, "contour")
+        || cap_contains_ignore_ascii(bytes, "foot")
+        || cap_contains_ignore_ascii(bytes, "rio")
+        || cap_contains_ignore_ascii(bytes, "ghostty")
+        || cap_contains_ignore_ascii(bytes, "tmux")
+        || cap_contains_ignore_ascii(bytes, "screen")
+}
+
+/// Whether XTVERSION terminal name `value` draws 24-bit colour.
+pub fn term_name_is_truecolor(value: view str) -> bool {
+    value.eq_ignore_ascii_case("kitty")
+        || value.eq_ignore_ascii_case("ghostty")
+        || value.eq_ignore_ascii_case("WezTerm")
+        || value.eq_ignore_ascii_case("foot")
+        || value.eq_ignore_ascii_case("XTerm")
+        || value.eq_ignore_ascii_case("iTerm2")
+        || value.eq_ignore_ascii_case("tmux")
+}
+
+/// Whether `TERM_FEATURES`-style `features` contains the feature code `code`.
+pub fn term_features_has_code(features: view str, code: view str) -> bool {
+    let fb: [u8] = features
+    let cb: [u8] = code
+    let i: u64 = 0u64
+    while i < fb.len {
+        let c: u8 = fb[i]
+        let alnum: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !alnum { break }
+        if c < 65u8 || c > 90u8 { i = i + 1u64; continue }
+        let start: u64 = i
+        i = i + 1u64
+        while i < fb.len && fb[i] >= 97u8 && fb[i] <= 122u8 { i = i + 1u64 }
+        if cap_bytes_eq(fb[start..i], cb) { return true }
+        while i < fb.len && fb[i] >= 48u8 && fb[i] <= 57u8 { i = i + 1u64 }
+    }
+    false
+}
+
+/// Notification protocol detected heuristically from terminal name `value`.
+pub fn term_name_notify_protocol(value: view str) -> NotifyProto {
+    let bytes: [u8] = value
+    if cap_contains_ignore_ascii(bytes, "kitty") || cap_contains_ignore_ascii(bytes, "foot") {
+        return NotifyProto.Osc99
+    }
+    if cap_contains_ignore_ascii(bytes, "ghostty")
+        || cap_contains_ignore_ascii(bytes, "wezterm")
+        || cap_contains_ignore_ascii(bytes, "warp")
+        || cap_contains_ignore_ascii(bytes, "hterm")
+        || cap_contains_ignore_ascii(bytes, "blink")
+        || cap_contains_ignore_ascii(bytes, "contour")
+        || cap_contains_ignore_ascii(bytes, "vte")
+        || cap_contains_ignore_ascii(bytes, "gnome")
+        || cap_contains_ignore_ascii(bytes, "tilix")
+        || cap_contains_ignore_ascii(bytes, "terminator")
+        || cap_contains_ignore_ascii(bytes, "xfce")
+        || cap_contains_ignore_ascii(bytes, "urxvt")
+        || cap_contains_ignore_ascii(bytes, "rxvt")
+        || cap_contains_ignore_ascii(bytes, "windows terminal")
+        || cap_contains_ignore_ascii(bytes, "windows_terminal")
+        || cap_contains_ignore_ascii(bytes, "terminology")
+    {
+        return NotifyProto.Osc777
+    }
+    if cap_contains_ignore_ascii(bytes, "iterm")
+        || cap_contains_ignore_ascii(bytes, "apple_terminal")
+        || cap_contains_ignore_ascii(bytes, "terminal.app")
+    {
+        return NotifyProto.Osc9
+    }
+    NotifyProto.None
+}
+
+priv fn cap_notify_priority(protocol: NotifyProto) -> u8 {
+    if protocol is NotifyProto.Osc99 { 3u8 }
+    else if protocol is NotifyProto.Osc777 { 2u8 }
+    else if protocol is NotifyProto.Osc9 { 1u8 }
+    else { 0u8 }
+}
+
+/// Whether terminal `name` version `version` supports OSC 66 explicit width.
+pub fn term_explicit_width_supported(name: view str, version: view str) -> bool {
+    let (maj, min, _pat) = parse_version_triple(version)
+    if cap_str_starts_ignore(name, "xterm-kitty") || cap_str_starts_ignore(name, "kitty") {
+        return maj > 0u16 || (maj == 0u16 && min >= 40u16)
+    }
+    if name.eq_ignore_ascii_case("foot") || cap_str_starts_ignore(name, "foot") {
+        return maj > 1u16 || (maj == 1u16 && min >= 21u16)
+    }
+    false
+}
+
+/// Whether terminal `name` version `version` supports OSC 66 scaled text (`s=2`).
+pub fn term_scaled_text_supported(name: view str, version: view str) -> bool {
+    let (maj, min, _pat) = parse_version_triple(version)
+    let kitty: bool = cap_str_starts_ignore(name, "xterm-kitty") || cap_str_starts_ignore(name, "kitty")
+    kitty && (maj > 0u16 || (maj == 0u16 && min >= 40u16))
+}
+
+/// Records the result of the two-probe OSC 66 CPR pair; returns true when either flag changed.
+pub fn apply_explicit_width_cpr(mut c: Caps, first_col: u16, second_col: u16) -> bool {
+    c.apply_explicit_width_cpr(first_col, second_col)
+}
+
+/// Records the result of the two-probe OSC 66 CPR pair; returns true when either flag changed.
+pub fn Caps.apply_explicit_width_cpr(mut c: Caps, first_col: u16, second_col: u16) -> bool {
+    let changed: bool = false
+    if first_col == 2u16 && second_col >= 2u16 {
+        if !c.explicit_width { c.explicit_width = true; changed = true }
+        let scaled: bool = second_col == 3u16
+        if c.scaled_text != scaled { c.scaled_text = scaled; changed = true }
+    }
+    changed
+}
+
+/// Applies version-based explicit-width inference for `name` / `version`.
+pub fn Caps.apply_term_width(mut c: Caps, name: view str, version: view str) -> bool {
+    if c.explicit_width_disabled { return false }
+    let changed: bool = false
+    if term_explicit_width_supported(name, version) && !c.explicit_width {
+        c.explicit_width = true
+        changed = true
+    }
+    if term_scaled_text_supported(name, version) && !c.scaled_text {
+        c.scaled_text = true
+        changed = true
+    }
+    changed
+}
+
+/// Applies version-based explicit-width inference from `term_name` / `term_version`.
+pub fn Caps.infer_explicit_width(mut c: Caps) -> bool {
+    c.apply_term_width(c.term_name, c.term_version)
+}
+
 /// Computes the active `WidthMethod` from overrides, multiplexer, DECRPM 2027, and terminal identity.
 pub fn Caps.select_width_method(c: Caps) -> ui.tokens.WidthMethod {
     if c.force_width is .Some(value) { return value }
@@ -274,6 +612,30 @@ pub fn Caps.apply_event(mut c: Caps, ev: Event) -> bool {
             c.ver_major = major
             c.ver_minor = minor
             c.from_xtversion = true
+            if !(kind is Kind.Unknown) {
+                c.term_name = match kind {
+                    Kind.Ghostty => "ghostty",
+                    Kind.Libghostty => "libghostty",
+                    Kind.Kitty => "kitty",
+                    Kind.WezTerm => "WezTerm",
+                    Kind.Foot => "foot",
+                    Kind.ITerm2 => "iTerm2",
+                    Kind.Tmux => "tmux",
+                    Kind.Screen => "screen",
+                    Kind.Zellij => "Zellij",
+                    Kind.Alacritty => "alacritty",
+                    Kind.Vte => "VTE",
+                    Kind.XTerm => "XTerm",
+                    Kind.XTermJs => "xterm.js",
+                    Kind.VSCode => "vscode",
+                    Kind.WindowsTerminal => "Windows Terminal",
+                    Kind.AppleTerminal => "Apple_Terminal",
+                    Kind.Konsole => "konsole",
+                    Kind.Rxvt => "rxvt",
+                    _ => "",
+                }
+                if c.term_version != "" { c.term_version = ""; }
+            }
             if kind is Kind.Tmux {
                 c.mux = Mux.Tmux
                 c.in_screen = false
@@ -295,20 +657,52 @@ pub fn Caps.apply_event(mut c: Caps, ev: Event) -> bool {
             } else if kind is Kind.VSCode {
                 c.kitty_keyboard = false
             }
+            if kind is Kind.Tmux || kind is Kind.Screen || kind is Kind.Zellij {
+                if c.kitty_graphics { c.kitty_graphics = false; changed = true; }
+                if c.sixel { c.sixel = false; changed = true; }
+            } else if !c.graphics_disabled && c.mux is Mux.None && !(kind is Kind.Unknown) {
+                if (kind is Kind.Kitty || kind is Kind.Ghostty) && !c.kitty_graphics {
+                    c.kitty_graphics = true
+                    changed = true
+                }
+                let foot_sixel: bool = (kind is Kind.Foot) && (major > 1u16 || (major == 1u16 && minor >= 2u16))
+                if foot_sixel && !c.sixel { c.sixel = true; changed = true }
+            }
+            if !c.explicit_width_disabled {
+                let kitty_w: bool = (kind is Kind.Kitty) && (major > 0u16 || (major == 0u16 && minor >= 40u16))
+                let foot_w: bool = (kind is Kind.Foot) && (major > 1u16 || (major == 1u16 && minor >= 21u16))
+                if kitty_w || foot_w {
+                    if !c.explicit_width { c.explicit_width = true; changed = true }
+                }
+                if kitty_w && !c.scaled_text { c.scaled_text = true; changed = true }
+            }
             if !(kind is Kind.Unknown) {
                 let known_osc: bool = term_kind_supports_octants(kind)
+                let hyperlink_kind: bool = known_osc || kind is Kind.Foot || kind is Kind.ITerm2 || kind is Kind.XTermJs
+                let osc52_kind: bool = hyperlink_kind || kind is Kind.Tmux || kind is Kind.Screen
                 let want_osc8: bool = match c.force_hyperlink {
                     .Some(value) => value,
-                    .None => known_osc,
+                    .None => hyperlink_kind,
                 }
                 if c.osc8 != want_osc8 { c.osc8 = want_osc8; changed = true; }
-                c.osc52 = known_osc || c.in_screen
+                let want_osc52: bool = osc52_kind || c.in_screen
+                if c.osc52 != want_osc52 { c.osc52 = want_osc52; changed = true }
                 if c.rep != known_osc { c.rep = known_osc; changed = true; }
                 if !c.glyph_override {
                     let want_gl: Glyphs = if known_osc { Glyphs.Octant } else { Glyphs.Block }
                     if c.glyphs != want_gl { c.glyphs = want_gl; changed = true; }
                 }
-                c.notify = term_kind_notify(kind)
+                if c.notify_override is Option.None && !c.notifications_disabled && !(c.mux is Mux.Zellij) {
+                    let next_notify: NotifyProto = term_kind_notify(kind)
+                    if c.notify != next_notify { c.notify = next_notify; changed = true }
+                    let has_notify: bool = c.notify != NotifyProto.None
+                    if c.notifications != has_notify { c.notifications = has_notify; changed = true }
+                }
+                let name: view str = c.term_name
+                if !c.in_screen && term_name_is_truecolor(name) && c.color != ColorDepth.Mono && c.color != ColorDepth.Truecolor {
+                    c.color = ColorDepth.Truecolor
+                    changed = true
+                }
             }
             let wm: ui.tokens.WidthMethod = c.select_width_method()
             if wm != c.width_method { c.width_method = wm; changed = true; }
@@ -319,12 +713,29 @@ pub fn Caps.apply_event(mut c: Caps, ev: Event) -> bool {
                 c.grapheme_clusters = value == 1u8 || value == 2u8 || value == 3u8
                 let wm: ui.tokens.WidthMethod = c.select_width_method()
                 if wm != c.width_method { c.width_method = wm; changed = true; }
+            } else if mode == 1004u32 {
+                if value == 1u8 || value == 2u8 { c.focus_tracking = true }
+            } else if mode == 1016u32 {
+                c.sgr_pixels = value == 2u8
+            } else if mode == 2004u32 {
+                if value == 1u8 || value == 2u8 { c.bracketed_paste = true }
+            } else if mode == 2026u32 {
+                c.sync = value == 1u8 || value == 2u8 || value == 3u8
+            } else if mode == 2031u32 {
+                c.color_scheme_updates = value == 1u8 || value == 2u8
             }
         },
         Event.Truecolor => {
             // GNU screen drops 24-bit SGR unless explicitly enabled; ignore XTGETTCAP truecolor inside screen.
             if (!c.in_screen || c.force_truecolor) && c.color != ColorDepth.Mono && c.color != ColorDepth.Truecolor {
                 c.color = ColorDepth.Truecolor
+                changed = true
+            }
+        },
+        Event.DeviceAttrs => {
+            if !c.reply_settled { c.reply_settled = true; changed = true }
+            if !c.graphics_disabled && c.mux is Mux.None && !c.in_screen && !c.sixel {
+                c.sixel = true
                 changed = true
             }
         },
@@ -335,6 +746,575 @@ pub fn Caps.apply_event(mut c: Caps, ev: Event) -> bool {
         changed = true
     }
     changed
+}
+
+priv fn cap_parse_dec_bytes(b: [u8]) -> Option<u32> {
+    if b.len == 0u64 { return Option<u32>.None }
+    let acc: u32 = 0u32
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return Option<u32>.None }
+        if acc > 429_496_729u32 { return Option<u32>.Some(429_496_729u32) }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+    }
+    Option<u32>.Some(acc)
+}
+
+priv fn cap_is_hex_str(b: [u8]) -> bool {
+    if b.len == 0u64 { return false }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cap_semantic_version_at_least(version: view str, req_maj: u32, req_min: u32) -> bool {
+    let vb: [u8] = version
+    let dash: Option<u64> = Option<u64>.None
+    for i in 0..vb.len {
+        if vb[i] == 45u8 { dash = Option<u64>.Some(i); break }
+    }
+    let core: [u8] = match dash {
+        .Some(d) => vb[0u64..d],
+        .None => vb,
+    }
+    let fields: [[u8]; 3] = [b"", b"", b""]
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= core.len {
+        if i == core.len || core[i] == 46u8 {
+            if count >= 3u64 { return false }
+            fields[count] = core[start..i]
+            count = count + 1u64
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if count != 3u64 { return false }
+    let maj_o = cap_parse_dec_bytes(fields[0])
+    let min_o = cap_parse_dec_bytes(fields[1])
+    let pat_o = cap_parse_dec_bytes(fields[2])
+    if maj_o is .None || min_o is .None || pat_o is .None { return false }
+    let major: u32 = maj_o ?? 0u32
+    let minor: u32 = min_o ?? 0u32
+    let patch: u32 = pat_o ?? 0u32
+    if major > req_maj || (major == req_maj && minor > req_min) { return true }
+    if major != req_maj || minor != req_min { return false }
+    if patch > 0u32 { return true }
+    if dash is .None { return true }
+    let ds: u64 = (dash ?? 0u64) + 1u64
+    if ds > vb.len { return false }
+    let suffix: [u8] = vb[ds..vb.len]
+    let parts: [[u8]; 3] = [b"", b"", b""]
+    let pc: u64 = 0u64
+    let ps: u64 = 0u64
+    let j: u64 = 0u64
+    while j <= suffix.len {
+        if j == suffix.len || suffix[j] == 45u8 {
+            if pc >= 3u64 { return false }
+            parts[pc] = suffix[ps..j]
+            pc = pc + 1u64
+            ps = j + 1u64
+        }
+        j = j + 1u64
+    }
+    if pc != 2u64 { return false }
+    let commits: [u8] = parts[0]
+    let revision: [u8] = parts[1]
+    if commits.len == 0u64 || revision.len < 2u64 || revision[0] != 103u8 { return false }
+    if cap_parse_dec_bytes(commits) is .None { return false }
+    let k: u64 = 1u64
+    while k < revision.len {
+        let c: u8 = revision[k]
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn cap_is_wez_sep(c: u8) -> bool {
+    c == 45u8 || c == 46u8 || c == 95u8
+}
+
+priv fn cap_wezterm_build_at_least(version: view str, required_date: u32) -> bool {
+    let vb: [u8] = version
+    let fields: [[u8]; 3] = [b"", b"", b""]
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= vb.len {
+        if i == vb.len || cap_is_wez_sep(vb[i]) {
+            let field: [u8] = vb[start..i]
+            if count < 3u64 {
+                fields[count] = field
+            } else if field.len == 0u64 {
+                return false
+            }
+            count = count + 1u64
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if count < 3u64 { return false }
+    let date_text: [u8] = fields[0]
+    let time_text: [u8] = fields[1]
+    let hash_text: [u8] = fields[2]
+    if date_text.len != 8u64 || time_text.len != 6u64 || hash_text.len != 8u64 { return false }
+    for k in 0..8u64 {
+        if date_text[k] < 48u8 || date_text[k] > 57u8 { return false }
+    }
+    for k in 0..6u64 {
+        if time_text[k] < 48u8 || time_text[k] > 57u8 { return false }
+    }
+    if !cap_is_hex_str(hash_text) { return false }
+    let year_o = cap_parse_dec_bytes(date_text[0u64..4u64])
+    let month_o = cap_parse_dec_bytes(date_text[4u64..6u64])
+    let day_o = cap_parse_dec_bytes(date_text[6u64..8u64])
+    if year_o is .None || month_o is .None || day_o is .None { return false }
+    let year: u64 = (year_o ?? 0u32).to_u64()
+    let month: u64 = (month_o ?? 0u32).to_u64()
+    let day: u64 = (day_o ?? 0u32).to_u64()
+    if year > 65535u64 || month < 1u64 || month > 12u64 || day < 1u64 { return false }
+    let leap: bool = (year % 4u64 == 0u64) && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let days: [u8; 12] = [31u8, if leap { 29u8 } else { 28u8 }, 31u8, 30u8, 31u8, 30u8, 31u8, 31u8, 30u8, 31u8, 30u8, 31u8]
+    if day > days[month - 1u64].to_u64() { return false }
+    let hour_o = cap_parse_dec_bytes(time_text[0u64..2u64])
+    let min_o = cap_parse_dec_bytes(time_text[2u64..4u64])
+    let sec_o = cap_parse_dec_bytes(time_text[4u64..6u64])
+    if hour_o is .None || min_o is .None || sec_o is .None { return false }
+    if (hour_o ?? 0u32) > 23u32 || (min_o ?? 0u32) > 59u32 || (sec_o ?? 0u32) > 59u32 { return false }
+    let date_o = cap_parse_dec_bytes(date_text)
+    if date_o is .None { return false }
+    (date_o ?? 0u32) >= required_date
+}
+
+priv fn cap_find_byte(hay: [u8], from: u64, end: u64, b: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < end {
+        if hay[i] == b { return Option<u64>.Some(i) }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn cap_apply_xtversion_raw(mut c: Caps, body: [u8]) -> bool {
+    if body.len == 0u64 { return false }
+    let changed: bool = false
+    let paren = cap_find_byte(body, 0u64, body.len, 40u8)
+    let space = cap_find_byte(body, 0u64, body.len, 32u8)
+    let paren_at: u64 = paren ?? body.len
+    let space_at: u64 = space ?? body.len
+    let name_end: u64 = if paren is .Some(_) { paren_at } else if space is .Some(_) { space_at } else { body.len }
+    let ver_start: u64 = if paren is .Some(_) { paren_at + 1u64 } else if space is .Some(_) { space_at + 1u64 } else { body.len }
+    let ver_end: u64 = if paren is .Some(_) {
+        let close_opt = cap_find_byte(body, paren_at + 1u64, body.len, 41u8)
+        if close_opt is .Some(_) { close_opt ?? body.len } else { ver_start }
+    } else {
+        body.len
+    }
+    let name_b: [u8] = body[0u64..name_end]
+    let ver_b: [u8] = if ver_end > ver_start { body[ver_start..ver_end] } else { b"" }
+    let name: str = std.bytes.to_str(name_b) ?? ""
+    let version: str = std.bytes.to_str(ver_b) ?? ""
+    if c.term_name != name { c.term_name = name.clone(); changed = true }
+    if c.term_version != version { c.term_version = version.clone(); changed = true }
+    if !c.from_xtversion { c.from_xtversion = true; changed = true }
+    let kind: Kind = term_kind_from_name(name)
+    if c.kind != kind { c.kind = kind; changed = true }
+    let (maj, min, _pat) = parse_version_triple(version)
+    if c.ver_major != maj { c.ver_major = maj; changed = true }
+    if c.ver_minor != min { c.ver_minor = min; changed = true }
+    let was_mux: Mux = c.mux
+    let was_inscreen: bool = c.in_screen
+    if name.eq_ignore_ascii_case("tmux") {
+        c.mux = Mux.Tmux
+        c.in_screen = false
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; changed = true }
+    } else if name.eq_ignore_ascii_case("Zellij") {
+        c.mux = Mux.Zellij
+        c.in_screen = false
+    } else if kind is Kind.Screen {
+        c.mux = Mux.Screen
+        c.in_screen = true
+        if c.bce { c.bce = false; changed = true }
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; changed = true }
+        if !c.force_truecolor && c.color == ColorDepth.Truecolor { c.color = ColorDepth.C256; changed = true }
+    } else {
+        c.mux = Mux.None
+        if kind is Kind.Zellij { c.mux = Mux.Zellij; c.in_screen = false }
+    }
+    if c.mux != was_mux { changed = true }
+    if c.in_screen != was_inscreen { changed = true }
+    if kind is Kind.Alacritty {
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; changed = true }
+    } else if kind is Kind.VSCode {
+        if c.kitty_keyboard { c.kitty_keyboard = false; changed = true }
+    }
+    if !c.explicit_width_disabled && c.apply_term_width(name, version) { changed = true }
+    // XTVERSION resets identity graphics to what direct queries reported, then applies known names.
+    let want_kitty_g: bool = c.kitty_graphics_queried
+    if c.kitty_graphics != want_kitty_g { c.kitty_graphics = want_kitty_g; changed = true }
+    let want_sixel: bool = c.sixel_queried
+    if c.sixel != want_sixel { c.sixel = want_sixel; changed = true }
+    if !c.graphics_disabled && c.mux is Mux.None && !c.in_screen {
+        if name.eq_ignore_ascii_case("kitty") || name.eq_ignore_ascii_case("ghostty") {
+            if !c.kitty_graphics { c.kitty_graphics = true; changed = true }
+        } else if name.eq_ignore_ascii_case("foot") && cap_semantic_version_at_least(version, 1u32, 2u32) {
+            if !c.sixel { c.sixel = true; changed = true }
+        } else if name.eq_ignore_ascii_case("wezterm") && cap_wezterm_build_at_least(version, 20200620u32) {
+            if !c.sixel { c.sixel = true; changed = true }
+        }
+    }
+    if name.eq_ignore_ascii_case("kitty") {
+        if !c.kitty_keyboard { c.kitty_keyboard = true; changed = true }
+        if !c.bracketed_paste { c.bracketed_paste = true; changed = true }
+    }
+    if !c.in_screen && term_name_is_truecolor(name) && c.color != ColorDepth.Mono && c.color != ColorDepth.Truecolor {
+        c.color = ColorDepth.Truecolor
+        changed = true
+    }
+    let hyperlink: bool = term_name_is_hyperlink(name)
+    let osc52_term: bool = term_name_is_osc52(name)
+    let want_osc8: bool = match c.force_hyperlink {
+        .Some(value) => value,
+        .None => hyperlink,
+    }
+    if c.osc8 != want_osc8 && (hyperlink || c.force_hyperlink is Option.Some(_)) { c.osc8 = want_osc8; changed = true }
+    if osc52_term && !c.osc52 { c.osc52 = true; changed = true }
+    if !(kind is Kind.Unknown) {
+        let known_osc: bool = term_kind_supports_octants(kind)
+        if c.rep != known_osc { c.rep = known_osc; changed = true }
+        if !c.glyph_override {
+            let want_gl: Glyphs = if known_osc { Glyphs.Octant } else { Glyphs.Block }
+            if c.glyphs != want_gl { c.glyphs = want_gl; changed = true }
+        }
+    }
+    // Notification heuristic: XTVERSION has higher priority than environment heuristics.
+    if c.notify_override is Option.None && !c.notifications_disabled {
+        if c.mux is Mux.Zellij {
+            if c.notify != NotifyProto.None { c.notify = NotifyProto.None; changed = true }
+            if c.notifications { c.notifications = false; changed = true }
+        } else {
+            let detected: NotifyProto = term_name_notify_protocol(name)
+            if !(detected is NotifyProto.None) {
+                if c.notify != detected { c.notify = detected; changed = true }
+                if !c.notifications { c.notifications = true; changed = true }
+            }
+        }
+    } else if c.notify_override is Option.Some(_) {
+        let proto: NotifyProto = c.notify_override ?? NotifyProto.None
+        if !c.notifications_disabled {
+            if c.notify != proto { c.notify = proto; changed = true }
+            let want: bool = !(proto is NotifyProto.None)
+            if c.notifications != want { c.notifications = want; changed = true }
+        } else {
+            if c.notify != NotifyProto.None { c.notify = NotifyProto.None; changed = true }
+            if c.notifications { c.notifications = false; changed = true }
+        }
+    }
+    let wm: ui.tokens.WidthMethod = c.select_width_method()
+    if wm != c.width_method { c.width_method = wm; changed = true }
+    changed
+}
+
+priv fn cap_apply_xtgettcap_raw(mut c: Caps, raw: [u8]) -> bool {
+    let changed: bool = false
+    let prefix: str = "\u{1b}P1+r"
+    let prefix_len: u64 = 5u64
+    let scan: u64 = 0u64
+    let truecolor_reply: bool = false
+    while scan < raw.len {
+        let hit = cap_find_str(raw, scan, prefix)
+        if hit is .None { break }
+        let start: u64 = (hit ?? 0u64) + prefix_len
+        let end_hit = cap_find_bytes(raw, start, "\u{1b}\\")
+        if end_hit is .None { break }
+        let end: u64 = end_hit ?? raw.len
+        let result: [u8] = raw[start..end]
+        scan = end + 2u64
+        let sep_opt = cap_find_byte(result, 0u64, result.len, 61u8)
+        let sep_at: u64 = sep_opt ?? 0u64
+        let name: [u8] = if sep_opt is .Some(_) { result[0u64..sep_at] } else { result }
+        let value: [u8] = if sep_opt is .Some(_) { result[sep_at + 1u64..result.len] } else { b"" }
+        if sep_opt is .Some(_) && value.len == 0u64 { continue }
+        if value.len % 2u64 != 0u64 { continue }
+        if value.len > 0u64 && !cap_is_hex_str(value) { continue }
+        let name_s: str = std.bytes.to_str(name) ?? ""
+        if name_s.eq_ignore_ascii_case("4d73") && value.len != 0u64 {
+            if c.osc52_support != Support.Supported { c.osc52_support = Support.Supported; changed = true }
+            if !c.osc52 { c.osc52 = true; changed = true }
+        } else if name_s.eq_ignore_ascii_case("524742") || name_s.eq_ignore_ascii_case("5463") {
+            truecolor_reply = true
+        }
+    }
+    if truecolor_reply && !c.in_screen && !(c.mux is Mux.Screen) && c.color != ColorDepth.Mono && c.color != ColorDepth.Truecolor {
+        c.color = ColorDepth.Truecolor
+        changed = true
+    }
+    changed
+}
+
+priv fn cap_apply_osc_raw(mut c: Caps, raw: [u8]) -> bool {
+    let changed: bool = false
+    let scan: u64 = 0u64
+    while scan < raw.len {
+        let hit = cap_find_str(raw, scan, "\u{1b}]")
+        if hit is .None { break }
+        let body_start: u64 = (hit ?? 0u64) + 2u64
+        if body_start > raw.len { break }
+        let bel = cap_find_byte(raw, body_start, raw.len, 7u8)
+        let st = cap_find_bytes(raw, body_start, "\u{1b}\\")
+        let bv: u64 = bel ?? raw.len
+        let sv: u64 = st ?? raw.len
+        let end: u64 = if bv < sv { bv } else { sv }
+        let body: [u8] = if end > body_start { raw[body_start..end] } else { b"" }
+        scan = if end < raw.len { if cap_starts_str(raw, end, "\u{1b}\\") { end + 2u64 } else { end + 1u64 } } else { raw.len }
+        if body.len == 0u64 { continue }
+        let notify_query: NotifyProto = NotifyProto.None
+        if cap_starts_str(body, 0u64, "99;") {
+            let p99: [u8] = body[3u64..body.len]
+            if cap_contains_ignore_ascii(p99, "i=opentui-notifications")
+                && cap_contains_ignore_ascii(p99, "p=?")
+                && cap_contains_ignore_ascii(p99, "p=")
+                && cap_contains_ignore_ascii(p99, "title")
+            {
+                notify_query = NotifyProto.Osc99
+            }
+        } else if cap_starts_str(body, 0u64, "1337;Capabilities=") {
+            let caps_b: [u8] = body[18u64..body.len]
+            let caps_s: str = std.bytes.to_str(caps_b) ?? ""
+            if term_features_has_code(caps_s, "No") { notify_query = NotifyProto.Osc9 }
+        } else if cap_starts_str(body, 0u64, "7501;") {
+            let start: u64 = 5u64
+            let stop: u64 = body.len
+            let colon_opt = cap_find_byte(body, start, body.len, 58u8)
+            if colon_opt is .Some(_) { stop = colon_opt ?? body.len }
+            while start < stop && body[start] == 32u8 { start = start + 1u64 }
+            while stop > start && body[stop - 1u64] == 32u8 { stop = stop - 1u64 }
+            if stop > start && cap_bytes_eq_str(body[start..stop], "?") {
+                if !c.program_status { c.program_status = true; changed = true }
+            }
+        }
+        if !(notify_query is NotifyProto.None) && !c.notifications_disabled {
+            if c.mux is Mux.Zellij && !(notify_query is NotifyProto.Osc99) {
+                // Zellij only accepts OSC 99 notification queries.
+            } else if c.notify_override is Option.Some(_) {
+                // Explicit environment override wins over query heuristics.
+            } else {
+                if c.notify != notify_query { c.notify = notify_query; changed = true }
+                if !c.notifications { c.notifications = true; changed = true }
+            }
+        }
+    }
+    changed
+}
+
+/// Parses a raw capability reply chunk (XTVERSION, DA1/Sixel, DECRQM, XTGETTCAP, Kitty graphics,
+/// OSC 99/1337/7501, and Kitty keyboard flags) into `c`; returns true when any field changed.
+pub fn Caps.apply_reply_raw(mut c: Caps, raw: [u8]) -> bool {
+    let changed: bool = false
+    // XTVERSION replies anywhere in the chunk come first so later replies see the settled endpoint.
+    let scan: u64 = 0u64
+    while scan < raw.len {
+        let hit = cap_find_str(raw, scan, "\u{1b}P>|")
+        if hit is .None { break }
+        let start: u64 = (hit ?? 0u64) + 4u64
+        let end_hit = cap_find_bytes(raw, start, "\u{1b}\\")
+        if end_hit is .None { break }
+        let end: u64 = end_hit ?? raw.len
+        if cap_apply_xtversion_raw(mut c, raw[start..end]) { changed = true }
+        scan = end + 2u64
+    }
+    if cap_apply_xtgettcap_raw(mut c, raw) { changed = true }
+    // CSI replies in stream order: DA1, DECRQM, Kitty keyboard flags, and CPR probe pairs.
+    let csi: u64 = 0u64
+    while csi < raw.len {
+        let hit = cap_find_str(raw, csi, "\u{1b}[")
+        if hit is .None { break }
+        let start0: u64 = (hit ?? 0u64) + 2u64
+        if start0 >= raw.len { break }
+        let private: bool = raw[start0] == 63u8
+        let start: u64 = if private { start0 + 1u64 } else { start0 }
+        let end: u64 = start
+        while end < raw.len {
+            let b: u8 = raw[end]
+            if b >= 64u8 && b <= 126u8 { break }
+            end = end + 1u64
+        }
+        if end >= raw.len { break }
+        let fin: u8 = raw[end]
+        let params: [u8] = raw[start..end]
+        if private && fin == 99u8 {
+            let graphics_ok: bool = !c.graphics_disabled && c.mux is Mux.None && !c.in_screen
+            let p_at: u64 = 0u64
+            while p_at <= params.len {
+                let p_end: u64 = p_at
+                while p_end < params.len && params[p_end] != 59u8 { p_end = p_end + 1u64 }
+                if cap_bytes_eq_str(params[p_at..p_end], "4") && graphics_ok {
+                    if !c.sixel_queried { c.sixel_queried = true; changed = true }
+                    if !c.sixel { c.sixel = true; changed = true }
+                }
+                if p_end >= params.len { break }
+                p_at = p_end + 1u64
+            }
+            if !c.reply_settled { c.reply_settled = true; changed = true }
+        } else if private && fin == 121u8 {
+            let plen: u64 = params.len
+            while plen > 0u64 && params[plen - 1u64] == 36u8 { plen = plen - 1u64 }
+            let cut = cap_find_byte(params, 0u64, plen, 59u8)
+            if cut is .Some(_) {
+                let pos: u64 = cut ?? 0u64
+                let mode_o = cap_parse_dec_bytes(params[0u64..pos])
+                let val_o = cap_parse_dec_bytes(params[pos + 1u64..plen])
+                if mode_o is .Some(_) && val_o is .Some(_) {
+                    let mode: u32 = mode_o ?? 0u32
+                    let val: u8 = if (val_o ?? 0u32) > 255u32 { 255u8 } else { (val_o ?? 0u32).to_u8() }
+                    let old_sgr: bool = c.sgr_pixels
+                    let old_scheme: bool = c.color_scheme_updates
+                    let old_focus: bool = c.focus_tracking
+                    let old_sync: bool = c.sync
+                    let old_paste: bool = c.bracketed_paste
+                    let old_m2027: u8 = c.mode_2027
+                    let old_gr: bool = c.grapheme_clusters
+                    let old_wm: ui.tokens.WidthMethod = c.width_method
+                    if c.apply_event(Event.Mode { mode, value: val }) { changed = true }
+                    if c.sgr_pixels != old_sgr || c.color_scheme_updates != old_scheme
+                        || c.focus_tracking != old_focus || c.sync != old_sync
+                        || c.bracketed_paste != old_paste || c.mode_2027 != old_m2027
+                        || c.grapheme_clusters != old_gr || c.width_method != old_wm
+                    {
+                        changed = true
+                    }
+                }
+            }
+        } else if private && fin == 117u8 {
+            let dlen: u64 = params.len
+            while dlen > 0u64 && !(params[dlen - 1u64] >= 48u8 && params[dlen - 1u64] <= 57u8) { dlen = dlen - 1u64 }
+            if dlen > 0u64 && !c.kitty_keyboard { c.kitty_keyboard = true; changed = true }
+        } else if !private && fin == 82u8 {
+            let cut = cap_find_byte(params, 0u64, params.len, 59u8)
+            if cut is .Some(_) {
+                let pos: u64 = cut ?? 0u64
+                let row_o = cap_parse_dec_bytes(params[0u64..pos])
+                let col_o = cap_parse_dec_bytes(params[pos + 1u64..params.len])
+                if row_o is .Some(_) && col_o is .Some(_) {
+                    let row: u32 = row_o ?? 0u32
+                    let col: u32 = col_o ?? 0u32
+                    if !c.cpr_startup_seen {
+                        c.cpr_startup_seen = true
+                    } else if !c.reply_settled && row == 2u32 && col <= 3u32 {
+                        if c.explicit_width_probe_first_col == 0u16 {
+                            c.explicit_width_probe_first_col = col.to_u16()
+                        } else {
+                            let first: u16 = c.explicit_width_probe_first_col
+                            c.explicit_width_probe_first_col = 0u16
+                            if c.apply_explicit_width_cpr(first, col.to_u16()) { changed = true }
+                        }
+                    }
+                }
+            }
+        }
+        csi = end + 1u64
+    }
+    // Kitty graphics APC replies: ESC _ G <control> ; <payload> ESC .
+    let gscan: u64 = 0u64
+    while gscan < raw.len {
+        let hit = cap_find_str(raw, gscan, "\u{1b}_G")
+        if hit is .None { break }
+        let start: u64 = (hit ?? 0u64) + 3u64
+        let end_hit = cap_find_bytes(raw, start, "\u{1b}\\")
+        if end_hit is .None { break }
+        let end: u64 = end_hit ?? raw.len
+        let frame: [u8] = raw[start..end]
+        let semi_opt = cap_find_byte(frame, 0u64, frame.len, 59u8)
+        let ctrl_end: u64 = if semi_opt is .Some(_) { semi_opt ?? frame.len } else { frame.len }
+        let control: [u8] = frame[0u64..ctrl_end]
+        let f_at: u64 = 0u64
+        while f_at <= control.len {
+            let f_end: u64 = f_at
+            while f_end < control.len && control[f_end] != 44u8 { f_end = f_end + 1u64 }
+            if cap_bytes_eq_str(control[f_at..f_end], "i=31337") {
+                if !c.graphics_disabled && c.mux is Mux.None && !c.in_screen {
+                    if !c.kitty_graphics_queried { c.kitty_graphics_queried = true; changed = true }
+                    if !c.kitty_graphics { c.kitty_graphics = true; changed = true }
+                }
+                break
+            }
+            if f_end >= control.len { break }
+            f_at = f_end + 1u64
+        }
+        gscan = end + 2u64
+    }
+    if cap_apply_osc_raw(mut c, raw) { changed = true }
+    if c.mux is Mux.Tmux || c.graphics_disabled {
+        if c.kitty_graphics { c.kitty_graphics = false; changed = true }
+        if c.sixel { c.sixel = false; changed = true }
+    }
+    if c.notifications_disabled {
+        if c.notify != NotifyProto.None { c.notify = NotifyProto.None; changed = true }
+        if c.notifications { c.notifications = false; changed = true }
+    }
+    if c.force_hyperlink is .Some(forced) && c.osc8 != forced {
+        c.osc8 = forced
+        changed = true
+    }
+    changed
+}
+
+/// Whether a frame should be bracketed in DEC mode 2026 according to the synchronized-output policy.
+pub fn Caps.should_sync_output(c: Caps, has_sixel: bool) -> bool {
+    match c.sync_mode {
+        SyncOutputMode.Always => true,
+        SyncOutputMode.Never => false,
+        SyncOutputMode.Auto => {
+            if c.mux is Mux.Tmux && has_sixel { return false }
+            if c.remote && c.reply_settled {
+                if !(c.mux is Mux.None) { return false }
+                if !c.sync { return false }
+            }
+            true
+        },
+    }
+}
+
+/// Resolves `image_protocol` against terminal capabilities, overrides, and multiplexer policy.
+pub fn Caps.resolve_image_protocol(c: Caps) -> ImageProtocol {
+    match c.image_protocol {
+        ImageProtocol.Kitty => {
+            if c.mux is Mux.Tmux || c.graphics_disabled { ImageProtocol.Blocks } else { ImageProtocol.Kitty }
+        },
+        ImageProtocol.Sixel => {
+            let refuse: bool = false
+            if !(c.mux is Mux.Tmux) && !c.graphics_disabled && !c.sixel {
+                if c.from_xtversion {
+                    if !(c.mux is Mux.None) { refuse = true }
+                    else if c.term_name.eq_ignore_ascii_case("kitty") { refuse = true }
+                } else if c.term_name.eq_ignore_ascii_case("Apple_Terminal") {
+                    refuse = true
+                }
+            }
+            if refuse { ImageProtocol.Blocks } else { ImageProtocol.Sixel }
+        },
+        ImageProtocol.Blocks => ImageProtocol.Blocks,
+        ImageProtocol.Auto => {
+            if c.graphics_disabled { return ImageProtocol.Blocks }
+            if c.mux is Mux.Tmux { return ImageProtocol.Blocks }
+            if c.kitty_graphics && !(c.from_xtversion && c.term_name.eq_ignore_ascii_case("xterm.js")) {
+                return ImageProtocol.Kitty
+            }
+            if c.sixel { return ImageProtocol.Sixel }
+            ImageProtocol.Blocks
+        },
+    }
+}
+
+/// Missing or inconclusive clipboard replies stay optimistic; only Unsupport blocks OSC 52 writes.
+pub fn Caps.can_write_clipboard(c: Caps) -> bool {
+    !(c.osc52_support is Support.Unsupported)
 }
 
 /// Terminal capabilities resolved from an explicit `Env` snapshot, applying terminal- and
@@ -400,6 +1380,7 @@ pub fn caps_from_term_env(env: Env) -> Caps {
         Kind.ITerm2 => env.term_name.starts_with("iterm"),
         _ => false,
     }
+    let identity_mismatch: bool = false
     if !xterm_or_empty && !term_matches_kind
         && (kind is Kind.Ghostty || kind is Kind.Libghostty || kind is Kind.Kitty
             || kind is Kind.WezTerm || kind is Kind.ITerm2
@@ -408,6 +1389,7 @@ pub fn caps_from_term_env(env: Env) -> Caps {
         kind = Kind.Unknown
         vmaj = 0u16
         vmin = 0u16
+        identity_mismatch = true
     }
     let has_prog: bool = prog is Option.Some
     let env_wcwidth: bool = !env.remote && (
@@ -419,16 +1401,120 @@ pub fn caps_from_term_env(env: Env) -> Caps {
     )
     let env_grapheme: bool = !env.remote && (is_kitty_term || kind is Kind.Kitty || kind is Kind.ITerm2)
     let known_osc: bool = env.term_name != "dumb" && !env.remote && term_kind_supports_octants(kind)
+    let prog_str: str = prog ?? ""
+    let clean_identity: bool = !identity_mismatch
+    let term_field_name: str = if env.remote { "" } else { prog_str.clone() }
+    let term_field_version: str = if env.remote { "" } else { (env.program_version ?? "").clone() }
+    let host_program_hyperlink: bool = match env.program {
+        .Some(value) => value == "vscode" || value == "zed" || value == "mintty",
+        .None => false,
+    }
+    let vte_hyperlink: bool = match env.vte_version {
+        .Some(value) => match cap_parse_decimal_u32(value) {
+            .Some(num) => num >= 5202u32,
+            .None => false,
+        },
+        .None => false,
+    }
+    let wt_hyperlink: bool = env.has_wt_session && (env.term_name.len == 0u64 || env.term_name.starts_with("xterm"))
+    let expanded_hyper: bool = env.term_name != "dumb" && !env.remote && mux is Mux.None && clean_identity && (
+        term_name_is_hyperlink(env.term_name)
+            || term_name_is_hyperlink(prog_str)
+            || host_program_hyperlink || vte_hyperlink || wt_hyperlink)
     let osc8: bool = match env.force_hyperlink {
         .Some(value) => value,
-        .None => known_osc,
+        .None => known_osc || expanded_hyper,
     }
+    let expanded_osc52: bool = env.term_name != "dumb" && !env.remote && clean_identity && (
+        in_screen || env.has_sty || env.has_wt_session
+            || host_program_hyperlink || vte_hyperlink || wt_hyperlink
+            || term_name_is_osc52(env.term_name)
+            || term_name_is_osc52(prog_str)
+            || env.term_name.contains("256color")
+            || env.term_name.contains("xterm"))
     let notify: NotifyProto = if env.remote {
         NotifyProto.None
     } else if env.has_wt_session {
         NotifyProto.Osc777
     } else {
         term_kind_notify(kind)
+    }
+    if !env.remote && mux is Mux.None {
+        let detected: NotifyProto = if has_prog { term_name_notify_protocol(prog_str) } else { term_name_notify_protocol(env.term_name) }
+        if detected is NotifyProto.Osc99 && notify is NotifyProto.Osc777 { notify = NotifyProto.Osc99 }
+        else if notify is NotifyProto.None { notify = detected }
+        match env.term_features {
+            .Some(features) => if term_features_has_code(features, "No") && notify is NotifyProto.None { notify = NotifyProto.Osc9 },
+            .None => (),
+        }
+    }
+    let notify_override: Option<NotifyProto> = Option<NotifyProto>.None
+    let notifications_disabled: bool = false
+    match env.notification_protocol {
+        .Some(value) => {
+            if cap_value_disabled(value) {
+                notify = NotifyProto.None
+                notify_override = Option<NotifyProto>.Some(NotifyProto.None)
+                notifications_disabled = true
+            } else if value.eq_ignore_ascii_case("osc99") {
+                notify = NotifyProto.Osc99
+                notify_override = Option<NotifyProto>.Some(NotifyProto.Osc99)
+            } else if value.eq_ignore_ascii_case("osc777") {
+                notify = NotifyProto.Osc777
+                notify_override = Option<NotifyProto>.Some(NotifyProto.Osc777)
+            } else if value.eq_ignore_ascii_case("osc9") {
+                notify = NotifyProto.Osc9
+                notify_override = Option<NotifyProto>.Some(NotifyProto.Osc9)
+            }
+        },
+        .None => (),
+    }
+    match env.notifications {
+        .Some(value) => {
+            if cap_value_disabled(value) {
+                notify = NotifyProto.None
+                notifications_disabled = true
+            }
+        },
+        .None => (),
+    }
+    if notifications_disabled || (mux is Mux.Zellij && notify_override is Option.None) {
+        notify = NotifyProto.None
+    }
+    let notifications: bool = notify != NotifyProto.None
+    let graphics_disabled: bool = false
+    match env.graphics {
+        .Some(value) => if value == "false" || value == "0" { graphics_disabled = true },
+        .None => (),
+    }
+    let image_protocol: ImageProtocol = ImageProtocol.Auto
+    match env.image_protocol {
+        .Some(value) => {
+            if value.eq_ignore_ascii_case("auto") { image_protocol = ImageProtocol.Auto }
+            else if value.eq_ignore_ascii_case("kitty") { image_protocol = ImageProtocol.Kitty }
+            else if value.eq_ignore_ascii_case("sixel") { image_protocol = ImageProtocol.Sixel }
+            else if value.eq_ignore_ascii_case("blocks") { image_protocol = ImageProtocol.Blocks }
+        },
+        .None => (),
+    }
+    let explicit_width: bool = false
+    let scaled_text: bool = false
+    let explicit_width_disabled: bool = false
+    let width_name: view str = if has_prog { prog_str } else { env.term_name }
+    match env.force_explicit_width {
+        .Some(value) => {
+            if value {
+                explicit_width = true
+            } else {
+                explicit_width_disabled = true
+            }
+        },
+        .None => {
+            if clean_identity && term_explicit_width_supported(width_name, prog_ver) {
+                explicit_width = true
+                scaled_text = term_scaled_text_supported(width_name, prog_ver)
+            }
+        },
     }
     let c: Caps = Caps {
         color: depth,
@@ -441,7 +1527,7 @@ pub fn caps_from_term_env(env: Env) -> Caps {
         },
         glyph_override: specified || env.term_name == "dumb",
         osc8,
-        osc52: known_osc || in_screen,
+        osc52: expanded_osc52,
         rep: known_osc,
         bce: !in_screen,
         mux,
@@ -459,6 +1545,18 @@ pub fn caps_from_term_env(env: Env) -> Caps {
         notify,
         force_truecolor: env.force_truecolor,
         force_hyperlink: env.force_hyperlink,
+        explicit_width,
+        scaled_text,
+        bracketed_paste: true,
+        focus_tracking: true,
+        notifications,
+        image_protocol,
+        graphics_disabled,
+        term_name: term_field_name,
+        term_version: term_field_version,
+        notify_override,
+        notifications_disabled,
+        explicit_width_disabled,
     }
     c.width_method = c.select_width_method()
     c
@@ -534,6 +1632,79 @@ pub fn caps_from_env() -> Caps needs { std.sys.Env } {
         force_hyperlink: cap_parse_bool_override(std.sys.Env.var("FORCE_HYPERLINK")),
         force_truecolor: force_tc,
         force_width: fw,
+        force_explicit_width: cap_parse_bool_override(std.sys.Env.var("OPENTUI_FORCE_EXPLICIT_WIDTH")),
+        graphics: std.sys.Env.var("OPENTUI_GRAPHICS"),
+        image_protocol: std.sys.Env.var("OPENTUI_IMAGE_PROTOCOL"),
+        notification_protocol: std.sys.Env.var("OPENTUI_NOTIFICATION_PROTOCOL"),
+        notifications: std.sys.Env.var("OPENTUI_NOTIFICATIONS"),
+        term_features: std.sys.Env.var("TERM_FEATURES"),
+        vte_version: std.sys.Env.var("VTE_VERSION"),
+    })
+}
+
+/// Terminal capabilities for an isolated remote session, applying only the environment keys that
+/// OpenTUI's auto-remote forwardEnvKeys rule keeps: colour depth, GNU Screen detection, application
+/// overrides (width, hyperlink, notifications, graphics/image protocol), and no local terminal
+/// identity (TERM_PROGRAM, VTE_VERSION, WT_SESSION, emulator markers, Zellij/TMUX names).
+pub fn caps_from_remote_env(env: Env = Env { from_process: true }) -> Caps needs { std.sys.Env } {
+    if env.from_process {
+        let fw: Option<ui.tokens.WidthMethod> = if cap_env_present("BLOOD_TERM_NOZWJ") || cap_env_present("OPENTUI_FORCE_NOZWJ") {
+            Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.NoZwj)
+        } else if cap_env_present("BLOOD_TERM_UNICODE") || cap_env_present("OPENTUI_FORCE_UNICODE") {
+            Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Unicode)
+        } else if cap_env_present("BLOOD_TERM_WCWIDTH") || cap_env_present("OPENTUI_FORCE_WCWIDTH") {
+            Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Wcwidth)
+        } else {
+            Option<ui.tokens.WidthMethod>.None
+        }
+        let force_tc: bool = cap_is_true_flag(std.sys.Env.var("OPENTUI_FORCE_TRUECOLOR"))
+            || cap_is_true_flag(std.sys.Env.var("BLOOD_TERM_TRUECOLOR"))
+        return caps_from_term_env(Env {
+            term_name: std.sys.Env.var("TERM") ?? "",
+            colorterm: std.sys.Env.var("COLORTERM") ?? "",
+            no_color: cap_env_nonempty("NO_COLOR"),
+            has_tmux: cap_env_nonempty("TMUX"),
+            has_sty: cap_env_present("STY"),
+            remote: true,
+            force_hyperlink: cap_parse_bool_override(std.sys.Env.var("FORCE_HYPERLINK")),
+            force_truecolor: force_tc,
+            force_width: fw,
+            force_explicit_width: cap_parse_bool_override(std.sys.Env.var("OPENTUI_FORCE_EXPLICIT_WIDTH")),
+            graphics: std.sys.Env.var("OPENTUI_GRAPHICS"),
+            image_protocol: std.sys.Env.var("OPENTUI_IMAGE_PROTOCOL"),
+            notification_protocol: std.sys.Env.var("OPENTUI_NOTIFICATION_PROTOCOL"),
+            notifications: std.sys.Env.var("OPENTUI_NOTIFICATIONS"),
+        })
+    }
+    caps_from_term_env(Env {
+        term_name: env.term_name.clone(),
+        colorterm: env.colorterm.clone(),
+        glyph: cap_clone_opt_str(env.glyph),
+        program: cap_clone_opt_str(env.program),
+        program_version: cap_clone_opt_str(env.program_version),
+        no_color: env.no_color,
+        has_tmux: env.has_tmux,
+        has_sty: env.has_sty,
+        has_zellij: env.has_zellij,
+        has_wt_session: env.has_wt_session,
+        remote: true,
+        has_vhs: env.has_vhs,
+        has_vte: env.has_vte,
+        has_xterm: env.has_xterm,
+        has_konsole: env.has_konsole,
+        has_termux: env.has_termux,
+        has_alacritty: env.has_alacritty,
+        force_hyperlink: env.force_hyperlink,
+        force_truecolor: env.force_truecolor,
+        force_width: env.force_width,
+        force_explicit_width: env.force_explicit_width,
+        graphics: cap_clone_opt_str(env.graphics),
+        image_protocol: cap_clone_opt_str(env.image_protocol),
+        notification_protocol: cap_clone_opt_str(env.notification_protocol),
+        notifications: cap_clone_opt_str(env.notifications),
+        term_features: cap_clone_opt_str(env.term_features),
+        vte_version: cap_clone_opt_str(env.vte_version),
+        from_process: false,
     })
 }
 
@@ -569,6 +1740,75 @@ pub fn write_caps_probe_options(mut out: std.bytes.Bytes, opts: HostOptions) {
         if opts.mouse { out.push_str("\u{1b}[?1016$$p"); }
     }
     write_probe_options(mut out, opts)
+}
+
+/// Options for `write_caps_probe_extended`. Every group defaults on; `da1` keeps the trailing sentinel.
+@derive(Copy)
+pub struct ExtendedProbeOptions {
+    pub probes: bool = true,
+    pub mouse: bool = true,
+    pub kitty: bool = true,
+    pub kitty_keyboard: bool = true,
+    pub graphics: bool = true,
+    pub graphics_query: bool = true,
+    pub kitty_graphics: bool = true,
+    pub sixel: bool = true,
+    pub sixel_query: bool = true,
+    pub explicit_width: bool = true,
+    pub osc66: bool = true,
+    pub osc66_probe: bool = true,
+    pub notifications: bool = true,
+    pub notification_queries: bool = true,
+    pub program_status_query: bool = true,
+    pub osc10: bool = true,
+    pub osc11: bool = true,
+    pub osc_theme: bool = true,
+    pub cursor_position: bool = true,
+    pub startup_cpr: bool = true,
+    pub decrqm: bool = true,
+    pub xtgettcap: bool = true,
+    pub truecolor: bool = true,
+    pub xtversion: bool = true,
+    pub da1: bool = true,
+    pub da1_sentinel: bool = true,
+}
+
+/// Emits the full OpenTUI capability probe batch: theme colours, startup cursor report, DECRQM
+/// modes, XTGETTCAP colour/clipboard, XTVERSION, Kitty keyboard and graphics, Sixel geometry,
+/// OSC 66 width probes, notification/program-status queries, and the trailing DA1 sentinel.
+pub fn write_caps_probe_extended(mut out: std.bytes.Bytes, options: ExtendedProbeOptions) {
+    if options.probes {
+        if options.osc_theme {
+            if options.osc10 { out.push_str("\u{1b}]10;?\u{1b}\\") }
+            if options.osc11 { out.push_str("\u{1b}]11;?\u{1b}\\") }
+        }
+        if options.cursor_position && options.startup_cpr { out.push_str("\u{1b}[6n") }
+        if options.decrqm {
+            out.push_str("\u{1b}[?1004$$p")
+            if options.mouse { out.push_str("\u{1b}[?1016$$p") }
+            out.push_str("\u{1b}[?2004$$p\u{1b}[?2026$$p\u{1b}[?2027$$p\u{1b}[?2031$$p")
+        }
+        if options.xtgettcap {
+            if options.truecolor { out.push_str("\u{1b}P+q524742\u{1b}\\\u{1b}P+q5463\u{1b}\\") }
+            out.push_str("\u{1b}P+q4d73\u{1b}\\")
+        }
+        if options.xtversion { out.push_str("\u{1b}[>q") }
+        if options.graphics && options.graphics_query && options.kitty_graphics {
+            out.push_str("\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\")
+        }
+        if options.sixel && options.sixel_query { out.push_str("\u{1b}[?2;1;0S") }
+        if options.explicit_width && options.osc66 && options.osc66_probe {
+            out.push_str("\u{1b}[s\u{1b}[2H\u{1b}]66;w=1; \u{1b}\\\u{1b}[6n\u{1b}[2H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}[u")
+        }
+        if options.notifications && options.notification_queries {
+            out.push_str("\u{1b}]99;i=opentui-notifications:p=?;\u{1b}\\\u{1b}]1337;Capabilities\u{1b}\\")
+        }
+        if options.notifications && options.program_status_query {
+            out.push_str("\u{1b}]7501;?\u{1b}\\")
+        }
+    }
+    if options.kitty && options.kitty_keyboard { out.push_str("\u{1b}[?u") }
+    if options.da1 && options.da1_sentinel { out.push_str("\u{1b}[c") }
 }
 
 // --- Palette and box fallback ---

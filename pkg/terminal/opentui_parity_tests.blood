@@ -1,0 +1,1276 @@
+/// Focused OpenTUI parity regression tests for input grammar/options, capability
+/// reports and probes, SGR/OSC emitters, split-footer scrollback, and image encoders.
+namespace terminal;
+
+priv fn opt_text(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn opt_has(hay: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if hay.len < needle.len { return false }
+    for i in 0u64..(hay.len - needle.len + 1u64) {
+        let ok: bool = true
+        for j in 0u64..needle.len {
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn opt_count(hay: str, needle: str) -> u64 {
+    if needle.len == 0u64 || hay.len < needle.len { return 0u64 }
+    let n: u64 = 0u64
+    for i in 0u64..(hay.len - needle.len + 1u64) {
+        let ok: bool = true
+        for j in 0u64..needle.len {
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { n = n + 1u64; }
+    }
+    n
+}
+
+priv fn opt_all(raw: [u8]) -> Vec<Event> {
+    let d: Decoder = decoder()
+    let out: Vec<Event> = Vec.with_capacity<Event>(8u64)
+    loop {
+        let ev: Event = next_event(raw, mut d, true)
+        if ev is Event.None { break }
+        out.push(ev)
+    }
+    out
+}
+
+priv fn opt_all_opts(raw: [u8], options: DecoderOptions) -> Vec<Event> {
+    let d: Decoder = Decoder.with_options(options)
+    let out: Vec<Event> = Vec.with_capacity<Event>(8u64)
+    loop {
+        let ev: Event = next_event(raw, mut d, true)
+        if ev is Event.None { break }
+        out.push(ev)
+    }
+    out
+}
+
+priv fn opt_unknown_then_key(prefix: str) -> bool {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    raw.push_str(prefix)
+    raw.push_byte(107u8)
+    let evs: Vec<Event> = opt_all(raw.view_of())
+    if evs.len() != 2u64 { return false }
+    let first_ok: bool = match evs[0u64] {
+        Event.Unknown { span } => span.off == 0u32 && span.len.to_u64() == prefix.len,
+        _ => false,
+    }
+    first_ok && evs[1u64] == ti_typed(107u32, 0u8)
+}
+
+priv fn opt_img_image(w: u32, h: u32, pixels: [u8], png: [u8], alpha: bool) -> ImgProtoImage {
+    ImgProtoImage { width: w, height: h, pixels, png, has_alpha: alpha }
+}
+
+priv fn opt_decode_stream(mut s: InputStream, bytes: std.bytes.Bytes, now: u64) -> Event {
+    decode(mut s, bytes.view_of(), now)
+}
+
+test "opentui parity input grammar: kp_begin, putty F-keys, rxvt modifiers, xterm 27 codes" {
+    assert MOD_HYPER == 16u8 && MOD_META == 32u8
+    assert MOD_CAPS_LOCK == 64u8 && MOD_NUM_LOCK == 128u8
+    assert KEY_MENU == 57363u32 && KEY_KP_BEGIN == 57427u32
+    assert PASTE_START == 1u8 && PASTE_END == 2u8
+    assert EXPECT_REPLIES == 1u32 && EXPECT_KITTY_KEYBOARD == 2u32
+    assert EXPECT_CURSOR_POSITION == 4u32 && EXPECT_SENTINEL == 8u32
+    assert EXPECT_ESCAPE_PREFIX == 16u32 && EXPECT_KITTY_QUERY == 32u32
+
+    // CSI 57427~ is keypad Begin; 57347~ must not be mistaken for it.
+    let kp = opt_all_opts(b"\x1b[57427~", DecoderOptions {})
+    assert kp.len() == 1u64 && kp[0u64] == ti_key(KEY_KP_BEGIN, 0u8)
+    let not_kp = opt_all_opts(b"\x1b[57347~", DecoderOptions {})
+    assert not_kp.len() == 1u64 && (not_kp[0u64] is Event.Unknown { .. })
+    assert opt_all_opts(b"\x1b[E", DecoderOptions {})[0u64] == ti_key(KEY_KP_BEGIN, 0u8)
+    assert opt_all_opts(b"\x1b[e", DecoderOptions {})[0u64] == ti_key(KEY_KP_BEGIN, MOD_SHIFT)
+
+    // PuTTY ESC[[5~ / ESC[[6~ and Linux console F1..F5.
+    let putty = opt_all_opts(b"\x1b[[5~\x1b[[6~\x1b[[A", DecoderOptions {})
+    assert putty.len() == 3u64
+    assert putty[0u64] == ti_key(KEY_PAGE_UP, 0u8)
+    assert putty[1u64] == ti_key(KEY_PAGE_DOWN, 0u8)
+    assert putty[2u64] == ti_key(KEY_F1, 0u8)
+
+    // Old-style modifier-in-p0 letter keys: CSI 5A is Ctrl+Up, CSI 3A is Alt+Up.
+    let mods = opt_all_opts(b"\x1b[5A\x1b[3A\x1b[5D", DecoderOptions {})
+    assert mods.len() == 3u64
+    assert mods[0u64] == ti_key(KEY_UP, MOD_CTRL)
+    assert mods[1u64] == ti_key(KEY_UP, MOD_ALT)
+    assert mods[2u64] == ti_key(KEY_LEFT, MOD_CTRL)
+
+    // xterm modifyOtherKeys CSI 27;mods;code~: C0/DEL map to functional keys; private-use
+    // scalars 57344..57347 stay typed characters, as in OpenTUI's conformance suite.
+    let codes = opt_all_opts(b"\x1b[27;5;57344~\x1b[27;5;57345~\x1b[27;5;57346~\x1b[27;5;57347~\x1b[27;2;127~\x1b[27;5;27~\x1b[27;5;13~\x1b[27;5;9~\x1b[27;5;8~", DecoderOptions {})
+    assert codes.len() == 9u64
+    assert codes[0u64] == ti_typed(57344u32, MOD_CTRL)
+    assert codes[1u64] == ti_typed(57345u32, MOD_CTRL)
+    assert codes[2u64] == ti_typed(57346u32, MOD_CTRL)
+    assert codes[3u64] == ti_typed(57347u32, MOD_CTRL)
+    assert codes[4u64] == ti_key(KEY_BACKSPACE, MOD_SHIFT)
+    assert codes[5u64] == ti_key(KEY_ESCAPE, MOD_CTRL)
+    assert codes[6u64] == ti_key(KEY_ENTER, MOD_CTRL)
+    assert codes[7u64] == ti_key(KEY_TAB, MOD_CTRL)
+    assert codes[8u64] == ti_key(KEY_BACKSPACE, MOD_CTRL)
+}
+
+test "opentui parity DecoderOptions: menu, lock mods, eight-bit meta, Kitty code preservation" {
+    let d_menu: Decoder = decoder()
+    assert next_event(b"\x1b[29~", mut d_menu, true) == ti_key(KEY_F1 + 15u32, 0u8)
+    d_menu.reset(false)
+    assert next_event_with_options(b"\x1b[29~", mut d_menu, true, DecoderOptions { menu_on_29: true }) == ti_key(KEY_MENU, 0u8)
+    let d_menu2: Decoder = decoder_with_options(DecoderOptions { menu_on_29: true })
+    assert next_event(b"\x1b[29~", mut d_menu2, true) == ti_key(KEY_MENU, 0u8)
+
+    let lock_default = opt_all_opts(b"\x1b[97;65u\x1b[97;129u", DecoderOptions {})
+    assert lock_default[0u64] == ti_typed(97u32, 0u8)
+    assert lock_default[1u64] == ti_typed(97u32, 0u8)
+    let lock_keep = opt_all_opts(b"\x1b[97;65u\x1b[97;129u", DecoderOptions { keep_lock_mods: true })
+    assert lock_keep[0u64] == ti_typed(97u32, MOD_CAPS_LOCK)
+    assert lock_keep[1u64] == ti_typed(97u32, MOD_NUM_LOCK)
+
+    let meta_default = opt_all_opts(b"\xe1", DecoderOptions {})
+    assert meta_default.len() == 1u64 && (meta_default[0u64] is Event.Unknown { .. })
+    let meta_on = opt_all_opts(b"\xe1\x81", DecoderOptions { eight_bit_meta: true })
+    assert meta_on.len() == 2u64
+    assert meta_on[0u64] == ti_typed(97u32, MOD_ALT)
+    assert meta_on[1u64] == ti_typed(97u32, MOD_CTRL | MOD_ALT)
+
+    // preserve_kitty_code keeps key 97 instead of associated text 'h' and records the raw text span.
+    let raw: [u8] = b"\x1b[97;1;104:105u"
+    let d_keep: Decoder = decoder_with_options(DecoderOptions { preserve_kitty_code: true })
+    let ev: Event = next_event(raw, mut d_keep, true)
+    assert ev == Event.Key { code: 97u32, mods: 0u8, kind: KEY_PRESS, key: 97u32, us_key: Option<u32>.None }
+    assert d_keep.last_text_start == 7u64 && d_keep.last_text_end == 14u64
+    assert d_keep.last_text.off == 7u32 && d_keep.last_text.len == 7u32
+    assert std.bytes.eq(raw[d_keep.last_text_start..d_keep.last_text_end], b"104:105")
+
+    // esc_timeout_ns drives the decoder deadline.
+    let d_time: Decoder = Decoder.with_options(DecoderOptions { esc_timeout_ns: 777u64 })
+    assert next_event_at(b"\x1b", mut d_time, false, 10u64) == Event.None
+    assert decoder_deadline(d_time, 1u64, false, 10u64) == 787u64
+}
+
+test "opentui parity Decoder reset, raw spans, discarded counts, and CPR metadata" {
+    let d: Decoder = Decoder.with_options(DecoderOptions { preserve_kitty_code: true, menu_on_29: true })
+    d.form.us_keys = true
+    d.form.held_buttons = 3u8
+    let raw: [u8] = b"\x1b[A"
+    let ev: Event = next_event(raw, mut d, true)
+    assert ev == Event.Key { code: KEY_UP, mods: 0u8, kind: KEY_PRESS, key: KEY_UP, us_key: Option<u32>.Some(KEY_UP) }
+    assert d.last_start == 0u64 && d.last_end == 3u64
+    assert d.last_span.off == 0u32 && d.last_span.len == 3u32
+    assert d.last_raw_protocol == 1u8 && !d.last_is_cpr
+
+    d.reset(false)
+    assert d.at == 0u64 && d.scan == 0u64 && (d.mode is InputMode.Key)
+    assert d.form.held_buttons == 0u8 && d.form.us_keys
+    assert d.options.preserve_kitty_code && d.options.menu_on_29
+    assert d.last_start == 0u64 && d.last_end == 0u64 && d.last_span.len == 0u32 && d.last_raw_protocol == 0u8
+
+    // keep_reply resumes an unfinished control string across reset.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("\u{1b}]11;rgb:f/")
+    let d2: Decoder = decoder()
+    assert next_event_at(buf.view_of(), mut d2, false, 0u64) == Event.None
+    assert d2.mode is InputMode.String { .. }
+    d2.reset(true)
+    assert d2.mode is InputMode.String { .. }
+    buf.push_str("f/f\u{07}")
+    let bg: Event = next_event_at(buf.view_of(), mut d2, false, 0u64)
+    assert bg == Event.Background { light: true, rgb: Option<u32>.Some(0xffffff) }
+    assert d2.mode is InputMode.Key
+
+    // Protocol classification for each escape family.
+    let d_key: Decoder = decoder()
+    let _ = next_event(b"A", mut d_key, true)
+    assert d_key.last_raw_protocol == 0u8 && d_key.last_start == 0u64 && d_key.last_end == 1u64
+    let d_ss3: Decoder = decoder()
+    let _ = next_event(b"\x1bOA", mut d_ss3, true)
+    assert d_ss3.last_raw_protocol == 2u8 && d_ss3.last_end == 3u64
+    let d_osc: Decoder = decoder()
+    let _ = next_event(b"\x1b]11;rgb:f/f/f\x07", mut d_osc, true)
+    assert d_osc.last_raw_protocol == 3u8
+    let d_dcs: Decoder = decoder()
+    let _ = next_event(b"\x1bP>|kitty(0.40.1)\x1b\\", mut d_dcs, true)
+    assert d_dcs.last_raw_protocol == 4u8
+    let d_apc: Decoder = decoder()
+    let apc_ev: Event = next_event(b"\x1b_Gi=31337;OK\x1b\\", mut d_apc, true)
+    assert (apc_ev is Event.Unknown { .. }) && d_apc.last_raw_protocol == 5u8
+
+    // Two-byte escape prefixes classify by family and never read past the slice.
+    assert ti_raw_protocol_at(b"\x1b[", 0u64, 2u64) == 1u8
+    assert ti_raw_protocol_at(b"\x1bO", 0u64, 2u64) == 2u8
+    assert ti_raw_protocol_at(b"\x1b]", 0u64, 2u64) == 3u8
+    assert ti_raw_protocol_at(b"\x1bP", 0u64, 2u64) == 4u8
+    assert ti_raw_protocol_at(b"\x1b_", 0u64, 2u64) == 5u8
+    assert ti_raw_protocol_at(b"\x1b", 0u64, 1u64) == 0u8
+    assert ti_raw_protocol_at(b"\x1b", 0u64, 2u64) == 0u8
+    assert ti_raw_protocol_at(b"\x1b[", 0u64, 1u64) == 0u8
+
+    // CPR unknown events set last_is_cpr; ordinary unknown CSI does not.
+    let d_cpr: Decoder = decoder()
+    d_cpr.form.expect_cpr = true
+    let cpr_ev: Event = next_event(b"\x1b[12;34R", mut d_cpr, true)
+    assert (cpr_ev is Event.Unknown { .. }) && d_cpr.last_is_cpr
+    let d_unk: Decoder = decoder()
+    let _ = next_event(b"\x1b[?999z", mut d_unk, true)
+    assert !d_unk.last_is_cpr
+
+    // Overlong CSI is drained once and counted; an overflowing OSC string counts too.
+    let long_csi: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+    long_csi.push_str("\u{1b}[")
+    for _i in 0u64..300u64 { long_csi.push_byte(49u8) }
+    long_csi.push_byte(126u8)
+    let d_long: Decoder = decoder()
+    let long_ev: Event = next_event(long_csi.view_of(), mut d_long, true)
+    assert (long_ev is Event.Unknown { .. })
+    assert d_long.discarded_count == 1u64 && d_long.last_end == long_csi.len()
+    let long_osc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    long_osc.push_str("\u{1b}]11;")
+    for _i in 0u64..140u64 { long_osc.push_byte(97u8) }
+    long_osc.push_str("\u{1b}\\")
+    let d_osc_long: Decoder = decoder()
+    let osc_long_ev: Event = next_event(long_osc.view_of(), mut d_osc_long, true)
+    assert (osc_long_ev is Event.Unknown { .. }) && d_osc_long.discarded_count == 1u64
+}
+
+test "opentui parity streaming paste chunks, flags, ETX payload, and InputStream reset" {
+    let d: Decoder = decoder_with_options(DecoderOptions { streaming_paste: true })
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("\u{1b}[200~hel")
+    let e1: Event = next_event_at(buf.view_of(), mut d, false, 0u64)
+    assert e1 is Event.Paste { .. }
+    assert d.paste_flags == PASTE_START
+    match e1 {
+        Event.Paste { span } => assert span.off == 6u32 && span.len == 3u32,
+        _ => assert false,
+    }
+    assert d.mode is InputMode.Paste { .. }
+
+    buf.push_str("lo\u{03}")
+    let e2: Event = next_event_at(buf.view_of(), mut d, false, 0u64)
+    assert e2 is Event.Paste { .. }
+    assert d.paste_flags == 0u8
+    match e2 {
+        Event.Paste { span } => assert span.off == 9u32 && span.len == 3u32,
+        _ => assert false,
+    }
+
+    buf.push_str("\u{1b}[20")
+    assert next_event_at(buf.view_of(), mut d, false, 0u64) == Event.None
+    assert d.mode is InputMode.Paste { .. }
+
+    buf.push_str("1~Z")
+    let e3: Event = next_event_at(buf.view_of(), mut d, false, 0u64)
+    assert e3 is Event.Paste { .. }
+    assert d.paste_flags == PASTE_END
+    assert d.mode is InputMode.Key
+    let e4: Event = next_event_at(buf.view_of(), mut d, false, 0u64)
+    assert e4 == ti_typed(90u32, 0u8)
+    assert d.paste_flags == 0u8
+
+    // InputStream options, decode_with_options, reset keep_reply and full reset.
+    let s: InputStream = input_stream_with_options(DecoderOptions { menu_on_29: true })
+    assert s.cursor.options.menu_on_29
+    let menu_raw: [u8] = b"\x1b[29~"
+    assert decode_with_options(mut s, menu_raw, 100u64, DecoderOptions { menu_on_29: false }) == ti_key(KEY_F1 + 15u32, 0u8)
+    assert !s.cursor.options.menu_on_29
+
+    let s2: InputStream = input_stream()
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    sb.push_str("\u{1b}]11;rgb:f/")
+    assert opt_decode_stream(mut s2, sb, 50u64) == Event.None
+    let old_deadline: u64 = s2.deadline
+    assert old_deadline != 0u64 && s2.observed == 11u64
+    s2.reset(true)
+    assert s2.observed == 0u64 && s2.deadline == old_deadline
+    assert s2.cursor.mode is InputMode.String { .. }
+    sb.push_str("f/f\u{07}")
+    let bg: Event = opt_decode_stream(mut s2, sb, 60u64)
+    assert bg == Event.Background { light: true, rgb: Option<u32>.Some(0xffffff) }
+    assert s2.deadline == 0u64
+
+    let s3: InputStream = input_stream()
+    let sb3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    sb3.push_str("\u{1b}]11;rgb:f/")
+    assert opt_decode_stream(mut s3, sb3, 50u64) == Event.None
+    s3.reset(false)
+    assert s3.observed == 0u64 && s3.deadline == 0u64 && (s3.cursor.mode is InputMode.Key)
+    assert decode(mut s3, b"Z", 60u64) == ti_typed(90u32, 0u8)
+}
+
+test "opentui parity new terminal reply framing owns full payloads" {
+    assert opt_unknown_then_key("\u{1b}P1+r4d73=2570312573\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}P1+r4D73=2570312573\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}Pforeign\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}]99;i=opentui-notifications:p=?;p=title,body\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}]1337;Capabilities=T2NoH\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}]7501;?\u{1b}\\")
+    assert opt_unknown_then_key("\u{1b}_Gi=31337;OK\u{1b}\\")
+
+    let tc_ok = opt_all(b"\x1bP1+r5463=382f382f38\x1b\\")
+    assert tc_ok.len() == 1u64 && tc_ok[0u64] == Event.Truecolor
+    let tc_empty = opt_all(b"\x1bP1+r5463\x1b\\")
+    assert tc_empty.len() == 1u64 && tc_empty[0u64] == Event.Truecolor
+    let tc_bad = opt_all(b"\x1bP1+r5463=nothex\x1b\\")
+    assert tc_bad.len() == 1u64 && (tc_bad[0u64] is Event.Unknown { .. })
+}
+
+test "opentui parity Caps explicit width inference, CPR pair, and width selection" {
+    assert term_explicit_width_supported("kitty", "0.40.0")
+    assert !term_explicit_width_supported("kitty", "0.39.1")
+    assert term_explicit_width_supported("xterm-kitty", "0.40.0")
+    assert term_explicit_width_supported("foot", "1.21.0")
+    assert !term_explicit_width_supported("foot", "1.20.9")
+    assert !term_explicit_width_supported("xterm", "1.21.0")
+    assert term_scaled_text_supported("kitty", "0.40.0")
+    assert !term_scaled_text_supported("foot", "1.21.0")
+
+    let kc: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        program: Option<str>.Some("kitty"),
+        program_version: Option<str>.Some("0.40.1"),
+    })
+    assert kc.explicit_width && kc.scaled_text
+    let kold: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        program: Option<str>.Some("kitty"),
+        program_version: Option<str>.Some("0.39.1"),
+    })
+    assert !kold.explicit_width && !kold.scaled_text
+    let kforced: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        program: Option<str>.Some("kitty"),
+        program_version: Option<str>.Some("0.40.1"),
+        force_explicit_width: Option<bool>.Some(false),
+    })
+    assert kforced.explicit_width_disabled && !kforced.explicit_width && !kforced.scaled_text
+    let kforced_on: Caps = caps_from_term_env(Env { term_name: "xterm-256color", force_explicit_width: Option<bool>.Some(true) })
+    assert kforced_on.explicit_width && !kforced_on.scaled_text
+
+    let cpr: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert !apply_explicit_width_cpr(mut cpr, 1u16, 2u16)
+    assert !cpr.explicit_width && !cpr.scaled_text
+    assert apply_explicit_width_cpr(mut cpr, 2u16, 2u16)
+    assert cpr.explicit_width && !cpr.scaled_text
+    assert apply_explicit_width_cpr(mut cpr, 2u16, 3u16)
+    assert cpr.explicit_width && cpr.scaled_text
+    assert apply_explicit_width_cpr(mut cpr, 2u16, 2u16)
+    assert cpr.explicit_width && !cpr.scaled_text
+
+    // apply_explicit_width_cpr mutates and returns whether anything changed.
+    let pair: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert apply_explicit_width_cpr(mut pair, 2u16, 3u16)
+    assert pair.explicit_width && pair.scaled_text
+    assert !apply_explicit_width_cpr(mut pair, 2u16, 3u16)
+    assert !pair.apply_explicit_width_cpr(2u16, 3u16)
+
+    let tw: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert tw.apply_term_width("kitty", "0.40.1")
+    assert tw.explicit_width && tw.scaled_text
+    assert !tw.apply_term_width("kitty", "0.40.1")
+    let infer: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    infer.term_name = "foot"
+    infer.term_version = "1.21.0"
+    assert infer.infer_explicit_width()
+    assert infer.explicit_width && !infer.scaled_text
+    infer.force_width = Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Wcwidth)
+    assert infer.select_width_method() == ui.tokens.WidthMethod.Wcwidth
+}
+
+test "opentui parity caps environment overrides and OPENTUI_* variables" {
+    let n9: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        notification_protocol: Option<str>.Some("osc9"),
+    })
+    assert n9.notify is NotifyProto.Osc9 && n9.notifications
+    assert n9.notify_override == Option<NotifyProto>.Some(NotifyProto.Osc9)
+    let _ = n9.apply_reply_raw(b"\x1bP>|ghostty 1.3.1\x1b\\")
+    assert n9.notify is NotifyProto.Osc9
+    let ndis: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        notification_protocol: Option<str>.Some("none"),
+    })
+    assert ndis.notifications_disabled && !ndis.notifications && ndis.notify is NotifyProto.None
+    let _ = ndis.apply_reply_raw(b"\x1b]99;i=opentui-notifications:p=?;p=title,body\x1b\\")
+    assert ndis.notify is NotifyProto.None && !ndis.notifications
+    let noff: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        program: Option<str>.Some("kitty"),
+        notifications: Option<str>.Some("0"),
+    })
+    assert noff.notifications_disabled && !noff.notifications && noff.notify is NotifyProto.None
+    let gfx: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        graphics: Option<str>.Some("0"),
+        image_protocol: Option<str>.Some("kitty"),
+    })
+    assert gfx.graphics_disabled && gfx.image_protocol is ImageProtocol.Kitty
+    let _ = gfx.apply_reply_raw(b"\x1b[?62;4c\x1b_Gi=31337;OK\x1b\\")
+    assert !gfx.sixel && !gfx.kitty_graphics && gfx.reply_settled
+    assert gfx.resolve_image_protocol() is ImageProtocol.Blocks
+    let vte: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        vte_version: Option<str>.Some("5202"),
+    })
+    assert vte.osc8
+    let vte_old: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        vte_version: Option<str>.Some("5201"),
+    })
+    assert !vte_old.osc8
+    let feat: Caps = caps_from_term_env(Env {
+        term_name: "xterm-256color",
+        term_features: Option<str>.Some("T2NoH"),
+    })
+    assert feat.notify is NotifyProto.Osc9 && feat.notifications
+    assert term_name_notify_protocol("MyApple_Terminal") is NotifyProto.Osc9
+    assert term_name_notify_protocol("custom Terminal.app host") is NotifyProto.Osc9
+    assert term_name_notify_protocol("APPLE_TERMINAL") is NotifyProto.Osc9
+    assert term_name_notify_protocol("WezTerm") is NotifyProto.Osc777
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Env.Test.set("OPENTUI_FORCE_TRUECOLOR", "1")
+        std.sys.Env.Test.set("OPENTUI_FORCE_EXPLICIT_WIDTH", "1")
+        std.sys.Env.Test.set("OPENTUI_GRAPHICS", "0")
+        std.sys.Env.Test.set("OPENTUI_IMAGE_PROTOCOL", "sixel")
+        std.sys.Env.Test.set("OPENTUI_NOTIFICATION_PROTOCOL", "osc777")
+        std.sys.Env.Test.set("OPENTUI_NOTIFICATIONS", "1")
+        std.sys.Env.Test.set("OPENTUI_FORCE_WCWIDTH", "1")
+        let on: Caps = caps_from_env()
+        assert on.color == ColorDepth.Truecolor
+        assert on.explicit_width && !on.explicit_width_disabled
+        assert on.graphics_disabled && on.image_protocol is ImageProtocol.Sixel
+        assert on.notify is NotifyProto.Osc777 && on.notifications
+        assert on.force_width == Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Wcwidth)
+        assert on.width_method == ui.tokens.WidthMethod.Wcwidth
+        std.sys.Env.Test.set("OPENTUI_FORCE_EXPLICIT_WIDTH", "false")
+        std.sys.Env.Test.set("OPENTUI_NOTIFICATION_PROTOCOL", "none")
+        std.sys.Env.Test.set("OPENTUI_NOTIFICATIONS", "0")
+        std.sys.Env.Test.unset("OPENTUI_FORCE_WCWIDTH")
+        let off: Caps = caps_from_env()
+        assert off.explicit_width_disabled && !off.explicit_width
+        assert off.notifications_disabled && !off.notifications && off.notify is NotifyProto.None
+        std.sys.Env.Test.unset("OPENTUI_FORCE_TRUECOLOR")
+        std.sys.Env.Test.unset("OPENTUI_FORCE_EXPLICIT_WIDTH")
+        std.sys.Env.Test.unset("OPENTUI_GRAPHICS")
+        std.sys.Env.Test.unset("OPENTUI_IMAGE_PROTOCOL")
+        std.sys.Env.Test.unset("OPENTUI_NOTIFICATION_PROTOCOL")
+        std.sys.Env.Test.unset("OPENTUI_NOTIFICATIONS")
+    }
+
+    provide { std.sys.Env.Test } {
+        let rem: Caps = caps_from_remote_env(Env {
+            term_name: "xterm-256color",
+            graphics: Option<str>.Some("false"),
+            image_protocol: Option<str>.Some("kitty"),
+            notification_protocol: Option<str>.Some("osc9"),
+            notifications: Option<str>.Some("1"),
+        })
+        assert rem.remote && rem.graphics_disabled && rem.image_protocol is ImageProtocol.Kitty
+        assert rem.notify is NotifyProto.Osc9 && rem.notifications
+    }
+}
+
+test "opentui parity Caps.apply_reply_raw parses all reply families and graphics resets" {
+    let c: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    raw.push_str("\u{1b}P>|kitty(0.40.1)\u{1b}\\")
+    raw.push_str("\u{1b}P1+r4d73=2570312573\u{1b}\\")
+    raw.push_str("\u{1b}P1+r5463=382f382f38\u{1b}\\")
+    raw.push_str("\u{1b}[?62;4c")
+    raw.push_str("\u{1b}[?1004;2$$y\u{1b}[?1016;2$$y\u{1b}[?2004;1$$y\u{1b}[?2026;1$$y\u{1b}[?2031;2$$y")
+    raw.push_str("\u{1b}[?1u")
+    raw.push_str("\u{1b}_Gi=31337;OK\u{1b}\\")
+    raw.push_str("\u{1b}]7501;?\u{1b}\\")
+    assert c.apply_reply_raw(raw.view_of())
+    assert c.from_xtversion && c.kind is Kind.Kitty
+    assert c.term_name == "kitty" && c.term_version == "0.40.1"
+    assert c.explicit_width && c.scaled_text
+    assert c.kitty_graphics && c.kitty_graphics_queried
+    assert c.sixel && c.sixel_queried && c.reply_settled
+    assert c.sync && c.focus_tracking && c.sgr_pixels && c.bracketed_paste && c.color_scheme_updates
+    assert c.osc52_support is Support.Supported && c.osc52
+    assert c.program_status
+    assert c.color == ColorDepth.Truecolor
+    assert c.notify is NotifyProto.Osc99 && c.notifications
+
+    // XTVERSION resets identity graphics unless a direct query recorded support.
+    let g: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = g.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\")
+    assert g.kitty_graphics && !g.sixel
+    let _ = g.apply_reply_raw(b"\x1bP>|unknown(1.0)\x1b\\")
+    assert !g.kitty_graphics && !g.sixel
+    let _ = g.apply_reply_raw(b"\x1b[?62;4c\x1bP>|unknown(1.0)\x1b\\")
+    assert g.sixel && g.sixel_queried && !g.kitty_graphics
+
+    // Kitty keyboard flag reply revives a disabled Kitty keyboard config.
+    let vsc: Caps = caps_from_term_env(Env { term_name: "xterm-256color", program: Option<str>.Some("vscode") })
+    assert !vsc.kitty_keyboard
+    let _ = vsc.apply_reply_raw(b"\x1b[?3u")
+    assert vsc.kitty_keyboard
+
+    // DECRPM 2027 drives width selection; tmux and disabled graphics suppress image support.
+    let w: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = w.apply_reply_raw(b"\x1b[?2027;4$y")
+    assert w.mode_2027 == 4u8 && !w.grapheme_clusters
+    assert w.width_method == ui.tokens.WidthMethod.Wcwidth
+    let _ = w.apply_reply_raw(b"\x1b[?2027;2$y")
+    assert w.mode_2027 == 2u8 && w.grapheme_clusters && w.width_method == ui.tokens.WidthMethod.Unicode
+
+    let tm: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = tm.apply_reply_raw(b"\x1bP>|tmux 3.7b\x1b\\\x1b[?62;4c\x1b_Gi=31337;OK\x1b\\")
+    assert tm.mux is Mux.Tmux && !tm.sixel && !tm.kitty_graphics && tm.reply_settled
+
+    // OSC notification query and iTerm feature query heuristics; Zellij ignores 1337.
+    let n: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = n.apply_reply_raw(b"\x1b]99;i=opentui-notifications:p=?;p=title,body:o=always\x1b\\")
+    assert n.notify is NotifyProto.Osc99 && n.notifications
+    let n2: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = n2.apply_reply_raw(b"\x1b]1337;Capabilities=T2NoH\x1b\\")
+    assert n2.notify is NotifyProto.Osc9 && n2.notifications
+    let zj: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = zj.apply_reply_raw(b"\x1bP>|Zellij(0.44.1)\x1b\\\x1b]1337;Capabilities=T2NoH\x1b\\")
+    assert zj.mux is Mux.Zellij && zj.notify is NotifyProto.None
+
+    // CPR pair: first startup report consumed, next two row-2 reports probe explicit width.
+    let p: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = p.apply_reply_raw(b"\x1b[7;11R\x1b[2;2R\x1b[2;3R")
+    assert p.cpr_startup_seen && p.explicit_width && p.scaled_text
+    assert p.explicit_width_probe_first_col == 0u16
+    let _ = p.apply_reply_raw(b"\x1b[2;2R\x1b[2;2R")
+    assert p.explicit_width && !p.scaled_text
+    let lone: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = lone.apply_reply_raw(b"\x1b[1;5R")
+    assert lone.cpr_startup_seen && !lone.explicit_width
+
+    // XTGETTCAP Ms and truecolor queries.
+    let tc: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    let _ = tc.apply_reply_raw(b"\x1bP1+r4D73=1B5D35323B25703125733B257032257307\x1b\\\x1bP1+r524742=38\x1b\\")
+    assert tc.osc52_support is Support.Supported && tc.osc52 && tc.color == ColorDepth.Truecolor
+    let scr: Caps = caps_from_term_env(Env { term_name: "screen-256color", has_sty: true })
+    let _ = scr.apply_reply_raw(b"\x1bP1+r524742=38\x1b\\")
+    assert scr.color == ColorDepth.C256
+}
+
+test "opentui parity Caps sync policy, image protocol resolution, and clipboard optimism" {
+    let s: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert s.should_sync_output(false) && s.should_sync_output(true)
+    s.sync_mode = SyncOutputMode.Never
+    assert !s.should_sync_output(false)
+    s.sync_mode = SyncOutputMode.Always
+    assert s.should_sync_output(true)
+    s.sync_mode = SyncOutputMode.Auto
+    s.mux = Mux.Tmux
+    assert !s.should_sync_output(true) && s.should_sync_output(false)
+    s.mux = Mux.None
+    s.remote = true
+    s.reply_settled = true
+    s.sync = false
+    assert !s.should_sync_output(false)
+    s.sync = true
+    assert s.should_sync_output(true)
+    s.mux = Mux.Zellij
+    assert !s.should_sync_output(true)
+
+    let r: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.kitty_graphics = true
+    assert r.resolve_image_protocol() is ImageProtocol.Kitty
+    r.from_xtversion = true
+    r.term_name = "xterm.js"
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.sixel = true
+    assert r.resolve_image_protocol() is ImageProtocol.Sixel
+    r.mux = Mux.Tmux
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.mux = Mux.None
+    r.graphics_disabled = true
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.graphics_disabled = false
+    r.image_protocol = ImageProtocol.Kitty
+    assert r.resolve_image_protocol() is ImageProtocol.Kitty
+    r.mux = Mux.Tmux
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.mux = Mux.None
+    r.image_protocol = ImageProtocol.Sixel
+    r.sixel = false
+    r.from_xtversion = true
+    r.term_name = "kitty"
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.term_name = "ghostty"
+    assert r.resolve_image_protocol() is ImageProtocol.Sixel
+    r.from_xtversion = false
+    r.term_name = "Apple_Terminal"
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+    r.image_protocol = ImageProtocol.Blocks
+    assert r.resolve_image_protocol() is ImageProtocol.Blocks
+
+    let cb: Caps = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert cb.can_write_clipboard()
+    cb.osc52_support = Support.Supported
+    assert cb.can_write_clipboard()
+    cb.osc52_support = Support.Unsupported
+    assert !cb.can_write_clipboard()
+}
+
+test "opentui parity extended capability probe and option gating" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    write_caps_probe_extended(mut out, ExtendedProbeOptions {})
+    let got: str = opt_text(out)
+    let want: str = "\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\\u{1b}[6n\u{1b}[?1004$$p\u{1b}[?1016$$p\u{1b}[?2004$$p\u{1b}[?2026$$p\u{1b}[?2027$$p\u{1b}[?2031$$p\u{1b}P+q524742\u{1b}\\\u{1b}P+q5463\u{1b}\\\u{1b}P+q4d73\u{1b}\\\u{1b}[>q\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}[?2;1;0S\u{1b}[s\u{1b}[2H\u{1b}]66;w=1; \u{1b}\\\u{1b}[6n\u{1b}[2H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}[u\u{1b}]99;i=opentui-notifications:p=?;\u{1b}\\\u{1b}]1337;Capabilities\u{1b}\\\u{1b}]7501;?\u{1b}\\\u{1b}[?u\u{1b}[c"
+    assert got == want
+
+    // Disabling every group emits nothing.
+    let empty: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_caps_probe_extended(mut empty, ExtendedProbeOptions {
+        mouse: false, graphics: false, sixel: false, explicit_width: false,
+        notifications: false, osc10: false, osc11: false, decrqm: false,
+        xtgettcap: false, xtversion: false, cursor_position: false,
+        kitty: false, da1: false,
+    })
+    assert empty.len() == 0u64
+
+    // probes=false leaves only the Kitty keyboard query, and da1=false drops the sentinel.
+    let kq: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_caps_probe_extended(mut kq, ExtendedProbeOptions { probes: false, da1: false })
+    assert opt_text(kq) == "\u{1b}[?u"
+    let no_sentinel: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_caps_probe_extended(mut no_sentinel, ExtendedProbeOptions { probes: false, kitty: false, da1_sentinel: false })
+    assert no_sentinel.len() == 0u64
+
+    let partial: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_caps_probe_extended(mut partial, ExtendedProbeOptions {
+        osc10: false, mouse: false, kitty: false, da1: false,
+    })
+    let p: str = opt_text(partial)
+    assert !opt_has(p, "\u{1b}]10;?") && opt_has(p, "\u{1b}]11;?")
+    assert !opt_has(p, "1016$$p") && opt_has(p, "1004$$p")
+    assert !opt_has(p, "\u{1b}[?u") && !opt_has(p, "\u{1b}[c")
+}
+
+test "opentui parity SGR blink hidden overline and OSC encoders" {
+    // SGR on and off codes 5/25, 8/28, 53/55.
+    let e: Encoder = new_encoder(false)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let only3: Attr = attr_with(attr_with(ATTR_BLINK, ATTR_HIDDEN), ATTR_OVERLINE)
+    write_sgr(mut e, pack_cell_a(65u32, only3, 1u8), BLANK_B, mut out)
+    assert opt_text(out) == "\u{1b}[0;5;8;53m"
+
+    let e2: Encoder = new_encoder(false)
+    let out2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let all: Attr = Attr { bits: ATTR_BOLD.bits | ATTR_DIM.bits | ATTR_ITALIC.bits | ATTR_UNDERLINE.bits | ATTR_BLINK.bits | ATTR_REVERSE.bits | ATTR_HIDDEN.bits | ATTR_STRIKE.bits | ATTR_UNDERCURL.bits | ATTR_OVERLINE.bits }
+    write_sgr(mut e2, pack_cell_a(65u32, all, 1u8), BLANK_B, mut out2)
+    assert opt_has(opt_text(out2), "\u{1b}[0;1;2;3;4;5;7;8;9;53;4:3m")
+    out2.clear()
+    let keep: Attr = Attr { bits: ATTR_BOLD.bits | ATTR_DIM.bits | ATTR_ITALIC.bits | ATTR_UNDERLINE.bits | ATTR_REVERSE.bits | ATTR_STRIKE.bits | ATTR_UNDERCURL.bits }
+    write_sgr(mut e2, pack_cell_a(66u32, keep, 1u8), BLANK_B, mut out2)
+    assert opt_text(out2) == "\u{1b}[25;28;55m"
+
+    // OSC 22 mouse pointer and reset.
+    let mp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_mouse_pointer(mut mp, "pointer")
+    write_mouse_pointer_reset(mut mp)
+    assert opt_text(mp) == "\u{1b}]22;pointer\u{1b}\\\u{1b}]22;\u{1b}\\"
+
+    // OSC 0 title.
+    let t0: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_title_osc0(mut t0, "hello")
+    assert opt_text(t0) == "\u{1b}]0;hello\u{07}"
+
+    // OSC 7501 program status, clear, query and OSC 7577 resume.
+    let ps: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_program_status(mut ps, "p1", "app", "blocked", "permission", Option<u8>.Some(42u8), "Hello", "Done")
+    assert opt_text(ps) == "\u{1b}]7501;state=blocked:id=p1:kind=permission:progress=42:app=app:title=SGVsbG8=:msg=RG9uZQ==\u{1b}\\"
+    ps.clear()
+    write_program_status(mut ps, "", "", "idle", "", Option<u8>.None, "", "")
+    assert opt_text(ps) == "\u{1b}]7501;state=idle\u{1b}\\"
+    ps.clear()
+    write_program_status_clear(mut ps, "p1")
+    assert opt_text(ps) == "\u{1b}]7501;state=clear:id=p1\u{1b}\\"
+    ps.clear()
+    write_program_status_query(mut ps)
+    assert opt_text(ps) == "\u{1b}]7501;?\u{1b}\\"
+    ps.clear()
+    write_program_resume(mut ps, 1234u64, 1700000000u64, false, "/tmp", ["a", "b c"], "deadbeef")
+    assert opt_text(ps) == "\u{1b}]7577;pid=1234:time=1700000000:argv=YQ==,YiBj:cwd=L3RtcA==:mac=deadbeef\u{1b}\\"
+    ps.clear()
+    write_program_resume(mut ps, 1234u64, 1700000000u64, true, "", [], "")
+    assert opt_text(ps) == "\u{1b}]7577;pid=1234:time=1700000000:clear=1\u{1b}\\"
+    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_program_resume_body(mut rb, 1234u64, 1700000000u64, false, "/tmp", ["a", "b c"])
+    assert opt_text(rb) == "pid=1234:time=1700000000:argv=YQ==,YiBj:cwd=L3RtcA=="
+
+    // OSC 8 link open with optional id, sanitized URL, and close.
+    let lk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_link_open(mut lk, 0u32, "https://example.com/x")
+    write_link_open(mut lk, 7u32, "https://example.com/y")
+    write_link_close(mut lk)
+    assert opt_text(lk) == "\u{1b}]8;;https://example.com/x\u{1b}\\\u{1b}]8;id=7;https://example.com/y\u{1b}\\\u{1b}]8;;\u{1b}\\"
+    lk.clear()
+    write_link_open(mut lk, 0u32, "https://x/\u{1b}]52;c;YQ==\u{07}\u{9c}y")
+    assert opt_text(lk) == "\u{1b}]8;;https://x/]52;c;YQ==y\u{1b}\\"
+
+    // Notification custom prefix only affects OSC 99 ids; optional titles omit OSC 777 title field.
+    let nf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    assert write_notification_with_prefix(mut nf, NotifyProto.Osc99, Mux.None, "custom", Option<str>.Some("T"), "hi", 42u64)
+    assert opt_text(nf) == "\u{1b}]99;i=custom-42:p=title:e=1:d=0;VA==\u{1b}\\\u{1b}]99;i=custom-42:p=body:e=1:d=1;aGk=\u{1b}\\"
+    let none_n: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    assert !write_notification_with_prefix(mut none_n, NotifyProto.None, Mux.None, "x", Option<str>.Some("T"), "hi", 1u64)
+    assert none_n.len() == 0u64
+    let n777_none: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    assert write_notification_with_prefix(mut n777_none, NotifyProto.Osc777, Mux.None, "p", Option<str>.None, "hi", 1u64)
+    assert opt_text(n777_none) == "\u{1b}]777;notify;hi;\u{1b}\\"
+    let n777_empty: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    assert write_notification_with_prefix(mut n777_empty, NotifyProto.Osc777, Mux.None, "p", Option<str>.Some(""), "hi", 1u64)
+    assert opt_text(n777_empty) == "\u{1b}]777;notify;;hi\u{1b}\\"
+    let n99_none: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    assert write_notification_with_prefix(mut n99_none, NotifyProto.Osc99, Mux.None, "p", Option<str>.None, "hi", 5u64)
+    assert opt_text(n99_none) == "\u{1b}]99;i=p-5:p=body:e=1:d=1;aGk=\u{1b}\\"
+
+    // OSC 52 targets and exact sequence sizes across muxes, including GNU screen chunks.
+    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    assert write_clipboard_target(mut cb, ClipboardTarget.Primary, b"hi", Mux.None)
+    assert opt_text(cb) == "\u{1b}]52;p;aGk=\u{07}"
+    cb.clear()
+    assert write_clipboard_target(mut cb, ClipboardTarget.Secondary, b"hi", Mux.None)
+    assert opt_text(cb) == "\u{1b}]52;s;aGk=\u{07}"
+    cb.clear()
+    assert write_clipboard_target(mut cb, ClipboardTarget.Query, b"", Mux.None)
+    assert opt_text(cb) == "\u{1b}]52;q;\u{07}"
+    cb.clear()
+    assert write_clipboard_target(mut cb, ClipboardTarget.Clipboard, b"hi", Mux.Tmux)
+    assert opt_text(cb) == "\u{1b}Ptmux;\u{1b}\u{1b}]52;c;aGk=\u{07}\u{1b}\\"
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    for _i in 0u64..200u64 { payload.push_byte(97u8) }
+    let sizes: [Mux; 4] = [Mux.None, Mux.Tmux, Mux.Screen, Mux.Zellij]
+    for mux in sizes {
+        let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        assert write_clipboard_target(mut exact, ClipboardTarget.Clipboard, payload.view_of(), mux)
+        let sz: Option<u64> = clipboard_sequence_size(ClipboardTarget.Clipboard, payload.len(), mux)
+        assert sz == Option<u64>.Some(exact.len())
+    }
+    assert clipboard_sequence_size(ClipboardTarget.Clipboard, std.u32.MAX.to_u64() + 1u64, Mux.None) is .None
+
+    // write_explicit_width clamps to 7, pads, and sanitizes.
+    let o66: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_explicit_width(mut o66, 9u32, "Y")
+    assert opt_text(o66) == "\u{1b}]66;w=7;Y\u{1b}\\  "
+
+    // Euclidean quantization ties choose the lowest palette index.
+    assert rgb_to_ansi256_euclidean(255u8, 0u8, 0u8) == 9u8
+    assert rgb_to_ansi256_euclidean(0u8, 128u8, 0u8) == 2u8
+    assert rgb_to_ansi256_euclidean(255u8, 255u8, 255u8) == 15u8
+    assert rgb_to_ansi256_euclidean(95u8, 135u8, 175u8) == 67u8
+    assert rgb_to_ansi256_euclidean(58u8, 58u8, 58u8) == 237u8
+    assert rgb_to_ansi256_euclidean(48u8, 48u8, 48u8) == 236u8
+}
+
+test "opentui parity Encoder explicit_width and link id emission" {
+    let g: Grid = new_grid(8u64, 1u64)
+    let e: Encoder = new_encoder(false)
+    e.explicit_width = true
+    let _ = put_str(mut g, 0u64, 0u64, "A\u{6771}B", default_style())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let _ = diff(mut g, mut e, mut out)
+    let s: str = opt_text(out)
+    assert opt_has(s, "\u{1b}]66;w=2;\u{6771}\u{1b}\\")
+    assert opt_has(s, "A") && opt_has(s, "B")
+    assert !opt_has(s, "]66;w=1;A")
+
+    // Width-1 non-ASCII takes OSC 66, but a Kitty placeholder bypasses it.
+    let g2: Grid = new_grid(4u64, 1u64)
+    let e2: Encoder = new_encoder(false)
+    e2.explicit_width = true
+    put_char(mut g2, 0u64, 0u64, std.text.Char(0xe9u32), default_style())
+    put_char(mut g2, 1u64, 0u64, std.text.Char(0x10EEEEu32), default_style())
+    let out2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _ = diff(mut g2, mut e2, mut out2)
+    let s2: str = opt_text(out2)
+    assert opt_has(s2, "\u{1b}]66;w=1;\u{e9}\u{1b}\\")
+    assert opt_has(s2, "\u{10EEEE}") && !opt_has(s2, "]66;w=1;\u{10EEEE}")
+
+    // emit_link_ids adds id=<slot> only when enabled.
+    let g3: Grid = new_grid(4u64, 1u64)
+    let e3: Encoder = new_encoder(false)
+    e3.osc8 = true
+    e3.emit_link_ids = true
+    put_char(mut g3, 0u64, 0u64, std.text.Char('a'), default_style())
+    put_char(mut g3, 1u64, 0u64, std.text.Char('b'), default_style())
+    let slot: u64 = link_slot(mut g3, "https://example.com/id")
+    g3.next_a.set(0u64, g3.next_a.get(0u64) | (slot << FLAGS_SHIFT))
+    let out3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let _ = diff(mut g3, mut e3, mut out3)
+    let s3: str = opt_text(out3)
+    assert opt_has(s3, "\u{1b}]8;id=1;https://example.com/id\u{1b}\\")
+    assert opt_has(s3, "\u{1b}]8;;\u{1b}\\")
+    let g4: Grid = new_grid(2u64, 1u64)
+    let e4: Encoder = new_encoder(false)
+    e4.osc8 = true
+    put_char(mut g4, 0u64, 0u64, std.text.Char('a'), default_style())
+    let slot4: u64 = link_slot(mut g4, "https://example.com/plain")
+    g4.next_a.set(0u64, g4.next_a.get(0u64) | (slot4 << FLAGS_SHIFT))
+    let out4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _ = diff(mut g4, mut e4, mut out4)
+    assert !opt_has(opt_text(out4), "id=")
+}
+
+test "opentui parity SplitScrollback state, footer transitions, and viewport offsets" {
+    let s: SplitScrollback = SplitScrollback.new()
+    assert s.published_rows == 0u32 && s.tail_column == 0u32
+    s.reset(6u32)
+    assert s.published_rows == 6u32 && s.tail_column == 0u32
+    assert s.render_offset(6u32) == 6u32
+    assert s.render_offset(10u32, 2u32) == 6u32
+    assert s.render_offset(4u32, 4u32) == 0u32
+    s.note_viewport_scroll(5u32)
+    assert s.published_rows == 1u32 && s.tail_column == 0u32
+    assert s.render_offset(7u32) == 1u32
+    s.note_newline()
+    assert s.published_rows == 2u32 && s.tail_column == 0u32
+    s.publish_row(4u32, 4u32, false)
+    assert s.published_rows == 2u32 && s.tail_column == 4u32
+    s.publish_columns(1u32, 4u32)
+    assert s.published_rows == 3u32 && s.tail_column == 1u32
+    s.publish_snapshot_rows(2u32, 8u32, 4u32, true)
+    assert s.published_rows == 8u32 && s.tail_column == 0u32
+    let empty: SplitScrollback = SplitScrollback.new()
+    empty.note_newline()
+    assert empty.published_rows == 2u32 && empty.tail_column == 0u32
+    empty.publish_columns(0u32, 10u32)
+    assert empty.published_rows == 2u32 && empty.tail_column == 0u32
+    empty.publish_row(3u32, 0u32, false)
+    assert empty.published_rows == 4u32 && empty.tail_column == 1u32
+    empty.note_viewport_scroll(99u32)
+    assert empty.published_rows == 0u32 && empty.tail_column == 0u32
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_split_scroll_down(mut out, 3u32)
+    assert opt_text(out) == "\u{1b}[3T"
+    out.clear()
+    write_split_scroll_down(mut out, 0u32)
+    assert out.len() == 0u64
+    write_split_linefeeds_at_bottom(mut out, 2u32)
+    assert opt_text(out) == "\u{1b}[65535H\n\n"
+    out.clear()
+    write_split_clear_line(mut out)
+    write_split_clear_row(mut out, 5u32)
+    assert opt_text(out) == "\u{1b}[2K\u{1b}[5;1H\u{1b}[2K"
+    out.clear()
+    write_split_viewport_scroll(mut out, 4u32, 5u32, 1u32)
+    assert opt_text(out) == "\u{1b}[1T"
+    out.clear()
+    write_split_viewport_scroll(mut out, 7u32, 3u32, 2u32)
+    assert opt_text(out) == "\u{1b}[65535H\n\n"
+    out.clear()
+    write_split_viewport_scroll(mut out, 3u32, 3u32, 2u32)
+    write_split_viewport_scroll(mut out, 4u32, 5u32, 0u32)
+    assert out.len() == 0u64
+}
+
+test "opentui parity Kitty encoders: payloads, formats, chunking, placements, and deletes" {
+    let px: [u8] = b"\xff\x00\x00\xff\x00\x00\xff\xff"
+    let img: ImgProtoImage = opt_img_image(2u32, 1u32, px, b"", true)
+    assert kitty_payload_size(img)? == 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_kitty_payload(mut out, img)?
+    assert out.len() == 8u64 && std.bytes.eq(out.view_of(), px)
+    out.clear()
+    let rgb_img: ImgProtoImage = opt_img_image(2u32, 1u32, px, b"", false)
+    assert kitty_payload_size(rgb_img)? == 6u64
+    write_kitty_payload(mut out, rgb_img)?
+    assert out.len() == 6u64 && std.bytes.eq(out.view_of(), b"\xff\x00\x00\x00\x00\xff")
+    let png_img: ImgProtoImage = opt_img_image(2u32, 1u32, px, b"PNGDATA", true)
+    assert kitty_payload_size(png_img)? == 7u64
+    // has_png marks an empty PNG payload present; output emits nothing.
+    let empty_png: ImgProtoImage = ImgProtoImage { width: 2u32, height: 1u32, pixels: px, png: b"", has_alpha: true, has_png: true }
+    assert kitty_payload_size(empty_png)? == 0u64
+    out.clear()
+    write_kitty_payload(mut out, empty_png)?
+    assert out.len() == 0u64
+    let enc_empty: KittyEncoding = write_kitty_transmit_encoded(mut out, empty_png, 3u32, false, true)?
+    assert enc_empty is KittyEncoding.Png && out.len() == 0u64
+    write_kitty_transmit(mut out, empty_png, 3u32, false)?
+    assert out.len() == 0u64
+
+    // Automatic format selects f=32 RGBA; explicit RGB strips alpha; PNG passes through.
+    out.clear()
+    write_kitty_transmit(mut out, img, 7u32, false)?
+    assert opt_text(out) == "\u{1b}_Ga=t,f=32,s=2,v=1,i=7,m=0,q=2;/wAA/wAA//8=\u{1b}\\"
+    out.clear()
+    write_kitty_transmit_format(mut out, img, 9u32, false, KittyPixelFormat.Rgb)?
+    assert opt_text(out) == "\u{1b}_Ga=t,f=24,s=2,v=1,i=9,m=0,q=2;/wAAAAD/\u{1b}\\"
+    out.clear()
+    write_kitty_transmit(mut out, png_img, 5u32, false)?
+    assert opt_text(out) == "\u{1b}_Ga=t,f=100,i=5,m=0,q=2;UE5HREFUQQ==\u{1b}\\"
+    // direct=true adds t=d on the first chunk only.
+    out.clear()
+    write_kitty_transmit_format(mut out, img, 9u32, false, KittyPixelFormat.Rgba, true)?
+    assert opt_text(out) == "\u{1b}_Ga=t,t=d,f=32,s=2,v=1,i=9,m=0,q=2;/wAA/wAA//8=\u{1b}\\"
+    out.clear()
+    write_kitty_transmit_format(mut out, png_img, 5u32, false, KittyPixelFormat.Auto, true)?
+    assert opt_text(out) == "\u{1b}_Ga=t,t=d,f=100,i=5,m=0,q=2;UE5HREFUQQ==\u{1b}\\"
+
+    // Tmux wrapping and multi-chunk base64 transmission.
+    out.clear()
+    write_kitty_transmit(mut out, img, 7u32, true)?
+    assert opt_has(opt_text(out), "\u{1b}Ptmux;\u{1b}\u{1b}_Ga=t,f=32")
+    assert opt_has(opt_text(out), "\u{1b}\u{1b}\\\u{1b}\\")
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4200u64)
+    for _i in 0u64..4100u64 { big.push_byte(120u8) }
+    let chunk_img: ImgProtoImage = opt_img_image(1025u32, 1u32, big.view_of(), b"", true)
+    out.clear()
+    write_kitty_transmit_format(mut out, chunk_img, 12u32, false, KittyPixelFormat.Rgba)?
+    let cs: str = opt_text(out)
+    assert opt_count(cs, "\u{1b}_G") == 2u64
+    assert opt_count(cs, "m=1,q=2;") == 1u64 && opt_count(cs, "m=0,q=2;") == 1u64
+
+    // Compression chooses zlib only when smaller; PNG is never compressed.
+    let solid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for _i in 0u64..1024u64 {
+        solid.push_byte(255u8); solid.push_byte(0u8); solid.push_byte(0u8); solid.push_byte(255u8)
+    }
+    let solid_img: ImgProtoImage = opt_img_image(32u32, 32u32, solid.view_of(), b"", false)
+    out.clear()
+    let enc_small: KittyEncoding = write_kitty_transmit_encoded(mut out, solid_img, 8u32, false, true)?
+    assert enc_small is KittyEncoding.Zlib && opt_has(opt_text(out), ",o=z,")
+    out.clear()
+    let enc_raw: KittyEncoding = write_kitty_transmit_encoded(mut out, img, 8u32, false, true)?
+    assert enc_raw is KittyEncoding.Raw && !opt_has(opt_text(out), ",o=z,")
+    out.clear()
+    let enc_png: KittyEncoding = write_kitty_transmit_encoded(mut out, png_img, 8u32, false, true)?
+    assert enc_png is KittyEncoding.Png && !opt_has(opt_text(out), ",o=z,")
+
+    // File references and placement/delete control strings.
+    out.clear()
+    write_kitty_reference(mut out, b"x", 24u32, 1u32, 1u32, 3u32, 113u8)
+    assert opt_text(out) == "\u{1b}_Ga=q,t=f,f=24,s=1,v=1,i=3,q=0;eA==\u{1b}\\"
+    assert kitty_placement_z(0u32) == -1073741824i32
+    assert kitty_placement_z(1u32) == -1073741823i32
+    assert kitty_placement_z(0x03ff_ffffu32) == -1006632961i32
+    assert kitty_placement_z(0xffff_ffffu32) == -1006632961i32
+    out.clear()
+    write_kitty_placement(mut out, 7u32, 3u32, 2u32, 4u32, 10u32, 5u32, 1u32, 2u32, 20u32, 8u32, -100i32, false)
+    assert opt_text(out) == "\u{1b}[5;3H\u{1b}_Ga=p,i=7,p=3,c=10,r=5,x=1,y=2,w=20,h=8,C=1,z=-100,q=2\u{1b}\\"
+    out.clear()
+    write_kitty_placement_at_cursor(mut out, 7u32, 3u32, 4u32, 2u32, -5i32, false)
+    assert opt_text(out) == "\u{1b}_Ga=p,i=7,p=3,c=4,r=2,C=1,z=-5,q=2\u{1b}\\"
+    out.clear()
+    write_kitty_delete(mut out, 7u32, Option<u32>.Some(3u32), true, false)
+    write_kitty_delete(mut out, 8u32, Option<u32>.None, false, false)
+    write_kitty_delete_all(mut out, true, false)
+    write_kitty_delete_all(mut out, false, false)
+    write_kitty_delete_placement(mut out, 4u32, true, false)
+    write_kitty_delete_placement(mut out, 4u32, false, false)
+    write_kitty_delete_at_cursor(mut out, true, false)
+    write_kitty_delete_at_cursor(mut out, false, false)
+    write_kitty_delete_by_z(mut out, -5i32, true, false)
+    write_kitty_delete_by_z(mut out, -5i32, false, false)
+    let dels: str = opt_text(out)
+    assert opt_has(dels, "\u{1b}_Ga=d,d=I,i=7,p=3,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=i,i=8,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=A,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=a,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=P,p=4,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=p,p=4,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=C,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=c,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=Z,z=-5,q=2\u{1b}\\")
+    assert opt_has(dels, "\u{1b}_Ga=d,d=z,z=-5,q=2\u{1b}\\")
+
+    // Invalid dimensions/pixels report ImgProtoError variants.
+    let huge: ImgProtoImage = opt_img_image(0xffff_ffffu32, 0xffff_ffffu32, b"", b"", true)
+    let huge_res: Result<u64, ImgProtoError> = try kitty_payload_size(huge)
+    let huge_bad: bool = match huge_res {
+        .Err(ImgProtoError.InvalidImageData) => true,
+        _ => false,
+    }
+    assert huge_bad
+    let short: ImgProtoImage = opt_img_image(2u32, 2u32, b"\xff\x00\x00", b"", true)
+    let short_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let short_res: Result<(), ImgProtoError> = try write_kitty_payload(mut short_out, short)
+    let short_bad: bool = match short_res {
+        .Err(ImgProtoError.InvalidImageData) => true,
+        _ => false,
+    }
+    assert short_bad
+    let long_px: ImgProtoImage = opt_img_image(2u32, 1u32, b"\xff\x00\x00\xff\x00\x00\xff\xff\x00", b"", true)
+    let long_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let long_res: Result<(), ImgProtoError> = try write_kitty_payload(mut long_out, long_px)
+    let long_bad: bool = match long_res {
+        .Err(ImgProtoError.InvalidImageData) => true,
+        _ => false,
+    }
+    assert long_bad
+    // Dimension overflow is validated before PNG passthrough is chosen.
+    let huge_png: ImgProtoImage = opt_img_image(0xffff_ffffu32, 0xffff_ffffu32, b"", b"PNG", true)
+    let huge_fmt_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let huge_fmt: Result<(), ImgProtoError> = try write_kitty_transmit_format(mut huge_fmt_out, huge_png, 4u32, false, KittyPixelFormat.Auto)
+    let huge_fmt_bad: bool = match huge_fmt {
+        .Err(ImgProtoError.InvalidImageData) => true,
+        _ => false,
+    }
+    assert huge_fmt_bad && huge_fmt_out.len() == 0u64
+}
+
+test "opentui parity Sixel quantization, RLE payload, and framing" {
+    let px: [u8] = b"\xff\x00\x00\xff\x00\x00\xff\xff"
+    let img: ImgProtoImage = opt_img_image(2u32, 1u32, px, b"", true)
+    let qres: Result<QuantizedSixel, ImgProtoError> = try quantize_sixel(img, 2u64)
+    let q: QuantizedSixel = match qres {
+        .Ok(value) => value,
+        .Err(_) => { assert false; QuantizedSixel { palette: [SixelColor {}; 255], palette_len: 0u64, indices: Vec.new<u8>() } },
+    }
+    assert q.palette_len == 2u64
+    assert q.indices.view_of().len == 2u64
+    let i0: u8 = q.indices.view_of()[0u64]
+    let i1: u8 = q.indices.view_of()[1u64]
+    assert q.palette[i0.to_u64()].r == 255u8 && q.palette[i0.to_u64()].g == 0u8 && q.palette[i0.to_u64()].b == 0u8
+    assert q.palette[i1.to_u64()].r == 0u8 && q.palette[i1.to_u64()].g == 0u8 && q.palette[i1.to_u64()].b == 255u8
+
+    // Transparent pixels map to index 255.
+    let tpx: [u8] = b"\xff\x00\x00\xff\x00\xff\x00\x00"
+    let timg: ImgProtoImage = opt_img_image(2u32, 1u32, tpx, b"", true)
+    let qt: QuantizedSixel = match (try quantize_sixel(timg, 4u64)) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; QuantizedSixel { palette: [SixelColor {}; 255], palette_len: 0u64, indices: Vec.new<u8>() } },
+    }
+    assert qt.palette_len == 1u64 && qt.indices.view_of()[1u64] == 255u8
+
+    // Invalid color counts and pixels.
+    let q0: Result<QuantizedSixel, ImgProtoError> = try quantize_sixel(img, 0u64)
+    let q0_bad: bool = match q0 { .Err(ImgProtoError.InvalidArgument) => true, _ => false }
+    assert q0_bad
+    let q256: Result<QuantizedSixel, ImgProtoError> = try quantize_sixel(img, 256u64)
+    let q256_bad: bool = match q256 { .Err(ImgProtoError.InvalidArgument) => true, _ => false }
+    assert q256_bad
+
+    // Exact 1x1 payload, 8-pixel RLE, and DCS/tmux framing.
+    let pal: [SixelColor; 1] = [SixelColor { r: 255u8, g: 0u8, b: 0u8 }]
+    let idx1: [u8] = [0u8]
+    let p1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_sixel_indexed_payload(mut p1, idx1, pal[0..1], 1u32, 1u32)?
+    assert opt_text(p1) == "0;1;0q\"1;1;1;1#0;2;100;0;0#0@"
+    let idx8: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let p8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_sixel_indexed_payload(mut p8, idx8, pal[0..1], 8u32, 1u32)?
+    assert opt_text(p8) == "0;1;0q\"1;1;8;1#0;2;100;0;0#0!8@"
+
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_sixel_framed_payload(mut frame, b"ABC", false)
+    write_sixel_framed_payload(mut frame, b"ABC", true)
+    assert opt_text(frame) == "\u{1b}PABC\u{1b}\\\u{1b}Ptmux;\u{1b}\u{1b}PABC\u{1b}\u{1b}\\\u{1b}\\"
+
+    let sp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_sixel_payload(mut sp, img)?
+    let sps: str = opt_text(sp)
+    assert opt_has(sps, "0;1;0q\"1;1;2;1") && opt_has(sps, "#0;2;0;0;100") && opt_has(sps, "#1;2;100;0;0")
+    let sf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_sixel(mut sf, img, true)?
+    let sfs: str = opt_text(sf)
+    assert opt_has(sfs, "\u{1b}Ptmux;\u{1b}\u{1b}P0;1;0q") && opt_has(sfs, "\u{1b}\u{1b}\\\u{1b}\\")
+
+    let empty_pal: [SixelColor] = []
+    let bad_payload: Result<(), ImgProtoError> = try write_sixel_indexed_payload(mut sp, idx1, empty_pal, 1u32, 1u32)
+    let bad_payload_ok: bool = match bad_payload { .Err(ImgProtoError.InvalidImageData) => true, _ => false }
+    assert bad_payload_ok
+}
+
+test "opentui parity KittyTransport leases, probe state machine, and transmit fallbacks" {
+    assert KITTY_PREPARE_BYTES_MAX == 67108864u64
+    assert KITTY_RAW_CHUNK == 3072u64 && KITTY_IMAGE_ID_MASK == 0x03ff_ffffu32
+    assert KITTY_LEASES_MAX == 8u64 && KITTY_TRANSPORT_BYTES_MAX == KITTY_PREPARE_BYTES_MAX
+    assert KITTY_TRANSPORT_TIMEOUT_NS == 5_000_000_000u64 && KITTY_LEASE_PATH_MAX == 768u64
+
+    let t: KittyTransport = KittyTransport {}
+    assert t.mode is KittyMode.Raw && t.effective is KittyEncoding.Raw
+    assert t.file_state is KittyFileState.Disabled && t.fallback is KittyFallback.None
+    let slot: u64 = match (try t.create_lease(10u32, 100u64, b"/tmp/a")) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; 0u64 },
+    }
+    assert slot == 0u64 && t.pending_count() == 1u64 && t.pending_bytes() == 100u64
+    assert t.leases[0u64].id == 10u32 && t.leases[0u64].size == 100u64 && t.leases[0u64].path_len == 6u64
+    // pending_bytes sums every slot's size unconditionally, as OpenTUI's pendingBytes does.
+    let ghost: KittyTransport = KittyTransport {}
+    ghost.leases[1u64].size = 7u64
+    assert ghost.pending_count() == 0u64 && ghost.pending_bytes() == 7u64
+    assert t.leases[0u64].deadline_ns is .None && !t.leases[0u64].unpublished
+
+    let dup: Result<u64, KittyLeaseError> = try t.create_lease(10u32, 1u64, b"/tmp/b")
+    assert match dup { .Err(KittyLeaseError.Busy) => true, _ => false }
+    let empty_path: Result<u64, KittyLeaseError> = try t.create_lease(11u32, 1u64, b"")
+    assert match empty_path { .Err(KittyLeaseError.InvalidPath) => true, _ => false }
+    let long_path_vec: Vec<u8> = Vec.filled<u8>(769u64, 65u8)
+    let long_path: Result<u64, KittyLeaseError> = try t.create_lease(11u32, 1u64, long_path_vec.view_of())
+    assert match long_path { .Err(KittyLeaseError.InvalidPath) => true, _ => false }
+
+    let budget: KittyTransport = KittyTransport {}
+    let max_lease: Result<u64, KittyLeaseError> = try budget.create_lease(1u32, KITTY_TRANSPORT_BYTES_MAX, b"/tmp/max")
+    assert max_lease is .Ok { .. }
+    let over: Result<u64, KittyLeaseError> = try budget.create_lease(2u32, 1u64, b"/tmp/over")
+    assert match over { .Err(KittyLeaseError.Budget) => true, _ => false }
+
+    let full: KittyTransport = KittyTransport {}
+    for i in 0u64..8u64 {
+        let r: Result<u64, KittyLeaseError> = try full.create_lease((i + 1u64).to_u32(), 1u64, b"/tmp/f")
+        assert r is .Ok { .. }
+    }
+    assert full.pending_count() == 8u64
+    let ninth: Result<u64, KittyLeaseError> = try full.create_lease(99u32, 1u64, b"/tmp/9")
+    assert match ninth { .Err(KittyLeaseError.Budget) => true, _ => false }
+
+    // Arm, timeout, finish_frame, discard and cancel lease lifecycle.
+    let exp: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let _: Result<u64, KittyLeaseError> = try exp.create_lease(20u32, 10u64, b"/tmp/e")
+    exp.arm(1000u64)
+    assert exp.leases[0u64].deadline_ns == Option<u64>.Some(1000u64 + KITTY_TRANSPORT_TIMEOUT_NS)
+    exp.arm(2000u64)
+    assert exp.leases[0u64].deadline_ns == Option<u64>.Some(1000u64 + KITTY_TRANSPORT_TIMEOUT_NS)
+    exp.expire(1000u64 + KITTY_TRANSPORT_TIMEOUT_NS - 1u64)
+    assert exp.pending_count() == 1u64 && exp.file_state is KittyFileState.Ready
+    exp.expire(1000u64 + KITTY_TRANSPORT_TIMEOUT_NS)
+    assert exp.pending_count() == 0u64 && exp.file_state is KittyFileState.Timeout && exp.retry_images
+
+    let ff: KittyTransport = KittyTransport {}
+    let _: Result<u64, KittyLeaseError> = try ff.create_lease(30u32, 5u64, b"/tmp/keep")
+    let _: Result<u64, KittyLeaseError> = try ff.create_lease(31u32, 5u64, b"/tmp/drop")
+    ff.leases[0u64].unpublished = false
+    ff.leases[1u64].unpublished = true
+    ff.finish_frame(false)
+    assert ff.pending_count() == 1u64 && ff.leases[0u64].id == 30u32 && !ff.leases[0u64].unpublished
+    let _: Result<u64, KittyLeaseError> = try ff.create_lease(32u32, 5u64, b"/tmp/new")
+    let new_slot: u64 = 1u64
+    ff.leases[new_slot].unpublished = true
+    ff.discard(32u32)
+    assert ff.pending_count() == 1u64
+    let _: Result<u64, KittyLeaseError> = try ff.create_lease(33u32, 5u64, b"/tmp/p")
+    ff.leases[new_slot].unpublished = true
+    ff.finish_frame(true)
+    assert ff.pending_count() == 2u64 && !ff.leases[0u64].unpublished && !ff.leases[new_slot].unpublished
+
+    let can: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let _: Result<u64, KittyLeaseError> = try can.create_lease(40u32, 7u64, b"/tmp/c")
+    can.cancel(KittyFileState.IoError)
+    assert can.pending_count() == 0u64 && can.retry_images && can.file_state is KittyFileState.IoError
+
+    // Probe start, query/upload OK transition, and malformed/foreign replies.
+    let pt: KittyTransport = KittyTransport { mode: KittyMode.File }
+    let probe_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let start_res: Result<(), KittyLeaseError> = try pt.start_probe(mut probe_out, 100u32, b"/tmp/probe")
+    assert start_res is .Ok { .. }
+    assert pt.file_state is KittyFileState.Probing && pt.query_id == 100u32 && pt.upload_probe_id == 101u32
+    assert !pt.query_ok && !pt.upload_ok && pt.pending_count() == 1u64
+    let ps: str = opt_text(probe_out)
+    assert opt_has(ps, "a=q,t=f,f=24,s=1,v=1,i=100,q=0;")
+    assert opt_has(ps, "a=t,t=f,f=24,s=1,v=1,i=101,q=0;")
+    assert opt_has(ps, "a=d,d=I,i=101,q=2")
+    let again: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let _: Result<(), KittyLeaseError> = try pt.start_probe(mut again, 100u32, b"/tmp/probe")
+    assert again.len() == 0u64
+    assert !pt.handle_reply(b"bad")
+    assert !pt.handle_reply(b"\x1b_Gi=100;OK")
+    assert !pt.handle_reply(b"\x1b_Gi=999;OK\x1b\\")
+    assert !pt.handle_reply(b"\x1b_Gi=100,i=101;OK\x1b\\")
+    assert pt.handle_reply(b"\x1b_Gi=100;OK\x1b\\")
+    assert pt.query_ok && !pt.upload_ok && pt.file_state is KittyFileState.Probing && pt.pending_count() == 1u64
+    assert pt.handle_reply(b"\x1b_Gi=101;OK\x1b\\")
+    assert pt.upload_ok && pt.file_state is KittyFileState.Ready && pt.pending_count() == 0u64 && pt.retry_images
+    assert pt.handle_reply(b"\x1b_Gi=100;OK\x1b\\")
+
+    let failt: KittyTransport = KittyTransport { mode: KittyMode.File }
+    let fout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let _: Result<(), KittyLeaseError> = try failt.start_probe(mut fout, 5u32, b"/tmp/probe2")
+    assert failt.handle_reply(b"\x1b_Gi=5;ERROR\x1b\\")
+    assert failt.file_state is KittyFileState.Unsupported && failt.pending_count() == 0u64 && !failt.retry_images
+    let badstart: KittyTransport = KittyTransport { mode: KittyMode.File }
+    let bout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let badres: Result<(), KittyLeaseError> = try badstart.start_probe(mut bout, 5u32, b"")
+    assert match badres { .Err(KittyLeaseError.InvalidPath) => true, _ => false }
+    assert badstart.file_state is KittyFileState.IoError && badstart.pending_count() == 0u64
+
+    // Transmit: file lease ready, published/unpublished cleanup, fallbacks, busy/budget, and zlib mode.
+    let px: [u8] = b"\xff\x00\x00\xff\x00\x00\xff\xff"
+    let img: ImgProtoImage = opt_img_image(2u32, 1u32, px, b"", true)
+    let tx: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let txout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let txres: Result<(), ImgProtoError> = try tx.transmit(mut txout, img, 7u32, false, b"/tmp/lease")
+    assert txres is .Ok { .. }
+    assert tx.fallback is KittyFallback.None && tx.effective is KittyEncoding.File
+    assert tx.pending_count() == 1u64 && tx.leases[0u64].unpublished && tx.leases[0u64].id == 7u32 && tx.leases[0u64].size == 8u64
+    let txs: str = opt_text(txout)
+    assert opt_has(txs, "a=t,t=f,f=32,s=2,v=1,i=7,q=0;")
+    tx.finish_frame(true)
+    assert tx.pending_count() == 1u64 && !tx.leases[0u64].unpublished
+    tx.arm(50u64)
+    assert tx.leases[0u64].deadline_ns == Option<u64>.Some(50u64 + KITTY_TRANSPORT_TIMEOUT_NS)
+    assert tx.handle_reply(b"\x1b_Gi=7;OK\x1b\\")
+    assert tx.pending_count() == 0u64
+
+    let unpub: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let uout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _: Result<(), ImgProtoError> = try unpub.transmit(mut uout, img, 8u32, false, b"/tmp/unpub")
+    unpub.finish_frame(false)
+    assert unpub.pending_count() == 0u64
+
+    let probing: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Probing }
+    let prout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let pores: Result<(), ImgProtoError> = try probing.transmit(mut prout, img, 9u32, false, b"/tmp/x")
+    assert pores is .Ok { .. }
+    assert probing.fallback is KittyFallback.NotReady && probing.effective is KittyEncoding.Raw
+    assert opt_has(opt_text(prout), "a=t,f=32")
+    let disabled: KittyTransport = KittyTransport { mode: KittyMode.File }
+    let disout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _: Result<(), ImgProtoError> = try disabled.transmit(mut disout, img, 9u32, false, b"/tmp/x")
+    assert disabled.fallback is KittyFallback.Unavailable
+    let tm: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let tmout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let _: Result<(), ImgProtoError> = try tm.transmit(mut tmout, img, 9u32, true, b"/tmp/x")
+    assert tm.fallback is KittyFallback.Unavailable && opt_has(opt_text(tmout), "\u{1b}Ptmux;\u{1b}\u{1b}_G")
+
+    let busy: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let _: Result<u64, KittyLeaseError> = try busy.create_lease(12u32, 1u64, b"/tmp/old")
+    let busyout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _: Result<(), ImgProtoError> = try busy.transmit(mut busyout, img, 12u32, false, b"/tmp/new")
+    assert busy.fallback is KittyFallback.Busy && busy.pending_count() == 1u64
+    assert !opt_has(opt_text(busyout), "t=f") && opt_has(opt_text(busyout), "a=t,f=32")
+
+    let fullb: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let _: Result<u64, KittyLeaseError> = try fullb.create_lease(13u32, KITTY_TRANSPORT_BYTES_MAX, b"/tmp/full")
+    let fbout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _: Result<(), ImgProtoError> = try fullb.transmit(mut fbout, img, 14u32, false, b"/tmp/new")
+    assert fullb.fallback is KittyFallback.Budget && fullb.pending_count() == 1u64
+
+    let prep: KittyTransport = KittyTransport { mode: KittyMode.File, file_state: KittyFileState.Ready }
+    let huge: ImgProtoImage = opt_img_image(0xffff_ffffu32, 0xffff_ffffu32, b"", b"", true)
+    let prepout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let pres: Result<(), ImgProtoError> = try prep.transmit(mut prepout, huge, 15u32, false, b"/tmp/huge")
+    assert match pres { .Err(ImgProtoError.InvalidImageData) => true, _ => false }
+    assert prep.fallback is KittyFallback.Preparation && prep.file_state is KittyFileState.IoError
+
+    // Zlib mode compresses repetitive payloads; small payloads fall back to raw.
+    let solid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for _i in 0u64..1024u64 {
+        solid.push_byte(255u8); solid.push_byte(0u8); solid.push_byte(0u8); solid.push_byte(255u8)
+    }
+    let solid_img: ImgProtoImage = opt_img_image(32u32, 32u32, solid.view_of(), b"", false)
+    let zt: KittyTransport = KittyTransport { mode: KittyMode.Zlib }
+    let zout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let zres: Result<(), ImgProtoError> = try zt.transmit(mut zout, solid_img, 5u32, false, b"")
+    assert zres is .Ok { .. }
+    assert zt.effective is KittyEncoding.Zlib && zt.fallback is KittyFallback.None && opt_has(opt_text(zout), ",o=z,")
+    let zsmall: KittyTransport = KittyTransport { mode: KittyMode.Zlib }
+    let zsout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let _: Result<(), ImgProtoError> = try zsmall.transmit(mut zsout, img, 6u32, false, b"")
+    assert zsmall.fallback is KittyFallback.Compression && zsmall.effective is KittyEncoding.Raw
+}
