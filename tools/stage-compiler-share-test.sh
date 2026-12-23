@@ -15,7 +15,9 @@ here=$(CDPATH= cd "$(dirname "$0")" && pwd) || exit 2
 stage=$here/stage-compiler-share.sh
 root=$(CDPATH= cd "$here/.." && pwd) || exit 2
 seed_pr=$root/.github/release/compiler-seed-pr.sh
-for f in "$stage" "$root/README.md" "$root/skills/blood/SKILL.md" "$seed_pr"; do
+rel_lib=$root/.github/release/lib.sh
+rel_plan=$root/.github/release/compiler-plan.sh
+for f in "$stage" "$root/README.md" "$root/skills/blood/SKILL.md" "$seed_pr" "$rel_lib" "$rel_plan"; do
     [ -f "$f" ] || {
         printf 'stage-compiler-share-test: no %s\n' "$f" >&2
         exit 2
@@ -2391,9 +2393,7 @@ assert_ok "duplicate output preserves existing share file" test -f "$sens_share/
 
 
 # --- 16. release metadata parity (.github/release/lib.sh) ------------------------------------
-rel_lib=$root/.github/release/lib.sh
-rel_plan=$root/.github/release/compiler-plan.sh
-if [ -f "$rel_lib" ] && [ -f "$rel_plan" ] && command -v jq >/dev/null 2>&1; then
+if command -v jq >/dev/null 2>&1; then
     run_ok "release metadata parity passes on live repo (--allow-older-seed)" \
         bash -c '. "$1" && check_release_metadata_parity --allow-older-seed --root "$2" --skill "$2/skills/blood/SKILL.md"' \
         _ "$rel_lib" "$root"
@@ -2504,19 +2504,52 @@ if [ -f "$rel_lib" ] && [ -f "$rel_plan" ] && command -v jq >/dev/null 2>&1; the
         bash -c '. "$1" && check_release_metadata_parity --root "$2" --notes "$3"' \
         _ "$rel_lib" "$p_root" "$work/notes-link.md"
 
-    run_ok "compiler-plan.sh passes offline on matching public anomalyco/blood fixture" \
+    run_bad "parity fails closed inside if-condition when compiler_version fails" \
+        bash -c '. "$1"; if check_release_metadata_parity --root "$2" --seed "$3"; then exit 0; else exit 1; fi' \
+        _ "$rel_lib" "$work/no-such-parity-root" "$p_root/.github/release/seed.json"
+    assert_ok "if-condition compiler_version error names missing version.blood" grep -q 'compiler/ir/version.blood' "$last_err"
+    run_bad "parity fails closed inside if-condition when semver_cmp fails" \
+        bash -c '. "$1"; semver_cmp() { echo "::error::forced semver_cmp failure" >&2; return 1; }; if check_release_metadata_parity --root "$2"; then exit 0; else exit 1; fi' \
+        _ "$rel_lib" "$p_root"
+    assert_ok "if-condition semver_cmp error names forced failure" grep -q 'forced semver_cmp failure' "$last_err"
+
+    p_dash_dir=$work/parity-dash
+    mkdir -p "$p_dash_dir" || exit 2
+    write_p_skill "$p_dash_dir/-skill.md" 0.0.20
+    printf '# Release v0.0.20\n\nNotes.\n' > "$p_dash_dir/-notes.md" || exit 2
+    run_ok "parity handles dash-prefixed skill and notes filenames" \
+        bash -c 'cd "$1" && . "$2" && check_release_metadata_parity --root "$3" --skill "-skill.md" --notes "-notes.md"' \
+        _ "$p_dash_dir" "$rel_lib" "$p_root"
+    printf 'bad\000notes\n' > "$p_dash_dir/-nul-notes.md" || exit 2
+    run_bad "parity rejects NUL bytes in dash-prefixed notes filename" \
+        bash -c 'cd "$1" && . "$2" && check_release_metadata_parity --root "$3" --notes "-nul-notes.md"' \
+        _ "$p_dash_dir" "$rel_lib" "$p_root"
+
+    run_plan_env() {
         env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
-        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
-        bash "$p_root/.github/release/compiler-plan.sh"
+            -u INITIAL_RELEASE -u EVENT_REPO_PRIVATE -u INPUT_PUBLISH -u INPUT_TAG \
+            -u INPUT_RELEASE_SHA -u GITHUB_REF -u INPUT_OPEN_SEED_PR \
+            -u INPUT_INCLUDE_LINUX_ARM64 -u INPUT_INCLUDE_WINDOWS \
+            "$@" bash "$p_root/.github/release/compiler-plan.sh"
+    }
+
+    run_ok "compiler-plan.sh passes offline on matching public anomalyco/blood fixture" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false
     rm -f "$p_root/releases/v0.0.20.md"
     run_bad "compiler-plan.sh rejects missing archived release notes on anomalyco/blood" \
-        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
-        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
-        bash "$p_root/.github/release/compiler-plan.sh"
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false
     run_ok "compiler-plan.sh skips public archived-notes check when INITIAL_RELEASE=true" \
-        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
-        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false INITIAL_RELEASE=true \
-        bash "$p_root/.github/release/compiler-plan.sh"
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false INITIAL_RELEASE=true
+    run_bad "compiler-plan.sh rejects invalid EVENT_REPO_PRIVATE" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood EVENT_REPO_PRIVATE=maybe
+    assert_ok "invalid EVENT_REPO_PRIVATE error names EVENT_REPO_PRIVATE" grep -q 'Invalid EVENT_REPO_PRIVATE' "$last_err"
+    run_bad "compiler-plan.sh rejects invalid INITIAL_RELEASE" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INITIAL_RELEASE=1
+    assert_ok "invalid INITIAL_RELEASE error names INITIAL_RELEASE" grep -q 'Invalid INITIAL_RELEASE' "$last_err"
+    run_bad "compiler-plan.sh rejects INITIAL_RELEASE=true with publish=true" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INITIAL_RELEASE=true INPUT_PUBLISH=true
+    assert_ok "INITIAL_RELEASE+publish error names INITIAL_RELEASE=true" grep -q 'INITIAL_RELEASE=true is only valid when publish=false' "$last_err"
+
     for opt in --root --version --seed --skill --staged-skill --notes; do
         run_bad "parity rejects explicit empty value for $opt" \
             bash -c '. "$1" && check_release_metadata_parity --root "$2" "$3" ""' \
@@ -2525,11 +2558,10 @@ if [ -f "$rel_lib" ] && [ -f "$rel_plan" ] && command -v jq >/dev/null 2>&1; the
 
     write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.19
     run_bad "compiler-plan.sh rejects stale SKILL.md offline" \
-        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
-        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
-        bash "$p_root/.github/release/compiler-plan.sh"
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood
 
     write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.20
+    printf '# Release v0.0.20\n\nNotes.\n' > "$work/archived-v0.0.20.md" || exit 2
     p_head_sha=$(git -C "$p_root" rev-parse HEAD) || exit 2
     p_anc_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     p_gh_bin=$work/parity-gh-bin
@@ -2543,23 +2575,81 @@ for a in "$@"; do
         repos/*) endpoint=$a ;;
     esac
 done
+emit_blob() {
+    sha=$1
+    file=$2
+    b64=$(base64 < "$file" | tr -d '\n')
+    sz=$(wc -c < "$file" | tr -d '[:space:]')
+    printf '{"sha":"%s","encoding":"base64","size":%s,"content":"%s"}\n' "$sha" "$sz" "$b64"
+}
 case "$endpoint" in
     */compare/*)
         printf '{"status":"ahead","behind_by":0,"merge_base_commit":{"sha":"%s"}}\n' "$STUB_ANC_SHA"
         ;;
-    */contents/compiler/ir/version.blood*)
-        cat "$STUB_ROOT/compiler/ir/version.blood"
+    */git/trees/*)
+        tsha=${endpoint##*/git/trees/}
+        if [ -n "${STUB_TREE_FAIL_SHA:-}" ] && [ "$tsha" = "$STUB_TREE_FAIL_SHA" ]; then
+            printf '%s\n' "${STUB_TREE_FAIL_MSG:-gh: HTTP 500 Internal Server Error}" >&2
+            exit 1
+        fi
+        case "$tsha" in
+            "$STUB_ANC_SHA")
+                printf '{"sha":"%s","truncated":false,"tree":[' "$tsha"
+                printf '{"path":"compiler","mode":"040000","type":"tree","sha":"1111111111111111111111111111111111111111"},'
+                printf '{"path":".github","mode":"040000","type":"tree","sha":"2222222222222222222222222222222222222222"},'
+                printf '{"path":"skills","mode":"%s","type":"%s","sha":"3333333333333333333333333333333333333333"},' \
+                    "${STUB_SKILLS_MODE:-040000}" "${STUB_SKILLS_TYPE:-tree}"
+                printf '{"path":"releases","mode":"%s","type":"%s","sha":"4444444444444444444444444444444444444444"}' \
+                    "${STUB_RELEASES_MODE:-040000}" "${STUB_RELEASES_TYPE:-tree}"
+                printf ']}\n'
+                ;;
+            1111111111111111111111111111111111111111)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"ir","mode":"040000","type":"tree","sha":"1111111111111111111111111111111111111112"}]}\n' "$tsha"
+                ;;
+            1111111111111111111111111111111111111112)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"version.blood","mode":"100644","type":"blob","sha":"b111111111111111111111111111111111111111"}]}\n' "$tsha"
+                ;;
+            2222222222222222222222222222222222222222)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"release","mode":"040000","type":"tree","sha":"2222222222222222222222222222222222222223"}]}\n' "$tsha"
+                ;;
+            2222222222222222222222222222222222222223)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"seed.json","mode":"100644","type":"blob","sha":"b222222222222222222222222222222222222221"},{"path":"lib.sh","mode":"100644","type":"blob","sha":"b222222222222222222222222222222222222222"}]}\n' "$tsha"
+                ;;
+            3333333333333333333333333333333333333333)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"blood","mode":"%s","type":"%s","sha":"3333333333333333333333333333333333333334"}]}\n' \
+                    "$tsha" "${STUB_BLOOD_DIR_MODE:-040000}" "${STUB_BLOOD_DIR_TYPE:-tree}"
+                ;;
+            3333333333333333333333333333333333333334)
+                printf '{"sha":"%s","truncated":false,"tree":[{"path":"SKILL.md","mode":"%s","type":"%s","sha":"b333333333333333333333333333333333333331"}]}\n' \
+                    "$tsha" "${STUB_SKILL_MODE:-100644}" "${STUB_SKILL_TYPE:-blob}"
+                ;;
+            4444444444444444444444444444444444444444)
+                if [ "${STUB_HAS_ARCHIVED:-true}" = true ]; then
+                    printf '{"sha":"%s","truncated":false,"tree":[{"path":"v0.0.20.md","mode":"%s","type":"%s","sha":"b444444444444444444444444444444444444441"}]}\n' \
+                        "$tsha" "${STUB_ARCHIVED_MODE:-100644}" "${STUB_ARCHIVED_TYPE:-blob}"
+                else
+                    printf '{"sha":"%s","truncated":false,"tree":[]}\n' "$tsha"
+                fi
+                ;;
+            *)
+                printf 'unexpected tree sha: %s\n' "$tsha" >&2
+                exit 1
+                ;;
+        esac
         ;;
-    */contents/.github/release/seed.json*)
-        cat "$STUB_ROOT/.github/release/seed.json"
-        ;;
-    */contents/skills/blood/SKILL.md*)
-        b64=$(base64 < "$STUB_ROOT/skills/blood/SKILL.md" | tr -d '\n')
-        printf '{"type":"file","encoding":"base64","content":"%s"}\n' "$b64"
-        ;;
-    */contents/.github/release/lib.sh*)
-        b64=$(base64 < "$STUB_LIB_FILE" | tr -d '\n')
-        printf '{"type":"file","encoding":"base64","content":"%s"}\n' "$b64"
+    */git/blobs/*)
+        bsha=${endpoint##*/git/blobs/}
+        case "$bsha" in
+            b111111111111111111111111111111111111111) emit_blob "$bsha" "$STUB_ROOT/compiler/ir/version.blood" ;;
+            b222222222222222222222222222222222222221) emit_blob "$bsha" "$STUB_ROOT/.github/release/seed.json" ;;
+            b222222222222222222222222222222222222222) emit_blob "$bsha" "$STUB_LIB_FILE" ;;
+            b333333333333333333333333333333333333331) emit_blob "$bsha" "$STUB_ROOT/skills/blood/SKILL.md" ;;
+            b444444444444444444444444444444444444441) emit_blob "$bsha" "$STUB_ARCHIVED_FILE" ;;
+            *)
+                printf 'unexpected blob sha: %s\n' "$bsha" >&2
+                exit 1
+                ;;
+        esac
         ;;
     *)
         printf 'unexpected gh api endpoint: %s\n' "$endpoint" >&2
@@ -2570,20 +2660,83 @@ EOF_GH
     chmod +x "$p_gh_bin/gh" || exit 2
     printf '# old lib without parity helper\ncompiler_version() { echo 0.0.20; }\n' > "$work/old-lib.sh" || exit 2
     run_bad "compiler-plan.sh rejects ancestor release_sha lacking check_release_metadata_parity" \
-        env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        run_plan_env \
         PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
         GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
         GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
         STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$work/old-lib.sh" \
-        bash "$p_root/.github/release/compiler-plan.sh"
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md"
     assert_ok "incompatible ancestor error names check_release_metadata_parity" grep -q 'check_release_metadata_parity' "$last_err"
     run_ok "compiler-plan.sh accepts compatible ancestor release_sha" \
-        env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        run_plan_env \
         PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
         GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
         GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
         STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
-        bash "$p_root/.github/release/compiler-plan.sh"
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md"
+
+    run_bad "compiler-plan.sh rejects ancestor-symlink (mode 120000) in remote release_sha" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_BLOOD_DIR_MODE=120000 STUB_BLOOD_DIR_TYPE=blob
+    assert_ok "ancestor-symlink error reports non-directory mode 120000" grep -q 'not a directory (mode=120000' "$last_err"
+
+    run_bad "compiler-plan.sh rejects leaf-symlink (mode 120000) in remote release_sha" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_SKILL_MODE=120000 STUB_SKILL_TYPE=blob
+    assert_ok "leaf-symlink error reports non-regular mode 120000" grep -q 'not a regular file (mode=120000' "$last_err"
+
+    run_bad "compiler-plan.sh rejects gitlink/submodule leaf (mode 160000) in remote release_sha" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_SKILL_MODE=160000 STUB_SKILL_TYPE=commit
+    assert_ok "gitlink leaf error reports non-regular mode 160000" grep -q 'not a regular file (mode=160000' "$last_err"
+
+    run_bad "compiler-plan.sh reports missing archived notes when entry absent in remote tree" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_HAS_ARCHIVED=false
+    assert_ok "absent archived notes error reports Missing archived release notes" grep -q 'Missing archived release notes releases/v0.0.20.md' "$last_err"
+
+    run_bad "compiler-plan.sh distinguishes HTTP 500 API failure from missing archived notes" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_TREE_FAIL_SHA=4444444444444444444444444444444444444444
+    assert_ok "HTTP 500 error reports Could not read archived notes with HTTP 500 stderr" grep -q 'Could not read releases/v0.0.20.md.*HTTP 500' "$last_err"
+
+    run_bad "compiler-plan.sh distinguishes HTTP 404 tree error from missing archived notes" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_SHA="$p_head_sha" INPUT_RELEASE_SHA="$p_anc_sha" \
+        STUB_ANC_SHA="$p_anc_sha" STUB_ROOT="$p_root" STUB_LIB_FILE="$rel_lib" \
+        STUB_ARCHIVED_FILE="$work/archived-v0.0.20.md" \
+        STUB_TREE_FAIL_SHA=4444444444444444444444444444444444444444 \
+        STUB_TREE_FAIL_MSG='gh: Not Found (HTTP 404)'
+    assert_ok "HTTP 404 tree error reports Could not read archived notes with HTTP 404 stderr" grep -q 'Could not read releases/v0.0.20.md.*HTTP 404' "$last_err"
+else
+    printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
 fi
 
 printf '\n'

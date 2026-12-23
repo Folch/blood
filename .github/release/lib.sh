@@ -224,6 +224,197 @@ verify_workflows_match_main() {
   verify_workflows_unchanged "$repo" "$target" "$live_main"
 }
 
+# _frf_report <err-file> <message>: write a diagnostic to <err-file> when non-empty, else stderr.
+_frf_report() {
+  local ef=$1
+  shift
+  if [ -n "$ef" ]; then
+    printf '%s\n' "$*" > "$ef"
+  else
+    printf '%s\n' "$*" >&2
+  fi
+}
+
+# fetch_repo_regular_file <repo> <ref> <path> <out> [err-file]:
+# Walk <path> from <ref>'s Git tree via GitHub's Git Trees API, requiring every ancestor entry to
+# be a real directory (mode 040000, type tree) and the final entry to be a regular file (mode
+# 100644 or 100755, type blob — rejecting symlinks 120000, gitlinks 160000, and directories), then
+# fetch that verified blob via the Git Blobs API, base64-decode it to <out>, and print its 40-hex
+# blob SHA. Exit codes: 0 = fetched, 1 = confirmed absent, 2 = error (API, invalid input, symlink/
+# non-regular entry, truncated tree, or decode/write failure).
+fetch_repo_regular_file() {
+  local repo=${1:-} ref=${2:-} path=${3:-} out=${4:-} err_file=${5:-}
+  if [ -n "$err_file" ]; then
+    : > "$err_file" 2>/dev/null || return 2
+  fi
+  if [ $# -ne 4 ] && [ $# -ne 5 ]; then
+    _frf_report "$err_file" "usage: fetch_repo_regular_file <repo> <ref> <path> <out> [err-file]"
+    return 2
+  fi
+  if ! [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+    || [ "${repo%%/*}" = "." ] || [ "${repo%%/*}" = ".." ] \
+    || [ "${repo#*/}" = "." ] || [ "${repo#*/}" = ".." ]; then
+    _frf_report "$err_file" "Invalid repository '$repo'."
+    return 2
+  fi
+  if [ -z "$ref" ] \
+    || ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] \
+    || [[ "$ref" == -* ]] \
+    || [[ "$ref" == /* ]] || [[ "$ref" == */ ]] \
+    || [[ "$ref" == *//* ]] || [[ "$ref" == *..* ]] \
+    || [[ "$ref" == .* ]] || [[ "$ref" == */.* ]] \
+    || [[ "$ref" == *. ]]; then
+    _frf_report "$err_file" "Invalid ref '$ref'."
+    return 2
+  fi
+  case "$path" in
+    "" | /* | */ | *//* | *$'\n'* | *$'\r'*)
+      _frf_report "$err_file" "Invalid repository path '$path'."
+      return 2
+      ;;
+  esac
+  if [ -z "$out" ]; then
+    _frf_report "$err_file" "Output path must be non-empty."
+    return 2
+  fi
+  case "$out" in
+    */ | *$'\n'* | *$'\r'*)
+      _frf_report "$err_file" "Invalid output path '$out'."
+      return 2
+      ;;
+  esac
+  if [ -d "$out" ] || [ -L "$out" ]; then
+    _frf_report "$err_file" "Refusing directory or symlink output path '$out'."
+    return 2
+  fi
+  if ! command -v jq > /dev/null 2>&1; then
+    _frf_report "$err_file" "jq is required to read $path at $ref in $repo."
+    return 2
+  fi
+  if [ -z "${GH_TOKEN:-}" ]; then
+    _frf_report "$err_file" "GH_TOKEN is required to read $path at $ref in $repo."
+    return 2
+  fi
+  local -a parts
+  local comp
+  IFS=/ read -r -a parts <<< "$path"
+  if [ "${#parts[@]}" -lt 1 ]; then
+    _frf_report "$err_file" "Invalid repository path '$path'."
+    return 2
+  fi
+  for comp in "${parts[@]}"; do
+    if [ -z "$comp" ] || [ "$comp" = "." ] || [ "$comp" = ".." ]; then
+      _frf_report "$err_file" "Invalid path component '$comp' in '$path'."
+      return 2
+    fi
+  done
+  (
+    set +e
+    set +o pipefail
+    frf_tmp=$(mktemp -d) || {
+      _frf_report "$err_file" "mktemp failed while reading $path at $ref in $repo."
+      exit 2
+    }
+    trap 'rm -rf -- "$frf_tmp"' EXIT
+
+    cur_tree=$ref
+    last_idx=$(( ${#parts[@]} - 1 ))
+    prefix=""
+    blob_sha=""
+    for i in "${!parts[@]}"; do
+      comp=${parts[i]}
+      if [ -n "$prefix" ]; then
+        prefix="$prefix/$comp"
+      else
+        prefix="$comp"
+      fi
+
+      if ! gh api "repos/$repo/git/trees/$cur_tree" > "$frf_tmp/tree.json" 2> "$frf_tmp/gh.err"; then
+        _frf_report "$err_file" "Could not read Git tree '$cur_tree' for $path at $ref in $repo: $(cat "$frf_tmp/gh.err")"
+        exit 2
+      fi
+      if ! jq -e 'type == "object" and .truncated == false and (.tree | type == "array")' \
+        "$frf_tmp/tree.json" > /dev/null 2>&1; then
+        _frf_report "$err_file" "Invalid or truncated Git tree '$cur_tree' while resolving $path at $ref in $repo."
+        exit 2
+      fi
+      match_count=$(jq -r --arg name "$comp" '[.tree[] | select(.path == $name)] | length' \
+        "$frf_tmp/tree.json" 2>/dev/null)
+      if [ -z "$match_count" ] || ! [[ "$match_count" =~ ^[0-9]+$ ]]; then
+        _frf_report "$err_file" "Could not parse Git tree '$cur_tree' while resolving $path at $ref in $repo."
+        exit 2
+      fi
+      if [ "$match_count" -eq 0 ]; then
+        _frf_report "$err_file" "Path $path not found at $ref in $repo (missing '$prefix')."
+        exit 1
+      fi
+      if [ "$match_count" -ne 1 ]; then
+        _frf_report "$err_file" "Ambiguous Git tree entry '$prefix' ($match_count matches) at $ref in $repo."
+        exit 2
+      fi
+
+      entry_mode=$(jq -r --arg name "$comp" '[.tree[] | select(.path == $name)][0].mode // empty' \
+        "$frf_tmp/tree.json" 2>/dev/null)
+      entry_type=$(jq -r --arg name "$comp" '[.tree[] | select(.path == $name)][0].type // empty' \
+        "$frf_tmp/tree.json" 2>/dev/null)
+      entry_sha=$(jq -r --arg name "$comp" '[.tree[] | select(.path == $name)][0].sha // empty' \
+        "$frf_tmp/tree.json" 2>/dev/null)
+      if ! is_git_sha "$entry_sha"; then
+        _frf_report "$err_file" "Invalid Git object SHA '${entry_sha:-none}' for '$prefix' at $ref in $repo."
+        exit 2
+      fi
+
+      if [ "$i" -lt "$last_idx" ]; then
+        if [ "$entry_mode" != "040000" ] || [ "$entry_type" != "tree" ]; then
+          _frf_report "$err_file" "Refusing $path at $ref in $repo: ancestor '$prefix' is not a directory (mode=${entry_mode:-none}, type=${entry_type:-none})."
+          exit 2
+        fi
+        cur_tree=$entry_sha
+      else
+        if { [ "$entry_mode" != "100644" ] && [ "$entry_mode" != "100755" ]; } || [ "$entry_type" != "blob" ]; then
+          _frf_report "$err_file" "Refusing $path at $ref in $repo: not a regular file (mode=${entry_mode:-none}, type=${entry_type:-none})."
+          exit 2
+        fi
+        blob_sha=$entry_sha
+      fi
+    done
+
+    if ! gh api "repos/$repo/git/blobs/$blob_sha" > "$frf_tmp/blob.json" 2> "$frf_tmp/gh.err"; then
+      _frf_report "$err_file" "Could not read Git blob $blob_sha for $path at $ref in $repo: $(cat "$frf_tmp/gh.err")"
+      exit 2
+    fi
+    if ! jq -e --arg sha "$blob_sha" \
+      'type == "object" and .sha == $sha and .encoding == "base64" and (.content | type == "string")' \
+      "$frf_tmp/blob.json" > /dev/null 2>&1; then
+      _frf_report "$err_file" "Invalid Git blob response for $path ($blob_sha) at $ref in $repo."
+      exit 2
+    fi
+    if ! jq -j '.content' "$frf_tmp/blob.json" > "$frf_tmp/b64.raw" 2>/dev/null; then
+      _frf_report "$err_file" "Could not extract base64 content for $path at $ref in $repo."
+      exit 2
+    fi
+    if ! tr -d '\n\r' < "$frf_tmp/b64.raw" > "$frf_tmp/b64.clean" 2>/dev/null \
+      || ! base64 -d < "$frf_tmp/b64.clean" > "$frf_tmp/decoded" 2>/dev/null; then
+      _frf_report "$err_file" "Could not decode base64 blob for $path at $ref in $repo."
+      exit 2
+    fi
+    decoded_size=$(file_size "$frf_tmp/decoded" 2>/dev/null)
+    if ! [[ "$decoded_size" =~ ^[0-9]+$ ]] \
+      || ! jq -e --argjson sz "$decoded_size" \
+        'if has("size") and .size != null then (.size | type == "number") and .size == $sz else true end' \
+        "$frf_tmp/blob.json" > /dev/null 2>&1; then
+      _frf_report "$err_file" "Decoded size mismatch for Git blob $blob_sha ($path) at $ref in $repo."
+      exit 2
+    fi
+    if ! cp -- "$frf_tmp/decoded" "$out" 2>/dev/null; then
+      _frf_report "$err_file" "Could not write decoded $path to $out."
+      exit 2
+    fi
+    printf '%s\n' "$blob_sha"
+    exit 0
+  )
+}
+
 # compiler_version_at_ref <repo> <sha>: read BLOOD_VERSION from compiler/ir/version.blood at <sha>.
 compiler_version_at_ref() {
   local repo=$1 sha=$2
@@ -234,9 +425,10 @@ compiler_version_at_ref() {
     tmp=$(mktemp -d) || die "mktemp failed while reading compiler/ir/version.blood at $sha."
     trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/compiler/ir" || die "mkdir failed while reading compiler/ir/version.blood at $sha."
-    gh api -H "Accept: application/vnd.github.raw+json" "repos/$repo/contents/compiler/ir/version.blood?ref=$sha" \
-      > "$tmp/compiler/ir/version.blood" ||
-      die "Could not read compiler/ir/version.blood at $sha in $repo."
+    if ! fetch_repo_regular_file "$repo" "$sha" "compiler/ir/version.blood" \
+      "$tmp/compiler/ir/version.blood" "$tmp/ver.err" > /dev/null; then
+      die "Could not read compiler/ir/version.blood at $sha in $repo: $(cat "$tmp/ver.err")"
+    fi
     compiler_version "$tmp"
   )
 }
@@ -278,7 +470,7 @@ check_skill_ver_lines() {
   fi
   [ -f "$file" ] && [ ! -L "$file" ] ||
     die "Skill file is missing or not a regular non-symlink file: $file."
-  LC_ALL=C tr -d '\000' < "$file" | cmp -s - "$file" ||
+  LC_ALL=C tr -d '\000' < "$file" | cmp -s -- - "$file" ||
     die "Skill file contains NUL bytes: $file."
   awk -v want="ver=$ver" '
     {
@@ -291,7 +483,7 @@ check_skill_ver_lines() {
       }
     }
     END { if (count < 1 || bad) exit 1 }
-  ' "$file" ||
+  ' < "$file" ||
     die "$file does not pin ver=$ver on every ver= line."
   if [ "$require_tag" = true ]; then
     LC_ALL=C grep -qF -- "\`v$ver\`" "$file" ||
@@ -323,7 +515,7 @@ check_release_metadata_parity() {
   if [ -n "$version" ]; then
     is_semver "$version" || die "Invalid compiler version '$version'."
   else
-    version=$(compiler_version "$root")
+    version=$(compiler_version "$root") || exit 1
   fi
   if [ -z "$seed" ]; then
     seed="$root/.github/release/seed.json"
@@ -332,7 +524,7 @@ check_release_metadata_parity() {
   validate_seed_manifest "$seed"
   seed_tag=$(jq -er '.tag' "$seed" | tr -d '\r') || die "Could not read .tag from $seed."
   seed_ver=${seed_tag#v}
-  cmp_v=$(semver_cmp "$seed_ver" "$version")
+  cmp_v=$(semver_cmp "$seed_ver" "$version") || exit 1
   if [ "$cmp_v" -gt 0 ]; then
     die "Seed manifest $seed ($seed_tag) is newer than compiler version v$version."
   fi
@@ -348,9 +540,9 @@ check_release_metadata_parity() {
   if [ -n "$notes" ]; then
     [ -f "$notes" ] && [ ! -L "$notes" ] ||
       die "Archived release notes missing or not a regular non-symlink file: $notes."
-    [ -s "$notes" ] && LC_ALL=C grep -q '[^[:space:]]' "$notes" ||
+    [ -s "$notes" ] && LC_ALL=C grep -q -- '[^[:space:]]' "$notes" ||
       die "Archived release notes are empty: $notes."
-    LC_ALL=C tr -d '\000' < "$notes" | cmp -s - "$notes" ||
+    LC_ALL=C tr -d '\000' < "$notes" | cmp -s -- - "$notes" ||
       die "Archived release notes contain NUL bytes: $notes."
   fi
 }
