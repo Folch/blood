@@ -413,7 +413,7 @@ priv fn json_plain_ascii(s: str) -> bool {
     true
 }
 
-// On Other, reclassify a failed quoted object key via `skip_value` on a local
+// On Other, reclassify a failed quoted object key via `skip_value_at` on a local
 // copy of `pos` (returns `End` if truncated, `Other` otherwise).
 priv fn json_fail_str_tok(mut b: std.meta.Builder, cx: JsonCx, pos: std.meta.Expr) -> std.meta.Expr {
     let (u, tok) = (cx.u64_ty, cx.token)
