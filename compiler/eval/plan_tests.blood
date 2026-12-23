@@ -69,7 +69,7 @@ test "a Define plan refuses a generated parameter attribute" {
 /// The Eq-for-Instant fixture with the generated body an initializer written z-first: the plan
 /// sorts the semantic def's traversal while the presentation def keeps the written order, which
 /// the names stream records; the finished def is the one that must carry it.
-pub fn plan_written_order(w: World) -> Written fails { Gap, Refused, Malformed } {
+priv fn plan_written_order(w: World) -> Written fails { Gap, Refused, Malformed } {
     let target = blood.Hash.from_hex("69e0b2066ce2416c7cce02d51894062c7caff0fca126be809a95d432ec549b7f")?
     let trait_ = blood.Hash.from_hex("bd16b5e4f3451bcb7cc6d79ad10a64b32332ac276119c78f1424b34bff9eae82")?
     let deriver = blood.Hash.from_hex("70fdb7d419a53be08e544c6bafaa19e436c201d800a4c40dec7d721463511b9f")?
@@ -3466,4 +3466,482 @@ test "plan impl and layer world defs budget arenas before names decode" {
         ""
     } catch { Gap { what } => what }
     assert layer_what == "plan wired visit limit"
+}
+
+priv fn pi_target_with_header(w: World, target: blood.Hash, move header: Vec<blood.DefAttr>) -> blood.Def fails { Gap } {
+    let .Some(ti) = w.defs.index_of_opt(target) else { fail Gap { what: "missing target" } }
+    let td = w.defs.values[ti].clone()
+    let .Struct { origin, type_params, ownership, fields, .. } = td.kind else { fail Gap { what: "expected struct" } }
+    td.kind = .Struct { origin, type_params, ownership, fields, attrs: header }
+    td
+}
+
+priv fn pi_probe_field_fwd_visits(w: World, s: Sealed, target_idx: u64, field: std.meta.StructField, start: u64) -> (u64, str) {
+    let keep = Set.new<str>()
+    let _ = keep.insert("rename")
+    let _ = keep.insert("parse")
+    let refuse = Set.new<str>()
+    let rules: Vec<PlanForwardRule> = [PlanForwardRule { owner: s.defs[3], keep, refuse }]
+    let rule_index = Map.new<blood.Hash, u64>()
+    rule_index.insert(s.defs[3], 0)
+    let field_index = Map.new<str, u64>()
+    field_index.insert("title", 0)
+    let out = plan_written(blood.codec.empty_def())
+    out.visits = start
+    let attr_cache = Map.new<blood.Hash, Set<str>>()
+    let ref_cache = PlanRefCache {}
+    let msg = try {
+        let _ = plan_field_attrs(w, s, .Some(target_idx), rules, rule_index, field_index, "TodoPatch", field, [], mut attr_cache, mut ref_cache, mut out)?
+        ""
+    } catch {
+        Gap { what } => what
+        Refused { .. } => "REFUSED"
+    }
+    (out.visits, msg)
+}
+
+test "generate_items forwards, merges, rebases, and validates struct header ForwardAttr" {
+    let out_one: Vec<blood.DeriveOutSpec> = [.Named { kind: .Struct, pattern: "{T}Patch" }]
+    let rename_arg = std.meta.AttrArg { key: "rename", value: .Str { value: "hdr" } }
+    let default_arg = std.meta.AttrArg { key: "default", value: .Bool { value: true } }
+    let parse_arg = std.meta.AttrArg { key: "parse", value: .Fn { def: std.meta.Def { id: 0 } } }
+    let flatten_arg = std.meta.AttrArg { key: "flatten", value: .Bool { value: true } }
+    let explicit_hdr = std.meta.Attr { by: std.meta.Def { id: 3 }, args: [std.meta.AttrArg { key: "omit_empty", value: .Bool { value: true } }] }
+    let fwd = std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename", "parse"], refuse: ["flatten"] }
+
+    let fx = pi_fixture(.Affine, out_one, false, false)
+    let fx_hdr = pi_target_with_header(fx.w, fx.target, [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg.clone(), default_arg, parse_arg] }])?
+    fx.w.defs.insert(fx.target, move fx_hdr)
+    let items = generate_items(fx.w, fx.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], attrs: [explicit_hdr], forward_attrs: [fwd.clone()] }],
+    })?
+    let sdef = items[0].done.written.def
+    let .Struct { attrs: hdr, .. } = sdef.kind else { fail Gap { what: "expected struct" } }
+    assert hdr.len() == 1
+    assert world_ref(sdef, sdef.stem, hdr[0].owner)? == fx.json_tr
+    let hargs = hdr[0].args
+    assert hargs.len() == 3 && hargs[0].key == "omit_empty" && hargs[1].key == "rename" && hargs[2].key == "parse"
+    assert hargs[1].value is .Str { value } && value == "hdr"
+    let .Fn { def: fn_ref } = hargs[2].value else { fail Gap { what: "expected fn attr" } }
+    assert world_ref(sdef, sdef.stem, fn_ref)? == fx.custom_fn
+
+    let fx_fwd_only = pi_fixture(.Affine, out_one, false, false)
+    let fwd_hdr = pi_target_with_header(fx_fwd_only.w, fx_fwd_only.target, [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg.clone()] }])?
+    fx_fwd_only.w.defs.insert(fx_fwd_only.target, move fwd_hdr)
+    let fwd_items = generate_items(fx_fwd_only.w, fx_fwd_only.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], forward_attrs: [std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename"] }] }],
+    })?
+    let fwd_def = fwd_items[0].done.written.def
+    let .Struct { attrs: fwd_only_hdr, .. } = fwd_def.kind else { fail Gap { what: "expected struct" } }
+    assert fwd_only_hdr.len() == 1
+    assert world_ref(fwd_def, fwd_def.stem, fwd_only_hdr[0].owner)? == fx_fwd_only.json_tr
+    let fwd_only_args = fwd_only_hdr[0].args
+    assert fwd_only_args.len() == 1 && fwd_only_args[0].key == "rename" && fwd_only_args[0].value is .Str { value: renamed } && renamed == "hdr"
+
+    let fx_stripped = pi_fixture(.Affine, out_one, false, false)
+    let stripped_hdr = pi_target_with_header(fx_stripped.w, fx_stripped.target, [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [std.meta.AttrArg { key: "default", value: .Bool { value: true } }] }])?
+    fx_stripped.w.defs.insert(fx_stripped.target, move stripped_hdr)
+    let stripped_items = generate_items(fx_stripped.w, fx_stripped.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], attrs: [], forward_attrs: [std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename", "parse"] }] }],
+    })?
+    let stripped_def = stripped_items[0].done.written.def
+    let .Struct { attrs: stripped_attrs, .. } = stripped_def.kind else { fail Gap { what: "expected struct" } }
+    assert stripped_attrs.len() == 0
+
+    let fx_ref = pi_fixture(.Affine, out_one, false, false)
+    let ref_hdr = pi_target_with_header(fx_ref.w, fx_ref.target, [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg.clone(), flatten_arg] }])?
+    fx_ref.w.defs.insert(fx_ref.target, move ref_hdr)
+    let refuse_err = try {
+        let _ = generate_items(fx_ref.w, fx_ref.s, .Items {
+            types: [], pats: [], exprs: [],
+            items: [.Struct { name: "TodoPatch", fields: [], forward_attrs: [std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename"], refuse: ["flatten"] }] }],
+        })?
+        ""
+    } catch {
+        Refused { field, reason } => "${field}:${reason}"
+        Gap { what } => "GAP:$what"
+    }
+    assert refuse_err == ":attribute `flatten` on struct `Todo` cannot be forwarded to `TodoPatch`"
+
+    let fx_blk = pi_fixture(.Affine, out_one, false, false)
+    let blk_hdr = pi_target_with_header(fx_blk.w, fx_blk.target, [
+        blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg.clone()] },
+        blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg.clone()] },
+    ])?
+    fx_blk.w.defs.insert(fx_blk.target, move blk_hdr)
+    let blk_gap = pi_expect_gap(fx_blk.w, fx_blk.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], forward_attrs: [fwd] }],
+    })
+    assert blk_gap == "duplicate forwarded attribute block on struct `TodoPatch`"
+
+    let fx_key = pi_fixture(.Affine, out_one, false, false)
+    let key_hdr = pi_target_with_header(fx_key.w, fx_key.target, [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [rename_arg] }])?
+    fx_key.w.defs.insert(fx_key.target, move key_hdr)
+    let dup_hdr = std.meta.Attr { by: std.meta.Def { id: 3 }, args: [std.meta.AttrArg { key: "rename", value: .Str { value: "explicit" } }] }
+    let key_gap = pi_expect_gap(fx_key.w, fx_key.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], attrs: [dup_hdr], forward_attrs: [std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename"] }] }],
+    })
+    assert key_gap == "duplicate forwarded attribute key `rename` on struct `TodoPatch`"
+
+    let fx_bad = pi_fixture(.Affine, out_one, false, false)
+    let .Some(bi) = fx_bad.w.defs.index_of_opt(fx_bad.target) else { fail Gap { what: "missing target" } }
+    let bad_td = fx_bad.w.defs.values[bi].clone()
+    bad_td.kind = .Enum { origin: [8; 16], type_params: [], ownership: .Affine, variants: [] }
+    fx_bad.w.defs.insert(fx_bad.target, move bad_td)
+    let target_gap = pi_expect_gap(fx_bad.w, fx_bad.s, .Items {
+        types: [], pats: [], exprs: [],
+        items: [.Struct { name: "TodoPatch", fields: [], forward_attrs: [std.meta.ForwardAttr { owner: std.meta.Def { id: 3 }, keep: ["rename"] }] }],
+    })
+    assert target_gap == "forward_attrs requires a struct target"
+}
+
+test "plan explicit and forwarded attribute work shares the visit budget" {
+    let out_one: Vec<blood.DeriveOutSpec> = [.Named { kind: .Struct, pattern: "{T}Patch" }]
+    let fx = pi_fixture(.Affine, out_one, false, false)
+    let raw: Vec<std.meta.Attr> = [std.meta.Attr { by: std.meta.Def { id: 3 }, args: [std.meta.AttrArg { key: "omit_empty", value: .Bool { value: true } }] }]
+    let out_ok = plan_written(blood.codec.empty_def())
+    let cache_ok = Map.new<blood.Hash, Set<str>>()
+    let ref_ok = PlanRefCache {}
+    let _ = plan_explicit_attrs(fx.w, fx.s, raw, "field `x`", [], mut cache_ok, mut ref_ok, mut out_ok)?
+    let used_exp = out_ok.visits
+    assert used_exp == 8
+    let out_exact = plan_written(blood.codec.empty_def())
+    out_exact.visits = EVAL_PLAN_VISIT_LIMIT - used_exp
+    let cache_exact = Map.new<blood.Hash, Set<str>>()
+    let ref_exact = PlanRefCache {}
+    let _ = plan_explicit_attrs(fx.w, fx.s, raw, "field `x`", [], mut cache_exact, mut ref_exact, mut out_exact)?
+    assert out_exact.visits == EVAL_PLAN_VISIT_LIMIT
+    let out_fail = plan_written(blood.codec.empty_def())
+    out_fail.visits = EVAL_PLAN_VISIT_LIMIT - used_exp + 1
+    let cache_fail = Map.new<blood.Hash, Set<str>>()
+    let ref_fail = PlanRefCache {}
+    let exp_msg = try { let _ = plan_explicit_attrs(fx.w, fx.s, raw, "field `x`", [], mut cache_fail, mut ref_fail, mut out_fail)?; "" } catch { Gap { what } => what }
+    assert exp_msg == "schema impl work limit"
+
+    let fx_fwd = pi_fixture(.Affine, out_one, false, false)
+    let slots: Vec<blood.Slot> = [
+        blood.Slot { target: fx_fwd.custom_fn, iface: false, body: false, calls: false },
+        blood.Slot { target: fx_fwd.json_tr, iface: false, body: false, calls: false },
+    ]
+    let refs: Vec<blood.DefRef> = [.External { slot: 0 }, .External { slot: 1 }]
+    let fields: Vec<blood.DefField> = [blood.DefField { name: "title", ty: std.meta.Ty { id: 0 }, born: .None, attrs: [blood.DefAttr { owner: std.meta.Def { id: 1 }, args: [
+        std.meta.AttrArg { key: "", value: .Str { value: "a" } },
+        std.meta.AttrArg { key: "parse", value: .Str { value: "b" } },
+    ] }], private: false, default: .None }]
+    fx_fwd.w.defs.insert(fx_fwd.target, pi_struct_def(.Affine, slots, refs, [.Str], fields))
+    let .Some(tdi) = fx_fwd.w.defs.index_of_opt(fx_fwd.target) else { fail Gap { what: "missing target" } }
+    let probe_field = std.meta.StructField { name: "title", ty: std.meta.Ty { id: 0 }, source_field: .Some("title") }
+    let (used_fwd, fwd_ok) = pi_probe_field_fwd_visits(fx_fwd.w, fx_fwd.s, tdi, probe_field, 0)
+    assert fwd_ok == "" && used_fwd == 7
+    let (exact_visits, exact_msg) = pi_probe_field_fwd_visits(fx_fwd.w, fx_fwd.s, tdi, probe_field, EVAL_PLAN_VISIT_LIMIT - used_fwd)
+    assert exact_msg == "" && exact_visits == EVAL_PLAN_VISIT_LIMIT
+    let (_, fwd_msg) = pi_probe_field_fwd_visits(fx_fwd.w, fx_fwd.s, tdi, probe_field, EVAL_PLAN_VISIT_LIMIT - used_fwd + 1)
+    assert fwd_msg == "schema impl work limit"
+
+    // Non-empty merged charges merged.len() + its args before forwarding; empty source_attrs skips it.
+    let merge_field = std.meta.StructField { name: "title", ty: std.meta.Ty { id: 0 }, attrs: raw, source_field: .Some("title") }
+    let (merged_visits, merged_msg) = pi_probe_field_fwd_visits(fx_fwd.w, fx_fwd.s, tdi, merge_field, 0)
+    assert merged_msg == "" && merged_visits == 17
+    let no_src_fields: Vec<blood.DefField> = [blood.DefField { name: "title", ty: std.meta.Ty { id: 0 }, born: .None, attrs: [], private: false, default: .None }]
+    let fx_nosrc = pi_fixture(.Affine, out_one, false, false)
+    fx_nosrc.w.defs.insert(fx_nosrc.target, pi_struct_def(.Affine, slots, refs, [.Str], no_src_fields))
+    let .Some(nsdi) = fx_nosrc.w.defs.index_of_opt(fx_nosrc.target) else { fail Gap { what: "missing target" } }
+    let (nosrc_visits, nosrc_msg) = pi_probe_field_fwd_visits(fx_nosrc.w, fx_nosrc.s, nsdi, merge_field, 0)
+    assert nosrc_msg == "" && nosrc_visits == 8
+}
+
+test "plan op indexes charge once, keep first wins, and reject generic or undeclared operations" {
+    let plain = blood.DefOpSig { name: "dup", params: [], ret: std.meta.Ty { id: 0 }, errors: [], symbol: .None, variadic_from: .None, private: false }
+    let param_op = blood.DefOpSig { name: "dup", params: [blood.Param { binder: .View { ty: std.meta.Ty { id: 0 } }, attrs: [] }], ret: std.meta.Ty { id: 0 }, errors: [], symbol: .None, variadic_from: .None, private: false }
+    let gen_op = blood.DefOpSig { name: "gen", params: [], ret: std.meta.Ty { id: 0 }, errors: [], symbol: .None, variadic_from: .None, private: false, generics: [blood.TypeParam { bounds: [] }] }
+    let v_world: u64 = 0
+    let widx = plan_index_world_ops([plain.clone(), param_op], mut v_world)?
+    assert widx.lookup("dup") is .Some(0) && widx.lookup("none") is .None && v_world == 2
+    let v_gen: u64 = 0
+    let gset = plan_index_generic_ops([plain.clone(), gen_op], mut v_gen)?
+    assert gset.contains_str("gen") && !gset.contains_str("dup") && gset.len() == 1 && v_gen == 2
+    let sig = std.meta.FnSig { name: "dup", params: [], return_type: std.meta.Ty { id: 0 }, fails: [], needs: [] }
+    let v_fn: u64 = 0
+    let fidx = plan_index_fn_sigs([sig.clone(), sig.clone()], mut v_fn)?
+    assert fidx.lookup("dup") is .Some(0) && v_fn == 2
+    let sop = std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" }
+    let v_svc: u64 = 0
+    let sidx = plan_index_service_ops([sop.clone(), sop], mut v_svc)?
+    assert sidx.lookup("dup") is .Some(0) && v_svc == 2
+    let v_short: u64 = EVAL_PLAN_VISIT_LIMIT - 1
+    let short_what = try { let _ = plan_index_world_ops([plain.clone(), plain.clone()], mut v_short)?; "" } catch { Gap { what } => what }
+    assert short_what == "plan wired visit limit" && v_short == EVAL_PLAN_VISIT_LIMIT - 1
+    let v_exact: u64 = EVAL_PLAN_VISIT_LIMIT - 2
+    let _ = plan_index_world_ops([plain.clone(), plain], mut v_exact)?
+    assert v_exact == EVAL_PLAN_VISIT_LIMIT
+
+    let out_one: Vec<blood.DeriveOutSpec> = [.Named { kind: .Struct, pattern: "{T}Patch" }]
+    let fx = pi_fixture(.Affine, out_one, false, false)
+    let v_tr_missing: u64 = 0
+    let no_tr = plan_generic_trait_ops(fx.w, pi_hash(999), mut v_tr_missing)?
+    assert no_tr.len() == 0 && v_tr_missing == 0
+    let v_tr_not: u64 = 0
+    let not_tr = plan_generic_trait_ops(fx.w, fx.target, mut v_tr_not)?
+    assert not_tr.len() == 0 && v_tr_not == 0
+    let b = std.meta.Builder { types: [.Unit], pats: [], exprs: [.Unit] }
+    let src = blood.codec.empty_def()
+    src.types = [.Unit]
+    let tr_def = pi_trait_def(6, [blood.DefOpSig { name: "default", params: [], ret: std.meta.Ty { id: 0 }, errors: [], symbol: .None, variadic_from: .None, private: false, generics: [blood.TypeParam { bounds: [] }] }], [], [], [], false, .None, [])
+    fx.w.defs.insert(fx.default_tr, move tr_def)
+    let fns: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "default", overflow: .Default, body: std.meta.Expr { id: 0 } }]
+    let m1: Vec<blood.Hash> = []
+    let v1: u64 = 0
+    let tb1: u64 = 0
+    let gen_msg = try {
+        let _ = plan_impl_item_inner(fx.w, fx.s, b, src, [], blood.codec.empty_def(), std.meta.Def { id: 2 }, fx.default_tr, std.meta.Ty { id: 0 }, fx.s.target, fns, "X", mut m1, mut v1, mut tb1)?
+        ""
+    } catch { Gap { what } => what }
+    assert gen_msg == "emitted impl does not yet support generic trait operation `default`"
+
+    let fx3 = pi_fixture(.Affine, out_one, false, false)
+    let miss_fns: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "missing", overflow: .Default, body: std.meta.Expr { id: 0 } }]
+    let m2: Vec<blood.Hash> = []
+    let v2: u64 = 0
+    let tb2: u64 = 0
+    let trait_miss = try {
+        let _ = plan_impl_item_inner(fx3.w, fx3.s, b, src, [], blood.codec.empty_def(), std.meta.Def { id: 2 }, fx3.default_tr, std.meta.Ty { id: 0 }, fx3.s.target, miss_fns, "X", mut m2, mut v2, mut tb2)?
+        ""
+    } catch { Gap { what } => what }
+    assert trait_miss == "undeclared trait operation missing"
+
+    let fx_e = pi_fixture(.Affine, [], false, false)
+    let emit_miss = try {
+        let _ = generate(fx_e.w, fx_e.s, .Emit { types: [], pats: [], exprs: [], fns: [std.meta.ImplFn { name: "missing", overflow: .Default, body: std.meta.Expr { id: 0 } }] })?
+        ""
+    } catch { Gap { what } => what, Refused { .. } => "REFUSED" }
+    assert emit_miss == "undeclared trait operation missing"
+
+    let louts: Vec<blood.DeriveOutSpec> = [.Named { kind: .Layer, pattern: "{T}App" }]
+    let lfx = pi_layer_fixture(louts)?
+    let gen_svc = blood.codec.empty_def()
+    gen_svc.types = [.Bool]
+    gen_svc.kind = .Service { origin: [21; 16], ops: [blood.DefOpSig { name: "get", params: [], ret: std.meta.Ty { id: 0 }, errors: [], symbol: .None, variadic_from: .None, private: false, generics: [blood.TypeParam { bounds: [] }] }] }
+    lfx.w.defs.insert(lfx.todos_svc, move gen_svc)
+    let lb = std.meta.Builder { types: [.Bool], pats: [], exprs: [] }
+    let lsrc = blood.codec.empty_def()
+    lsrc.types = [.Bool]
+    let lops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "get", overflow: .Default, body: std.meta.Expr { id: 0 } }]
+    let lm1: Vec<blood.Hash> = []
+    let lv1: u64 = 0
+    let ltb1: u64 = 0
+    let layer_gen = try {
+        let _ = plan_layer_item_inner(lfx.w, lfx.s, lb, [.Bool], lsrc, [], blood.codec.empty_def(), "X", [], [], lops, .None, mut lm1, mut lv1, mut ltb1)?
+        ""
+    } catch { Gap { what } => what }
+    assert layer_gen == "emitted layer does not yet support generic service operation `get`"
+
+    let lfx2 = pi_layer_fixture(louts)?
+    let lops2: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "missing", overflow: .Default, body: std.meta.Expr { id: 0 } }]
+    let lm2: Vec<blood.Hash> = []
+    let lv2: u64 = 0
+    let ltb2: u64 = 0
+    let layer_miss = try {
+        let _ = plan_layer_item_inner(lfx2.w, lfx2.s, lb, [.Bool], lsrc, [], blood.codec.empty_def(), "X", [], [], lops2, .None, mut lm2, mut lv2, mut ltb2)?
+        ""
+    } catch { Gap { what } => what }
+    assert layer_miss == "undeclared service operation missing"
+
+    let lfx3 = pi_layer_fixture(louts)?
+    let lops3: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "missing", overflow: .Default, body: std.meta.Expr { id: 0 } }]
+    let lm3: Vec<blood.Hash> = []
+    let lv3: u64 = 0
+    let ltb3: u64 = 0
+    let layer_world_miss = try {
+        let _ = plan_layer_item_inner(lfx3.w, lfx3.s, lb, [.Bool], lsrc, [], blood.codec.empty_def(), "X", [], [], lops3, .Some(std.meta.Def { id: 6 }), mut lm3, mut lv3, mut ltb3)?
+        ""
+    } catch { Gap { what } => what }
+    assert layer_world_miss == "undeclared service operation missing"
+}
+
+test "plan impl, layer, and emit skip empty-ordered setup while validating targets" {
+    let out_one: Vec<blood.DeriveOutSpec> = [.Named { kind: .Struct, pattern: "{T}Patch" }]
+    let fx = pi_fixture(.Affine, out_one, false, false)
+    let tr_hash = fx.s.defs[4]
+    let trait_def = blood.codec.empty_def()
+    trait_def.kind = .Trait { origin: [1; 16], type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [], outputs: [] }
+    trait_def.types = Vec.filled(1000, .Unit)
+    fx.w.defs.insert(tr_hash, move trait_def)
+    let b = std.meta.Builder { types: [.Unit], pats: [], exprs: [] }
+    let src = blood.codec.empty_def()
+    src.types = [.Unit]
+    let dest = plan_draft_with_rows(fx.s, b.types, [], [])?.def
+    let visits: u64 = EVAL_PLAN_VISIT_LIMIT - 9
+    let tb: u64 = 0
+    let meta: Vec<blood.Hash> = []
+    let fns: Vec<std.meta.ImplFn> = []
+    let impl_did = try {
+        let _ = plan_impl_item_inner(fx.w, fx.s, b, src, [], move dest, std.meta.Def { id: 4 }, tr_hash, std.meta.Ty { id: 0 }, fx.s.target, fns, "X", mut meta, mut visits, mut tb)?
+        true
+    } catch { Gap { .. } => false }
+    assert impl_did && visits == EVAL_PLAN_VISIT_LIMIT
+
+    let fx_param = pi_fixture(.Affine, out_one, false, false)
+    let param_tr = fx_param.s.defs[4]
+    let param_trait = blood.codec.empty_def()
+    param_trait.kind = .Trait { origin: [1; 16], type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [], outputs: [] }
+    fx_param.w.defs.insert(param_tr, move param_trait)
+    fx_param.s.params = [SealParam { bounds: [], used: false, linear: false }]
+    let param_dest = plan_draft_with_rows(fx_param.s, b.types, [], [])?.def
+    let param_visits: u64 = EVAL_PLAN_VISIT_LIMIT - 10
+    let param_tb: u64 = 0
+    let param_meta: Vec<blood.Hash> = []
+    let param_did = try {
+        let _ = plan_impl_item_inner(fx_param.w, fx_param.s, b, src, [], move param_dest, std.meta.Def { id: 4 }, param_tr, std.meta.Ty { id: 0 }, fx_param.s.target, [], "X", mut param_meta, mut param_visits, mut param_tb)?
+        true
+    } catch { Gap { .. } => false }
+    assert param_did && param_visits == EVAL_PLAN_VISIT_LIMIT
+
+    let fx_bad = pi_fixture(.Affine, out_one, false, false)
+    let bad = blood.codec.empty_def()
+    bad.kind = .Struct { origin: [2; 16], type_params: [], ownership: .Affine, fields: [] }
+    fx_bad.w.defs.insert(fx_bad.s.defs[4], move bad)
+    let bdest = plan_draft_with_rows(fx_bad.s, b.types, [], [])?.def
+    let kind_m: Vec<blood.Hash> = []
+    let kind_v: u64 = 0
+    let kind_tb: u64 = 0
+    let kind_msg = try {
+        let _ = plan_impl_item_inner(fx_bad.w, fx_bad.s, b, src, [], move bdest, std.meta.Def { id: 4 }, fx_bad.s.defs[4], std.meta.Ty { id: 0 }, fx_bad.s.target, [], "X", mut kind_m, mut kind_v, mut kind_tb)?
+        ""
+    } catch { Gap { what } => what }
+    assert kind_msg == "emitted impl target is not a trait"
+
+    let fx_gen = pi_fixture(.Affine, out_one, false, false)
+    let gen = blood.codec.empty_def()
+    gen.kind = .Trait { origin: [3; 16], type_params: [blood.TypeParam { bounds: [] }], ops: [], deriver_fn: .None, attrs: .None, uses: [], outputs: [] }
+    fx_gen.w.defs.insert(fx_gen.s.defs[4], move gen)
+    let gdest = plan_draft_with_rows(fx_gen.s, b.types, [], [])?.def
+    let gen_m: Vec<blood.Hash> = []
+    let gen_v: u64 = 0
+    let gen_tb: u64 = 0
+    let gen_msg = try {
+        let _ = plan_impl_item_inner(fx_gen.w, fx_gen.s, b, src, [], move gdest, std.meta.Def { id: 4 }, fx_gen.s.defs[4], std.meta.Ty { id: 0 }, fx_gen.s.target, [], "X", mut gen_m, mut gen_v, mut gen_tb)?
+        ""
+    } catch { Gap { what } => what }
+    assert gen_msg == "emitted impl target trait is generic"
+
+    let fx_refl = pi_fixture(.Affine, out_one, false, false)
+    let rbad = blood.codec.empty_def()
+    rbad.kind = .Struct { origin: [4; 16], type_params: [], ownership: .Affine, fields: [] }
+    fx_refl.w.defs.insert(fx_refl.s.trait_, move rbad)
+    let rdest = plan_draft_with_rows(fx_refl.s, b.types, [], [])?.def
+    let rm: Vec<blood.Hash> = []
+    let rv: u64 = 0
+    let rtb: u64 = 0
+    let refl_msg = try {
+        let _ = plan_impl_item_inner(fx_refl.w, fx_refl.s, b, src, [], move rdest, std.meta.Def { id: 1 }, fx_refl.s.trait_, std.meta.Ty { id: 0 }, fx_refl.s.target, [], "X", mut rm, mut rv, mut rtb)?
+        ""
+    } catch { Gap { what } => what }
+    assert refl_msg == "emitted impl target is not a trait"
+
+    let fx_refl_gen = pi_fixture(.Affine, out_one, false, false)
+    let rgen = blood.codec.empty_def()
+    rgen.kind = .Trait { origin: [5; 16], type_params: [blood.TypeParam { bounds: [] }], ops: [], deriver_fn: .None, attrs: .None, uses: [], outputs: [] }
+    fx_refl_gen.w.defs.insert(fx_refl_gen.s.trait_, move rgen)
+    let rgdest = plan_draft_with_rows(fx_refl_gen.s, b.types, [], [])?.def
+    let rgm: Vec<blood.Hash> = []
+    let rgv: u64 = 0
+    let rgtb: u64 = 0
+    let refl_gen_msg = try {
+        let _ = plan_impl_item_inner(fx_refl_gen.w, fx_refl_gen.s, b, src, [], move rgdest, std.meta.Def { id: 1 }, fx_refl_gen.s.trait_, std.meta.Ty { id: 0 }, fx_refl_gen.s.target, [], "X", mut rgm, mut rgv, mut rgtb)?
+        ""
+    } catch { Gap { what } => what }
+    assert refl_gen_msg == "emitted impl target trait is generic"
+
+    let louts: Vec<blood.DeriveOutSpec> = [.Named { kind: .Layer, pattern: "{T}App" }]
+    let lfx = pi_layer_fixture(louts)?
+    let .Some(qi) = lfx.w.defs.index_of_opt(lfx.quoted_svc) else { fail Gap { what: "missing service" } }
+    let svc_def = lfx.w.defs.values[qi].clone()
+    svc_def.types = Vec.filled(1000, .Unit)
+    lfx.w.defs.insert(lfx.quoted_svc, move svc_def)
+    let lb = std.meta.Builder { types: [.Bool], pats: [], exprs: [] }
+    let lsrc = blood.codec.empty_def()
+    lsrc.types = [.Bool]
+    let lm: Vec<blood.Hash> = []
+    let lv: u64 = EVAL_PLAN_VISIT_LIMIT
+    let ltb: u64 = 0
+    let lops: Vec<std.meta.ImplFn> = []
+    let layer_world_did = try {
+        let _ = plan_layer_item_inner(lfx.w, lfx.s, lb, [.Bool], lsrc, [], blood.codec.empty_def(), "X", [], [], lops, .Some(std.meta.Def { id: 6 }), mut lm, mut lv, mut ltb)?
+        true
+    } catch { Gap { .. } => false }
+    assert layer_world_did && lv == EVAL_PLAN_VISIT_LIMIT
+
+    let lfx2 = pi_layer_fixture(louts)?
+    let lm2: Vec<blood.Hash> = []
+    let lv2: u64 = EVAL_PLAN_VISIT_LIMIT
+    let ltb2: u64 = 0
+    let layer_refl_did = try {
+        let _ = plan_layer_item_inner(lfx2.w, lfx2.s, lb, [.Bool], lsrc, [], blood.codec.empty_def(), "X", [], [], lops, .None, mut lm2, mut lv2, mut ltb2)?
+        true
+    } catch { Gap { .. } => false }
+    assert layer_refl_did && lv2 == EVAL_PLAN_VISIT_LIMIT
+
+    let fx_e = pi_fixture(.Affine, [], false, false)
+    fx_e.s.schema.types = [.Tuple { items: [std.meta.Ty { id: 5 }] }]
+    let emit_did = try {
+        let _ = generate(fx_e.w, fx_e.s, .Emit { types: [], pats: [], exprs: [], fns: [] })?
+        true
+    } catch {
+        Gap { .. } => false
+        Refused { .. } => false
+    }
+    assert emit_did
+}
+
+test "plan world def source resolves self and member refs like plan ref" {
+    let def = blood.codec.empty_def()
+    let a = pi_hash(401)
+    let b = pi_hash(402)
+    def.slots = [blood.Slot { target: b, iface: false, body: false, calls: false }]
+    def.refs = [
+        .External { slot: 0 },
+        .SelfRef,
+        .Member { index: 0 },
+        .SelfRef,
+        .Member { index: 1 },
+        .External { slot: 0 },
+        .Member { index: 0 },
+    ]
+    def.group = .Some(blood.GroupMember { group_hash: a, index: 0, count: 2 })
+    let expected = blood.codec.empty_def()
+    expected.slots = def.slots.clone()
+    expected.refs = def.refs.clone()
+    for k in 0..def.refs.len() {
+        match def.refs[k] {
+            .SelfRef | .Member { .. } => {
+                let mh = world_ref(def, b, std.meta.Def { id: k })?
+                let mr = plan_ref(mut expected, mh)?
+                expected.refs[k] = expected.refs[mr.id]
+            }
+            .External { .. } | .Open => ()
+        }
+    }
+    let visits: u64 = 0
+    let src = plan_world_def_src(def, b, mut visits)?
+    assert visits == 9
+    assert src.slots.len() == expected.slots.len() && src.refs.len() == expected.refs.len()
+    for i in 0..src.slots.len() { assert src.slots[i].target == expected.slots[i].target }
+    for i in 0..src.refs.len() {
+        let .External { slot: got } = src.refs[i] else { fail Gap { what: "expected external ref" } }
+        let .External { slot: want } = expected.refs[i] else { fail Gap { what: "expected external ref" } }
+        assert got == want
+    }
+    assert src.slots[0].target == b && src.slots[1].target == blood.member_hash(a, 0) && src.slots[2].target == blood.member_hash(a, 1)
+    assert src.refs[0] is .External { slot: s0 } && s0 == 0
+    assert src.refs[1] is .External { slot: s1 } && s1 == 0
+    assert src.refs[2] is .External { slot: s2 } && s2 == 1
+    assert src.refs[4] is .External { slot: s4 } && s4 == 2
+    assert src.refs[6] is .External { slot: s6 } && s6 == 1
+    assert src.refs[7] is .External { slot: s7 } && s7 == 1
+    assert src.refs[8] is .External { slot: s8 } && s8 == 2
 }
