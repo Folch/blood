@@ -17,9 +17,10 @@ priv fn is_keyword(name: str) -> bool {
     }
 }
 
-/// Whether a generated type name would be captured by a Blood primitive, prelude type or standard namespace.
-priv fn is_reserved_blood_type_name(name: str) -> bool {
-    if name == "std" { return true }
+/// Whether a generated type name would be captured by a Blood primitive, prelude type, or emitted
+/// root namespace (`std`, `proto`, and `grpc` when `grpc` is true).
+priv fn is_reserved_blood_type_name(name: str, grpc: bool) -> bool {
+    if name == "std" || name == "proto" || (grpc && name == "grpc") { return true }
     let name_b: [u8] = name
     match name_b.len {
         1u64 => name == "_",

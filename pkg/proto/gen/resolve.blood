@@ -169,9 +169,9 @@ priv fn check_enum_value_name(mut b: Builder, file_idx: u64, scope: str, value: 
     }
 }
 
-priv fn register_symbol(mut b: Builder, file_idx: u64, package: str, blood_name: str, full_name: str, kind: SymKind, span: Span) {
+priv fn register_symbol(mut b: Builder, file_idx: u64, package: str, blood_name: str, full_name: str, kind: SymKind, span: Span, grpc: bool) {
     if check_duplicate_symbol(mut b, file_idx, full_name, span) { return }
-    if is_reserved_blood_type_name(blood_name) {
+    if is_reserved_blood_type_name(blood_name, grpc) {
         add_diag(mut b, .BloodNameCollision, file_idx, span,
             "type maps to reserved Blood name '${blood_name}'", .None)
     } else {
@@ -279,16 +279,16 @@ priv fn register_service_symbol(mut b: Builder, file_idx: u64, package: str, svc
     }
 }
 
-priv fn collect_enum_symbol(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawEnum) {
+priv fn collect_enum_symbol(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawEnum, grpc: bool) {
     let full: str = if parent_full.len == 0 { raw.name.clone() } else { "${parent_full}.${raw.name}" }
     let blood: str = if parent_blood.len == 0 { raw.name.clone() } else { "${parent_blood}_${raw.name}" }
-    register_symbol(mut b, file_idx, package, blood, full, .Enum, raw.span)
+    register_symbol(mut b, file_idx, package, blood, full, .Enum, raw.span, grpc)
 }
 
-priv fn collect_message_symbols(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawMessage) {
+priv fn collect_message_symbols(mut b: Builder, file_idx: u64, package: str, parent_full: str, parent_blood: str, raw: RawMessage, grpc: bool) {
     let full: str = if parent_full.len == 0 { raw.name.clone() } else { "${parent_full}.${raw.name}" }
     let blood: str = if parent_blood.len == 0 { raw.name.clone() } else { "${parent_blood}_${raw.name}" }
-    register_symbol(mut b, file_idx, package, blood, full, .Message, raw.span)
+    register_symbol(mut b, file_idx, package, blood, full, .Message, raw.span, grpc)
     // Oneof synthetic enums share the package type namespace in generated Blood.
     for m in 0..raw.members.len() {
         match raw.members[m] {
@@ -305,10 +305,10 @@ priv fn collect_message_symbols(mut b: Builder, file_idx: u64, package: str, par
         }
     }
     for e in 0..raw.nested_enums.len() {
-        collect_enum_symbol(mut b, file_idx, package, full, blood, raw.nested_enums[e])
+        collect_enum_symbol(mut b, file_idx, package, full, blood, raw.nested_enums[e], grpc)
     }
     for j in 0..raw.nested_messages.len() {
-        collect_message_symbols(mut b, file_idx, package, full, blood, raw.nested_messages[j])
+        collect_message_symbols(mut b, file_idx, package, full, blood, raw.nested_messages[j], grpc)
     }
 }
 
@@ -320,10 +320,10 @@ priv fn collect_symbols(mut b: Builder, grpc: bool) {
         let rf = raw_files[i]
         let package: str = rf.package
         for m in 0..rf.messages.len() {
-            collect_message_symbols(mut b, i, package, package, "", rf.messages[m])
+            collect_message_symbols(mut b, i, package, package, "", rf.messages[m], grpc)
         }
         for e in 0..rf.enums.len() {
-            collect_enum_symbol(mut b, i, package, package, "", rf.enums[e])
+            collect_enum_symbol(mut b, i, package, package, "", rf.enums[e], grpc)
         }
         for s in 0..rf.services.len() {
             register_service_symbol(mut b, i, package, rf.services[s], grpc)

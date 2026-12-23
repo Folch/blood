@@ -468,3 +468,35 @@ test "default and effective JSON names must each be unique across a message" {
     }
     expect_valid(wrap_field("int32 foo_bar = 1 [json_name = \"a\"]; int32 b = 2 [json_name = \"fooBar\"];"))
 }
+
+test "E04 rejects emitted root namespace type names proto and grpc" {
+    let proto_cases: Vec<str> = [
+        "syntax = \"proto3\"; package a; message proto { int32 x = 1; }",
+        "syntax = \"proto3\"; package a; enum proto { PROTO_UNSPECIFIED = 0; }",
+    ]
+    for src in proto_cases {
+        let plain = one_diag("p.proto", src)
+        assert plain.code is .BloodNameCollision
+        assert diag_text(plain).contains("reserved Blood name 'proto'")
+        let with_grpc = build_schema_grpc([source_of("p.proto", src)])
+        assert with_grpc.schema is .None && with_grpc.diagnostics.len() == 1
+        assert with_grpc.diagnostics[0].code is .BloodNameCollision
+        assert diag_text(with_grpc.diagnostics[0]).contains("reserved Blood name 'proto'")
+    }
+    let grpc_cases: Vec<str> = [
+        "syntax = \"proto3\"; package a; message grpc { int32 x = 1; }",
+        "syntax = \"proto3\"; package a; enum grpc { GRPC_UNSPECIFIED = 0; }",
+    ]
+    for src in grpc_cases {
+        expect_valid(src)
+        let with_grpc = build_schema_grpc([source_of("g.proto", src)])
+        assert with_grpc.schema is .None && with_grpc.diagnostics.len() == 1
+        assert with_grpc.diagnostics[0].code is .BloodNameCollision
+        assert diag_text(with_grpc.diagnostics[0]).contains("reserved Blood name 'grpc'")
+    }
+    let nested = build_schema_grpc([source_of(
+        "n.proto",
+        "syntax = \"proto3\"; package a; message Outer { message proto { int32 x = 1; } enum grpc { G = 0; } }",
+    )])
+    assert nested.schema is .Some(_) && nested.diagnostics.len() == 0
+}
