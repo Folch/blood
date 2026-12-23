@@ -691,3 +691,150 @@ test "bare literal against non-refined named struct reports type mismatch, not r
     }
     assert rejected
 }
+
+priv fn sc_has_u64_shl(src: str) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let fx = cp_source(src)?
+    let saw_u64_shl = false
+    for op in fx.cfg.ops.rows {
+        if op is blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Binary { op: std.meta.BinOp.Shl }, .. } {
+            let is_u64 = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] is blood.TyNode.Int { signed: false, bits: 64 }
+            if !is_u64 { return false }
+            saw_u64_shl = true
+        }
+    }
+    saw_u64_shl
+}
+
+test "untyped shift LHS keeps outer or sibling type instead of adopting narrower count type" {
+    for src in [
+        "fn f(p: u8, x: u64) -> bool { (1 << p) > x }",
+        "fn f(p: u8, x: u64) -> bool { x < (1 << p) }",
+        "fn f(p: u8) -> u64 { 1 << p }",
+        "fn f(p: u8) -> u64 { let y: u64 = 1 << p; y }",
+        "fn f(p: u8, x: u64) -> u64 { x & (1 << p) }",
+        "fn f(p: u8, x: u64) -> u64 { (1 << p) & x }",
+        "fn f(p: u8, x: u64) -> u64 { x | (1 << p) }",
+        "fn f(p: u8, x: u64) -> u64 { x ^ (1 << p) }",
+        "fn f(p: u8, x: u64) -> bool { if (1 << p) == x { true } else { false } }",
+        "fn f(p: u8, x: u64) -> u64 { let m = 1 << p; m + x }",
+        "fn f(p: u8, x: u64) -> bool { let m = 1 << p; m > x }",
+        "fn f(p: u8) -> u64 { let m = 1 << p; m }",
+        "fn f(p: u8, x: u64) -> bool { ((1 << p) + 1) > x }",
+        "fn f(p: u8, q: u16, x: u64) -> bool { ((1 << p) << q) > x }",
+        "fn f(p: u8) -> u64 { let total: u64 = 0; for i in 0u64..(1 << p) { total += i }; total }",
+        "fn f(x: u64) -> u64 { x << 3 }",
+        "fn f() -> u64 { let y: u64 = 1 << 3; y }",
+        "fn f(x: u64) -> bool { (1 << 3) > x }",
+        "fn f() -> u64 { let x = 1; let y = x << 3; y + 0u64 }",
+        "fn f() -> u64 { let y = 1 << 3; y + 0u64 }",
+        "fn f() -> u64 { let p = 8; let m = 1 << p; let q: u8 = p; let _ = q; m + 0u64 }",
+    ] {
+        assert sc_has_u64_shl(src)?
+    }
+    let shr_fx = cp_source("fn f(p: u8, x: u64) -> bool { (1024 >> p) < x }")?
+    let saw_u64_shr = false
+    for op in shr_fx.cfg.ops.rows {
+        if op is blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Binary { op: std.meta.BinOp.Shr }, .. } {
+            assert shr_fx.cfg.types.nodes[blood.Ordinal.index(shr_fx.cfg.temp_ty(dst))] is blood.TyNode.Int { signed: false, bits: 64 }
+            saw_u64_shr = true
+        }
+    }
+    assert saw_u64_shr
+}
+
+test "unsigned widening comparisons and shifts infer generic calls from arguments before widening" {
+    let hdr = "fn pick<T>(a: T, b: T) -> T { a }\n"
+    for ok_body in [
+        "fn f(x: u64, k: u32) -> bool { x > pick(k, 7u32) }",
+        "fn f(x: u64, k: u32) -> u64 { x << pick(k, 7u32) }",
+        "fn f(x: u64, k: u32) -> bool { x > pick(k, 7) }",
+        "fn f(x: u64, k: u32) -> bool { x > pick(7, k) }",
+        "fn f(x: u64) -> bool { x > pick(1, 7) }",
+        "fn f(x: u8, a: u64, b: u64) -> bool { x < pick(a, b) }",
+        "fn f(x: u64, k: u32) -> bool { x > (pick(k, 7u32) + 1) }",
+    ] {
+        let _ = cp_source(hdr.concat(ok_body))?
+    }
+    for bad_body in [
+        "fn f(x: u64, k: i32) -> bool { x > pick(k, 7i32) }",
+        "fn f(x: u32, k: u64) -> u32 { x << pick(k, 7u64) }",
+        "fn f(k: u32) -> u64 { pick(k, 7u32) }",
+    ] {
+        let rejected = try { let _ = cp_source(hdr.concat(bad_body))?; false } catch {
+            blood.Rejected { diags } => diags.len() != 0 && diags[0].code is blood.Code.TypeMismatch
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "untyped shift LHS rejects unconstrained literals, wider counts, signed widening, and non-int counts" {
+    for untyped_src in [
+        "fn f(p: u8) { let _ = 1 << p }",
+        "fn f(p: u8) { let z = 1 << p; () }",
+        "fn f(p: u8) -> bool { (1 << p) > 5 }",
+    ] {
+        let rejected = try { let _ = cp_source(untyped_src)?; false } catch {
+            blood.Rejected { diags } => diags.len() != 0 && diags[0].code is blood.Code.UntypedLiteral
+            _ => ?
+        }
+        assert rejected
+    }
+    for mismatch_src in [
+        "fn f(p: u32) -> u8 { 1 << p }",
+        "fn f(p: u32, x: u8) -> bool { (1 << p) > x }",
+        "fn f(p: u8) -> i64 { 1 << p }",
+        "fn f(p: u8, x: i64) -> bool { (1 << p) > x }",
+        "fn f(x: u64) -> u64 { x << \"a\" }",
+        "fn f(x: u64) -> u64 { x << 1.5 }",
+        "fn f(x: u64) -> bool { (1 << \"a\") > x }",
+    ] {
+        let rejected = try { let _ = cp_source(mismatch_src)?; false } catch {
+            blood.Rejected { diags } => diags.len() != 0 && diags[0].code is blood.Code.TypeMismatch
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "untyped shift LHS e2e: (1 << p) > x computes in u64 without trapping and OOB shifts still trap" {
+    let ok_src = """
+namespace sh;
+fn pick<T>(move a: T, move b: T) -> T { a }
+fn bigger(p: u8, x: u64) -> bool { (1 << p) > x }
+fn smaller(p: u8, x: u64) -> bool { x < (1 << p) }
+fn as_word(p: u8) -> u64 { 1 << p }
+fn above_pick(x: u64, k: u32) -> bool { x > pick(k, 7u32) }
+fn shift_by_pick(x: u64, k: u32) -> u64 { x << pick(k, 7u32) }
+fn side_order() -> u64 {
+    let a: u64 = 100
+    let ok = (1 << { a = 10; 8u8 }) > a
+    if ok { a } else { 999 }
+}
+fn entry() -> u64 {
+    let sum: u64 = 0
+    if bigger(8u8, 100u64) { sum += 1 }
+    if bigger(40u8, 5u64) { sum += 2 }
+    if smaller(40u8, 5u64) { sum += 4 }
+    if as_word(8u8) == 256u64 { sum += 8 }
+    if above_pick(10u64, 3u32) { sum += 16 }
+    if shift_by_pick(1u64, 3u32) == 8u64 { sum += 32 }
+    if side_order() == 10u64 { sum += 64 }
+    let m = 1 << 8u8
+    if m + 1u64 == 257u64 { sum += 128 }
+    sum
+}
+"""
+    assert check_k2_run([], ok_src, "sh.entry", 200000)? == 255u64
+
+    for trap_src in [
+        "namespace sh;\nfn entry() -> u64 { if (1 << 64u8) > 0u64 { 1u64 } else { 0u64 } }\n",
+        "namespace sh;\nfn sh8(p: u8) -> u8 { 1 << p }\nfn entry() -> u64 { if sh8(8u8) == 0u8 { 1u64 } else { 0u64 } }\n",
+    ] {
+        let trapped = try { let _ = check_k2_run([], trap_src, "sh.entry", 200000)?; false } catch {
+            blood.eval.Trap { .. } => true
+            _ => ?
+        }
+        assert trapped
+    }
+}

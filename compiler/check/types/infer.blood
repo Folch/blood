@@ -49,6 +49,7 @@ pub enum ExpectOrigin {
     LoopBreak { site: blood.Site }
     DeclaredImpl { site: blood.Site }
     Index { site: blood.Site }
+    Widen { site: blood.Site }
     InferVar { var: blood.UVarId, site: blood.Site }
 }
 
@@ -58,7 +59,7 @@ pub fn ExpectOrigin.site(o: ExpectOrigin) -> blood.Site {
         ExpectOrigin.Slot { site } => site, ExpectOrigin.Field { site } => site, ExpectOrigin.Param { site, .. } => site
         ExpectOrigin.CallbackParam { site, .. } => site, ExpectOrigin.CallbackResult { site } => site
         ExpectOrigin.Branch { site } => site, ExpectOrigin.LoopBreak { site } => site
-        ExpectOrigin.DeclaredImpl { site } => site, ExpectOrigin.Index { site } => site, ExpectOrigin.InferVar { site, .. } => site
+        ExpectOrigin.DeclaredImpl { site } => site, ExpectOrigin.Index { site } => site, ExpectOrigin.Widen { site } => site, ExpectOrigin.InferVar { site, .. } => site
     }
 }
 
@@ -74,7 +75,7 @@ pub fn ExpectOrigin.to_distinct_fix(o: ExpectOrigin) -> DistinctFix {
         ExpectOrigin.CallbackParam { .. } => DistinctFix.Place { noun: "callback parameter" }
         ExpectOrigin.CallbackResult { .. } => DistinctFix.Place { noun: "callback result" }
         ExpectOrigin.Return { .. } => DistinctFix.Place { noun: "return value" }
-        ExpectOrigin.Branch { .. } | ExpectOrigin.LoopBreak { .. } | ExpectOrigin.Index { .. } | ExpectOrigin.InferVar { .. } => DistinctFix.None
+        ExpectOrigin.Branch { .. } | ExpectOrigin.LoopBreak { .. } | ExpectOrigin.Index { .. } | ExpectOrigin.Widen { .. } | ExpectOrigin.InferVar { .. } => DistinctFix.None
     }
 }
 
@@ -93,6 +94,7 @@ pub fn ExpectOrigin.describe(o: ExpectOrigin) -> str {
         ExpectOrigin.LoopBreak { .. } => "loop break type"
         ExpectOrigin.DeclaredImpl { .. } => "impl declaration"
         ExpectOrigin.Index { .. } => "index expression"
+        ExpectOrigin.Widen { .. } => "widening operand"
         ExpectOrigin.InferVar { var, .. } => "type variable ?${blood.Ordinal.index(var)}"
     }
 }

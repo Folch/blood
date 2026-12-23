@@ -162,3 +162,15 @@ test "an arena refuses a bare word or another table's id as its index" {
     blood.put(mut other.b.g.locals, blood.Ordinal.of<blood.LocalId>(1), replacement)?
     assert try { expr(env, mut other, as_root())?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.InvalidIndexType && fx_site_is(diags[0].site, 2), _ => ? }
 }
+
+test "index offset with untyped shift LHS types the literal as u64 and zero-extends the count" {
+    let fx = cp_source("fn f(xs: [u64], p: u8) -> u64 { xs[1 << p] }")?
+    let saw_u64_shl = false
+    for op in fx.cfg.ops.rows {
+        if op is blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Binary { op: std.meta.BinOp.Shl }, .. } {
+            assert fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] is blood.TyNode.Int { signed: false, bits: 64 }
+            saw_u64_shl = true
+        }
+    }
+    assert saw_u64_shl
+}

@@ -8,7 +8,7 @@ namespace blood.check;
 
 pub fn check_index_offset(env: Env, mut s: State, r: Request, e: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let word = index_ty(mut s, site(e))?
-    let hint: Option<blood.TyId> = if scalar_untyped(env, e) { Option.Some(word) } else { Option.None }
+    let hint: Option<blood.TyId> = if scalar_needs_peer_ty(env, e) { Option.Some(word) } else { Option.None }
     let n = expr(env, mut s, child(r, e, hint))?
     let quiet = v_quiet(s, n) && v_expr_quiet(env, e)
     let i = widen_unsigned(env, mut s, n, word, e)?
@@ -71,7 +71,7 @@ pub fn widen_unsigned_pair(env: Env, mut s: State, op: std.meta.BinOp, left: u32
     } else { (left, right) }
 }
 
-priv fn unsigned_bits(types: blood.Types, t: blood.TyId) -> Option<u8> {
+pub fn unsigned_bits(types: blood.Types, t: blood.TyId) -> Option<u8> {
     let i = blood.Ordinal.index(t)
     if i >= types.nodes.len() { return .None }
     match types.nodes[i] {

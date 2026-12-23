@@ -719,8 +719,23 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
     v_carg_at(m, post, access)
 }
 
+/// Whether a generic call's bare `Param` return faces an unsigned widening operand hint (e.g.
+/// `x > std.num.min(k, 7u32)` or `x << std.num.min(k, 7u32)`), so pre-binding the return type
+/// must wait until arguments are checked.
+pub fn fn_ret_widen_ambig(s: State, r: Request, t: Target, written: Vec<std.meta.Ty>, hint: Option<blood.TyId>) -> bool {
+    if written.len() != 0 || t.sig.generics.len() == 0 { return false }
+    let Option.Some(value) = hint else { return false }
+    let blood.SigNode.Fn { ret, .. } = t.sig.node else { return false }
+    blood.Ordinal.index(ret) < t.sig.types.nodes.len()
+        && t.sig.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Param
+        && Mode.origin(r.ctx.elab) is Option.Some { value: ExpectOrigin.Widen { .. } }
+        && unsigned_bits(s.b.g.types, value) is Option.Some
+}
+
 /// Start a function call's inference; defer pre-binding a bare `Param` return against a `view V`
-/// hint so invariant containers like `buf<V>.get(i)` infer `T = V` from arguments first.
+/// hint (so invariant containers like `buf<V>.get(i)` infer `T = V` from arguments first) or an
+/// unsigned widening operand hint (so `x > std.num.min(k, 7u32)` and `x << std.num.min(k, 7u32)`
+/// infer `T = u32` from arguments and let `widen_unsigned_pair` zero-extend).
 pub fn fn_call_start(env: Env, mut s: State, r: Request, t: Target, written: Vec<std.meta.Ty>, hint: Option<blood.TyId>) -> Infer fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let blood.SigNode.Fn { ret, needs, has_requires, intrinsic, .. } = t.sig.node else { fail missing(at, blood.Construct.Malformed) }
@@ -733,7 +748,7 @@ pub fn fn_call_start(env: Env, mut s: State, r: Request, t: Target, written: Vec
             && t.sig.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Param
             && blood.Ordinal.index(value) < s.b.g.types.nodes.len()
             && s.b.g.types.nodes[blood.Ordinal.index(value)] is blood.TyNode.View
-        if !ret_view_ambig {
+        if !ret_view_ambig && !fn_ret_widen_ambig(s, r, t, written, hint) {
             let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }
             let st = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
             if match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, ret, value, mut st)? { infer_commit(env, mut s, mut inf, st, ExpectOrigin.Return { site: at })? }
