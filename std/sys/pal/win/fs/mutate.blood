@@ -72,7 +72,7 @@ priv fn win_retry_mutate(op: WinMutateOp, primary_ptr: u64, secondary_ptr: u64, 
                     Option.Some(0u32)
                 }
             },
-            || -> bool { win_strip_readonly_wide(strip_ptr, strip_scope) },
+            { => win_strip_readonly_wide(strip_ptr, strip_scope) },
             |ms: u64| { provide { std.os.Libc } { std.sys.win_sleep_ns(ms * 1_000_000u64) } },
         )
         if failed is Option.Some(gle) {
@@ -188,7 +188,7 @@ priv fn win_try_posix_disposition(h: u64) -> bool {
 }
 
 /// Deletes an already-open handle `h` directly via `FileDispositionInfoEx`, falling back to
-/// clearing `FILE_ATTRIBUTE_READONLY` via [[win_clear_readonly_handle]] (only when `nlink <= 1`)
+/// clearing `FILE_ATTRIBUTE_READONLY` via [[win_clear_readonly_handle]] (when permitted by `scope` and `nlink <= 1`)
 /// + `FileDispositionInfo` on that SAME handle (never re-resolving any pathname).
 priv fn win_delete_open_handle(h: u64, attrs: u32, nlink: u32, scope: ReadonlyStripScope) fails { std.os.Errno } {
     if std.os.target() is .Windows {
@@ -359,7 +359,8 @@ pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { s
             if !remove_dir && (attrs & WIN_ATTR_DIRECTORY) != 0u32 && (attrs & WIN_ATTR_REPARSE_POINT) == 0u32 {
                 fail std.os.Errno { code: std.os.EISDIR }
             }
-            let scope: ReadonlyStripScope = if remove_dir { .AllowDirOrReparse } else { .RegularFileOnly }
+            let is_dir_reparse = (attrs & WIN_ATTR_DIRECTORY) != 0 && (attrs & WIN_ATTR_REPARSE_POINT) != 0
+            let scope: ReadonlyStripScope = if remove_dir || is_dir_reparse { .AllowDirOrReparse } else { .RegularFileOnly }
             win_delete_open_handle(h, attrs, if iok != 0 { info.nlink } else { 2 }, scope)?
             0
         } catch {

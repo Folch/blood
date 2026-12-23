@@ -556,7 +556,7 @@ fn pin_genesis(dir: str, g: StdIndex, raw: [u8], mode: std.os.SyncMode) needs { 
     discard_backing(dir)?
     errdefer { discard_backing(dir) ?? () }
     let pinned_by_copy = false
-    if g.path != "" && g.stamp.kind is .File && g.stamp.len == raw.len && g.stamp.file_id() is .Some(_) {
+    if g.path != "" && g.stamp.kind is .File && g.stamp.len == raw.len() && g.stamp.file_id() is .Some(_) {
         let staged_tmp: Option<str> = try {
             .Some(stage_private_pack_copy(g.path, pin, g.stamp, mode)?)
         } catch {

@@ -44,7 +44,67 @@ priv layer DisappearOnOpenFs: std.sys.Fs needs { std.sys.Fs } {
 
 priv layer VanishOnCopyFs: std.sys.Fs needs { std.sys.Fs } {
     fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.remove(from) ?? ()
         fail std.sys.io(.NotFound, from)
+    }
+    ..
+}
+
+priv struct LinkOnReadState {
+    priv tmp_path: str = ""
+    priv peer_path: str = ""
+    priv armed: bool = false
+    priv linked: bool = false
+}
+
+priv shareable service LinkOnReadHook {
+    fn arm(peer: str);
+    fn record_tmp(path: str);
+    fn maybe_link() -> Option<(str, str)>;
+    fn did_link() -> bool;
+}
+
+priv layer LinkOnReadStore(): LinkOnReadHook {
+    let state: std.sync.Shared<std.sync.Mutex<LinkOnReadState>> =
+        std.sync.Shared.new_mutex<LinkOnReadState>(LinkOnReadState {})
+    fn arm(peer: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            s = LinkOnReadState { peer_path: peer.clone(), armed: true }
+        }
+    }
+    fn record_tmp(path: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            if s.armed && path.contains(".intern.pack.blood-tmp-") {
+                s.tmp_path = path.clone()
+            }
+        }
+    }
+    fn maybe_link() -> Option<(str, str)> {
+        std.sync.Shared.with_mutex<LinkOnReadState, Option<(str, str)>>(state) { mut s: LinkOnReadState =>
+            if s.armed && !s.linked && s.tmp_path.len() > 0 {
+                s.linked = true
+                .Some((s.tmp_path.clone(), s.peer_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn did_link() -> bool {
+        std.sync.Shared.with_mutex<LinkOnReadState, bool>(state) { mut s: LinkOnReadState => s.linked }
+    }
+}
+
+priv layer LinkTempOnReadFs: std.sys.Fs needs { std.sys.Fs, LinkOnReadHook } {
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        LinkOnReadHook.record_tmp(to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if LinkOnReadHook.maybe_link() is .Some((tmp_path, peer_path)) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(peer_path))?
+        }
+        n
     }
     ..
 }
@@ -3038,7 +3098,7 @@ test "collect_shared_std_packs and detach_shared_std_pack_entries map concurrent
     }
 }
 
-test "detach_shared_std_pack_entries maps copy_file_with source NotFound to Stale" {
+test "detach_shared_std_pack_entries maps copy_file_with source vanish to Stale and missing dst dir to Storage" {
     if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-copy-vanish")?
@@ -3053,6 +3113,34 @@ test "detach_shared_std_pack_entries maps copy_file_with source NotFound to Stal
             assert collected.len() == 1
             let copy_vanished = provide { VanishOnCopyFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
             assert copy_vanished
+            assert !(std.sys.Fs.exists("$ws/std/intern.pack")?)
+        }
+        // Intact source copied into a missing destination directory stays `.Storage`, not `.Stale`.
+        assert (try pin_pack_test(src, "$root/absent-dir/intern.pack", bytes.len())) is .Err(.Storage)
+    }
+}
+
+test "detach_shared_std_pack_entries rejects a hard link added to the staged temp during compare as Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, LinkOnReadStore } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-link-midcmp")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-midcmp-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str("$ws/std/intern.pack"))).ok() is .Some(_) {
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            let peer = "$root/midcmp-peer.pack"
+            LinkOnReadHook.arm(peer)
+            let stale = provide { LinkTempOnReadFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
+            assert stale
+            assert LinkOnReadHook.did_link()
+            // Original link stays intact and no stray temp file remains in `$ws/std`.
+            assert std.sys.stat_nlink(std.os.lstat(src)?) == 2
+            assert std.sys.Fs.list("$ws/std")?.len() == 1
         }
     }
 }

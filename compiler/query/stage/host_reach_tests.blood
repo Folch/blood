@@ -339,7 +339,7 @@ pub layer PureCapFsWrap: Dummy needs { Fs } {
     fn get() -> u64 {
         let _ = std.SharedReadMap.close(std.SharedReadMap { x: 0u64 })
         let _ = std.SharedReadWriteMap.close(std.SharedReadWriteMap { x: 0u64 })
-        std.sys.mmap_shm_rw_fd(0u64) + std.sys.write_at_non_append_fd(0u64) + std.sys.set_file_mode(0u64) + std.sys.file_link_count(0u64)
+        std.sys.mmap_shm_rw_fd(0) + std.sys.write_at_non_append_fd(0) + std.sys.set_file_mode(0) + std.sys.file_link_count(0)
     }
 }
 pub layer PureCapProcWrap: Dummy needs { Process } {

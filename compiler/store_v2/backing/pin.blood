@@ -137,15 +137,14 @@ pub fn stage_private_pack_copy(
             std.sys.Fs.copy_file_with(from, tmp, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default })?
         } catch {
             std.sys.IoError { kind: .Exists, .. } => continue
-            std.sys.IoError { kind: .NotFound, path: err_path } => {
-                let src_present: bool = match lstat_if_present(from)? {
+            err => {
+                let src_ok: bool = match lstat_if_present(from)? {
                     .Some(cur) => same_stat_stamp(cur, expected_src)
                     .None => false
                 }
-                if !src_present || err_path == from { fail DiskFault.Superseded }
-                fail std.sys.io(.NotFound, err_path)
+                if !src_ok { fail DiskFault.Superseded }
+                fail err
             }
-            err => fail err
         }
         let keep = false
         errdefer if !keep { std.sys.Fs.remove(tmp) ?? () }
@@ -157,7 +156,7 @@ pub fn stage_private_pack_copy(
         }
         if !same_stat_stamp(after, expected_src) { fail DiskFault.Superseded }
         if written != expected_src.len { fail DiskFault.Corrupt }
-        let copy_st = std.sys.Fs.lstat(tmp)?
+        let .Some(copy_st) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
         if !(copy_st.kind is .File) || copy_st.len != expected_src.len { fail DiskFault.Corrupt }
         if src_id is .Some(sid) {
             let .Some(dst_id) = copy_st.file_id() else { fail DiskFault.Corrupt }
@@ -212,6 +211,7 @@ priv fn compare_private_files(
     let fds_stable = same_stat_stamp(std.sys.Fs.stat_fd(from_fd)?, before) &&
         same_stat_stamp(std.sys.Fs.stat_fd(to_fd)?, target)
     if !fds_stable { return .Drift }
+    if std.sys.file_link_count(to_fd)? is .Some(n) && n > 1 { return .Drift }
     let from_path_ok: bool = match lstat_if_present(from)? {
         .Some(st) => same_stat_stamp(st, before)
         .None => false
@@ -257,7 +257,7 @@ pub fn detach_shared_pack_at(path: str, expected: std.sys.Stat, mode: std.os.Syn
     let tmp = stage_private_pack_copy(path, path, expected, mode)?
     let cmp: PackCompare = {
         errdefer { std.sys.Fs.remove(tmp) ?? () }
-        let tmp_st = std.sys.Fs.lstat(tmp)?
+        let .Some(tmp_st) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
         if !(tmp_st.kind is .File) || tmp_st.len != expected.len { fail DiskFault.Corrupt }
         compare_private_files(path, tmp, expected, tmp_st, expected.len)?
     }
@@ -281,7 +281,8 @@ pub fn detach_shared_pack_at(path: str, expected: std.sys.Stat, mode: std.os.Syn
 /// file on a host filesystem with `nlink > 1`, detach it onto a verified
 /// private copy flushed at `mode` and return `true`. Fast O(1) `fstat` no-op
 /// returning `false` when `path` is absent, non-regular, virtual, or already
-/// single-link.
+/// single-link; fails `DiskFault.Superseded` on concurrent disappearance or
+/// metadata/link-count drift.
 pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(st) = shared_linked_pack_stat(path)? else { return false }
     detach_shared_pack_at(path, st, mode)?
@@ -364,8 +365,8 @@ fn identical_pack_stat(path: str, expected: [u8]) -> Option<std.sys.Stat> needs 
     defer std.sys.close_quiet(move fd)
     let chunk = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
     let off: u64 = 0
-    while off < expected.len {
-        let want = if expected.len - off > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { expected.len - off }
+    while off < expected.len() {
+        let want = if expected.len() - off > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { expected.len() - off }
         chunk.truncate(0)
         if std.sys.Fs.read_at(fd, off, want, mut chunk)? != want { return .None }
         if !std.bytes.eq(chunk.view_of(), expected[off..off + want]) { return .None }
