@@ -1779,15 +1779,15 @@ pub const INPUT_FOCUS: u16 = 2048u16
 /// Bitmask flag for `ui.InputMask`: lost keyboard focus (`InputKind.Blur`).
 pub const INPUT_BLUR: u16 = 4096u16
 /// Convenience mask covering `INPUT_DOWN | INPUT_MOVE | INPUT_UP | INPUT_CANCEL | INPUT_LEAVE`.
-pub const INPUT_POINTER: u16 = 31u16
+pub const INPUT_POINTER: u16 = INPUT_DOWN | INPUT_MOVE | INPUT_UP | INPUT_CANCEL | INPUT_LEAVE
 /// Convenience mask covering `INPUT_KEY | INPUT_KEY_UP | INPUT_MODS`.
-pub const INPUT_KEYS: u16 = 448u16
+pub const INPUT_KEYS: u16 = INPUT_KEY | INPUT_KEY_UP | INPUT_MODS
 /// Convenience mask covering `INPUT_TEXT | INPUT_COMPOSING`.
-pub const INPUT_IME: u16 = 1536u16
+pub const INPUT_IME: u16 = INPUT_TEXT | INPUT_COMPOSING
 /// Convenience mask covering `INPUT_FOCUS | INPUT_BLUR`.
-pub const INPUT_FOCUS_CHANGE: u16 = 6144u16
+pub const INPUT_FOCUS_CHANGE: u16 = INPUT_FOCUS | INPUT_BLUR
 /// Convenience mask covering all 13 `ui.InputKind` variants.
-pub const INPUT_ALL: u16 = 0x1FFFu16
+pub const INPUT_ALL: u16 = INPUT_POINTER | INPUT_WHEEL | INPUT_KEYS | INPUT_IME | INPUT_FOCUS_CHANGE
 
 /// Bitmask of `ui.InputKind` events delivered to `View.on_input_masked`.
 /// Construct with `InputMask.from_bits(ui.INPUT_WHEEL)` (unknown bits are cleared),

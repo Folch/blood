@@ -5429,16 +5429,20 @@ priv enum RightReleaseMsg {
     UnderEv { ev: ui.InputEvent }
     Rc { tag: u8 }
     Click
+    QuitNow
 }
 
 @derive(Copy, Eq)
 priv enum RightTopMode { Pass, Plain, Dual, PassWithRight }
 
+@derive(Copy, Eq)
+priv enum RightQuitMode { None, OnDown, OnTimer }
+
 priv struct RightReleaseApp {
     events: Vec<ui.InputEvent> = []
     top_mode: RightTopMode = .Pass
     separate_dual: bool = false
-    quit_on_down: bool = false
+    quit_mode: RightQuitMode = .None
 }
 
 priv fn right_release_draw(s: RightReleaseApp, mut v: ui.View<RightReleaseMsg>) {
@@ -5470,9 +5474,14 @@ priv fn right_release_draw(s: RightReleaseApp, mut v: ui.View<RightReleaseMsg>) 
 priv fn right_release_on(mut s: RightReleaseApp, move msg: RightReleaseMsg, move cmds: ui.Cmds<RightReleaseMsg>) -> ui.Cmds<RightReleaseMsg> {
     match move msg {
         .UnderEv { ev } => {
-            if s.quit_on_down && ev.kind is .Down { .. } { cmds.quit() }
+            match s.quit_mode {
+                .OnDown => { if ev.kind is .Down { .. } { cmds.quit() } }
+                .OnTimer => { if ev.kind is .Down { .. } { cmds.after(std.time.nanos(1_000_000u64), .QuitNow) } }
+                .None => ()
+            }
             s.events.push(move ev)
         }
+        .QuitNow => { cmds.quit() }
         _ => ()
     }
     cmds
@@ -5498,11 +5507,14 @@ priv fn right_click_center(
     let .Some(tr) = w.rect_of(top_id) else { assert false; return (0.0, 0.0) }
     let tx = tr.x + tr.w * 0.5
     let ty = tr.y + tr.h * 0.5
+    w.input_with(mut app, .Move { x: tx, y: ty }, right_release_draw, right_release_on)
+    assert w.eph.pointer is .Hovers
     drive_meta_input_with(
         mut w, mut app, .Down { x: tx, y: ty }, 0u64,
         ui.engine.InputMeta { button: .Right, time_ns: t_ns },
         right_release_draw, right_release_on
     )
+    assert w.eph.pointer is .Hovers
     (tx, ty)
 }
 
@@ -5510,12 +5522,31 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
     let text = ui.OutlineText {}
     let sh = ui.Window.headless(.Dark)
 
+    // Control: releasing over a still-passable top sibling emits no Leave.
+    let app_ctrl = RightReleaseApp { top_mode: .Pass }
+    let w_ctrl = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_ctrl.prefer(.Instant)
+    let (tx_ctrl, ty_ctrl) = right_click_center(mut w_ctrl, mut app_ctrl, mut sh, text, 0u64)
+    let .Some(g_ctrl) = w_ctrl.eph.input_grip else { assert false; return }
+    assert !g_ctrl.started_on_top
+    app_ctrl.events.clear()
+    drive_meta_input_with(
+        mut w_ctrl, mut app_ctrl, .Up { x: tx_ctrl, y: ty_ctrl }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: 900_000u64 },
+        right_release_draw, right_release_on
+    )
+    assert w_ctrl.eph.input_grip is .None
+    assert w_ctrl.eph.pointer is .Hovers
+    assert right_release_leaves(app_ctrl) == 0u64
+    assert w_ctrl.input_down_passed.len() == 0u64
+
     // Case (a): releasing over a dual-action sibling (on_click + on_right_click, no INPUT_DOWN).
     let app_a = RightReleaseApp { top_mode: .Pass }
     let w_a = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_a.prefer(.Instant)
     let (tx_a, ty_a) = right_click_center(mut w_a, mut app_a, mut sh, text, 1u64)
-    assert w_a.eph.input_grip is .Some(_)
+    let .Some(g_a) = w_a.eph.input_grip else { assert false; return }
+    assert !g_a.started_on_top
     assert w_a.input_down_passed.len() == 1u64
     app_a.top_mode = .Dual
     w_a.invalidate()
@@ -5528,6 +5559,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
         right_release_draw, right_release_on
     )
     assert w_a.eph.input_grip is .None
+    assert w_a.eph.pointer is .Hovers
+    assert w_a.input_down_passed.len() == 0u64
     assert right_release_leaves(app_a) == 1u64
 
     // Case (a2): a separate dual-action sibling never in input_down_passed.
@@ -5535,7 +5568,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
     let w_a2 = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_a2.prefer(.Instant)
     let (tx_a2, ty_a2) = right_click_center(mut w_a2, mut app_a2, mut sh, text, 6u64)
-    assert w_a2.eph.input_grip is .Some(_)
+    let .Some(g_a2) = w_a2.eph.input_grip else { assert false; return }
+    assert !g_a2.started_on_top
     assert w_a2.input_down_passed.len() == 0u64
     app_a2.separate_dual = true
     w_a2.invalidate()
@@ -5548,6 +5582,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
         right_release_draw, right_release_on
     )
     assert w_a2.eph.input_grip is .None
+    assert w_a2.eph.pointer is .Hovers
+    assert w_a2.input_down_passed.len() == 0u64
     assert right_release_leaves(app_a2) == 1u64
 
     // Case (b): a passed-over on_input sibling dynamically gains on_right_click mid-capture.
@@ -5555,6 +5591,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
     let w_b = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_b.prefer(.Instant)
     let (tx_b, ty_b) = right_click_center(mut w_b, mut app_b, mut sh, text, 2u64)
+    let .Some(g_b) = w_b.eph.input_grip else { assert false; return }
+    assert !g_b.started_on_top
     assert w_b.input_down_passed.len() == 1u64
     app_b.top_mode = .PassWithRight
     w_b.invalidate()
@@ -5567,6 +5605,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
         right_release_draw, right_release_on
     )
     assert w_b.eph.input_grip is .None
+    assert w_b.eph.pointer is .Hovers
+    assert w_b.input_down_passed.len() == 0u64
     assert right_release_leaves(app_b) == 1u64
 
     // Case (c): a passed-over on_input sibling is revoked and re-enabled mid-capture.
@@ -5575,6 +5615,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
     let w_c = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_c.prefer(.Instant)
     let (tx_c, ty_c) = right_click_center(mut w_c, mut app_c, mut sh, text, 3u64)
+    let .Some(g_c) = w_c.eph.input_grip else { assert false; return }
+    assert !g_c.started_on_top
     assert w_c.input_down_passed.len() == 1u64
     let .Some(rc_old) = w_c.authority.right(top_id.bits) else { assert false; return }
     let owner = rc_old.target.owner
@@ -5594,6 +5636,8 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
         right_release_draw, right_release_on
     )
     assert w_c.eph.input_grip is .None
+    assert w_c.eph.pointer is .Hovers
+    assert w_c.input_down_passed.len() == 0u64
     assert right_release_leaves(app_c) == 1u64
 
     // Case (d): input_down_passed survives capture and clears on resume_morph.
@@ -5601,18 +5645,31 @@ test "right-click release emits Leave under dual-action, newly-right-clickable, 
     let w_d = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_d.prefer(.Instant)
     let (_tx_d, _ty_d) = right_click_center(mut w_d, mut app_d, mut sh, text, 4u64)
-    assert w_d.eph.input_grip is .Some(_)
+    let .Some(g_d) = w_d.eph.input_grip else { assert false; return }
+    assert !g_d.started_on_top
     assert w_d.input_down_passed.len() == 1u64
     w_d.resume_morph([])
     assert w_d.input_down_passed.len() == 0u64
 
     // Case (e): quit from an on_down callback clears input_down_passed.
-    let app_e = RightReleaseApp { top_mode: .Pass, quit_on_down: true }
+    let app_e = RightReleaseApp { top_mode: .Pass, quit_mode: .OnDown }
     let w_e = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
     w_e.prefer(.Instant)
     let (_tx_e, _ty_e) = right_click_center(mut w_e, mut app_e, mut sh, text, 5u64)
     assert w_e.quit
     assert w_e.input_down_passed.len() == 0u64
+
+    // Case (f): timer quit during right-button capture clears input_down_passed.
+    let app_f = RightReleaseApp { top_mode: .Pass, quit_mode: .OnTimer }
+    let w_f = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_f.prefer(.Instant)
+    let (_tx_f, _ty_f) = right_click_center(mut w_f, mut app_f, mut sh, text, 7u64)
+    assert !w_f.quit
+    assert w_f.eph.input_grip is .Some(_)
+    assert w_f.input_down_passed.len() == 1u64
+    w_f.input_with(mut app_f, .Tick { now_ns: 16_000_000u64 }, right_release_draw, right_release_on)
+    assert w_f.quit
+    assert w_f.input_down_passed.len() == 0u64
 }
 
 priv enum OverlayGateMsg {

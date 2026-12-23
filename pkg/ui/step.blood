@@ -1604,7 +1604,10 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
             w.motion.animate(key, prop, from, to, w.now_ns, .Curve(token.enter))
             w.pending = w.pending.join(if prop is .Width | .Height { .Relayout } else { .Paint })
         }
-        ui.Effect.Quit => { w.quit = true }
+        ui.Effect.Quit => {
+            w.quit = true
+            w.input_down_passed.clear()
+        }
         ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
         ui.Effect.Authority(change) => {
             if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }
