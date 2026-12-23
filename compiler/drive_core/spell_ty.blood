@@ -10,10 +10,20 @@ namespace blood.drive_core;
 /// and `deep` — the names of the slot paths two hops below it, keyed by `slot_key`. A
 /// type or error reached through a callee signature is not in `pres.slots`, and without `deep`
 /// its name was dropped, leaving the reader a bare `{"kind":"ty"}` or `{"kind":"def"}`.
+/// Public non-extern service(s) whose active layer reached a private `std` unshared
+/// `extern service` at `site` for `origin`.
+@derive(Eq)
+pub struct OriginServices {
+    pub site: blood.Site
+    pub origin: blood.NominalOrigin
+    pub services: Vec<str>
+}
+
 pub struct SlotNames {
     pres: Option<blood.Presentation>
     deep: Map<u64, str>
     origins: Map<blood.NominalOrigin, str> = Map.new<blood.NominalOrigin, str>()
+    origin_services: Vec<OriginServices> = []
 }
 
 pub fn slot_names_of(pres: Option<blood.Presentation>) -> SlotNames { SlotNames { pres: pres.clone(), deep: Map.new<u64, str>(), origins: Map.new<blood.NominalOrigin, str>() } }

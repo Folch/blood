@@ -36,6 +36,9 @@ pub struct StoreSpanContext {
     pub deep: Map<u64, str> = Map.new<u64, str>()
     /// Display names of unshared `extern service` definitions on the view, keyed by `NominalOrigin`.
     pub origins: Map<blood.NominalOrigin, str> = Map.new<blood.NominalOrigin, str>()
+    /// Public non-extern service(s) reached through an unshared layer for a private `std`
+    /// `extern service` at a specific `WorkerViolation` site.
+    pub origin_services: Vec<blood.drive_core.OriginServices> = []
 }
 
 /// Format `path:line:col` directly from a `ResolvedSpan`'s precomputed `loc`.

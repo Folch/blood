@@ -842,3 +842,188 @@ pub fn ok_arr(mut a: [u64; 2]) -> u64 { a[0] = 1; a[0] }
         assert ok.code == 0u8
     }
 }
+
+priv fn dx_mini_std_host_bundle(decoy_count: u64) -> str {
+    let parts: Vec<str> = [
+        "namespace std;\n"
+        "@derive(Copy) pub enum Option<T> { None, Some { value: T } }\n"
+        "@derive(Copy) pub enum Result<T, E> { Ok { value: T }, Err { error: E } }\n"
+        "@derive(Copy) pub struct std.tasks.CancelToken { priv cancel_addr: u64, priv parent_addr: u64 }\n"
+        "@derive(Copy) pub struct std.tasks.ScopeFrame { priv cancel_cell: u64, priv scope_id: u64 }\n"
+        "@derive(Copy) pub struct std.tasks.TaskCell { priv addr: u64 }\n"
+        "@derive(Copy) pub struct std.tasks.NoError {}\n"
+        "@derive(Copy) pub struct std.tasks.TaskInner<T, E> { priv cancel_addr: u64, priv task_id: u64, priv cell: u64, priv outcome: std.Option<std.Result<T, E>> }\n"
+        "pub linear struct std.tasks.Task<T, E> { priv inner: std.tasks.TaskInner<T, E> }\n"
+        "pub fn std.tasks.make_cancel_token(cancel_addr: u64, parent_addr: u64) -> std.tasks.CancelToken { std.tasks.CancelToken { cancel_addr, parent_addr } }\n"
+        "pub fn std.tasks.make_task_cell(addr: u64) -> std.tasks.TaskCell { std.tasks.TaskCell { addr } }\n"
+        "pub fn std.tasks.task_unwrap<T, E>(move t: std.tasks.Task<T, E>) -> std.tasks.TaskInner<T, E> { let std.tasks.Task { inner } = move t; inner }\n"
+        "pub service std.tasks.Tasks {\n"
+        "    fn scope_enter(parent: std.tasks.CancelToken, max_concurrency: std.Option<u64>) -> std.tasks.ScopeFrame from {}\n"
+        "    fn scope_exit(frame: std.tasks.ScopeFrame)\n"
+        "    fn token(frame: std.tasks.ScopeFrame) -> std.tasks.CancelToken\n"
+        "    fn fork(frame: std.tasks.ScopeFrame, job: || -> ()) -> std.tasks.Task<(), std.tasks.NoError> from {}\n"
+        "    fn join(task_id: u64, cell: std.tasks.TaskCell)\n"
+        "    fn join_raw(move task: std.tasks.Task<(), std.tasks.NoError>)\n"
+        "    fn cancel(token: std.tasks.CancelToken)\n"
+        "    fn is_cancelled(token: std.tasks.CancelToken) -> bool\n"
+        "    fn yield_now(frame: std.tasks.ScopeFrame) -> u64\n"
+        "    fn scope_context(next: std.Option<std.tasks.CancelToken>) -> std.tasks.CancelToken\n"
+        "}\n"
+        "pub layer std.tasks.PoolTasks: std.tasks.Tasks {\n"
+        "    fn scope_enter(_p: std.tasks.CancelToken, _m: std.Option<u64>) -> std.tasks.ScopeFrame { std.tasks.ScopeFrame { cancel_cell: 0u64, scope_id: 0u64 } }\n"
+        "    fn scope_exit(_f: std.tasks.ScopeFrame) {}\n"
+        "    fn token(_f: std.tasks.ScopeFrame) -> std.tasks.CancelToken { std.tasks.CancelToken { cancel_addr: 0u64, parent_addr: 0u64 } }\n"
+        "    fn fork(_f: std.tasks.ScopeFrame, job: || -> ()) -> std.tasks.Task<(), std.tasks.NoError> { job(); std.tasks.Task<(), std.tasks.NoError> { inner: std.tasks.TaskInner<(), std.tasks.NoError> { cancel_addr: 0u64, task_id: 0u64, cell: 0u64, outcome: std.Option.None } } }\n"
+        "    fn join(_id: u64, _c: std.tasks.TaskCell) {}\n"
+        "    fn join_raw(move t: std.tasks.Task<(), std.tasks.NoError>) { let std.tasks.Task { inner: _ } = move t; () }\n"
+        "    fn cancel(_t: std.tasks.CancelToken) {}\n"
+        "    fn is_cancelled(_t: std.tasks.CancelToken) -> bool { false }\n"
+        "    fn yield_now(_f: std.tasks.ScopeFrame) -> u64 { 0u64 }\n"
+        "    fn scope_context(_n: std.Option<std.tasks.CancelToken>) -> std.tasks.CancelToken { std.tasks.CancelToken { cancel_addr: 0u64, parent_addr: 0u64 } }\n"
+        "}\n"
+        "priv fn std.tasks.task_load_res<R>(addr: u64) -> R = @intrinsic(\"cell_load_at\")\n"
+        "pub fn std.tasks.Task.join<T, E>(move t: std.tasks.Task<T, E>) -> std.Result<T, E> needs { std.tasks.Tasks } {\n"
+        "    let d = std.tasks.task_unwrap<T, E>(move t)\n"
+        "    std.tasks.Tasks.join(d.task_id, std.tasks.make_task_cell(d.cell))\n"
+        "    match move d.outcome { std.Option.Some { value } => move value, std.Option.None => std.tasks.task_load_res<std.Result<T, E>>(d.cell) }\n"
+        "}\n"
+        "pub fn std.tasks.Task.join_ok<T>(move t: std.tasks.Task<T, std.tasks.NoError>) -> T needs { std.tasks.Tasks } {\n"
+        "    match std.tasks.Task.join<T, std.tasks.NoError>(move t) { std.Result.Ok { value } => move value, std.Result.Err { .. } => std.tasks.task_load_res<T>(0u64) }\n"
+        "}\n"
+        "priv extern service WinEnvRawSys { fn raw_env() -> u64 = \"raw_env\"; }\n"
+        "priv extern service PerfExecSys { fn raw_exec() -> u64 = \"raw_exec\"; }\n"
+        "pub fn std.perf.sample_exec() -> u64 { provide { PerfExecSys } { PerfExecSys.raw_exec() } }\n"
+        "priv fn win_env_var() -> u64 { provide { WinEnvRawSys } { WinEnvRawSys.raw_env() } }\n"
+        "pub service std.sys.Env default std.sys.SystemEnv { fn var() -> u64; }\n"
+        "pub layer std.sys.SystemEnv: std.sys.Env { fn var() -> u64 { win_env_var() } }\n"
+        "pub layer std.sys.Env.Snapshot: std.sys.Env { fn var() -> u64 { 1u64 } }\n"
+        "pub service std.sys.Tty default std.sys.Tty.Live { fn mode() -> u64; }\n"
+        "pub layer std.sys.Tty.Live: std.sys.Tty { fn mode() -> u64 { provide { std.sys.SystemEnv } { std.sys.Env.var() } } }\n"
+        "pub shareable service std.sys.Fs default std.sys.SystemFs { fn ping() -> u64; }\n"
+    ]
+    let groups: Vec<str> = []
+    let g: u64 = 0u64
+    let i: u64 = 0u64
+    while i < decoy_count {
+        let calls: Vec<str> = []
+        let end = if i + 50u64 < decoy_count { i + 50u64 } else { decoy_count }
+        while i < end {
+            parts.push("priv fn decoy_fn_${i}() -> u64 { ${i}u64 }\n")
+            calls.push("let _ = decoy_fn_${i}()")
+            i += 1u64
+        }
+        calls.push("0u64")
+        parts.push("priv fn decoy_group_${g}() -> u64 { ${std.text.join(calls, "; ")} }\n")
+        groups.push("let _ = decoy_group_${g}()")
+        g += 1u64
+    }
+    groups.push("0u64")
+    parts.push("pub layer std.sys.SystemFs: std.sys.Fs { fn ping() -> u64 { ${std.text.join(groups, "; ")} } }\n")
+    parts.push("pub layer std.sys.Host = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Tty.Live }\n")
+    std.text.join(parts, "")
+}
+
+test "dx wiring: query_issue_contexts resolves std.sys.Env, std.sys.Tty, and Host through wide bundles and preserves user extern names" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", blood.query.K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let std_pkg = blood.PkgMeta {
+                id: blood.PackageId.of_root("std")
+                trust: .Std
+                allow_ffi: true
+                is_root: false
+                caps: blood.Cap.Ffi.bit() | blood.Cap.Env.bit() | blood.Cap.Tty.bit() | blood.Cap.Fs.bit() | blood.Cap.Scheduler.bit()
+                root: "std"
+                entry: ""
+            }
+            let app_pkg = blood.PkgMeta {
+                id: blood.PackageId.of_root("src")
+                trust: .User
+                allow_ffi: true
+                is_root: true
+                caps: blood.Cap.Ffi.bit() | blood.Cap.Env.bit() | blood.Cap.Tty.bit() | blood.Cap.Fs.bit() | blood.Cap.Scheduler.bit()
+                root: "src"
+                entry: ""
+            }
+            let names: Map<blood.PackageId, str> = Map.new()
+            names.insert(std_pkg.id, "std")
+            names.insert(app_pkg.id, "app")
+            // 600 clean decoy functions sit ahead of SystemEnv inside SystemFs (first in Host),
+            // exceeding QUERY_ORIGIN_BFS_CAP (512) to prove hot/cold prioritization does not starve.
+            let std_src = dx_mini_std_host_bundle(600u64)
+            let app_src = std.text.join([
+                "namespace app;\n"
+                "extern service Pid { fn getpid() -> u64 = \"getpid\"; }\n"
+                "fn home() -> u64 needs { std.sys.Env } { std.sys.Env.var() }\n"
+                "fn use_tty() -> u64 needs { std.sys.Tty } { std.sys.Tty.mode() }\n"
+                "fn use_host() -> u64 needs { std.sys.Host } { 42u64 }\n"
+                "fn use_pid() -> u64 needs { Pid } { Pid.getpid() }\n"
+                "pub fn case_env.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { home() }; std.tasks.Task.join_ok(move t) } } }\n"
+                "pub fn case_tty_with_outer_env.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { let _ = std.sys.Env.var(); scope { let t = fork { use_tty() }; std.tasks.Task.join_ok(move t) } } }\n"
+                "pub fn case_host.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { use_host() }; std.tasks.Task.join_ok(move t) } } }\n"
+                "pub fn case_user_extern.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks, Pid } { scope { let t = fork { use_pid() }; std.tasks.Task.join_ok(move t) } } }\n"
+                "pub fn case_direct_std_extern.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { std.perf.sample_exec() }; std.tasks.Task.join_ok(move t) } } }\n"
+                "pub fn case_snapshot_ok.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } { scope { let t = fork { home() }; std.tasks.Task.join_ok(move t) } } } }\n"
+            ], "")
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [std_pkg.clone(), app_pkg.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/mini.blood", batch: "std", text: std_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "src/app.blood", batch: "app", text: app_src } }
+                ]
+            }
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let edits = import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], 1, names, mut decls, mut sites)?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+            let catalog = owner.admit_catalog()?
+            let id_of = Map.new<str, blood_core.DefId>()
+            for entry in catalog {
+                id_of.insert(blood.declared_join(entry.name.ns, entry.name.label), entry.id)
+            }
+            let roots: Vec<blood_core.Product> = []
+            for nm in ["case_env.main", "case_tty_with_outer_env.main", "case_host.main", "case_user_extern.main", "case_direct_std_extern.main", "case_snapshot_ok.main"] {
+                let id = id_of.get_cloned(nm) ?? fail NotFound {}
+                roots.push(blood.query.member_product(id, .Check))
+                roots.push(blood.query.member_product(id, .Access))
+            }
+            let q = evidence_request()
+            q.scope = .Roots(roots)
+            qv2_pkg_parameters(names, [std_pkg, app_pkg], [], mut q)
+            let cs = blood.query.QuerySession.check(move owner, q)?
+            defer cs.close()
+            let contexts = query_issue_contexts(mut cs, sites)
+            let issues = blood.query.reported_issues(cs.result.issues.view_of())
+            let rendered_by_id = Map.new<blood_core.DefId, str>()
+            for issue in issues {
+                let .Some(mid) = issue.member_id() else { continue }
+                let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? continue
+                let text = blood.diag.render_fault_with_context(fault, contexts.get_cloned(mid), blood.diag.RenderFormat.Tty)
+                rendered_by_id.insert(mid, text)
+            }
+            let env_text = rendered_by_id.get_cloned(id_of.get_cloned("case_env.main") ?? fail NotFound {}) ?? fail NotFound {}
+            assert env_text.contains("the worker reaches `std.sys.Env`, whose active layer is not `shareable`")
+            assert env_text.contains("std.sys.Env.Snapshot")
+            assert !env_text.contains("WinEnvRawSys") && !env_text.contains("an `extern service`")
+
+            let tty_text = rendered_by_id.get_cloned(id_of.get_cloned("case_tty_with_outer_env.main") ?? fail NotFound {}) ?? fail NotFound {}
+            assert tty_text.contains("the worker reaches `std.sys.Tty`, whose active layer is not `shareable`")
+            assert !tty_text.contains("std.sys.Env.Snapshot") && !tty_text.contains("WinEnvRawSys")
+
+            let host_text = rendered_by_id.get_cloned(id_of.get_cloned("case_host.main") ?? fail NotFound {}) ?? fail NotFound {}
+            assert host_text.contains("`std.sys.Env` and `std.sys.Tty`") && host_text.contains("std.sys.Env.Snapshot")
+
+            let ext_text = rendered_by_id.get_cloned(id_of.get_cloned("case_user_extern.main") ?? fail NotFound {}) ?? fail NotFound {}
+            assert ext_text.contains("the worker reaches `extern service app.Pid`, which is not declared `shareable`")
+
+            let perf_text = rendered_by_id.get_cloned(id_of.get_cloned("case_direct_std_extern.main") ?? fail NotFound {}) ?? fail NotFound {}
+            assert perf_text.contains("the worker reaches `extern service std.PerfExecSys`, which is not declared `shareable`")
+
+            let ok_id = id_of.get_cloned("case_snapshot_ok.main") ?? fail NotFound {}
+            assert !(rendered_by_id.get_view(ok_id) is .Some)
+        }
+    }
+}

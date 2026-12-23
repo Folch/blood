@@ -234,13 +234,23 @@ priv enum QuerySlotTarget {
     Pinned(blood.Hash)
 }
 
+/// Classification of one definition during the unshared-origin diagnostic walk.
+@derive(Copy)
+priv enum OriginWalkKind {
+    Data
+    Foreign(blood.NominalOrigin)
+    Walk
+}
+
 /// Memoized names and slot tables for one `query_issue_contexts` call, shared by every issue.
 priv struct QueryDiagNameCache {
     bindings: Map<blood_core.DefId, str> = Map.new()
     callee_slots: Map<blood_core.DefId, Vec<QuerySlotTarget>> = Map.new()
     callee_targets: Map<blood_core.DefId, Vec<QuerySlotTarget>> = Map.new()
     member_slots: Map<blood_core.DefId, Vec<QuerySlotTarget>> = Map.new()
-    service_origins: Map<blood_core.DefId, Option<blood.NominalOrigin>> = Map.new()
+    origin_kinds: Map<blood_core.DefId, OriginWalkKind> = Map.new()
+    unshared_facts: Map<blood_core.DefId, Option<Option<blood.NominalOrigin>>> = Map.new()
+    layer_services: Map<blood_core.DefId, Vec<str>> = Map.new()
 }
 
 priv fn query_def_display_name(name: blood_core.DefName) -> str {
@@ -376,9 +386,13 @@ priv fn query_resolve_member_targets(mut cs: blood.query.QuerySession, id: blood
     targets
 }
 
-priv fn query_check_core_slots(mut cs: blood.query.QuerySession, id: blood_core.DefId, base: [QuerySlotTarget]) -> Option<Vec<QuerySlotTarget>> needs { std.sys.Fs } {
+priv fn query_check_core_opt(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<blood.query.CheckCore> needs { std.sys.Fs } {
     let raw = query_output_opt(mut cs, blood.query.member_product(id, .Check), blood_core.Facet.TypedCore) ?? return .None
-    let core = blood.query.decode_answer<blood.query.CheckCore>(raw.view_of()) ?? return .None
+    (try blood.query.decode_answer<blood.query.CheckCore>(raw.view_of())).ok()
+}
+
+priv fn query_check_core_slots(mut cs: blood.query.QuerySession, id: blood_core.DefId, base: [QuerySlotTarget]) -> Option<Vec<QuerySlotTarget>> needs { std.sys.Fs } {
+    let core = query_check_core_opt(mut cs, id) ?? return .None
     let blood.query.FrontTypesAnswer.Checked { slot_lineages, .. } = core.types else { return .None }
     let out = Vec.with_capacity<QuerySlotTarget>(slot_lineages.len())
     for i in 0..slot_lineages.len() {
@@ -402,10 +416,47 @@ priv fn query_own_slot_targets(mut cs: blood.query.QuerySession, id: blood_core.
     base
 }
 
-priv fn foreign_service_origin(sig: blood.Sig) -> Option<blood.NominalOrigin> {
-    if sig.node is blood.SigNode.Service { origin, foreign, .. } {
-        if foreign { Option<blood.NominalOrigin>.Some { value: origin } } else { Option<blood.NominalOrigin>.None }
-    } else { Option<blood.NominalOrigin>.None }
+priv fn origin_walk_kind(sig: blood.Sig) -> OriginWalkKind {
+    match sig.node {
+        blood.SigNode.Service { origin, foreign: true, .. } => OriginWalkKind.Foreign(origin)
+        blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Refined | blood.SigNode.Const => OriginWalkKind.Data
+        _ => OriginWalkKind.Walk
+    }
+}
+
+priv fn query_origin_walk_kind(mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, id: blood_core.DefId) -> OriginWalkKind needs { std.sys.Fs } {
+    if cache.origin_kinds.get_cloned(id) is .Some(kind) { return kind }
+    let kind = match query_contract_row_opt(mut cs, id) {
+        .Some(row) => origin_walk_kind(row.sig)
+        .None => OriginWalkKind.Walk
+    }
+    cache.origin_kinds.insert(id, kind)
+    kind
+}
+
+priv fn query_unshared_facts(mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, id: blood_core.DefId) -> Option<Option<blood.NominalOrigin>> needs { std.sys.Fs } {
+    if cache.unshared_facts.get_cloned(id) is .Some(hit) { return hit }
+    let res: Option<Option<blood.NominalOrigin>> = match query_output_opt(mut cs, blood.query.member_product(id, .Access), blood_core.Facet.ControlFlowLoan) {
+        .Some(raw) => match (try blood.query.decode_answer<blood.query.BodyFactsSig>(raw.view_of())).ok() {
+            .Some(facts) if !facts.is_deferred => match facts.sig {
+                .Some(sig) => Option<Option<blood.NominalOrigin>>.Some { value: sig.unshared_extern }
+                .None => Option<Option<blood.NominalOrigin>>.None
+            }
+            _ => Option<Option<blood.NominalOrigin>>.None
+        }
+        .None => Option<Option<blood.NominalOrigin>>.None
+    }
+    cache.unshared_facts.insert(id, res)
+    res
+}
+
+priv fn query_is_private_std(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> bool needs { std.sys.Fs } {
+    let .Some(name) = cs.binding(id) else { return false }
+    if name.pkg != "std" { return false }
+    match query_member_opt(mut cs, id) {
+        .Some(member) => member.visibility is blood.query.Visibility.Private
+        .None => false
+    }
 }
 
 priv fn query_callee_iface_targets(mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, id: blood_core.DefId) -> Vec<QuerySlotTarget> needs { std.sys.Fs } {
@@ -430,8 +481,7 @@ priv fn query_build_callee_slots(mut cs: blood.query.QuerySession, mut cache: Qu
     let .Some(row) = query_contract_row_opt(mut cs, id) else {
         return query_callee_iface_targets(mut cs, mut cache, id)
     }
-    let svc_origin = foreign_service_origin(row.sig)
-    cache.service_origins.insert(id, svc_origin)
+    cache.origin_kinds.insert(id, origin_walk_kind(row.sig))
     let out = Vec.with_capacity<QuerySlotTarget>(row.edges.len())
     for edge in row.edges {
         match edge {
@@ -505,71 +555,292 @@ priv fn query_record_deep_slot(
     }
 }
 
+priv fn query_resolve_slot_path_from(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    base: [QuerySlotTarget],
+    path: blood.SlotPath,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    if path.forwarded || path.slots.len() == 0u64 { return .None }
+    let first = path.slots[0].to_u64()
+    if first >= base.len() { return .None }
+    let cur = match base[first] {
+        QuerySlotTarget.Follow(dep) => dep
+        _ => return .None
+    }
+    for k in 1..path.slots.len() {
+        match query_callee_slot_target_at(mut cs, mut cache, cur, path.slots[k].to_u64()) {
+            QuerySlotTarget.Follow(dep) => { cur = dep }
+            _ => return .None
+        }
+    }
+    Option<blood_core.DefId>.Some { value: cur }
+}
+
+priv fn query_layer_service_names(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    layer_id: blood_core.DefId,
+) -> Vec<str> needs { std.sys.Fs } {
+    if cache.layer_services.get_cloned(layer_id) is .Some(hit) { return hit }
+    let out: Vec<str> = []
+    if query_contract_row_opt(mut cs, layer_id) is .Some(row) {
+        if row.sig.node is blood.SigNode.Layer { services, .. } && services.len() != 0u64 {
+            let edges = Vec.with_capacity<QuerySlotTarget>(row.edges.len())
+            for edge in row.edges {
+                match edge {
+                    .Some(lin) => edges.push(QuerySlotTarget.Follow(blood.query.as_id(lin)))
+                    .None => edges.push(QuerySlotTarget.Missing)
+                }
+            }
+            for sp in services {
+                if query_resolve_slot_path_from(mut cs, mut cache, edges.view_of(), sp) is .Some(svc_id) {
+                    let svc_name = query_binding_name(mut cs, mut cache, svc_id)
+                    if svc_name != "" && !out.contains(svc_name) { out.push(svc_name) }
+                }
+            }
+        }
+    }
+    cache.layer_services.insert(layer_id, out.clone())
+    out
+}
+
+priv fn query_collect_ev_impls(g: blood.cfg.Cfg, ev: blood.EvidenceId, depth: u32, mut out: Vec<blood.SlotPath>) {
+    let idx = blood.Ordinal.index(ev)
+    if depth > 64u32 || idx >= g.evidence.len() { return }
+    if g.evidence[idx] is blood.Evidence.Impl { slot, inner, .. } {
+        out.push(slot.clone())
+        for child in inner { query_collect_ev_impls(g, child, depth + 1u32, mut out) }
+    }
+}
+
+priv fn query_collect_closure_impls(root: blood.cfg.Cfg, ci: blood.ClosureId, mut visited: Set<u64>, mut out: Vec<blood.SlotPath>) {
+    let idx = blood.Ordinal.index(ci)
+    if idx >= root.closures.rows.len() || !visited.insert(idx) { return }
+    let body = root.closures.rows[idx].body
+    for op in body.ops.rows {
+        match op {
+            blood.cfg.Op.Call { evidence, .. } => for ev in evidence { query_collect_ev_impls(body, ev, 0u32, mut out) }
+            blood.cfg.Op.Closure { closure, .. } => query_collect_closure_impls(root, closure, mut visited, mut out)
+            _ => ()
+        }
+    }
+    for sc in body.spliced_calls {
+        for ev in sc.evidence { query_collect_ev_impls(body, ev, 0u32, mut out) }
+    }
+}
+
+priv fn query_collect_graph_site_impls(root: blood.cfg.Cfg, g: blood.cfg.Cfg, site: blood.Site, mut out: Vec<blood.SlotPath>) {
+    let clo_by_temp = Map.new<u64, blood.ClosureId>()
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Closure { dst, closure, .. } {
+            clo_by_temp.insert(blood.Ordinal.index(dst), closure)
+        }
+    }
+    let visited = Set.new<u64>()
+    for i in 0..g.ops.rows.len() {
+        if g.op_site(blood.Ordinal.of(i)) != site { continue }
+        match g.ops.rows[i] {
+            blood.cfg.Op.Call { args, evidence, .. } => {
+                for ev in evidence { query_collect_ev_impls(g, ev, 0u32, mut out) }
+                for arg in args {
+                    if arg is blood.cfg.Arg.Temp { temp } {
+                        if clo_by_temp.get_cloned(blood.Ordinal.index(temp)) is .Some(ci) {
+                            query_collect_closure_impls(root, ci, mut visited, mut out)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Closure { closure, .. } => query_collect_closure_impls(root, closure, mut visited, mut out)
+            _ => ()
+        }
+    }
+}
+
+priv fn query_collect_site_impl_paths(core: blood.query.CheckCore, site: blood.Site) -> Vec<blood.SlotPath> {
+    let out: Vec<blood.SlotPath> = []
+    let blood.query.FrontTypesAnswer.Checked { cfg, ops, walk, .. } = core.types else { return out }
+    if !(site is blood.Site.Whole) {
+        query_collect_graph_site_impls(cfg, cfg, site, mut out)
+        for cl in cfg.closures.rows { query_collect_graph_site_impls(cfg, cl.body, site, mut out) }
+        for op_g in ops {
+            query_collect_graph_site_impls(op_g, op_g, site, mut out)
+            for cl in op_g.closures.rows { query_collect_graph_site_impls(op_g, cl.body, site, mut out) }
+        }
+    }
+    if out.len() == 0u64 {
+        for dem in walk.demand {
+            if dem is blood.query.TypesDemand.Impl { path } { out.push(path.clone()) }
+        }
+    }
+    out
+}
+
+priv fn query_collect_member_slots(mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, cur: blood_core.DefId) -> Vec<QuerySlotTarget> needs { std.sys.Fs } {
+    let empty: Vec<QuerySlotTarget> = []
+    if query_check_core_slots(mut cs, cur, empty.view_of()) is .Some(fresh) && fresh.len() != 0u64 {
+        return fresh
+    }
+    let slots = query_targets_to_slots(query_resolve_member_targets(mut cs, cur, true))
+    if slots.len() != 0u64 { return slots }
+    match query_contract_row_opt(mut cs, cur) {
+        .Some(row) => {
+            let out = Vec.with_capacity<QuerySlotTarget>(row.edges.len())
+            for edge in row.edges {
+                match edge {
+                    .Some(lin) => out.push(QuerySlotTarget.Follow(blood.query.as_id(lin)))
+                    .None => out.push(QuerySlotTarget.Missing)
+                }
+            }
+            out
+        }
+        .None => []
+    }
+}
+
+priv fn query_enqueue_origin_dep(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    dep: blood_core.DefId,
+    mut seen: Set<blood_core.DefId>,
+    mut hot: Vec<blood_core.DefId>,
+    mut cold: Vec<blood_core.DefId>,
+    mut want: Set<blood.NominalOrigin>,
+    mut origins: Map<blood.NominalOrigin, str>,
+    mut ext_ids: Map<blood.NominalOrigin, blood_core.DefId>,
+) needs { std.sys.Fs } {
+    if want.len() == 0u64 || seen.contains(dep) { return }
+    match query_origin_walk_kind(mut cs, mut cache, dep) {
+        OriginWalkKind.Data => {
+            let _ = seen.insert(dep)
+            return
+        }
+        OriginWalkKind.Foreign(origin) => {
+            let _ = seen.insert(dep)
+            if want.contains(origin) {
+                let name = query_binding_name(mut cs, mut cache, dep)
+                if name != "" {
+                    origins.insert(origin, name)
+                    ext_ids.insert(origin, dep)
+                    let _ = want.remove(origin)
+                }
+            }
+            return
+        }
+        OriginWalkKind.Walk => ()
+    }
+    match query_unshared_facts(mut cs, mut cache, dep) {
+        .Some(.None) => if cold.len() < QUERY_ORIGIN_BFS_CAP {
+            let _ = seen.insert(dep)
+            cold.push(dep)
+        }
+        _ => if hot.len() < QUERY_ORIGIN_BFS_CAP {
+            let _ = seen.insert(dep)
+            hot.push(dep)
+        }
+    }
+}
+
 priv fn query_collect_unshared_origins(
     mut cs: blood.query.QuerySession,
     mut cache: QueryDiagNameCache,
     id: blood_core.DefId,
     own: [QuerySlotTarget],
     mut want: Set<blood.NominalOrigin>,
+    want_sites: [(blood.Site, blood.NominalOrigin)],
     mut origins: Map<blood.NominalOrigin, str>,
+    mut origin_services: Vec<blood.drive_core.OriginServices>,
 ) needs { std.sys.Fs } {
     if want.len() == 0u64 { return }
-    let queue: Vec<blood_core.DefId> = []
+    let core_opt = query_check_core_opt(mut cs, id)
+    let hot: Vec<blood_core.DefId> = []
+    let cold: Vec<blood_core.DefId> = []
     let seen = Set.new<blood_core.DefId>()
-    let _ = seen.insert(id)
-    queue.push(id)
-    for target in own {
-        if seen.len() >= QUERY_ORIGIN_BFS_CAP { break }
-        match target {
-            QuerySlotTarget.Follow(dep) => if !seen.contains(dep) {
-                let _ = seen.insert(dep)
-                queue.push(dep)
-            }
-            _ => ()
+    let ext_ids = Map.new<blood.NominalOrigin, blood_core.DefId>()
+    let bfs_layers: Vec<(blood.NominalOrigin, blood_core.DefId)> = []
+    if query_origin_walk_kind(mut cs, mut cache, id) is OriginWalkKind.Foreign(origin) && want.contains(origin) {
+        let name = query_binding_name(mut cs, mut cache, id)
+        if name != "" {
+            origins.insert(origin, name)
+            ext_ids.insert(origin, id)
+            let _ = want.remove(origin)
         }
     }
-    let cursor = 0u64
-    while cursor < queue.len() {
-        if want.len() == 0u64 { return }
-        let cur = queue[cursor]
-        cursor += 1u64
-        if !cache.service_origins.contains(cur) {
-            let origin_opt: Option<blood.NominalOrigin> = match query_contract_row_opt(mut cs, cur) {
-                .Some(row) => foreign_service_origin(row.sig)
-                .None => Option<blood.NominalOrigin>.None
-            }
-            cache.service_origins.insert(cur, origin_opt)
-        }
-        if cache.service_origins.get_cloned(cur) is .Some(hit) {
-            if hit is .Some(origin) && want.contains(origin) {
-                let name = query_binding_name(mut cs, mut cache, cur)
-                if name != "" {
-                    origins.insert(origin, name)
-                    let _ = want.remove(origin)
-                    if want.len() == 0u64 { return }
+    let _ = seen.insert(id)
+    if core_opt is .Some(core) {
+        if core.types is blood.query.FrontTypesAnswer.Checked { walk, .. } {
+            for dem in walk.demand {
+                if want.len() == 0u64 { break }
+                if dem is blood.query.TypesDemand.Impl { path } {
+                    if query_resolve_slot_path_from(mut cs, mut cache, own, path) is .Some(dep) {
+                        query_enqueue_origin_dep(mut cs, mut cache, dep, mut seen, mut hot, mut cold, mut want, mut origins, mut ext_ids)
+                    }
                 }
             }
         }
-        if cur == id { continue }
+    }
+    for target in own {
+        if want.len() == 0u64 { break }
+        if target is QuerySlotTarget.Follow(dep) {
+            query_enqueue_origin_dep(mut cs, mut cache, dep, mut seen, mut hot, mut cold, mut want, mut origins, mut ext_ids)
+        }
+    }
+    let hot_at = 0u64
+    let cold_at = 0u64
+    while want.len() != 0u64 && (hot_at < hot.len() || cold_at < cold.len()) {
+        let cur = if hot_at < hot.len() {
+            let next = hot[hot_at]
+            hot_at += 1u64
+            next
+        } else {
+            let next = cold[cold_at]
+            cold_at += 1u64
+            next
+        }
+        if query_unshared_facts(mut cs, mut cache, cur) is .Some(.Some(o)) {
+            bfs_layers.push((o, cur))
+        }
         if !cache.member_slots.contains(cur) {
-            let empty: Vec<QuerySlotTarget> = []
-            if query_check_core_slots(mut cs, cur, empty.view_of()) is .Some(fresh) {
-                cache.member_slots.insert(cur, move fresh)
-            } else {
-                let slots = query_targets_to_slots(query_resolve_member_targets(mut cs, cur, true))
-                cache.member_slots.insert(cur, move slots)
-            }
+            let slots = query_collect_member_slots(mut cs, mut cache, cur)
+            cache.member_slots.insert(cur, move slots)
         }
         if cache.member_slots.get_view(cur) is .Some(slots) {
             for target in slots.view_of() {
-                match target {
-                    QuerySlotTarget.Follow(dep) => if !seen.contains(dep) && seen.len() < QUERY_ORIGIN_BFS_CAP {
-                        let _ = seen.insert(dep)
-                        queue.push(dep)
-                    }
-                    _ => ()
+                if want.len() == 0u64 { break }
+                if target is QuerySlotTarget.Follow(dep) {
+                    query_enqueue_origin_dep(mut cs, mut cache, dep, mut seen, mut hot, mut cold, mut want, mut origins, mut ext_ids)
                 }
             }
+        }
+    }
+    for req in want_sites {
+        let (site, origin) = req
+        let .Some(ext_id) = ext_ids.get_cloned(origin) else { continue }
+        if !query_is_private_std(mut cs, ext_id) { continue }
+        let svcs: Vec<str> = []
+        if core_opt is .Some(core) {
+            let impl_paths = query_collect_site_impl_paths(core, site)
+            for sp in impl_paths {
+                let .Some(layer_id) = query_resolve_slot_path_from(mut cs, mut cache, own, sp) else { continue }
+                if query_unshared_facts(mut cs, mut cache, layer_id) is .Some(.Some(o)) && o == origin {
+                    for s in query_layer_service_names(mut cs, mut cache, layer_id) {
+                        if !svcs.contains(s) { svcs.push(s.clone()) }
+                    }
+                }
+            }
+        }
+        if svcs.len() == 0u64 {
+            for pair in bfs_layers {
+                let (o, layer_id) = pair
+                if o == origin {
+                    for s in query_layer_service_names(mut cs, mut cache, layer_id) {
+                        if !svcs.contains(s) { svcs.push(s.clone()) }
+                    }
+                }
+            }
+        }
+        if svcs.len() != 0u64 {
+            origin_services.push(blood.drive_core.OriginServices { site, origin, services: move svcs })
         }
     }
 }
@@ -697,6 +968,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     let tried_keys: Vec<Set<u64>> = []
     let entry_stage_rank: Vec<u8> = []
     let want_origins: Vec<Set<blood.NominalOrigin>> = []
+    let want_origin_sites: Vec<Vec<(blood.Site, blood.NominalOrigin)>> = []
     let entry_at = Map.new<blood_core.DefId, u64>()
     let skipped = Set.new<blood_core.DefId>()
     for issue in issues {
@@ -767,6 +1039,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     entry_stage_rank.push(0u8)
                 }
                 want_origins.push(Set.new<blood.NominalOrigin>())
+                want_origin_sites.push([])
                 entry_at.insert(id, idx)
                 idx
             }
@@ -796,7 +1069,12 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
             if diag.code is blood.Code.WorkerViolation && diag.args.len() >= 3u64 {
                 if diag.args[0] is blood.DiagArg.Word { text } && text == "unshared_extern" {
                     if diag.args[1] is blood.DiagArg.Num { n: a } && diag.args[2] is blood.DiagArg.Num { n: b } {
-                        let _ = want_origins[at].insert(blood.NominalOrigin { a, b })
+                        let orig = blood.NominalOrigin { a, b }
+                        let _ = want_origins[at].insert(orig)
+                        let has_req = for pair in want_origin_sites[at].view_of() {
+                            if pair.0 == diag.site && pair.1 == orig { break true }
+                        } else { false }
+                        if !has_req { want_origin_sites[at].push((diag.site, orig)) }
                     }
                 }
             }
@@ -827,7 +1105,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     }
     for i in 0..entries.len() {
         if want_origins[i].len() != 0u64 {
-            query_collect_unshared_origins(mut cs, mut cache, ids[i], own_tables[i].view_of(), mut want_origins[i], mut entries[i].origins)
+            query_collect_unshared_origins(mut cs, mut cache, ids[i], own_tables[i].view_of(), mut want_origins[i], want_origin_sites[i].view_of(), mut entries[i].origins, mut entries[i].origin_services)
         }
     }
     let out = Map.with_capacity<blood_core.DefId, blood.diag.DiagSpanContext>(entries.len())

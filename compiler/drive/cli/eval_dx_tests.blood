@@ -68,3 +68,73 @@ test "eval-dx: blood guide's canonical package snippet loads, checks, lints and 
         assert g.contains("`let` is mutable by default (no `let mut`)")
     }
 }
+
+test "eval-dx: worker_violation names std.sys.Env, std.sys.Tty, Host, and user externs against sealed std-store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir("/tmp", "b2-eval-worker-viol")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.os.mkdir_all("$dir/std-src/std")?
+        std.os.mkdir_all("$dir/proj")?
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_replace(mut disk, "$dir/std-src/workspace.blood", ct_bytes("Workspace { members: [\"std\"] }\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/std-src/std/package.blood", ct_bytes("Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/mini.blood\"] }] }\n"))?
+        blood.drive_core.disk_replace(mut disk, "$dir/std-src/std/mini.blood", ct_bytes(dx_mini_std_host_bundle(600u64)))?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0xe7a1, b: 0x1734, c: 0x51, d: 0x04 }, "")?
+        let std_db = "$dir/std-store"
+        defer { k2_test_thaw(std_db) }
+        let std_env = CliEnv { branch: "main", fmt: blood.diag.RenderFormat.Compact, identity: id.clone() }
+        let std_ld = build_query_std_in(mut disk, "$dir/std-src", std_db, std_env)?
+        assert std_ld.code == 0u8
+        let lib = query_std(mut disk, std_db, id.image)?
+
+        let proj = "$dir/proj"
+        let user_db = "$dir/user-store"
+        let pkg_manifest = "Package { name: \"worker\", ffi: Ffi { symbols: [\"getpid\"] } }\n"
+        let src = std.text.join([
+            "namespace worker;\n"
+            "extern service Pid { fn getpid() -> u64 = \"getpid\"; }\n"
+            "fn home() -> u64 needs { std.sys.Env } { std.sys.Env.var() }\n"
+            "fn use_tty() -> u64 needs { std.sys.Tty } { std.sys.Tty.mode() }\n"
+            "fn use_host() -> u64 needs { std.sys.Host } { 42u64 }\n"
+            "fn use_pid() -> u64 needs { Pid } { Pid.getpid() }\n"
+            "pub fn bad_env.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { home() }; std.tasks.Task.join_ok(move t) } } }\n"
+            "pub fn bad_tty.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { use_tty() }; std.tasks.Task.join_ok(move t) } } }\n"
+            "pub fn bad_host.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { use_host() }; std.tasks.Task.join_ok(move t) } } }\n"
+            "pub fn bad_perf.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { scope { let t = fork { std.perf.sample_exec() }; std.tasks.Task.join_ok(move t) } } }\n"
+            "pub fn bad_pid.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks, Pid } { scope { let t = fork { use_pid() }; std.tasks.Task.join_ok(move t) } } }\n"
+            "pub fn ok_snapshot.main() -> u64 { provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot } { scope { let t = fork { home() }; std.tasks.Task.join_ok(move t) } } } }\n"
+        ], "")
+        blood.drive_core.disk_replace(mut disk, "$proj/package.blood", ct_bytes(pkg_manifest))?
+        blood.drive_core.disk_replace(mut disk, "$proj/main.blood", ct_bytes(src))?
+        let prof = blood.drive_core.RunProfile.off()
+        let ld = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Load { dir: proj.clone(), mode: blood.drive_core.LoadMode.StageOnly } }, proj, mut lib, id, mut prof)?
+        assert ld.code == 0u8
+
+        let ck_env = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["bad_env.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_env.code != 0u8
+        assert ck_env.text.contains("the worker reaches `std.sys.Env`, whose active layer is not `shareable`")
+        assert ck_env.text.contains("std.sys.Env.Snapshot")
+        assert !ck_env.text.contains("an `extern service`") && !ck_env.text.contains("WinEnvRawSys")
+
+        let ck_tty = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["bad_tty.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_tty.code != 0u8
+        assert ck_tty.text.contains("the worker reaches `std.sys.Tty`, whose active layer is not `shareable`")
+        assert !ck_tty.text.contains("std.sys.Env.Snapshot") && !ck_tty.text.contains("WinEnvRawSys")
+
+        let ck_host = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["bad_host.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_host.code != 0u8
+        assert ck_host.text.contains("`std.sys.Env` and `std.sys.Tty`") && ck_host.text.contains("std.sys.Env.Snapshot")
+
+        let ck_perf = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["bad_perf.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_perf.code != 0u8
+        assert ck_perf.text.contains("the worker reaches `extern service std.PerfExecSys`, which is not declared `shareable`")
+
+        let ck_pid = qv2_run(CliInvocation { db: user_db.clone(), branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["bad_pid.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_pid.code != 0u8
+        assert ck_pid.text.contains("the worker reaches `extern service worker.Pid`, which is not declared `shareable`")
+
+        let ck_ok = qv2_run(CliInvocation { db: user_db, branch: "main", format: blood.diag.RenderFormat.Tty, cmd: Command.Check { names: ["ok_snapshot.main"] } }, proj, mut lib, id, mut prof)?
+        assert ck_ok.code == 0u8
+    }
+}

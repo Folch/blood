@@ -522,6 +522,40 @@ pub fn worker_violation_fix(name: str, extra: str) -> str {
     else { "" }
 }
 
+/// Worker-crossing fix for non-`shareable` public service(s) (such as `std.sys.Env` or
+/// `std.sys.Tty`) whose active layer reaches a private `std` `extern service`. Kept beside
+/// `worker_violation_fix` so every `WorkerViolation` sentence lives in one place.
+pub fn worker_violation_services_fix(services: [str]) -> str {
+    if services.len() == 0 {
+        return worker_violation_fix(WorkerViolation.UnsharedExtern { origin: NominalOrigin { a: 0, b: 0 } }.name(), "")
+    }
+    if services.len() == 1 {
+        let svc = services[0]
+        if svc == "std.sys.Env" {
+            return "the worker reaches `std.sys.Env`, whose active layer is not `shareable`: provide `std.sys.Env.Snapshot` around the scope, or call `std.sys.Env` outside the fork"
+        }
+        return "the worker reaches `${svc}`, whose active layer is not `shareable`: provide a `shareable` layer for `${svc}`, or call it outside the fork"
+    }
+    let quoted: Vec<str> = []
+    let has_env = false
+    for s in services {
+        if s == "std.sys.Env" { has_env = true }
+        quoted.push("`${s}`")
+    }
+    let listed = if quoted.len() == 2 {
+        "${quoted[0]} and ${quoted[1]}"
+    } else {
+        let last = quoted[quoted.len() - 1].clone()
+        quoted.truncate(quoted.len() - 1)
+        "${std.text.join(quoted, ", ")}, and ${last}"
+    }
+    if has_env {
+        "the worker reaches ${listed}, whose active layers are not `shareable`: narrow `needs` to the `shareable` services the worker uses (or provide `std.sys.Env.Snapshot` for `std.sys.Env`), or call it outside the fork"
+    } else {
+        "the worker reaches ${listed}, whose active layers are not `shareable`: narrow `needs` to `shareable` services, or call them outside the fork"
+    }
+}
+
 /// What to write instead of a `dyn Trait` trait object, which Blood does not have yet: resolve
 /// prints it after the refused `dyn Name`, and `unsupported_fix` after a `trait_object` gap.
 pub const TRAIT_OBJECT_FIX: str = "Blood has no trait objects yet: use a closed `enum` with one variant per case, a generic parameter `<T: Trait>` (monomorphized, no vtable), or a `service` with one `layer` per implementation"

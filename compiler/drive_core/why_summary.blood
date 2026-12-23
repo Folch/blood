@@ -102,13 +102,20 @@ pub fn closure_param_convention_fix(d: blood.Diag, pres: Option<blood.Presentati
 }
 
 /// `diag_fix_text(d)` hydrated with `names`: resolves `WorkerViolation.UnsharedExtern`'s
-/// `(origin.a, origin.b)` against `names.origins` so the message names the exact `extern service`.
+/// `(origin.a, origin.b)` against `names.origin_services` (for private `std` externs reached
+/// through public `std` services) and `names.origins` (for direct `extern service`s).
 pub fn diag_fix_text_named(d: blood.Diag, names: SlotNames) -> str {
     if closure_param_convention_fix(d, names.pres) is Option.Some(fix) { return fix }
     if d.code is blood.Code.WorkerViolation && d.args.len() >= 3 {
         if d.args[0] is blood.DiagArg.Word { text } && text == "unshared_extern" {
             if d.args[1] is blood.DiagArg.Num { n: a } && d.args[2] is blood.DiagArg.Num { n: b } {
-                let svc = names.origins.lookup(blood.NominalOrigin { a, b }) ?? ""
+                let origin = blood.NominalOrigin { a, b }
+                for row in names.origin_services.view_of() {
+                    if row.origin == origin && (row.site == d.site || row.site is blood.Site.Whole) && row.services.len() != 0u64 {
+                        return blood.worker_violation_services_fix(row.services.view_of())
+                    }
+                }
+                let svc = names.origins.lookup(origin) ?? ""
                 return blood.worker_violation_fix(text, svc)
             }
         }

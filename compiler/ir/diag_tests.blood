@@ -227,3 +227,27 @@ test "partial_gap_code and partial_gap_rule round-trip all 6 PartialGap variants
         }
     }
 }
+
+test "worker_violation_services_fix names public std services and suggests Env.Snapshot only when Env is involved" {
+    let env_only = worker_violation_services_fix(["std.sys.Env"])
+    assert env_only.contains("the worker reaches `std.sys.Env`, whose active layer is not `shareable`")
+    assert env_only.contains("std.sys.Env.Snapshot")
+    assert !env_only.contains("extern service") && !env_only.contains("foreign binding")
+
+    let tty_only = worker_violation_services_fix(["std.sys.Tty"])
+    assert tty_only.contains("the worker reaches `std.sys.Tty`, whose active layer is not `shareable`")
+    assert !tty_only.contains("std.sys.Env.Snapshot")
+    assert !tty_only.contains("extern service") && !tty_only.contains("foreign binding")
+
+    let env_and_tty = worker_violation_services_fix(["std.sys.Env", "std.sys.Tty"])
+    assert env_and_tty.contains("`std.sys.Env` and `std.sys.Tty`")
+    assert env_and_tty.contains("std.sys.Env.Snapshot")
+    assert env_and_tty.contains("narrow `needs`")
+
+    let three = worker_violation_services_fix(["demo.A", "demo.B", "demo.C"])
+    assert three.contains("`demo.A`, `demo.B`, and `demo.C`")
+    assert !three.contains("std.sys.Env.Snapshot")
+
+    let empty = worker_violation_services_fix([])
+    assert empty == worker_violation_fix(WorkerViolation.UnsharedExtern { origin: NominalOrigin { a: 0, b: 0 } }.name(), "")
+}
