@@ -1,6 +1,6 @@
 namespace blood.check;
 
-pub struct PendingLit { node: u32, origin: std.meta.Expr, lit: std.meta.Literal, var: blood.UVarId, at: blood.Site, gap: PendingGap, body: u32 }
+pub struct PendingLit { node: u32, origin: std.meta.Expr, lit: std.meta.Literal, var: blood.UVarId, at: blood.Site, gap: PendingGap, body: u32, peer_expr: Option<std.meta.Expr> = .None }
 
 /// A view/owned coercion deferred because its source or target type was still open when emitted.
 pub struct PendingCoerce { node: u32, src: u32, want: blood.TyId, access: blood.Binder, use_view_coerce: bool, origin: std.meta.Expr, gap: PendingGap, body: u32 }
@@ -91,6 +91,7 @@ priv struct PendingLitBlame {
     priv call_site: blood.Site
     priv lit_var: blood.UVarId
     priv lit_at: blood.Site
+    priv diag: Option<blood.Diag> = .None
 }
 
 /// Per-body elaboration state embedded in `State`: the inference table over the body's one type

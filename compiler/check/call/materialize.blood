@@ -957,9 +957,7 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
     let sub: Subst = if inf.open() {
         let r3_defer = expected_wire is Option.None && (s.elab.in_open_let > 0 || r.ctx.elab is Mode.Check)
         let work = inf.clone()
-        if !r3_defer {
-            infer_try_solve(env, mut s, t.sig, t.path, mut work, ret, expected_wire, at)?
-        }
+        infer_try_solve(env, mut s, t.sig, t.path, mut work, ret, expected_wire, at)?
         let open_arg_defer = work.open() && !r3_defer
             && call_waits_on_open_arg(mut s, work, checked)?
             && call_can_defer_ret(env, mut s, r.ctx, t, work, ret, at)?

@@ -398,6 +398,7 @@ priv fn sn_layer_steps_ix(d: blood.Def, deps: blood.Sigs, sig_params: Vec<blood.
     let lets: Vec<blood.SigStateField> = []
     let cleanups: Vec<blood.SigCleanup> = []
     let cleanup_failed = false
+    let draft_has_hole: Option<bool> = .None
     for step in steps {
         match step {
             blood.LayerStep.Let { state: f } => {
@@ -413,9 +414,18 @@ priv fn sn_layer_steps_ix(d: blood.Def, deps: blood.Sigs, sig_params: Vec<blood.
                 let ignored: Vec<bool> = Vec.filled(base, false)
                 let wm = wants.len()
                 let call = sn_step_call(d, deps, action, sig_params, lets.len(), true, mut ignored, mut types, mut ix, mut values, mut wants)?
-                let Option.Some(call_val) = call else {
+                let .Some(call_val) = call else {
                     if wants.len() > wm { cleanup_failed = true; continue }
-                    fail blood.check.sig_gap(blood.Construct.LayerStep)
+                    let has_hole: bool = match draft_has_hole {
+                        .Some(v) => v
+                        .None => {
+                            let found: bool = for ex in d.exprs { if ex is .Hole { .. } { break true } } else { false }
+                            draft_has_hole = .Some(found)
+                            found
+                        }
+                    }
+                    if has_hole { continue }
+                    fail blood.check.sig_gap(.LayerStep)
                 }
                 let made = lets.len().to_u32()
                 cleanups.push(match kind { blood.DeferKind.Always => blood.SigCleanup.Always { made, call: call_val }, blood.DeferKind.OnFail => blood.SigCleanup.OnFail { made, call: call_val } })

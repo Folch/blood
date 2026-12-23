@@ -22,44 +22,47 @@ pub trait ViewSize { fn vsize(x: view Self) -> u64; }
 impl ViewSize for f64 { fn vsize(x: view f64) -> u64 { let _ = x; 8u64 } }
 """
 
-@derive(Copy)
 priv struct UluResult {
     priv code: blood.Code
     priv line: u64
     priv col: u64
+    priv fix: str
 }
 
 priv fn ulu_line_col(src: str, offset: u32) -> (u64, u64) {
-    let line: u64 = 1u64
-    let col: u64 = 1u64
-    let lim = if offset.to_u64() < src.len { offset.to_u64() } else { src.len }
+    let line: u64 = 1
+    let col: u64 = 1
+    let lim = if offset.to_u64() < src.len() { offset.to_u64() } else { src.len() }
     for i in 0..lim {
         if src.byte(i) == '\n' {
-            line += 1u64
-            col = 1u64
+            line += 1
+            col = 1
         } else {
-            col += 1u64
+            col += 1
         }
     }
     (line, col)
 }
 
-priv fn ulu_build_fixture(body_fn: str) -> (str, blood.resolve.Presented, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
-    let src = "${ULU_PRELUDE}\n${body_fn}\n"
+priv fn ulu_build_fixture_with(
+    prelude: str,
+    body_fn: str,
+) -> (str, blood.resolve.Presented, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let src = "${prelude}\n${body_fn}\n"
     let tree = blood.parse(src)?
     let ids: Vec<u32> = [i.to_u32() for i in 0..tree.items.len()]
     let rows = blood.resolve.resolve_items(tree, ids, blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] })?
     let sigs = blood.Sigs.empty()
-    let last = rows.len() - 1u64
+    let last = rows.len() - 1
     for i in 0..rows.len() {
         let d = rows[i].draft.def
         sigs.slot = []
         let edges: Vec<Option<u32>> = []
         for slot in d.slots {
-            if slot.target == blood.zero_hash() { sigs.slot.push(std.u32.MAX); edges.push(Option.None) } else {
-                let row = sigs.defs.index_of(slot.target) ?? fail missing(blood.Site.Whole, blood.Construct.Malformed)
+            if slot.target == blood.zero_hash() { sigs.slot.push(std.u32.MAX); edges.push(.None) } else {
+                let row = sigs.defs.index_of(slot.target) ?? fail missing(.Whole, .Malformed)
                 sigs.slot.push(row.to_u32())
-                edges.push(Option.Some(row.to_u32()))
+                edges.push(.Some(row.to_u32()))
             }
         }
         if i < last {
@@ -70,7 +73,7 @@ priv fn ulu_build_fixture(body_fn: str) -> (str, blood.resolve.Presented, blood.
     }
     let target = rows[last].clone()
     for r in 0..sigs.sigs.len() {
-        if sigs.sigs[r].node is blood.SigNode.Impl && !sigs.slot.contains(r.to_u32()) { sigs.slot.push(r.to_u32()) }
+        if sigs.sigs[r].node is .Impl && !sigs.slot.contains(r.to_u32()) { sigs.slot.push(r.to_u32()) }
     }
     for r in 0..sigs.sigs.len() {
         if tree.items[r].name == "Sqrt" {
@@ -82,20 +85,26 @@ priv fn ulu_build_fixture(body_fn: str) -> (str, blood.resolve.Presented, blood.
     (src, target, ready)
 }
 
-priv fn ulu_rejects_all(body_fn: str) -> Vec<UluResult> fails { blood.Rejected, blood.Unsupported } {
-    let (src, pres, sigs) = ulu_build_fixture(body_fn)?
+priv fn ulu_build_fixture(
+    body_fn: str,
+) -> (str, blood.resolve.Presented, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    ulu_build_fixture_with(ULU_PRELUDE, body_fn)?
+}
+
+priv fn ulu_check_diags_with(prelude: str, body_fn: str) -> Vec<UluResult> fails { blood.Rejected, blood.Unsupported } {
+    let (src, pres, sigs) = ulu_build_fixture_with(prelude, body_fn)?
     try {
         let _ = check_draft(pres.draft, sigs)?
-        fail missing(blood.Site.Whole, blood.Construct.Malformed)
+        []
     } catch {
         blood.Rejected { diags } => {
             let out: Vec<UluResult> = []
             for d in diags {
                 let (line, col): (u64, u64) = match d.site {
-                    blood.Site.Expr { id } if id.to_u64() < pres.expr_offsets.len() => ulu_line_col(src, pres.expr_offsets[id.to_u64()])
-                    _ => (0u64, 0u64)
+                    .Expr { id } if id.to_u64() < pres.expr_offsets.len() => ulu_line_col(src, pres.expr_offsets[id.to_u64()])
+                    _ => (0, 0)
                 }
-                out.push(UluResult { code: d.code, line, col })
+                out.push(UluResult { code: d.code, line, col, fix: blood.diag_fix(d) })
             }
             out
         }
@@ -103,23 +112,33 @@ priv fn ulu_rejects_all(body_fn: str) -> Vec<UluResult> fails { blood.Rejected, 
     }
 }
 
+priv fn ulu_rejects_all(body_fn: str) -> Vec<UluResult> fails { blood.Rejected, blood.Unsupported } {
+    let out = ulu_check_diags_with(ULU_PRELUDE, body_fn)?
+    if out.len() == 0 { fail missing(.Whole, .Malformed) }
+    out
+}
+
 priv fn ulu_rejects(body_fn: str) -> UluResult needs { std.test.Asserts } fails { blood.Rejected, blood.Unsupported } {
     let all = ulu_rejects_all(body_fn)?
-    assert all.len() == 1u64
-    all[0]
+    assert all.len() == 1
+    all[0].clone()
 }
 
 priv fn ulu_accepts(body_fn: str) -> bool fails { blood.Rejected, blood.Unsupported } {
     let (_, pres, sigs) = ulu_build_fixture(body_fn)?
-    check_draft(pres.draft, sigs)?.cfg.ops.rows.len() != 0u64
+    check_draft(pres.draft, sigs)?.cfg.ops.rows.len() != 0
+}
+
+priv fn ulu_needle_line_col_with(prelude: str, body_fn: str, needle: str) -> (u64, u64) needs { std.test.Asserts } {
+    let rel_opt = (try std.text.find(body_fn, needle)).ok()
+    assert rel_opt is .Some(_)
+    let rel = rel_opt ?? 0
+    let src = "${prelude}\n${body_fn}\n"
+    ulu_line_col(src, (prelude.len() + 1 + rel).to_u32())
 }
 
 priv fn ulu_needle_line_col(body_fn: str, needle: str) -> (u64, u64) needs { std.test.Asserts } {
-    let rel_opt = (try std.text.find(body_fn, needle)).ok()
-    assert rel_opt is Option.Some
-    let rel = rel_opt ?? 0u64
-    let src = "${ULU_PRELUDE}\n${body_fn}\n"
-    ulu_line_col(src, (ULU_PRELUDE.len + 1u64 + rel).to_u32())
+    ulu_needle_line_col_with(ULU_PRELUDE, body_fn, needle)
 }
 
 priv fn ulu_status(body_fn: str) -> str {
@@ -228,11 +247,11 @@ test "stage_diags with typed holes preserves unrelated untyped literals and rewr
     s.holes.push(HoleContext { name: "todo", ty: hole_ty, expr: 1u32, scope: [] })
     let _ = elab_defer_lit(mut s, std.meta.Literal.Int { high: 0, low: 2u64 }, fx_e(3))?
     let lit_call_var = s.elab.lits[0].var
-    elab_note_open_lit_self(mut s, fx_at(10), Option.Some(lit_call_var))
+    elab_note_open_lit_self(env, mut s, fx_at(10), .Some(lit_call_var))
 
     // suppress_patches > 0 retains the first blame recorded for a call site.
-    s.elab.suppress_patches = 1u32
-    elab_note_open_lit_self(mut s, fx_at(10), Option.None)
+    s.elab.suppress_patches = 1
+    elab_note_open_lit_self(env, mut s, fx_at(10), .None)
     s.elab.suppress_patches = 0u32
 
     let hole_lit_diag = blood.Diag { code: blood.Code.UntypedLiteral, site: fx_at(4), args: [blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, hole_ty) }] }
@@ -276,12 +295,12 @@ test "stage_diags suppresses rewritten open-Self literals sharing a hole root an
     let _ = elab_defer_lit(mut s, std.meta.Literal.Int { high: 0, low: 2u64 }, fx_e(11))?
     let rec_lit_var = s.elab.lits[0].var
     elab_unify(env, mut s, hole1_ty, InferTable.ty_of(s.elab.inf, rec_lit_var), Rel.Exact)?
-    elab_note_open_lit_self(mut s, fx_at(20), Option.Some(rec_lit_var))
+    elab_note_open_lit_self(env, mut s, fx_at(20), .Some(rec_lit_var))
 
     let _ = elab_defer_lit(mut s, std.meta.Literal.Int { high: 0, low: 3u64 }, fx_e(12))?
     let fin_lit_var = s.elab.lits[1].var
     elab_unify(env, mut s, hole2_ty, InferTable.ty_of(s.elab.inf, fin_lit_var), Rel.Exact)?
-    elab_note_open_lit_self(mut s, fx_at(21), Option.Some(fin_lit_var))
+    elab_note_open_lit_self(env, mut s, fx_at(21), .Some(fin_lit_var))
 
     let rec_self = blood.Diag { code: blood.Code.TypeArgument, site: fx_at(20), args: [blood.DiagArg.Word { text: UNRESOLVED_SELF_MSG }] }
     let rec_open_tm = blood.Diag { code: blood.Code.TypeMismatch, site: fx_at(22), args: [blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, rec_open_ty) }] }
@@ -313,7 +332,7 @@ test "stage_diags suppresses rewritten open-Self literals sharing a hole root an
     let _ = elab_defer_lit(mut s2, std.meta.Literal.Int { high: 0, low: 5u64 }, fx_e(15))?
     let lv2 = s2.elab.lits[0].var
     elab_unify(env, mut s2, h2, InferTable.ty_of(s2.elab.inf, lv2), Rel.Exact)?
-    elab_note_open_lit_self(mut s2, fx_at(30), Option.Some(lv2))
+    elab_note_open_lit_self(env, mut s2, fx_at(30), .Some(lv2))
     push_recovered_diags(mut s2, [blood.Diag { code: blood.Code.TypeArgument, site: fx_at(30), args: [blood.DiagArg.Word { text: UNRESOLVED_SELF_MSG }] }])
     assert try {
         stage_check_recovered(mut s2)?
@@ -321,5 +340,652 @@ test "stage_diags suppresses rewritten open-Self literals sharing a hole root an
     } catch {
         blood.Rejected { diags } => diags.len() == 1u64 && diags[0].code is blood.Code.TypedHole
         _ => ?
+    }
+}
+priv const ULU_NEG1207_HEAD: str = """
+namespace neg1207
+pub trait Ord { fn cmp(a: Self, b: Self) -> u8; }
+impl Ord for u8 { fn cmp(a: u8, b: u8) -> u8 { if a < b { 0 } else { 1 } } }
+impl Ord for u64 { fn cmp(a: u64, b: u64) -> u8 { if a < b { 0 } else { 1 } } }
+impl Ord for i64 { fn cmp(a: i64, b: i64) -> u8 { if a < b { 0 } else { 1 } } }
+impl Ord for f32 { fn cmp(a: f32, b: f32) -> u8 { if a < b { 0 } else { 1 } } }
+impl Ord for f64 { fn cmp(a: f64, b: f64) -> u8 { if a < b { 0 } else { 1 } } }
+pub trait Sink<T> { fn put(a: Self, b: T) -> u64; }
+impl Sink<u64> for u64 { fn put(a: u64, b: u64) -> u64 { a + b } }
+pub trait MutSink<T> { fn put(mut a: Self, b: T) -> u64; }
+impl MutSink<u64> for u64 { fn put(mut a: u64, b: u64) -> u64 { a += b; a } }
+pub trait Source<T> { fn get(self_v: Self, idx: u64) -> T; }
+pub struct Reader { pub base: u64 }
+impl Source<u64> for Reader { fn get(self_v: Reader, idx: u64) -> u64 { self_v.base + idx } }
+pub fn nth<R: Source<T>, T>(r: R, idx: u64) -> T { Source.get(r, idx) }
+pub fn id<T>(move x: T) -> T { x }
+pub fn min<T: Ord>(move a: T, move b: T) -> T { let _ = b; a }
+pub fn bump<T>(mut a: T, move b: T) -> T { a = move b; a }
+pub struct Box<T> { pub value: T }
+pub struct Pair<T> { pub a: T, pub b: T }
+pub struct PairDef<A, B = u8> { pub a: A, pub b: B }
+pub enum EDef<A = u8> { Tag(u64) }
+pub enum EOpen<T = u8> { Tag(T) }
+pub enum Opt<T> { None, Some(T) }
+pub fn takes_opt<T>(o: Opt<T>) -> u64 { match o { .None => 0, .Some(_) => 1 } }
+pub fn id_opt<T>(move o: Opt<T>) -> Opt<T> { o }
+pub fn unwrap_or<T>(move o: Opt<T>, move d: T) -> T { match o { .Some(v) => v, .None => d } }
+pub fn pick_opt<T>(move a: Opt<T>, move b: Opt<T>) -> Opt<T> { let _ = b; a }
+pub fn ok_pair<T>(move a: T, move b: T) -> bool { let _ = a; let _ = b; true }
+pub linear struct LinFd { pub id: u64 }
+pub fn close_fd<T>(move fd: LinFd, a: T, b: T) { let LinFd { id: _ } = fd; let _ = a; let _ = b }
+pub service CleanSvc { fn ping(); }
+pub fn apply_cb<T>(move x: T, f: fn() -> u64) -> T { let _ = f(); x }
+"""
+
+priv fn ulu_run_case(m: compiler.BirModule, case_id: u64) -> u64 fails { blood.eval.Gap, blood.eval.Trap } {
+    let heap = blood.eval.heap_new()
+    let val = blood.eval.run(m, m.entry, [.Bits { bits: case_id }], mut heap, blood.eval.Budget { max_steps: 200000 })?
+    blood.eval.eval_bits(val)?
+}
+
+test "untyped literal arg before constraining peer resolves across contexts (#1207)" {
+    let std_src = """
+namespace std
+pub trait Discard {}
+pub enum Ordering { Less, Equal, Greater }
+pub trait Ord { fn cmp(a: Self, b: Self) -> Ordering; }
+impl Ord for u64 {
+    fn cmp(a: u64, b: u64) -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+impl Ord for i64 {
+    fn cmp(a: i64, b: i64) -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+impl Ord for f64 {
+    fn cmp(a: f64, b: f64) -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+impl Ord for f32 {
+    fn cmp(a: f32, b: f32) -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+pub fn std.num.min<T: Ord>(move a: T, move b: T) -> T {
+    if Ord.cmp(a, b) is .Greater { b } else { a }
+}
+pub fn std.num.max<T: Ord>(move a: T, move b: T) -> T {
+    if Ord.cmp(a, b) is .Less { b } else { a }
+}
+pub fn std.num.clamp<T: Ord>(move x: T, move lo: T, move hi: T) -> T {
+    if Ord.cmp(x, lo) is .Less { lo } else if Ord.cmp(x, hi) is .Greater { hi } else { x }
+}
+pub trait ToU8 { fn to_u8(x: Self) -> u8; }
+impl ToU8 for u64 { fn to_u8(x: u64) -> u8 { if x == 3 { 7 } else { 0 } } }
+"""
+    let iter_src = "namespace std.iter\npub fn inclusive_bound<T>(move end: T) -> T { end }\n"
+    let app_src = """
+namespace repro1207
+pub trait Source<T> { fn get(self_v: Self, idx: u64) -> T; }
+pub struct Reader { pub base: u64 }
+impl Source<u64> for Reader { fn get(self_v: Reader, idx: u64) -> u64 { self_v.base + idx } }
+pub trait Sink<T> { fn put(a: Self, b: T) -> u64; }
+impl Sink<u64> for u64 { fn put(a: u64, b: u64) -> u64 { a + b } }
+pub trait Add<Rhs> { fn add(a: Self, b: Rhs) -> Self; }
+impl Add<u64> for u64 { fn add(a: u64, b: u64) -> u64 { a + b } }
+pub trait ViewCmp { fn gt(a: view Self, b: view Self) -> bool; }
+impl ViewCmp for u64 { fn gt(a: view u64, b: view u64) -> bool { a > b } }
+priv fn nth<R: Source<T>, T>(r: R, idx: u64) -> T { Source.get(r, idx) }
+priv fn bound_with_lit<R: Source<T>, T>(move a: T, r: R) -> T { let _ = r; a }
+priv fn id<T>(move x: T) -> T { x }
+priv fn pick<T>(move a: T, move b: T) -> T { a }
+priv fn pick_view<T: ViewCmp>(a: view T, b: view T) -> u64 {
+    if ViewCmp.gt(a, b) { 11 } else { 0 }
+}
+priv struct Boxed { pub v: u64 }
+priv fn Boxed.choose<T>(bx: Boxed, move a: T, move b: T) -> T { let _ = bx; a }
+priv struct Box<T> { pub value: T }
+priv struct Pair<T> { pub a: T, pub b: T }
+priv enum PosTwo<T> { Both(T, T) }
+priv enum Opt<T> { None, Some(T) }
+priv enum EDef<A = u8> { Tag(u64) }
+priv fn take_opt_pair<T: std.Ord>(a: Opt<T>, b: Opt<T>) -> u64 {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if std.Ord.cmp(x, y) is .Less { 17 } else { 0 }
+        _ => 0
+    }
+}
+priv struct Boom {}
+priv fn maybe_fail(x: u64) fails { Boom } { if x == 0 { fail Boom {} } }
+priv fn ret_min_dot(n: u64) -> u8 {
+    return std.num.min(9, n).to_u8()
+}
+priv fn ret_add() -> u64 {
+    Add.add(1, 2)
+}
+priv fn ok_pair<T>(move a: T, move b: T) -> bool { let _ = a; let _ = b; true }
+priv fn with_def_call(x: bool = ok_pair(1, 2u64)) -> u64 { if x { 1 } else { 0 } }
+priv service StepSvc { fn read() -> u64; }
+priv layer StepSvc.Live(n: u64): StepSvc {
+    let val: bool = ok_pair(id(1), n)
+    fn read() -> u64 { if val { 1 } else { 0 } }
+}
+priv fn use_layer_step(n: u64) -> u64 {
+    provide { StepSvc.Live(n) } { StepSvc.read() }
+}
+priv fn slice_sum(xs: [u64]) -> u64 {
+    xs[0] + xs[1]
+}
+priv fn pair_view_sum(p: view Pair<u64>) -> u64 {
+    p.a + p.b
+}
+pub fn entry(case_id: u64) -> u64 {
+    let n: u64 = 3
+    let ni: i64 = 3
+    let xf: f64 = 3.5
+    let xf32: f32 = 3.5
+    let ch: u8 = 'z'
+    let r = Reader { base: 40 }
+    match case_id {
+        0 => { let acc: u64 = 0; for i in 0..std.num.min(9, n) { acc += i }; acc }
+        1 => { let acc: u64 = 0; for i in 0..=std.num.min(2, n) { acc += i }; acc }
+        2 => { let acc: u64 = 0; for i in std.num.min(1, n)..n { acc += i }; acc }
+        3 => if std.num.min(9, n) == 3 { 1 } else { 0 }
+        4 => if std.num.max(9, n) == 9 { 1 } else { 0 }
+        5 => if std.num.clamp(n, 0, 9) == 3 && std.num.clamp(0, n, 9) == 3 && std.num.clamp(0, 1, n) == 1 { 1 } else { 0 }
+        6 => { let acc: u64 = 0; for i in 0..pick(2, n) { acc += i }; acc }
+        7 => { let k: u64 = 2; let acc: u64 = 0; while pick(9, k) > 0 && k > 0 { k -= 1; acc += 1 }; acc }
+        8 => match pick(9, n) { 9 => 5, _ => 0 }
+        9 => { let m = std.num.min(9, n); let _ = std.num.min(9, n); m }
+        10 => if ret_min_dot(n) == 7 { 1 } else { 0 }
+        11 => if std.num.min(-9, ni) == -9 { 1 } else { 0 }
+        12 => if std.num.min(-(4 + 5), ni) == -9 { 1 } else { 0 }
+        13 => if std.num.min(~1, n) == 3 && pick(~1, n) == ~1 { 1 } else { 0 }
+        14 => if std.num.min(4 + 5, n) == 3 { 1 } else { 0 }
+        15 => if std.num.min(1.5, xf) == 1.5 && std.num.min(1.5, xf32) == 1.5 { 1 } else { 0 }
+        16 => if pick('a', ch) == 'a' { 1 } else { 0 }
+        17 => if std.num.min(std.num.min(1, 9), n) == 1 { 1 } else { 0 }
+        18 => if std.num.min(if true { 1 } else { 2 }, n) == 1 { 1 } else { 0 }
+        19 => if std.num.min({ let k: u64 = 1; 9 }, n) == 3 { 1 } else { 0 }
+        20 => if std.num.min(match n { 0 => 1, 1 => 2, _ => 9 }, n) == 3 { 1 } else { 0 }
+        21 => { let bx = Boxed { v: 1 }; if bx.choose(9, n) == 9 { 1 } else { 0 } }
+        22 => pick_view(9, n)
+        23 => if std.Ord.cmp(9, n) is .Greater { 1 } else { 0 }
+        24 => if (Pair { a: 9, b: n }).a == 9 { 1 } else { 0 }
+        25 => if PosTwo.Both(9, n) is .Both(x, _) { x } else { 0 }
+        26 => if id(nth(r, 0)) == 40 { 1 } else { 0 }
+        27 => if (Box { value: nth(r, 0) }).value == 40 { 1 } else { 0 }
+        28 => if id(bound_with_lit(7, r)) == 7 { 1 } else { 0 }
+        29 => match (Box { value: EDef.Tag(1) }).value { .Tag(v) => v }
+        30 => Sink.put(1u64, 2)
+        31 => take_opt_pair(Opt.Some(1), Opt.Some(n))
+        32 => if (Pair { a: -(4 + 5), b: ni }).a == -9 { 1 } else { 0 }
+        33 => if std.num.min(try { maybe_fail(n)?; 9 } catch { _ => 2 }, n) == 3 { 1 } else { 0 }
+        34 => if std.num.min(loop { if n > 0 { break 9 } else { break 2 } }, n) == 3 { 1 } else { 0 }
+        35 => if std.num.min(for i in 0..n { if i == 1 { break 9 } } else { 2 }, n) == 3 { 1 } else { 0 }
+        36 => if pick(loop { if n == 0 { break 1 + 8 } else { break 2 + 3 } }, n) == 5 { 1 } else { 0 }
+        37 => if pick(for i in 0..n { if i == 99 { break 9 } } else { 1 + 4 }, n) == 5 { 1 } else { 0 }
+        38 => if pick(loop { if n == 0 { break -1 } else { break -(2 + 3) } }, ni) == -5 { 1 } else { 0 }
+        39 => ret_add()
+        40 => {
+            let a1: [u64; 2] = [1, 2]
+            let a2: [u64; 2] = [2, 5]
+            let s: [u64] = a1
+            slice_sum(loop { if n == 0 { break s } else { break a2 } })
+        }
+        41 => {
+            let a1: [u64; 2] = [1, 2]
+            let a2: [u64; 2] = [3, 4]
+            let s: [u64] = a1
+            slice_sum(for i in 0..n { if i == 99 { break s } } else { a2 })
+        }
+        42 => {
+            let p1: Pair<u64> = Pair { a: 1, b: 2 }
+            let p2: Pair<u64> = Pair { a: 4, b: 5 }
+            let v: view Pair<u64> = p1
+            pair_view_sum(loop { if n == 0 { break v } else { break p2 } })
+        }
+        43 => {
+            let p1: Pair<u64> = Pair { a: 1, b: 2 }
+            let p2: Pair<u64> = Pair { a: 6, b: 7 }
+            let v: view Pair<u64> = p1
+            pair_view_sum(for i in 0..n { if i == 99 { break v } } else { p2 })
+        }
+        44 => with_def_call()
+        45 => use_layer_step(n)
+        _ => 0
+    }
+}
+"""
+    let std_files: Vec<(str, str)> = [("rt.blood", COERCE_EQ_E2E_RT), ("std_num.blood", std_src), ("iter.blood", iter_src)]
+    let link_err = ""
+    let m_opt: Option<compiler.BirModule> = try { .Some(check_k2_link(std_files, app_src, "repro1207.entry")?) } catch {
+        blood.drive.CloseFault.Check { fault } => {
+            link_err = match fault.why {
+                .Rejected { diags } => if diags.len() != 0 { "rejected ${blood.code_name(diags[0].code)}: ${blood.diag_fix(diags[0])} in ${fault.item}" } else { "rejected in ${fault.item}" }
+                .Unsupported { gap } => "unsupported ${blood.feature_name(gap.feature)} rule ${gap.rule} in ${fault.item}"
+                _ => "check fault in ${fault.item}"
+            }
+            .None
+        }
+        blood.drive.CloseFault.Unsupported { item, gap } => { link_err = "unsupported ${blood.feature_name(gap.feature)} in ${item}"; .None }
+        _ => ?
+    }
+    assert link_err == ""
+    let .Some(m) = m_opt else { assert false; return }
+    assert ulu_run_case(m, 0)? == 3
+    assert ulu_run_case(m, 1)? == 3
+    assert ulu_run_case(m, 2)? == 3
+    assert ulu_run_case(m, 3)? == 1
+    assert ulu_run_case(m, 4)? == 1
+    assert ulu_run_case(m, 5)? == 1
+    assert ulu_run_case(m, 6)? == 1
+    assert ulu_run_case(m, 7)? == 2
+    assert ulu_run_case(m, 8)? == 5
+    assert ulu_run_case(m, 9)? == 3
+    assert ulu_run_case(m, 10)? == 1
+    assert ulu_run_case(m, 11)? == 1
+    assert ulu_run_case(m, 12)? == 1
+    assert ulu_run_case(m, 13)? == 1
+    assert ulu_run_case(m, 14)? == 1
+    assert ulu_run_case(m, 15)? == 1
+    assert ulu_run_case(m, 16)? == 1
+    assert ulu_run_case(m, 17)? == 1
+    assert ulu_run_case(m, 18)? == 1
+    assert ulu_run_case(m, 19)? == 1
+    assert ulu_run_case(m, 20)? == 1
+    assert ulu_run_case(m, 21)? == 1
+    assert ulu_run_case(m, 22)? == 11
+    assert ulu_run_case(m, 23)? == 1
+    assert ulu_run_case(m, 24)? == 1
+    assert ulu_run_case(m, 25)? == 9
+    assert ulu_run_case(m, 26)? == 1
+    assert ulu_run_case(m, 27)? == 1
+    assert ulu_run_case(m, 28)? == 1
+    assert ulu_run_case(m, 29)? == 1
+    assert ulu_run_case(m, 30)? == 3
+    assert ulu_run_case(m, 31)? == 17
+    assert ulu_run_case(m, 32)? == 1
+    assert ulu_run_case(m, 33)? == 1
+    assert ulu_run_case(m, 34)? == 1
+    assert ulu_run_case(m, 35)? == 1
+    assert ulu_run_case(m, 36)? == 1
+    assert ulu_run_case(m, 37)? == 1
+    assert ulu_run_case(m, 38)? == 1
+    assert ulu_run_case(m, 39)? == 3
+    assert ulu_run_case(m, 40)? == 7
+    assert ulu_run_case(m, 41)? == 7
+    assert ulu_run_case(m, 42)? == 9
+    assert ulu_run_case(m, 43)? == 13
+    assert ulu_run_case(m, 44)? == 1
+    assert ulu_run_case(m, 45)? == 1
+}
+
+test "unconstrained, overflowing, and mismatched untyped literal generic args keep exact diagnostics (#1207)" {
+    // Truly unconstrained literals stay untyped_literal at the literal site with peer/kind hints
+    let unconstrained_cases: Vec<(str, str, Option<str>)> = [
+        ("pub fn f() -> u64 { if min(1, 2) == 3 { 1 } else { 0 } }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { let t: u64 = 0; for i in 0..min(1, 2) { t += i }; t }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { let m = min(1, 2); 0 }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { let m = min(1.5, 1e40); 0 }", "1.5", .Some(UNTYPED_FLOAT_F64_ONLY_MSG)),
+        ("pub fn f() -> u64 { let m = min(-id(1 + 2), 3); 0 }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(min(1, 2), 3) > 0 { 1 } else { 0 } }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { if Ord.cmp(1, 2) == 0 { 1 } else { 0 } }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { if (Pair { a: 1, b: 2 }).a == 1 { 1 } else { 0 } }", "1, b", .Some("1u64")),
+        ("pub fn f() -> u64 { Sink.put(1, 2) }", "1, 2", .Some("1u64")),
+        ("pub fn f() -> u64 { Sink.put(1, 2u64) }", "1, 2u64", .Some("1u64")),
+        ("pub fn f() -> u64 { if min(-1, 2) > 0 { 1 } else { 0 } }", "-1, 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(1, -2) > 0 { 1 } else { 0 } }", "1, -2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(-(1 + 2), 3) > 0 { 1 } else { 0 } }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(id(-(1 + 2)), 3) > 0 { 1 } else { 0 } }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(1, 300) > 0 { 1 } else { 0 } }", "1, 300", .Some(blood.UNTYPED_INT_U32_MSG)),
+        ("pub fn f() -> u64 { if min(1.5, 2.5) > 0.0 { 1 } else { 0 } }", "1.5", .Some(UNTYPED_FLOAT_MSG)),
+        ("pub fn f() -> u64 { if min(1.5, 1e40) > 0.0 { 1 } else { 0 } }", "1.5", .Some(UNTYPED_FLOAT_F64_ONLY_MSG)),
+        ("pub fn f() -> u8 { let huge = 1e40; Ord.cmp(1.5, huge) }", "1.5", .Some(UNTYPED_FLOAT_F64_ONLY_MSG)),
+        ("pub fn f() -> u64 { takes_opt(Opt.Some(1)) }", "1))", .Some("1u64")),
+        ("pub fn f() -> u64 { if id_opt(Opt.Some(1)) is .Some(_) { 1 } else { 0 } }", "1))", .Some("1u64")),
+        ("pub fn f() -> u64 { if id_opt(Opt.Some(1.5)) is .Some(_) { 1 } else { 0 } }", "1.5", .Some(UNTYPED_FLOAT_MSG)),
+        ("pub fn f() -> u64 { if id_opt(Opt.Some(-(1 + 2))) is .Some(_) { 1 } else { 0 } }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if min(unwrap_or(Opt.Some(-(1 + 2)), 3), 4) > 0 { 1 } else { 0 } }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { let m = min(unwrap_or(Opt.Some(-(1 + 2)), 3), 4); 0 }", "1 + 2", .Some(blood.UNTYPED_SIGNED_INT_MSG)),
+        ("pub fn f() -> u64 { if pick_opt({ let k = 1.5; Opt.Some(k) }, Opt.Some(1e40)) is .Some(_) { 1 } else { 0 } }", "1.5", .Some(UNTYPED_FLOAT_F64_ONLY_MSG)),
+        ("pub fn f() -> u64 { let m = pick_opt({ let k = 1.5; Opt.Some(k) }, Opt.Some(1e40)); 0 }", "1.5", .Some(UNTYPED_FLOAT_F64_ONLY_MSG)),
+        ("pub fn f() -> u64 { let _ = Box { value: EOpen.Tag(1) }; 0 }", "1) }", .Some("1u64")),
+        ("pub fn f(n: u64) -> u64 { let _ = PairDef { a: 1, b: n }; 0 }", "1, b", .Some("1u64")),
+        ("pub fn f() -> u64 { if min({ let unused = 1; 2 }, 3) > 0 { 1 } else { 0 } }", "2 }, 3", .Some("1u64")),
+        ("pub fn f() -> u64 { if apply_cb(1, { => let k = 2; 0 }) == 0 { 1 } else { 0 } }", "1, {", .Some("1u64")),
+        ("pub fn f() -> u64 { let _ = apply_cb(1u64, { => let k = 2; 0 }); 0 }", "2; 0", .None),
+        ("pub fn f(c: bool) -> u64 { loop (i = 0) { if c { continue(i + 1) } else { break i } } }", "1) }", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
+    ]
+    for triple in unconstrained_cases {
+        let (fn_src, needle, want_hint) = triple
+        let res = ulu_check_diags_with(ULU_NEG1207_HEAD, fn_src)?
+        let (el, ec) = ulu_needle_line_col_with(ULU_NEG1207_HEAD, fn_src, needle)
+        let got_tag = if res.len() > 0 { "${res.len()}:${blood.code_name(res[0].code)}:${res[0].line}:${res[0].col}" } else { "ok" }
+        assert "${fn_src} => ${got_tag}" == "${fn_src} => 1:untyped_literal:${el}:${ec}"
+        if want_hint is .Some(want) {
+            let got_fix = res[0].fix
+            assert (if got_fix.contains(want) { "ok" } else { "${fn_src} => fix='${got_fix}' want='${want}'" }) == "ok"
+        }
+    }
+
+    // Overflowing literals stay literal_out_of_range at the literal site
+    for pair in [
+        ("pub fn f(b: u8) -> u64 { if min(300, b) > 0 { 1 } else { 0 } }", "300"),
+        ("pub fn f(b: u8) -> u8 { let t: u8 = 0; for i in 0..min(300, b) { t += i }; t }", "300"),
+        ("pub fn f(b: u8) -> u8 { let m = min(300, b); m }", "300"),
+        ("pub fn f(n: u64) -> u64 { if min(-1, n) > 0 { 1 } else { 0 } }", "-1"),
+        ("pub fn f(x: f32) -> u64 { if min(1e40, x) > 0.0 { 1 } else { 0 } }", "1e40"),
+        ("pub fn f(b: u8) -> u64 { let x = min(300, b); let m = min(1, 2); 0 }", "300"),
+    ] {
+        let (fn_src, needle) = pair
+        let res = ulu_check_diags_with(ULU_NEG1207_HEAD, fn_src)?
+        let (el, ec) = ulu_needle_line_col_with(ULU_NEG1207_HEAD, fn_src, needle)
+        assert res.len() == 1
+        assert res[0].code is .LiteralOutOfRange
+        assert res[0].line == el && res[0].col == ec
+    }
+
+    // Kind mismatches stay type_mismatch at the exact conflicting literal/argument site
+    for pair in [
+        ("pub fn f(x: f64) -> u64 { if min(9, x) > 0.0 { 1 } else { 0 } }", "9, x"),
+        ("pub fn f(n: u64) -> u64 { if min(1.5, n) > 0 { 1 } else { 0 } }", "1.5, n"),
+        ("pub fn f() -> u64 { if min(1, 2.5) > 0.0 { 1 } else { 0 } }", "2.5"),
+    ] {
+        let (fn_src, needle) = pair
+        let res = ulu_check_diags_with(ULU_NEG1207_HEAD, fn_src)?
+        let (el, ec) = ulu_needle_line_col_with(ULU_NEG1207_HEAD, fn_src, needle)
+        assert res.len() == 1
+        assert res[0].code is .TypeMismatch
+        assert res[0].line == el && res[0].col == ec
+    }
+
+    // Mutable parameter exclusion: bare literals on `mut` params stay in Synth (untyped_literal
+    // in check) instead of deferring to later peers (whereas a typed rvalue passes check and is
+    // refused by ownership as invalid_inout_argument)
+    let mut_res = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { if bump(mut 1, n) == 0 { 1 } else { 0 } }")?
+    assert mut_res.len() == 1 && mut_res[0].code is .UntypedLiteral
+    let mut_self_res = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { MutSink.put(mut (1 + 2), n) }")?
+    assert mut_self_res.len() == 1 && mut_self_res[0].code is .UntypedLiteral
+    let mut_self_let = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { let m = MutSink.put(mut (1 + 2), n); 0 }")?
+    assert mut_self_let.len() == 1 && mut_self_let[0].code is .UntypedLiteral
+
+    // Closed-exit and late-bound loop / for..else in parameter position keep view & slice coercions
+    let str_prelude = "namespace vs\npub fn take_view(s: view str) -> u64 { let _ = s; 1 }\npub trait SliceSink<T> { fn put(a: Self, b: T) -> u64; }\nimpl SliceSink<u64> for [u64] { fn put(a: [u64], b: u64) -> u64 { a[0] + b } }\n"
+    let vs_loop = ulu_check_diags_with(str_prelude, "pub fn f(c: bool, v: view str, o: str) -> u64 { take_view(loop { if c { break v } else { break o } }) }")?
+    assert vs_loop.len() == 0
+    let vs_for = ulu_check_diags_with(str_prelude, "pub fn f(n: u64, v: view str, o: str) -> u64 { take_view(for i in 0..n { if i == 0 { break v } } else { o }) }")?
+    assert vs_for.len() == 0
+    let late_bound = ulu_check_diags_with(str_prelude, "pub fn f(c: bool, a: [u64; 2], n: u64) -> u64 { let s = []; SliceSink.put(loop { if c { break s } else { let t: [u64] = s; let _ = t; break a } }, n) }")?
+    assert late_bound.len() == 0
+    let late_bound_for = ulu_check_diags_with(str_prelude, "pub fn f(a: [u64; 2], n: u64) -> u64 { let s = []; SliceSink.put(for i in 0..n { if i == 0 { break s } } else { let t: [u64] = s; let _ = t; a }, n) }")?
+    assert late_bound_for.len() == 0
+
+    // Stuck dot receiver and eager open-Self rewrite on deferred open-literal call preserve peer-enriched float hints
+    let dot_prelude = "${ULU_PRELUDE}\npub fn min_f<T>(move a: T, move b: T) -> T { let _ = b; a }\n"
+    let dot_src = "pub fn f() -> f64 { let x = min_f(1.5, 1e40); x.sqrt() }"
+    let dot_res = ulu_check_diags_with(dot_prelude, dot_src)?
+    let (dl, dc) = ulu_needle_line_col_with(dot_prelude, dot_src, "1.5")
+    assert dot_res.len() == 1 && dot_res[0].code is .UntypedLiteral && dot_res[0].line == dl && dot_res[0].col == dc
+    assert dot_res[0].fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG)
+    let self_src = "pub fn f() -> u64 { let x = min_f(1.5, 1e40); Size.size(x) }"
+    let self_res = ulu_check_diags_with(dot_prelude, self_src)?
+    let (sl, sc) = ulu_needle_line_col_with(dot_prelude, self_src, "1.5")
+    assert self_res.len() == 1 && self_res[0].code is .UntypedLiteral && self_res[0].line == sl && self_res[0].col == sc
+    assert self_res[0].fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG)
+    let late_merge_src = "pub fn f() -> u64 { let x = min_f(1.5, 2.5); let n: u64 = Size.size(x); let y = min_f(move x, 1e40); n }"
+    let lm_res = ulu_check_diags_with(dot_prelude, late_merge_src)?
+    let (lml, lmc) = ulu_needle_line_col_with(dot_prelude, late_merge_src, "1.5")
+    assert lm_res.len() == 1 && lm_res[0].code is .UntypedLiteral && lm_res[0].line == lml && lm_res[0].col == lmc
+    assert lm_res[0].fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG)
+
+    // Earlier bare literal merged later still refreshes the originally blamed literal's hint
+    let huge_first_src = "pub fn f() -> u64 { let huge = 1e40; let x = min_f(1.5, 2.5); let n: u64 = Size.size(x); let y = min_f(move x, move huge); n }"
+    let hf_res = ulu_check_diags_with(dot_prelude, huge_first_src)?
+    let (hfl, hfc) = ulu_needle_line_col_with(dot_prelude, huge_first_src, "1.5")
+    let saw_hf = false
+    for r in hf_res {
+        if r.code is .UntypedLiteral && r.line == hfl && r.col == hfc && r.fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG) {
+            saw_hf = true
+        }
+    }
+    assert saw_hf
+
+    // Finalization dot failure ahead of literal draining still refreshes earlier open-Self blame hints
+    let dot_fail_src = "pub fn f() -> u64 { let x = min_f(1.5, 2.5); let n: u64 = Size.size(x); let y = min_f(move x, 1e40); let z = 1; let bad = z.nope(); let w: u64 = z; let _ = bad; let _ = w; n }"
+    let df_res = ulu_check_diags_with(dot_prelude, dot_fail_src)?
+    let (dfl, dfc) = ulu_needle_line_col_with(dot_prelude, dot_fail_src, "1.5")
+    assert df_res.len() >= 1 && df_res[0].code is .UntypedLiteral && df_res[0].line == dfl && df_res[0].col == dfc
+    assert df_res[0].fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG)
+
+    // Contracted function pre-finalization rejection also refreshes open-Self blame hints
+    let req_src = "pub fn f(k: u64) -> u64 requires k > 0 { let x = min_f(1.5, 2.5); let n: u64 = Size.size(x); let y = min_f(move x, 1e40); let _ = n; true }"
+    let req_res = ulu_check_diags_with(dot_prelude, req_src)?
+    let (rl, rc) = ulu_needle_line_col_with(dot_prelude, req_src, "1.5")
+    assert req_res.len() >= 1 && req_res[0].code is .UntypedLiteral && req_res[0].line == rl && req_res[0].col == rc
+    assert req_res[0].fix.contains(UNTYPED_FLOAT_F64_ONLY_MSG)
+    let conv_res = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { if bump(1, n) == 0 { 1 } else { 0 } }")?
+    assert conv_res.len() == 1 && conv_res[0].code is .ConventionMismatch
+
+    // Compound unary minus on unsigned peer still rejects unary negation
+    let neg_u64 = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { if min(-(4 + 5), n) > 0 { 1 } else { 0 } }")?
+    assert neg_u64.len() == 1 && neg_u64[0].code is .InvalidOperator
+
+    // Typed hole sharing a literal's root suppresses UntypedLiteral (eager and deferred), while an unrelated literal keeps its hint
+    let hole_shared = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f() -> u64 { min(1, $$todo); 0 }")?
+    let hs_tags = std.text.join([blood.code_name(r.code) for r in hole_shared], ",")
+    assert hs_tags == "typed_hole"
+    let hole_deferred = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f() -> u64 { let m = min(1, $$todo); 0 }")?
+    let hd_tags = std.text.join([blood.code_name(r.code) for r in hole_deferred], ",")
+    assert hd_tags == "typed_hole"
+    let hole_tail = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f() -> u8 { Ord.cmp(1, $$todo) }")?
+    let ht_tags = std.text.join([blood.code_name(r.code) for r in hole_tail], ",")
+    assert ht_tags == "typed_hole"
+    let hole_req = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(k: u64) -> u8 requires k > 0 { Ord.cmp(1, $$todo) }")?
+    let hr_tags = std.text.join([blood.code_name(r.code) for r in hole_req], ",")
+    assert hr_tags == "typed_hole"
+    let hole_clause = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(k: u64) -> u64 requires Ord.cmp(1, $$todo) == 0 { k }")?
+    let hc_tags = std.text.join([blood.code_name(r.code) for r in hole_clause], ",")
+    assert hc_tags == "typed_hole"
+    let hole_def = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(x: bool = ok_pair(1, $$todo)) -> bool { x }")?
+    let hdf_tags = std.text.join([blood.code_name(r.code) for r in hole_def], ",")
+    assert hdf_tags == "typed_hole"
+    let hole_layer = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub layer CleanSvc.H: CleanSvc { let v: bool = ok_pair(1, $$todo); fn ping() {} }")?
+    let hl_tags = std.text.join([blood.code_name(r.code) for r in hole_layer], ",")
+    assert hl_tags == "typed_hole"
+    let hole_cleanup = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub layer CleanSvc.C: CleanSvc { defer ok_pair(1, $$todo); fn ping() {} }")?
+    let hcl_tags = std.text.join([blood.code_name(r.code) for r in hole_cleanup], ",")
+    assert hcl_tags == "typed_hole"
+    let hole_lin_param = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub layer CleanSvc.LP(move fd: LinFd): CleanSvc { defer close_fd(move fd, 1, $$todo); fn ping() {} }")?
+    let hlp_tags = std.text.join([blood.code_name(r.code) for r in hole_lin_param], ",")
+    assert hlp_tags == "typed_hole"
+    let hole_lin_let = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub layer CleanSvc.LL(move a: LinFd): CleanSvc { let b: LinFd = move a; defer close_fd(move b, 1, $$todo); fn ping() {} }")?
+    let hll_tags = std.text.join([blood.code_name(r.code) for r in hole_lin_let], ",")
+    assert hll_tags == "typed_hole"
+    let hole_other_src = "pub fn f() -> u64 { let h = $$h; min(1.5, 2.5); h }"
+    let hole_other = ulu_check_diags_with(ULU_NEG1207_HEAD, hole_other_src)?
+    let (hl, hc) = ulu_needle_line_col_with(ULU_NEG1207_HEAD, hole_other_src, "1.5")
+    let ho_tags = std.text.join([blood.code_name(r.code) for r in hole_other], ",")
+    assert ho_tags == "untyped_literal,typed_hole"
+    assert hole_other[0].line == hl && hole_other[0].col == hc
+    assert hole_other[0].fix.contains(UNTYPED_FLOAT_MSG)
+}
+
+test "scalar_open_lit_expr handles deep chains, dense DAGs, and cyclic graphs in linear time" {
+    let empty_sig = fx_sig([], .Test { params: [] })
+
+    // Deep chain (128 levels > old depth-32 cutoff)
+    let deep: Vec<std.meta.ExprNode> = [.Lit { lit: .Int { high: 0, low: 1 } }]
+    for i in 1..129 {
+        deep.push(.Unary { op: .Neg, operand: fx_e(i - 1) })
+    }
+    let deep_env = fx_env(deep, empty_sig)
+    assert scalar_open_lit_expr(deep_env, fx_e(128))
+
+    // Dense 60-level doubling DAG (2^60 paths without memoization)
+    let dag: Vec<std.meta.ExprNode> = [.Lit { lit: .Int { high: 0, low: 1 } }]
+    for i in 1..61 {
+        dag.push(.Binary { op: .Add, lhs: fx_e(i - 1), rhs: fx_e(i - 1) })
+    }
+    let dag_env = fx_env(dag, empty_sig)
+    assert scalar_open_lit_expr(dag_env, fx_e(60))
+
+    // Dense DAG rooted at a non-literal leaf returns false
+    let bad_dag: Vec<std.meta.ExprNode> = [.Local { name: "x" }]
+    for i in 1..61 {
+        bad_dag.push(.Binary { op: .Add, lhs: fx_e(i - 1), rhs: fx_e(i - 1) })
+    }
+    let bad_dag_env = fx_env(bad_dag, empty_sig)
+    assert !scalar_open_lit_expr(bad_dag_env, fx_e(60))
+
+    // Cyclic synthetic expression graphs (2-node cycle and self-loop) return false safely
+    let cyc2_env = fx_env([
+        .Unary { op: .Neg, operand: fx_e(1) },
+        .Unary { op: .Neg, operand: fx_e(0) },
+    ], empty_sig)
+    assert !scalar_open_lit_expr(cyc2_env, fx_e(0))
+
+    let self_loop_env = fx_env([
+        .Binary { op: .Add, lhs: fx_e(0), rhs: fx_e(1) },
+        .Lit { lit: .Int { high: 0, low: 1 } },
+    ], empty_sig)
+    assert !scalar_open_lit_expr(self_loop_env, fx_e(0))
+
+    // Nested 60-level loop chain where each loop body exceeds the inline-16 threshold stays sparse/linear
+    let loops: Vec<std.meta.ExprNode> = [.Lit { lit: .Int { high: 0, low: 1 } }]
+    for i in 0..60 {
+        let prev = if i == 0 { 0 } else { loops.len() - 1 }
+        let br_id = loops.len()
+        loops.push(.Break { value: fx_e(prev) })
+        let cur = br_id
+        for _ in 0..20 {
+            let next_id = loops.len()
+            loops.push(.Move { value: fx_e(cur) })
+            cur = next_id
+        }
+        loops.push(.TailLoop { inits: [], body: fx_e(cur) })
+    }
+    let loop_root = fx_e(loops.len() - 1)
+    let loops_env = fx_env(loops, empty_sig)
+    assert scalar_open_lit_expr(loops_env, loop_root)
+
+    // Binary tree of 128 distinct TailLoops sharing one 128-node Move chain stays linear via LoopBodyMemo
+    let shared: Vec<std.meta.ExprNode> = [
+        .Lit { lit: .Int { high: 0, low: 1 } },
+        .Break { value: fx_e(0) },
+    ]
+    let chain_head: u64 = 1
+    for _ in 0..128 {
+        let next_id = shared.len()
+        shared.push(.Move { value: fx_e(chain_head) })
+        chain_head = next_id
+    }
+    let level: Vec<u64> = []
+    for _ in 0..128 {
+        let tid = shared.len()
+        shared.push(.TailLoop { inits: [], body: fx_e(chain_head) })
+        level.push(tid)
+    }
+    while level.len() > 1 {
+        let next_level: Vec<u64> = []
+        let k: u64 = 0
+        while k + 1 < level.len() {
+            let bid = shared.len()
+            shared.push(.Binary { op: .Add, lhs: fx_e(level[k]), rhs: fx_e(level[k + 1]) })
+            next_level.push(bid)
+            k += 2
+        }
+        level = next_level
+    }
+    let shared_env = fx_env(shared, empty_sig)
+    assert scalar_open_lit_expr(shared_env, fx_e(level[0]))
+    let sf = ScalarPeerFacts {}
+    let sseen = OpenLitTable { limit: shared.len() }
+    let sbseen = OpenLitTable { limit: shared.len() }
+    scalar_accum_open_lit_facts(shared_env, fx_e(level[0]), mut sseen, mut sbseen, mut sf)
+    assert sf.has_int && !sf.has_opaque
+
+    // Multi-root diagnostic aggregation over 128 distinct TailLoop peers sharing one 128-node chain stays O(V + E)
+    let multi_peers: Vec<(std.meta.Expr, std.meta.Expr)> = []
+    for tid in 130..258 {
+        multi_peers.push((fx_e(tid), fx_e(0)))
+    }
+    let multi_diag = scalar_open_lit_diag(shared_env, .Int { high: 0, low: 1 }, fx_at(0), multi_peers.view_of())
+    assert multi_diag.code is .UntypedLiteral
+
+    // Nested 80-loop chain each branching between break <inner-loop> and a shared 80-node Move chain
+    let nested: Vec<std.meta.ExprNode> = [
+        .Lit { lit: .Int { high: 0, low: 1 } },
+        .Break { value: fx_e(0) },
+        .Bool { value: true },
+    ]
+    let mhead: u64 = 1
+    for _ in 0..80 {
+        let nid = nested.len()
+        nested.push(.Move { value: fx_e(mhead) })
+        mhead = nid
+    }
+    let inner_loop: u64 = 0
+    for i in 0..80 {
+        let br_inner = nested.len()
+        nested.push(.Break { value: fx_e(if i == 0 { 0 } else { inner_loop }) })
+        let if_id = nested.len()
+        nested.push(.If { cond: fx_e(2), then_branch: fx_e(br_inner), else_branch: fx_e(mhead) })
+        inner_loop = nested.len()
+        nested.push(.TailLoop { inits: [], body: fx_e(if_id) })
+    }
+    let nested_env = fx_env(nested, empty_sig)
+    assert scalar_open_lit_expr(nested_env, fx_e(inner_loop))
+}
+
+test "impl_call rejects unconstrained owned open literal with untyped_literal at the literal site" {
+    let prelude = """
+namespace ic
+pub enum Opt<T> { Some(T) }
+pub trait TagOpt { fn tag(x: Self); }
+impl<T> TagOpt for Opt<T> { fn tag(x: Opt<T>) { let _ = x } }
+"""
+    let (_, pres, sigs) = ulu_build_fixture_with(prelude, "pub fn f() { let _ = Opt.Some(1); let _ = TagOpt.tag(Opt.Some(1u64)) }")?
+    let impl_slot: Option<u16> = .None
+    for i in 0..sigs.slot.len() {
+        let row = sigs.slot[i].to_u64()
+        if row < sigs.sigs.len() && sigs.sigs[row].node is .Impl {
+            impl_slot = .Some(i.to_u16())
+            break
+        }
+    }
+    let .Some(islot) = impl_slot else { assert false; return }
+    let irow = sigs.slot[islot.to_u64()].to_u64()
+    let impl_sig = sigs.sigs[irow].clone()
+    let opt_call: Option<(std.meta.Expr, u32)> = .None
+    for i in 0..pres.draft.def.exprs.len() {
+        if pres.draft.def.exprs[i] is .Call { has_member: true, member: "Some", args, .. } && args.len() == 1 {
+            let arg_e = args[0].value
+            if arg_e.id < pres.draft.def.exprs.len() && scalar_bare_expr_is_int(pres.draft.def.exprs[arg_e.id]) {
+                opt_call = .Some((std.meta.Expr { id: i }, arg_e.id.to_u32()))
+                break
+            }
+        }
+    }
+    let .Some((arg_expr, lit_id)) = opt_call else { assert false; return }
+    let own = sig_of(pres.draft.def, sigs)?
+    let base = fx_env([], own)
+    let env = Env { d: pres.draft.def, sigs, ..base }
+    let s = fx_state(env)
+    s.elab.managed = true
+    let t = Target { callee: .Slot { slot: islot }, path: blood.SlotPath { slots: [islot] }, sig: impl_sig }
+    let rej_tag: str = try {
+        let _ = impl_call(env, mut s, Request { expr: arg_expr, scope: [], ctx: ordinary(.None, site(arg_expr)) }, t, "tag", [], [std.meta.CallArg { convention: .Read, value: arg_expr }])?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 1 && diags[0].code is .UntypedLiteral && fx_site_is(diags[0].site, lit_id) { "ok_untyped" } else { "bad" }
+        _ => ?
+    }
+    assert rej_tag == "ok_untyped"
+}
+
+priv fn scalar_bare_expr_is_int(node: std.meta.ExprNode) -> bool {
+    match node {
+        .Lit { lit: .Int { .. } } | .Int { .. } | .Uint { .. } => true
+        _ => false
     }
 }

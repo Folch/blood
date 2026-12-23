@@ -436,7 +436,10 @@ pub fn trait_call_args(env: Env, mut s: State, t: Target, mut inf: Infer, at: bl
         .Some(self_ty) if concrete_self(s, self_ty) => concrete_trait_args(env, mut s, t.path, self_ty, at)?,
         _ => [],
     }
-    if want.len() == 0 { return ([], Option.Some(trait_bound_inference(env, mut s, t, mut inf, at)?)) }
+    if want.len() == 0 {
+        if inf.self_ty is .None { infer_reject_own_open_lit(env, mut s, inf)? }
+        return ([], .Some(trait_bound_inference(env, mut s, t, mut inf, at)?))
+    }
     trait_args_pin(env, mut s, mut inf, want, at)?
     (want, Option<blood.EvidenceId>.None)
 }
@@ -478,6 +481,9 @@ pub fn prepare_trait_call(env: Env, mut s: State, r: Request, t: Target, member:
     if self_hint is .Some(hint) { inf.self_ty = .Some(hint) }
     if written.len() == 1 { inf.self_ty = .Some(annotation(env, mut s, written[0], at)?) }
     let checked = check_call_args_defaults(env, mut s, r, t, op.params, mut inf, args, receiver, t.path, t.sig, op.defaults)?
+    if inf.self_ty is .None && expected is .Some(_) {
+        infer_try_solve(env, mut s, t.sig, t.path, mut inf, op.ret, expected, at)?
+    }
     let (want, bound) = trait_call_args(env, mut s, t, mut inf, at)?
     let sub = infer_finish(env, mut s, t.sig, t.path, inf, op.ret, expected, at)?
     let self_ty = subst_self(sub) ?? fail reject(at, blood.Code.TypeArgument, [])
@@ -568,6 +574,7 @@ pub fn impl_call(env: Env, mut s: State, r: Request, t: Target, member: str, wri
     let callable = Target { callee: t.callee, path: blood.SlotPath { slots: [] }, sig: impl_call_shape(env, t, self_id, trait_sig, path, op, at)? }
     let blood.SigNode.Fn { params } = callable.sig.node else { fail missing(at, blood.Construct.Malformed) }
     let checked = check_call_args_defaults(env, mut s, r, callable, params, mut inf, args, Option.None, path, trait_sig, op.defaults)?
+    if inf.open() { infer_reject_own_open_lit(env, mut s, inf)? }
     let impl_sub = infer_closed(inf, at)?
     let self_ty = import_inst(env, mut s, t.sig.types, t.path, self_id, impl_sub, at)?
     let sub = Subst.Concrete { args: [], self_ty: Option.Some(self_ty) }
