@@ -658,6 +658,239 @@ fn twice(move path: Path) -> i64 {
     assert compile_probe_closed(src, ".twice")?.verdict == "use_after_move"
 }
 
+test "match move: a nested test or guarded payload leaves sibling moves owned" {
+    let pre = """
+namespace p
+enum Why { Timeout, Closed }
+enum Got { Ok(str), Err(Why) }
+enum Outer { A(Got), B }
+enum GotAlt { Ok(str), Alt(str), Err(Why) }
+enum Rec { Ok(str), Err(Why), Retry(Rec) }
+struct Wrap { g: Got }
+enum Code { Ok(str), Err(u64) }
+enum Bytes { Ok(Vec<u8>), Err(Why) }
+enum Text { Ok(str), Err(str) }
+enum Pair { Both(Why, str), Empty }
+fn keep(move s: str) -> u64 { s.len }
+fn is_err(g: Got) -> bool { g is .Err(_) }
+fn is_wrap_err(w: Wrap) -> bool { is_err(w.g) }
+fn peek(g: Got) -> u64 { match g { .Ok(s) => s.len, .Err(_) => 0 } }
+"""
+    let arms = ".Ok(s) => keep(move s), .Err(.Timeout) => 0, .Err(.Closed) => 1"
+    let cases: Vec<str> = [
+        "fn f(move g: Got) -> u64 { match move g { $arms } }",
+        "fn f(move g: Got) -> u64 { match move g { .Ok(s) => { let t = move s; keep(move t) }, .Err(.Timeout) => 0, .Err(.Closed) => 1 } }",
+        "fn f(move g: Got) -> u64 { match move g { .Ok(s) => { s = \"\"; s.len }, .Err(.Timeout) => 0, .Err(.Closed) => 1 } }",
+        "fn f(move g: Bytes) -> u64 { match move g { .Ok(v) => { v.push(1); v.len() }, .Err(.Timeout) => 0, .Err(.Closed) => 1 } }",
+        "fn f(move g: Got) -> u64 { match g { $arms } }",
+        "fn f(move o: Outer) -> u64 { match move o { .A(.Ok(s)) => keep(move s), .A(.Err(.Timeout)) => 0, .A(.Err(.Closed)) => 1, .B => 2 } }",
+        "fn f(move g: Got, flag: bool) -> u64 { match (flag, move g) { (true, .Err(.Timeout)) => 0, (_, .Ok(s)) => keep(move s), (_, .Err(_)) => 1 } }",
+        "fn f(move g: Code) -> u64 { match move g { .Ok(s) => keep(move s), .Err(0) => 0, .Err(1) => 1, .Err(_) => 2 } }",
+        "fn f(move g: Code) -> u64 { match move g { .Ok(s) => keep(move s), .Err(n) if n > 0 => n, .Err(_) => 0 } }",
+        "fn f(move g: Text) -> u64 { match move g { .Ok(s) => keep(move s), .Err(\"timeout\") => 0, .Err(_) => 1 } }",
+        "fn f(move g: Code, flag: bool) -> u64 { match move g { .Ok(s) => keep(move s), .Err(_) if flag => 0, .Err(n) => n } }",
+        "fn f(move g: Text, flag: bool) -> u64 { match move g { .Ok(s) => keep(move s), .Err(_) if flag => 0, .Err(e) => keep(move e) } }",
+        "fn f(move g: Code, flag: bool) -> u64 { match move g { .Ok(s) => keep(move s), _ if flag => 0, .Err(n) => n } }",
+        "fn f(move g: Code, flag: bool) -> u64 { match (move g, flag) { (.Ok(s), _) => keep(move s), (.Err(_), true) | (.Err(_), false) if flag => 0, (.Err(n), _) => n } }",
+        "fn f(move g: Got) -> u64 { match move g { .Ok(s) => keep(move s), other if is_err(other) => 0, _ => 1 } }",
+        "fn f(move w: Wrap) -> u64 { match move w { Wrap { g: .Ok(s) } => keep(move s), other if is_wrap_err(other) => 0, _ => 1 } }",
+        "fn f(move g: GotAlt) -> u64 { match move g { .Ok(s) | .Alt(s) => keep(move s), .Err(.Timeout) => 0, .Err(.Closed) => 1 } }",
+        """
+        fn f(move g1: Got, move g2: Got) -> u64 {
+            match (move g1, move g2) {
+                (.Ok(s), _) | (_, .Ok(s)) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, other) => peek(other),
+            }
+        }
+        """,
+        """
+        fn f(move g1: Got, move g2: Rec) -> u64 {
+            match (move g1, move g2) {
+                (.Ok(s), _) | (_, .Ok(s)) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, .Err(.Timeout)) => 1,
+                _ => 2,
+            }
+        }
+        """,
+        """
+        fn f(move g1: Got, move w2: Wrap) -> u64 {
+            match (move g1, move w2) {
+                (.Ok(s), _) | (_, Wrap { g: .Ok(s) }) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, other) if is_wrap_err(other) => 1,
+                _ => 2,
+            }
+        }
+        """,
+        """
+        fn f(move g1: GotAlt, move g2: Got) -> u64 {
+            match (move g1, move g2) {
+                (.Alt(x), _) => keep(move x),
+                (.Ok(s), _) | (_, .Ok(s)) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, other) => peek(other),
+            }
+        }
+        """,
+        """
+        fn f(move g1: GotAlt, move g2: Rec) -> u64 {
+            match (move g1, move g2) {
+                (.Alt(x), _) => keep(move x),
+                (.Ok(s), _) | (_, .Ok(s)) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, .Err(.Timeout)) => 1,
+                _ => 2,
+            }
+        }
+        """,
+        """
+        fn f(fl: bool, move g1: Got, move g2: str) -> u64 {
+            match (fl, move g1, move g2) {
+                (true, .Ok(s), _) | (true, .Err(_), s) => s.len,
+                (false, .Err(.Timeout), _) => 0,
+                (false, _, _) => 1,
+            }
+        }
+        """,
+        """
+        fn f(fl: bool, move g1: Got, move g2: Got) -> u64 {
+            match (fl, move g1, move g2) {
+                (true, .Ok(s), _) | (true, _, .Ok(s)) => keep(move s),
+                (true, .Err(_), .Err(_)) => 0,
+                (false, .Err(.Timeout), _) => 1,
+                (false, _, _) => 2,
+            }
+        }
+        """,
+        """
+        fn f(fl: bool, move g1: Got, move g2: GotAlt) -> u64 {
+            match (fl, move g1, move g2) {
+                (true, .Ok(s), _) | (true, _, .Ok(s)) => s.len,
+                (_, _, .Alt(x)) => x.len,
+                (true, _, _) => 0,
+                (false, .Err(.Timeout), _) => 1,
+                (false, _, _) => 2,
+            }
+        }
+        """,
+        """
+        linear struct Fd { raw: u64 }
+        fn close_fd(move fd: Fd) -> u64 { let Fd { raw } = move fd; raw }
+        enum Mix { Ok(str), Bad(Why), Hold(Fd) }
+        enum Got1 { Ok(str), Err }
+        fn f(move m: Mix, move g: Got1) -> u64 {
+            match (move m, move g) {
+                (.Ok(s), _) | (.Bad(.Closed), .Ok(s)) => s.len,
+                (.Bad(.Timeout), _) => 0,
+                (.Bad(.Closed), .Err) => 1,
+                (.Hold(fd), _) => close_fd(move fd),
+            }
+        }
+        """,
+        """
+        fn f(move g1: Got, move g2: Text, flag: bool) -> u64 {
+            match (move g1, move g2) {
+                (.Ok(s), _) | (_, .Ok(s)) => s.len,
+                (.Err(.Timeout), _) => 0,
+                (_, .Err(_)) if flag => 0,
+                (_, .Err(e)) => e.len,
+            }
+        }
+        """,
+        "fn f(move g: Pair) -> u64 { match move g { .Both(.Timeout, s) => keep(move s), .Both(.Closed, _) => 0, .Empty => 1 } }",
+    ]
+    for src in cases {
+        let p = compile_probe_closed("$pre\n$src", ".f")?
+        assert p.verdict == "accepted"
+        let _ = gate_run_body(move p)?
+    }
+    assert compile_probe_closed("$pre\nfn f(xs: Vec<Got>) -> u64 { match xs[0] { $arms } }", ".f")?.verdict == "view_escapes"
+    assert compile_probe_closed("$pre\nfn f(move g: Got) -> u64 { match move g { .Ok(s) => keep(move s) + keep(move s), .Err(.Timeout) => 0, _ => 1 } }", ".f")?.verdict == "use_after_move"
+    assert compile_probe_closed("$pre\nfn f(move g: Got) -> u64 { let n = match move g { $arms }; n + match move g { $arms } }", ".f")?.verdict == "use_after_move"
+}
+
+test "match: nested tests keep borrowed enum payloads read-only" {
+    let pre = """
+namespace p
+enum Why { Timeout, Closed }
+enum Got { Ok(str), Err(Why) }
+enum Rec { Ok(str), Err(Why), Retry(Rec) }
+struct Wrap { g: Got }
+struct Hold { r: view Wrap }
+enum Outer { A(Got), B }
+enum RecOuter { A(Got), Retry(RecOuter) }
+fn keep(move s: str) -> u64 { s.len }
+fn touch(mut s: str) -> u64 { s = ""; s.len }
+fn peek(g: Got) -> u64 { match g { .Ok(s) => s.len, .Err(_) => 0 } }
+"""
+    let live = "fn f() -> u64 { let g = Got.Ok(\"value\"); let n = match g"
+    let rest = ".Err(.Timeout) => 0, _ => 1"
+    let nested = ".A(.Err(.Timeout)) => 0, _ => 1"
+    let cases: Vec<(str, str, str, str)> = [
+        ("fn f(r: view Got) -> u64 { match r", ".Ok(s)", rest.clone(), ""),
+        ("fn f(r: view Rec) -> u64 { match r", ".Ok(s)", rest.clone(), ""),
+        ("fn f(g: Got) -> u64 { match g", ".Ok(s)", rest.clone(), ""),
+        ("fn f(mut g: Got) -> u64 { match g", ".Ok(s)", rest.clone(), ""),
+        ("fn f(xs: Vec<Got>) -> u64 { match xs[0]", ".Ok(s)", rest.clone(), ""),
+        (live.clone(), ".Ok(s)", rest.clone(), "; n + peek(g)"),
+        ("fn f(r: view Wrap) -> u64 { match r", "Wrap { g: .Ok(s) }", "Wrap { g: .Err(.Timeout) } => 0, _ => 1", ""),
+        ("fn f(r: view Outer) -> u64 { match r", ".A(.Ok(s))", nested.clone(), ""),
+        ("fn f(h: Hold) -> u64 { match h", "Hold { r: Wrap { g: .Ok(s) } }", "Hold { r: Wrap { g: .Err(.Timeout) } } => 0, _ => 1", ""),
+        ("fn f(r: RecOuter) -> u64 { match r", ".A(.Ok(s))", nested.clone(), ""),
+        ("fn f(move r: RecOuter) -> u64 { match move r", ".A(.Ok(s))", nested.clone(), ""),
+        ("fn f(r: view RecOuter) -> u64 { match r", ".A(.Ok(s))", nested, ""),
+    ]
+    for (head, pat, tail, after) in cases {
+        let start = "$pre\n$head { $pat =>"
+        let end = ", $tail }$after }"
+        assert compile_probe_closed("$start s.len$end", ".f")?.verdict == "accepted"
+        assert compile_probe_closed("$start keep(move s)$end", ".f")?.verdict == "view_escapes"
+        assert compile_probe_closed("$start { let t = move s; keep(move t) }$end", ".f")?.verdict == "view_escapes"
+        let p = compile_probe_closed("$start { let t = move s; t.len }$end", ".f")?
+        assert p.verdict == "accepted"
+        let checked = check_body_full(move p.cfg, p.env, p.callees, .None)?
+        let borrowed: u64 = 0
+        for i in 0..checked.cfg.locals.rows.len() {
+            if checked.cfg.types.nodes[blood.Ordinal.index(checked.cfg.locals.rows[i].ty)] is blood.TyNode.Str {
+                assert checked.mode.local_storage[i] is StorageMode.Borrowed
+                borrowed += 1
+            }
+        }
+        assert borrowed == 2
+    }
+    let write = ".Ok(s) => touch(mut s), $rest"
+    assert compile_probe_closed("$pre\nfn f(g: Got) -> u64 { match g { $write } }", ".f")?.verdict == "check:cannot_mutate_immutable_borrow"
+    assert compile_probe_closed("$pre\n$live { $write }; n + peek(g) }", ".f")?.verdict == "check:cannot_mutate_immutable_borrow"
+}
+
+test "match move: both variants own strings across loop turns" {
+    let src = """
+namespace p
+enum Why { Timeout(str), Closed }
+enum Got { Ok(str), Err(Why) }
+fn load(i: u64) -> Got {
+    if i == 0 { .Ok(std.text.concat("a", "b")) } else { .Err(.Timeout(std.text.concat("c", "d"))) }
+}
+fn f() -> u64 {
+    let outer: str = ""
+    for i in 0u64..2u64 {
+        let s: str = match load(i) {
+            .Ok(value) => value,
+            .Err(.Timeout(_)) => "",
+            .Err(.Closed) => "",
+        }
+        if i == 0 { outer = s }
+    }
+    outer.len
+}
+"""
+    let p = compile_probe_closed(src, ".f")?
+    assert p.verdict == "accepted"
+    let _ = gate_run_body(move p)?
+}
+
 test "match move: post-match use-after-move and immutable-borrow mutation stay rejected" {
     let pre = "namespace p;\nenum E { Pair { a: str, b: str }, Empty }\nfn eat(move s: str) -> u64 { s.len }\nfn touch(mut s: str) -> u64 { s = \"\"; s.len }\n"
     let uam_match = "${pre}fn bad(move e: E) -> u64 { let n = match move e { .Pair { a, b } => eat(move a) + eat(move b), .Empty => 0u64 }; n + match e { .Pair { a, .. } => a.len, .Empty => 0u64 } }"

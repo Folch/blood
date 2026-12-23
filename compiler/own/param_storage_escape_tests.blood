@@ -1059,14 +1059,14 @@ test "scope ends refuse a heap element lent through an in-place binding of a blo
     // Read inside the block, the element dies with it; an owner outside the block keeps it.
     assert ps_verdict("fn ok() -> u64 { let n = { let e: Option<Vec<u64>> = Option.Some { value: [42u64] }; let r: u64 = match e { .None => 0u64, .Some { value: xs } => xs.items[0] }; r }; n }", ".ok")? == "accepted"
     assert ps_verdict("fn ok(e: Option<Vec<u64>>) -> view u64 fails { std.NotFound } { match e { .None => fail std.NotFound {}, .Some { value: xs } => xs.items[0] } }", ".ok")? == "accepted"
-    // Direct place-marker forwarding (`match` with a nested sibling pattern or `try ... catch`
+    // Direct place-marker forwarding (`match` on a recursive enum or `try ... catch`
     // with `_ => ?` pass-on keeps the switch temp lent) stays accepted within the frame, while
     // frame escape, derived views/slices, and projected/indexed `Root.Temp` reads stay refused.
-    let fwd_defs = "struct RuleBox { rules: Vec<u64> }\nenum Fault { Spawn { at: str }, Cc { exit: u32, stderr: str } }\nenum Res { Ok { value: RuleBox }, Err { error: Fault } }\nfn load_res(flag: bool) -> Res { if flag { Res.Ok { value: RuleBox { rules: [42u64] } } } else { Res.Err { error: Fault.Spawn { at: std.text.concat(\"a\", \"b\") } } } }\nfn run_fault(cc: bool) fails { Fault } { if cc { fail Fault.Cc { exit: 1u32, stderr: std.text.concat(\"c\", \"d\") } } else { fail Fault.Spawn { at: std.text.concat(\"e\", \"f\") } } }\n"
-    let match_ok = "let loaded = match load_res(flag) { Res.Ok { value } => value, Res.Err { error: Fault.Spawn { at } } => return at.len, Res.Err { error: Fault.Cc { stderr, .. } } => return stderr.len };"
+    let fwd_defs = "struct RuleBox { rules: Vec<u64> }\nenum Fault { Spawn { at: str }, Cc { exit: u32, stderr: str } }\nenum Res { Ok { value: RuleBox }, Err { error: Fault }, Retry(Res) }\nfn load_res(flag: bool) -> Res { if flag { Res.Ok { value: RuleBox { rules: [42u64] } } } else { Res.Err { error: Fault.Spawn { at: std.text.concat(\"a\", \"b\") } } } }\nfn run_fault(cc: bool) fails { Fault } { if cc { fail Fault.Cc { exit: 1u32, stderr: std.text.concat(\"c\", \"d\") } } else { fail Fault.Spawn { at: std.text.concat(\"e\", \"f\") } } }\n"
+    let match_ok = "let loaded = match load_res(flag) { Res.Ok { value } => value, Res.Err { error: Fault.Spawn { at } } => return at.len, Res.Err { error: Fault.Cc { stderr, .. } } => return stderr.len, Res.Retry(_) => return 0u64 };"
     assert ps_verdict("${fwd_defs}fn ok(flag: bool) -> u64 { ${match_ok} loaded.rules.len() }", ".ok")? == "accepted"
-    assert ps_verdict("${fwd_defs}fn bad(flag: bool) -> RuleBox { let loaded = match load_res(flag) { Res.Ok { value } => value, Res.Err { error: Fault.Spawn { .. } } => return RuleBox { rules: [0u64] }, Res.Err { error: Fault.Cc { .. } } => return RuleBox { rules: [0u64] } }; loaded }", ".bad")? == "view_escapes"
-    assert ps_verdict("${fwd_defs}fn bad(flag: bool) -> u64 { let r: view u64 = match load_res(flag) { Res.Ok { value } => value.rules.items[0], Res.Err { error: Fault.Spawn { .. } } => return 0u64, Res.Err { error: Fault.Cc { .. } } => return 0u64 }; r.to_owned() }", ".bad")? == "view_escapes"
+    assert ps_verdict("${fwd_defs}fn bad(flag: bool) -> RuleBox { let loaded = match load_res(flag) { Res.Ok { value } => value, Res.Err { error: Fault.Spawn { .. } } => return RuleBox { rules: [0u64] }, Res.Err { error: Fault.Cc { .. } } | Res.Retry(_) => return RuleBox { rules: [0u64] } }; loaded }", ".bad")? == "view_escapes"
+    assert ps_verdict("${fwd_defs}fn bad(flag: bool) -> u64 { let r: view u64 = match load_res(flag) { Res.Ok { value } => value.rules.items[0], Res.Err { error: Fault.Spawn { .. } } => return 0u64, Res.Err { error: Fault.Cc { .. } } | Res.Retry(_) => return 0u64 }; r.to_owned() }", ".bad")? == "view_escapes"
     let catch_ok = "let msg = try { run_fault(cc)?; \"\" } catch { Fault.Cc { stderr, .. } => stderr, _ => ? };"
     assert ps_verdict("${fwd_defs}fn ok(cc: bool) -> u64 fails { Fault } { ${catch_ok} msg.len }", ".ok")? == "accepted"
     assert ps_verdict("${fwd_defs}fn bad(cc: bool) -> str fails { Fault } { ${catch_ok} msg }", ".bad")? == "view_escapes"
@@ -1102,12 +1102,11 @@ test "scope ends refuse a heap element lent through an in-place binding of a blo
     }
     // A fresh loop-turn `match` whose lent payload stays inside the turn stays accepted, while
     // retaining it across turns is refused `live_view` when the next turn refills `PatternRoot`.
-    // Keep `LoopFault` copy-only so the nested sibling arm still forces `PatternRoot`'s switch read
-    // to `Release.Read` without tripping `live_emit_drops`'s `PartialGap.BranchFieldState` on
-    // freeing `str` payloads across both variants at the loop/join merge.
-    let loop_defs = "enum LoopFault { Spawn { code: u64 }, Cc { exit: u32 } }\nenum ResStr { Ok { value: str }, Err { error: LoopFault } }\nfn load_res_str(flag: bool) -> ResStr { if flag { ResStr.Ok { value: std.text.concat(\"a\", \"b\") } } else { ResStr.Err { error: LoopFault.Spawn { code: 1u64 } } } }\n"
-    assert ps_verdict("${loop_defs}fn ok() -> u64 { for i in 0u64..2u64 { let s: str = match load_res_str(i == 0u64) { ResStr.Ok { value } => value, ResStr.Err { error: LoopFault.Spawn { .. } } => \"\", ResStr.Err { error: LoopFault.Cc { .. } } => \"\" }; let _ = s.len }; 0u64 }", ".ok")? == "accepted"
-    assert ps_verdict("${loop_defs}fn bad() -> u64 { let outer: str = \"\"; for i in 0u64..2u64 { let s: str = match load_res_str(i == 0u64) { ResStr.Ok { value } => value, ResStr.Err { error: LoopFault.Spawn { .. } } => \"\", ResStr.Err { error: LoopFault.Cc { .. } } => \"\" }; if i == 0u64 { outer = s } }; outer.len }", ".bad")? == "live_view"
+    // The recursive variant keeps the switch on Op.Bind. Its nested Err test reads
+    // the staged root again, so the switch lends the Ok payload.
+    let loop_defs = "enum LoopFault { Spawn { code: u64 }, Cc { exit: u32 } }\nenum ResStr { Ok { value: str }, Err { error: LoopFault }, Retry(ResStr) }\nfn load_res_str(flag: bool) -> ResStr { if flag { ResStr.Ok { value: std.text.concat(\"a\", \"b\") } } else { ResStr.Err { error: LoopFault.Spawn { code: 1u64 } } } }\n"
+    assert ps_verdict("${loop_defs}fn ok() -> u64 { for i in 0u64..2u64 { let s: str = match load_res_str(i == 0u64) { ResStr.Ok { value } => value, ResStr.Err { error: LoopFault.Spawn { .. } } => \"\", ResStr.Err { error: LoopFault.Cc { .. } } | ResStr.Retry(_) => \"\" }; let _ = s.len }; 0u64 }", ".ok")? == "accepted"
+    assert ps_verdict("${loop_defs}fn bad() -> u64 { let outer: str = \"\"; for i in 0u64..2u64 { let s: str = match load_res_str(i == 0u64) { ResStr.Ok { value } => value, ResStr.Err { error: LoopFault.Spawn { .. } } => \"\", ResStr.Err { error: LoopFault.Cc { .. } } | ResStr.Retry(_) => \"\" }; if i == 0u64 { outer = s } }; outer.len }", ".bad")? == "live_view"
 }
 
 test "Option (a) ValueRepr passes explicit-Copy scalar newtypes and fieldless enums by value while keeping affine, linear, repr(C), aligned, bool, and multi-field by RefPtr" {
