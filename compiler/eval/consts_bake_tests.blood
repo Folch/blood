@@ -1433,7 +1433,7 @@ test "only a root byte array skips recursive child visits" {
     ])
     let h = heap_new()
     let bytes = heap_put(mut h, .Record([.Bits(42)]))
-    let out = ConstBake { bake_visits: EVAL_PLAN_VISIT_LIMIT }
+    let out = ConstBake { bake_visits: CONST_BAKE_VISIT_LIMIT }
     let active: Vec<u32> = []
     let node = const_bake_cell_at(empty_world(), const_bake_hash(), mut ty.types, ty.root, .None, bytes, h, mut active, mut out)?
     assert node is .Array(items) && items.len() == 1
@@ -1442,6 +1442,124 @@ test "only a root byte array skips recursive child visits" {
         let _ = const_bake_cell_at(empty_world(), const_bake_hash(), mut ty.types, ty.root, .None, bytes, h, mut active, mut out)?
         false
     } catch { Gap { what } => what == "const bake visit limit" }
+}
+
+test "const bake accepts large flat arrays and structs of tables past EVAL_PLAN_VISIT_LIMIT while bounding oversized graphs" {
+    let n = EVAL_PLAN_VISIT_LIMIT + 1
+    // 1. Flat [u64; 262_145] bakes cleanly (interning identical scalar leaves).
+    let u64_ty = const_bake_tree([
+        .Int { signed: false, bits: 64 }
+        .Array { elem: blood.Ordinal.of(0), len: n.to_u32() }
+    ])
+    let h1 = heap_new()
+    let u64_arr = heap_put(mut h1, .Record(Vec.filled(n, .Bits(7))))
+    let u64_baked = const_bake(empty_world(), const_bake_hash(), u64_ty, u64_arr, h1)?
+    assert match u64_baked.nodes[u64_baked.root.to_u64()] {
+        .Array { items } => items.len() == n && items[0] == items[n - 1]
+        _ => false
+    }
+
+    // 2. A struct holding two number tables (100_000 + 165_000 = 265_000 elements) bakes cleanly.
+    let w = empty_world()
+    let struct_hash = blood.Hash { a: 77, b: 1, c: 2, d: 3 }
+    let owner = blood.codec.empty_def()
+    owner.slots = [blood.Slot { target: struct_hash, iface: true, body: false, calls: false }]
+    w.defs.insert(const_bake_hash(), owner)
+    let tables_def = blood.codec.empty_def()
+    tables_def.types = [
+        std.meta.TyNode.Scalar { kind: .U32 }
+        std.meta.TyNode.Scalar { kind: .U64 }
+        std.meta.TyNode.Array { elem: std.meta.Ty { id: 0 }, len: 100_000 }
+        std.meta.TyNode.Array { elem: std.meta.Ty { id: 1 }, len: 165_000 }
+    ]
+    tables_def.kind = .Struct {
+        origin: [0; 16]
+        type_params: []
+        ownership: .Affine
+        fields: [const_bake_field("a", 2), const_bake_field("b", 3)]
+        interior_mut: false
+    }
+    w.defs.insert(struct_hash, tables_def)
+    let tables_ty = const_bake_tree([
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [] }
+    ])
+    let h2 = heap_new()
+    let fa = heap_put(mut h2, .Record(Vec.filled(100_000, .Bits(1))))
+    let fb = heap_put(mut h2, .Record(Vec.filled(165_000, .Bits(2))))
+    let tables_val = heap_put(mut h2, .Record([fa, fb]))
+    let tables_baked = const_bake(w, const_bake_hash(), tables_ty, tables_val, h2)?
+    assert match tables_baked.nodes[tables_baked.root.to_u64()] {
+        .Struct { fields, .. } => fields.len() == 2
+        _ => false
+    }
+
+    // 3. A large repeated array of structs [P; 262_145] bakes cleanly.
+    let pair_hash = blood.Hash { a: 78, b: 1, c: 2, d: 3 }
+    let pair_owner = blood.codec.empty_def()
+    pair_owner.slots = [blood.Slot { target: pair_hash, iface: true, body: false, calls: false }]
+    let w3 = empty_world()
+    w3.defs.insert(const_bake_hash(), pair_owner)
+    let pair_def = blood.codec.empty_def()
+    pair_def.types = [std.meta.TyNode.Scalar { kind: .U32 }]
+    pair_def.kind = .Struct {
+        origin: [0; 16]
+        type_params: []
+        ownership: .Affine
+        fields: [const_bake_field("x", 0), const_bake_field("y", 0)]
+        interior_mut: false
+    }
+    w3.defs.insert(pair_hash, pair_def)
+    let pairs_ty = const_bake_tree([
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [] }
+        .Array { elem: blood.Ordinal.of(0), len: n.to_u32() }
+    ])
+    let h3 = heap_new()
+    let pair_cell = heap_put(mut h3, .Record([.Bits(3), .Bits(4)]))
+    let pairs_val = heap_put(mut h3, .Record(Vec.filled(n, pair_cell)))
+    let pairs_baked = const_bake(w3, const_bake_hash(), pairs_ty, pairs_val, h3)?
+    assert match pairs_baked.nodes[pairs_baked.root.to_u64()] {
+        .Array { items } => items.len() == n && items[0] == items[n - 1]
+        _ => false
+    }
+
+    // 4. A struct wrapping a nested [u8; 262_145] array bakes cleanly.
+    let wrap_hash = blood.Hash { a: 79, b: 1, c: 2, d: 3 }
+    let wrap_owner = blood.codec.empty_def()
+    wrap_owner.slots = [blood.Slot { target: wrap_hash, iface: true, body: false, calls: false }]
+    let w4 = empty_world()
+    w4.defs.insert(const_bake_hash(), wrap_owner)
+    let wrap_def = blood.codec.empty_def()
+    wrap_def.types = [
+        std.meta.TyNode.Scalar { kind: .U8 }
+        std.meta.TyNode.Array { elem: std.meta.Ty { id: 0 }, len: n.to_u32() }
+    ]
+    wrap_def.kind = .Struct {
+        origin: [0; 16]
+        type_params: []
+        ownership: .Affine
+        fields: [const_bake_field("data", 1)]
+        interior_mut: false
+    }
+    w4.defs.insert(wrap_hash, wrap_def)
+    let wrap_ty = const_bake_tree([.Named { slot: blood.SlotPath { slots: [0] }, args: [] }])
+    let h4 = heap_new()
+    let nested_bytes = heap_put(mut h4, .Record(Vec.filled(n, .Bits(7))))
+    let wrap_val = heap_put(mut h4, .Record([nested_bytes]))
+    let wrap_baked = const_bake(w4, const_bake_hash(), wrap_ty, wrap_val, h4)?
+    assert match wrap_baked.nodes[wrap_baked.root.to_u64()] {
+        .Struct { fields, .. } => fields.len() == 1
+        _ => false
+    }
+
+    // 5. Value walks reaching CONST_BAKE_VISIT_LIMIT (1 root + 1,048,576 children) still fail closed.
+    let over_ty = const_bake_tree([
+        .Int { signed: false, bits: 64 }
+        .Array { elem: blood.Ordinal.of(0), len: CONST_BAKE_VISIT_LIMIT.to_u32() }
+    ])
+    let h5 = heap_new()
+    let over_arr = heap_put(mut h5, .Record(Vec.filled(CONST_BAKE_VISIT_LIMIT, .Bits(9))))
+    assert try { let _ = const_bake(empty_world(), const_bake_hash(), over_ty, over_arr, h5)?; false }
+        catch { Gap { what } => what == "const bake visit limit" }
 }
 
 test "const bake charges a wide repeated child tuple against the visit limit" {

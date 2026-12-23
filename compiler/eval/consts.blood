@@ -48,6 +48,7 @@ priv struct ConstBake {
     priv ty_cache: Vec<Option<blood.Hash>> = [],
     priv ty_stable: u64 = 0,
     priv bake_visits: u64 = 0,
+    priv ty_visits: u64 = 0,
     max_depth: u64 = 0,
     refs: Vec<blood.UnitRef> = [],
     ref_index: Map<Vec<u8>, u32> = Map.new<Vec<u8>, u32>(),
@@ -487,11 +488,17 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
     let _ = active.pop() ?? fail Gap { what: "const bake recursion stack underflow" }; res
 }
 
-/// Charges every walk entry; type-node digest work charges the same budget in
-/// `const_bake_ty_hash_inner`, so a walk whose type hash survives a memo hit still stays bounded.
+/// Cumulative walk-entry cap for a single `const_bake_walk`, aligned with `SEQ_MAX_ITEMS`
+/// (`compiler.MAX_SEQUENCE_ITEMS`) and LLVM's `BAKE_MAX_STEPS` (1,048,576) so flat arrays and
+/// structs of tables up to the VM/LLVM ceiling bake while exponential value graphs stay bounded.
+priv const CONST_BAKE_VISIT_LIMIT: u64 = SEQ_MAX_ITEMS
+
+/// Charges every walk entry against `CONST_BAKE_VISIT_LIMIT`; type-node digest work charges its
+/// own `EVAL_PLAN_VISIT_LIMIT` budget in `const_bake_ty_hash_inner` so a walk whose type hash
+/// survives a memo hit still stays bounded without blocking large flat tables.
 priv fn const_bake_charge(mut out: ConstBake) fails { Gap } {
-    if out.bake_visits >= EVAL_PLAN_VISIT_LIMIT { fail Gap { what: "const bake visit limit" } }
-    out.bake_visits = out.bake_visits + 1u64
+    if out.bake_visits >= CONST_BAKE_VISIT_LIMIT { fail Gap { what: "const bake visit limit" } }
+    out.bake_visits += 1
 }
 
 priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, root: blood.TyId, v: Val, h: Heap, mut active: Vec<u32>, mut out: ConstBake) -> u32 fails { Gap } {
@@ -540,9 +547,9 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
             if record_oob && cur.raw.to_u64() < stable && out.bad_stable_tys.contains(cur.raw) {
                 Option.Some(BakeCellKey { def, cell: raw_id.raw, ty: BakeTyKey.Raw { id: cur.raw } })
             } else {
-                let visits0 = out.bake_visits
+                let visits0 = out.ty_visits
                 let (d0, x0) = const_bake_ty_hash_inner(types, cur, stable, mut out.ty_hashes, mut out.bad_stable_tys, record_oob, mut out.ty_cache, mut visits0, EVAL_PLAN_VISIT_LIMIT, true)
-                out.bake_visits = visits0
+                out.ty_visits = visits0
                 if x0 { fail Gap { what: "const bake visit limit" } }
                 let digest: Option<blood.Hash> = match d0 {
                     .Some(t) => .Some(t)
@@ -552,9 +559,9 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                         } else {
                             let tm = Map.new<u32, blood.Hash>()
                             let tb = Set.new<u32>()
-                            let visits1 = out.bake_visits
+                            let visits1 = out.ty_visits
                             let (d1, x1) = const_bake_ty_hash_inner(types, cur, types.nodes.len(), mut tm, mut tb, true, mut out.ty_cache, mut visits1, EVAL_PLAN_VISIT_LIMIT, false)
-                            out.bake_visits = visits1
+                            out.ty_visits = visits1
                             if x1 { fail Gap { what: "const bake visit limit" } }
                             d1
                         }
@@ -659,9 +666,9 @@ priv fn const_bake_walk(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: 
     let saved_ty = std.mem.replace<Map<u32, blood.Hash>>(mut out.ty_hashes, Map.new<u32, blood.Hash>())
     let saved_cache = std.mem.replace<Vec<Option<blood.Hash>>>(mut out.ty_cache, [])
     let saved_bad = std.mem.replace<Set<u32>>(mut out.bad_stable_tys, Set.new<u32>())
-    let saved_depth = out.max_depth; let saved_stable = out.ty_stable; let saved_visits = out.bake_visits
-    out.max_depth = active.len(); out.ty_stable = ty.types.nodes.len(); out.bake_visits = 0
-    defer { out.cells = saved_cells; out.ty_hashes = saved_ty; out.ty_cache = saved_cache; out.bad_stable_tys = saved_bad; out.max_depth = saved_depth; out.ty_stable = saved_stable; out.bake_visits = saved_visits }
+    let saved_depth = out.max_depth; let saved_stable = out.ty_stable; let saved_visits = out.bake_visits; let saved_ty_visits = out.ty_visits
+    out.max_depth = active.len(); out.ty_stable = ty.types.nodes.len(); out.bake_visits = 0; out.ty_visits = 0
+    defer { out.cells = saved_cells; out.ty_hashes = saved_ty; out.ty_cache = saved_cache; out.bad_stable_tys = saved_bad; out.max_depth = saved_depth; out.ty_stable = saved_stable; out.bake_visits = saved_visits; out.ty_visits = saved_ty_visits }
     let types = ty.types.clone(); let act = active.clone()
     const_bake_walk_at(w, def, mut types, ty.root, v, h, mut act, mut out)?
 }

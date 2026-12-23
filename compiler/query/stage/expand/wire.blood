@@ -510,9 +510,7 @@ priv fn eval_staged_const_bake(world: blood.eval.World, module: compiler.BirModu
 /// Use the VM when the native result cannot fit through the wire bridge or
 /// the initializer needs a constant that has not been baked yet.
 priv fn const_needs_vm(module: compiler.BirModule, k: u64) -> bool {
-    let ty = module.consts[k].ty.to_u64()
-    if ty < module.types.len() && module.types[ty] is .Array { len, .. }
-        && len.to_u64() > blood.comptime.WIRE_MAX_ARRAY_ITEMS { return true }
+    if blood.comptime.wire_type_exceeds_budget(module, module.consts[k].ty) { return true }
     blood.comptime.comptime_loads_consts(module, .ConstInit(k))
 }
 

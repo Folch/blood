@@ -32,6 +32,121 @@ priv const WIRE_ITEM_COST: u64 = 8u64
 /// and one node per array element, even for a flat byte array.
 pub const WIRE_MAX_ARRAY_ITEMS: u64 = (WIRE_MAX_BYTES - WIRE_NODE_COST) / (WIRE_FIELD_COST + WIRE_NODE_COST)
 
+@derive(Copy)
+priv enum WireBound { Exact(u64), Partial(u64) }
+
+priv fn WireBound.bytes(b: WireBound) -> u64 {
+    match b { .Exact(n) | .Partial(n) => n }
+}
+
+priv fn wire_sat_add(a: u64, b: u64, cap: u64) -> u64 {
+    if a > cap || b > cap - a { cap + 1 } else { a + b }
+}
+
+priv fn wire_sat_mul(a: u64, b: u64, cap: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > cap || b > cap / a { cap + 1 } else { a * b }
+}
+
+priv fn wire_type_min_bytes(
+    m: compiler.BirModule,
+    ty: u32,
+    depth: u64,
+    mut memo: Map<u32, u64>,
+    mut visiting: Set<u32>,
+    mut steps: u64,
+) -> WireBound {
+    if ty.to_u64() >= m.types.len() { return .Exact(WIRE_NODE_COST) }
+    if memo.get_cloned(ty) is .Some(cached) { return .Exact(cached) }
+    if depth > WIRE_MAX_DEPTH { return .Partial(WIRE_NODE_COST) }
+    if steps >= WIRE_MAX_TYPES { return .Partial(WIRE_MAX_BYTES + 1) }
+    if !visiting.insert(ty) { return .Partial(WIRE_NODE_COST) }
+    steps += 1
+    defer { let _ = visiting.remove(ty) }
+    let partial = false
+    let cost: u64 = match m.types[ty.to_u64()] {
+        .Array { elem, len } => {
+            if len == 0 {
+                WIRE_NODE_COST
+            } else {
+                let sub = wire_type_min_bytes(m, elem, depth + 1, mut memo, mut visiting, mut steps)
+                if sub is .Partial(_) { partial = true }
+                let per = wire_sat_add(WIRE_FIELD_COST, sub.bytes(), WIRE_MAX_BYTES)
+                wire_sat_add(WIRE_NODE_COST, wire_sat_mul(len.to_u64(), per, WIRE_MAX_BYTES), WIRE_MAX_BYTES)
+            }
+        }
+        .Simd { width, .. } => {
+            let per = wire_sat_add(WIRE_FIELD_COST, WIRE_NODE_COST, WIRE_MAX_BYTES)
+            wire_sat_add(WIRE_NODE_COST, wire_sat_mul(width.to_u64(), per, WIRE_MAX_BYTES), WIRE_MAX_BYTES)
+        }
+        .Tuple { items } => {
+            let total = WIRE_NODE_COST
+            for it in items {
+                let sub = wire_type_min_bytes(m, it, depth + 1, mut memo, mut visiting, mut steps)
+                if sub is .Partial(_) { partial = true }
+                total = wire_sat_add(total, wire_sat_add(WIRE_FIELD_COST, sub.bytes(), WIRE_MAX_BYTES), WIRE_MAX_BYTES)
+                if total > WIRE_MAX_BYTES { break }
+            }
+            total
+        }
+        .Struct { def } => match compiler.struct_at(m, def) {
+            .Some(at) => {
+                let total = WIRE_NODE_COST
+                for f in m.structs[at.to_u64()].fields {
+                    let sub = wire_type_min_bytes(m, f.ty, depth + 1, mut memo, mut visiting, mut steps)
+                    if sub is .Partial(_) { partial = true }
+                    let head = wire_sat_add(WIRE_FIELD_COST, f.name.len(), WIRE_MAX_BYTES)
+                    total = wire_sat_add(total, wire_sat_add(head, sub.bytes(), WIRE_MAX_BYTES), WIRE_MAX_BYTES)
+                    if total > WIRE_MAX_BYTES { break }
+                }
+                total
+            }
+            .None => WIRE_NODE_COST,
+        }
+        .Enum { def } => match compiler.enum_at(m, def) {
+            .Some(at) => {
+                let worst = WIRE_NODE_COST
+                for v in m.enums[at.to_u64()].variants {
+                    let total = wire_sat_add(WIRE_NODE_COST, v.name.len(), WIRE_MAX_BYTES)
+                    for f in v.fields {
+                        let sub = wire_type_min_bytes(m, f.ty, depth + 1, mut memo, mut visiting, mut steps)
+                        if sub is .Partial(_) { partial = true }
+                        let head = wire_sat_add(WIRE_FIELD_COST, f.name.len(), WIRE_MAX_BYTES)
+                        total = wire_sat_add(total, wire_sat_add(head, sub.bytes(), WIRE_MAX_BYTES), WIRE_MAX_BYTES)
+                        if total > WIRE_MAX_BYTES { break }
+                    }
+                    if total > worst { worst = total }
+                    if worst > WIRE_MAX_BYTES { break }
+                }
+                worst
+            }
+            .None => WIRE_NODE_COST,
+        }
+        _ => WIRE_NODE_COST,
+    }
+    if partial {
+        .Partial(cost)
+    } else {
+        memo.insert(ty, cost)
+        .Exact(cost)
+    }
+}
+
+/// True when `root`'s static layout already exceeds `WIRE_MAX_BYTES` in the native result bridge
+/// (including structs, tuples, enums, SIMD vectors, and nested arrays), so staged evaluation
+/// should use the VM.
+pub fn wire_type_exceeds_budget(m: compiler.BirModule, root: u32) -> bool {
+    if root.to_u64() >= m.types.len() { return false }
+    match m.types[root.to_u64()] {
+        .Array { .. } | .Tuple { .. } | .Struct { .. } | .Enum { .. } | .Simd { .. } => ()
+        _ => return false,
+    }
+    let memo: Map<u32, u64> = Map.new()
+    let visiting: Set<u32> = Set.new()
+    let steps: u64 = 0
+    wire_type_min_bytes(m, root, 0, mut memo, mut visiting, mut steps).bytes() > WIRE_MAX_BYTES
+}
+
 /// Every refusal the structural wire codec reports.
 @derive(Copy, Eq)
 pub enum WireFault {
