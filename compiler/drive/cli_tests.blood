@@ -1267,6 +1267,61 @@ test "drive cli: build default output naming covers executables, wasm, libraries
     assert cli_build_default_out("demo.main", staticlib, "windows-x64") is Option.Some("demo.lib")
 }
 
+test "drive cli: explicit -o appends .exe only for extensionless Windows executable builds" {
+    let exe = blood.drive_core.LinkKind.Executable
+    let host_export = blood.drive_core.LinkKind.HostExport
+    let cdylib = blood.drive_core.LinkKind.CDylib
+    let dylib = blood.drive_core.LinkKind.Dylib
+    let staticlib = blood.drive_core.LinkKind.StaticLib
+
+    // Extensionless Windows executable targets get `.exe` appended.
+    for win_target in ["windows-x64", "windows-arm64", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        assert cli_build_explicit_out("hello", exe, win_target) == "hello.exe"
+        assert cli_build_explicit_out("./hello", exe, win_target) == "./hello.exe"
+        assert cli_build_explicit_out(".\\hello", exe, win_target) == ".\\hello.exe"
+        assert cli_build_explicit_out("dist/hello", exe, win_target) == "dist/hello.exe"
+        assert cli_build_explicit_out("dist\\hello", exe, win_target) == "dist\\hello.exe"
+        assert cli_build_explicit_out("dir.v1/hello", exe, win_target) == "dir.v1/hello.exe"
+        assert cli_build_explicit_out("dir.v1\\hello", exe, win_target) == "dir.v1\\hello.exe"
+        assert cli_build_explicit_out("C:\\out\\hello", exe, win_target) == "C:\\out\\hello.exe"
+        assert cli_build_explicit_out("host", host_export, win_target) == "host.exe"
+    }
+
+    // Explicit extensions (including uppercase `.EXE` and non-`.exe` like `.bin`) stay unchanged.
+    assert cli_build_explicit_out("hello.exe", exe, "windows-x64") == "hello.exe"
+    assert cli_build_explicit_out("hello.EXE", exe, "windows-x64") == "hello.EXE"
+    assert cli_build_explicit_out("hello.Exe", exe, "windows-x64") == "hello.Exe"
+    assert cli_build_explicit_out("hello.bin", exe, "windows-x64") == "hello.bin"
+    assert cli_build_explicit_out("dist/hello.bin", exe, "windows-x64") == "dist/hello.bin"
+    assert cli_build_explicit_out("dist\\hello.EXE", exe, "windows-x64") == "dist\\hello.EXE"
+    assert cli_build_explicit_out("hello.", exe, "windows-x64") == "hello."
+
+    // Directory-like paths, bare roots, dot segments, non-exe kinds, and non-Windows targets stay unchanged.
+    for unchanged in ["dist/", "dist\\", ".", "..", "dist/.", "dist/..", "C:\\", "C:", "\\\\server\\share"] {
+        assert cli_build_explicit_out(unchanged, exe, "windows-x64") == unchanged
+    }
+    assert cli_build_explicit_out("mylib", cdylib, "windows-x64") == "mylib"
+    assert cli_build_explicit_out("mylib", dylib, "windows-x64") == "mylib"
+    assert cli_build_explicit_out("mylib", staticlib, "windows-x64") == "mylib"
+    for other_target in ["x86_64-unknown-linux-gnu", "macos-arm64", "wasm32", "bogus-target"] {
+        assert cli_build_explicit_out("hello", exe, other_target) == "hello"
+    }
+
+    // End-to-end through cli_resolve_build_cmd: `--emit-ir` and POSIX stay unchanged while Windows exe appends `.exe`.
+    provide { std.os.Libc } {
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, "app/package.blood", ct_bytes("Package { name: \"app\", entry: \"app.main\" }\n"))?
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello", target: "windows-x64" }, "app") == ("app.main", "hello.exe")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello.exe", target: "windows-x64" }, "app") == ("app.main", "hello.exe")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello.EXE", target: "windows-x64" }, "app") == ("app.main", "hello.EXE")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello.bin", target: "windows-x64" }, "app") == ("app.main", "hello.bin")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "ir-dir", target: "windows-x64", emit_ir: true }, "app") == ("app.main", "ir-dir")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "mylib", kind: cdylib, target: "windows-x64" }, "app") == ("app.main", "mylib")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello", target: "x86_64-unknown-linux-gnu" }, "app") == ("app.main", "hello")
+        assert ct_build_ok(mut mem, Command.Build { entry: "", out: "hello", target: "macos-arm64" }, "app") == ("app.main", "hello")
+    }
+}
+
 priv fn ct_build_ok(mut disk: blood.drive_core.Disk, cmd: Command, dir: str) -> (str, str) needs { std.os.Libc } {
     let res = cli_resolve_build_cmd(mut disk, cmd, dir)
     match res {

@@ -666,7 +666,8 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db) }
 
         // 2. `--frozen build --dev` reuses `staged-catalog` and `sources.stat` without `fallback_full_stage` and writes nothing.
-        let out_bin = "$dir/a-dev"
+        let exe_ext = if std.os.target() is .Windows { ".exe" } else { "" }
+        let out_bin = "$dir/a-dev$exe_ext"
         let bld_dev = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "a.main", out: out_bin.clone(), dev: true } }
         let p_dev = qv2_test_profile()
         assert qv2_run(bld_dev, root, mut lib, id, mut p_dev)?.code == 0u8
@@ -719,7 +720,7 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
 
         // 5. `--frozen build --export-rt` (`HostExport`, where `build` is false) also keeps `.LazySource` and embeds/reports exact trap source location.
         if qv2_link_refusal(.HostExport, host, .None) is .None {
-            let out_host = "$dir/a-host"
+            let out_host = "$dir/a-host$exe_ext"
             let bld_host = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "a.trap_main", out: out_host.clone(), dev: true, kind: .HostExport } }
             let p_host = qv2_test_profile()
             assert qv2_run(bld_host, root, mut lib, id, mut p_host)?.code == 0u8
