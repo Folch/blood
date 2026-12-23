@@ -2924,3 +2924,178 @@ test "b2186: cell_size 0 debits 1 byte, rejects u64::MAX, and sub-8 align cells 
         root: 1u32,
     })?
 }
+
+test "wire_type_exceeds_budget enforces byte-array, wire_str_cap_for, aggregate, depth, cycle, and OOB boundaries" {
+    // 1. Flat byte array boundary: (WIRE_MAX_BYTES - WIRE_NODE_COST) / (WIRE_FIELD_COST + WIRE_NODE_COST) == 209_714.
+    let max_items = ((WIRE_MAX_BYTES - WIRE_NODE_COST) / (WIRE_FIELD_COST + WIRE_NODE_COST)).to_u32()
+    assert max_items == 209_714u32
+    let m_arr = compiler.empty_module()
+    m_arr.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Array { elem: 0u32, len: max_items },
+        compiler.BirTypeNode.Array { elem: 0u32, len: max_items + 1u32 },
+        compiler.BirTypeNode.Array { elem: 0u32, len: 300_000u32 },
+        compiler.BirTypeNode.Array { elem: 3u32, len: 0u32 },
+    ]
+    assert !wire_type_exceeds_budget(m_arr, 1u32)
+    assert wire_type_exceeds_budget(m_arr, 2u32)
+    // Zero-length outer array over an oversized inner array does not exceed budget.
+    assert !wire_type_exceeds_budget(m_arr, 4u32)
+
+    // 2. wire_str_cap_for boundary: Three { a: u8, b: u8, c: u8 } charges wire_str_cap_for(1) == 24
+    // per field name on decode (256 + 3*(64 + 24 + 256) = 1288; +8 item overhead = 1296 per item):
+    // 256 + 51_781 * 1296 = 67_108_432 <= 64 MiB; 256 + 51_782 * 1296 = 67_109_728 > 64 MiB.
+    let m_three = compiler.empty_module()
+    m_three.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Struct { def: 1u32 },
+        compiler.BirTypeNode.Array { elem: 1u32, len: 51_781u32 },
+        compiler.BirTypeNode.Array { elem: 1u32, len: 51_782u32 },
+    ]
+    m_three.structs = [
+        compiler.BirStructDef {
+            def: 1u32,
+            fields: [
+                compiler.BirField { name: "a", ty: 0u32 },
+                compiler.BirField { name: "b", ty: 0u32 },
+                compiler.BirField { name: "c", ty: 0u32 },
+            ],
+            field_ranges: [.None, .None, .None],
+        },
+    ]
+    assert !wire_type_exceeds_budget(m_three, 2u32)
+    assert wire_type_exceeds_budget(m_three, 3u32)
+
+    // 3. Depth boundary: WIRE_MAX_DEPTH (128) fits; WIRE_MAX_DEPTH + 1 fails closed.
+    let m_depth = compiler.empty_module()
+    m_depth.types = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }]
+    for i in 0u64..(WIRE_MAX_DEPTH + 1u64) {
+        m_depth.types.push(compiler.BirTypeNode.Array { elem: i.to_u32(), len: 1u32 })
+    }
+    assert !wire_type_exceeds_budget(m_depth, WIRE_MAX_DEPTH.to_u32())
+    assert wire_type_exceeds_budget(m_depth, (WIRE_MAX_DEPTH + 1u64).to_u32())
+    // Memoized subtree height still catches depth overflow when reused at a deeper call site.
+    let m_memo_depth = compiler.empty_module()
+    m_memo_depth.types = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }]
+    for i in 0u64..100u64 {
+        m_memo_depth.types.push(compiler.BirTypeNode.Array { elem: i.to_u32(), len: 1u32 })
+    }
+    let sub100 = 100u32
+    let cur = sub100
+    for _ in 0u64..30u64 {
+        let next = m_memo_depth.types.len().to_u32()
+        m_memo_depth.types.push(compiler.BirTypeNode.Array { elem: cur, len: 1u32 })
+        cur = next
+    }
+    let root_memo_depth = m_memo_depth.types.len().to_u32()
+    m_memo_depth.types.push(compiler.BirTypeNode.Tuple { items: [sub100, cur] })
+    assert wire_type_exceeds_budget(m_memo_depth, root_memo_depth)
+
+    // 4. Partial-cycle diamond exhausts WIRE_MAX_TYPES steps and fails closed instead of blowing up.
+    let m_dia = compiler.empty_module()
+    m_dia.types = [compiler.BirTypeNode.Enum { def: 0u32 }]
+    m_dia.enums = [
+        compiler.BirEnumDef {
+            def: 0u32,
+            variants: [
+                compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+                compiler.BirVariantDef { name: "Cons", fields: [compiler.BirField { name: "n", ty: 0u32 }], field_ranges: [.None] },
+            ],
+            group: [0u32],
+        },
+    ]
+    for level in 1u32..21u32 {
+        let prev = level - 1u32
+        m_dia.structs.push(compiler.BirStructDef {
+            def: level,
+            fields: [
+                compiler.BirField { name: "l", ty: prev },
+                compiler.BirField { name: "r", ty: prev },
+            ],
+            field_ranges: [.None, .None],
+        })
+        m_dia.types.push(compiler.BirTypeNode.Struct { def: level })
+    }
+    assert !wire_type_exceeds_budget(m_dia, 0u32)
+    assert wire_type_exceeds_budget(m_dia, 20u32)
+
+    // 5. Enum with > WIRE_MAX_TYPES empty variants exhausts variant-edge step budget.
+    let m_wide_enum = compiler.empty_module()
+    let wide_vars: Vec<compiler.BirVariantDef> = Vec.with_capacity(WIRE_MAX_TYPES + 1u64)
+    for _ in 0u64..(WIRE_MAX_TYPES + 1u64) {
+        wide_vars.push(compiler.BirVariantDef { name: "V", fields: [], field_ranges: [] })
+    }
+    m_wide_enum.types = [compiler.BirTypeNode.Enum { def: 0u32 }]
+    m_wide_enum.enums = [compiler.BirEnumDef { def: 0u32, variants: wide_vars, group: [0u32] }]
+    assert wire_type_exceeds_budget(m_wide_enum, 0u32)
+
+    // 6. Oversized vs fitting Enum variant, Tuple, Simd, and out-of-bounds type ids.
+    let m_agg = compiler.empty_module()
+    m_agg.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },              // 0
+        compiler.BirTypeNode.Array { elem: 0u32, len: 209_713u32 },                 // 1: fits in enum
+        compiler.BirTypeNode.Array { elem: 0u32, len: 209_714u32 },                 // 2: pushes enum over
+        compiler.BirTypeNode.Enum { def: 1u32 },                                    // 3: fitting enum
+        compiler.BirTypeNode.Enum { def: 2u32 },                                    // 4: oversized enum
+        compiler.BirTypeNode.Array { elem: 0u32, len: 100_000u32 },                 // 5
+        compiler.BirTypeNode.Array { elem: 0u32, len: 110_000u32 },                 // 6
+        compiler.BirTypeNode.Tuple { items: [5u32, 5u32] },                         // 7: fitting tuple
+        compiler.BirTypeNode.Tuple { items: [6u32, 6u32] },                         // 8: oversized tuple
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 16u32 },   // 9: fitting simd
+        compiler.BirTypeNode.Array { elem: 9u32, len: 12_000u32 },                  // 10: fitting [simd; 12k]
+        compiler.BirTypeNode.Array { elem: 9u32, len: 13_000u32 },                  // 11: oversized [simd; 13k]
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 209_715u32 }, // 12: oversized simd
+        compiler.BirTypeNode.Array { elem: 999u32, len: 4u32 },                     // 13: nested OOB small
+        compiler.BirTypeNode.Array { elem: 999u32, len: 209_715u32 },               // 14: nested OOB oversized
+    ]
+    m_agg.enums = [
+        compiler.BirEnumDef {
+            def: 1u32,
+            variants: [
+                compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+                compiler.BirVariantDef { name: "Ok", fields: [compiler.BirField { name: "d", ty: 1u32 }], field_ranges: [.None] },
+            ],
+            group: [1u32],
+        },
+        compiler.BirEnumDef {
+            def: 2u32,
+            variants: [
+                compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+                compiler.BirVariantDef { name: "Big", fields: [compiler.BirField { name: "d", ty: 2u32 }], field_ranges: [.None] },
+            ],
+            group: [2u32],
+        },
+    ]
+    assert !wire_type_exceeds_budget(m_agg, 3u32)
+    assert wire_type_exceeds_budget(m_agg, 4u32)
+    assert !wire_type_exceeds_budget(m_agg, 7u32)
+    assert wire_type_exceeds_budget(m_agg, 8u32)
+    assert !wire_type_exceeds_budget(m_agg, 9u32)
+    assert !wire_type_exceeds_budget(m_agg, 10u32)
+    assert wire_type_exceeds_budget(m_agg, 11u32)
+    assert wire_type_exceeds_budget(m_agg, 12u32)
+    assert !wire_type_exceeds_budget(m_agg, 999u32)
+    assert !wire_type_exceeds_budget(m_agg, 13u32)
+    assert wire_type_exceeds_budget(m_agg, 14u32)
+
+    // 7. Cached batch queries index >8 structs/enums lazily and reuse memoized results.
+    let m_many = compiler.empty_module()
+    m_many.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Array { elem: 0u32, len: 209_715u32 },
+    ]
+    for i in 0u32..12u32 {
+        let fty = if i == 11u32 { 1u32 } else { 0u32 }
+        m_many.structs.push(compiler.BirStructDef {
+            def: 100u32 + i,
+            fields: [compiler.BirField { name: "x", ty: fty }],
+            field_ranges: [.None],
+        })
+        m_many.types.push(compiler.BirTypeNode.Struct { def: 100u32 + i })
+    }
+    let cache = wire_budget_cache_new()
+    assert !wire_type_exceeds_budget_cached(m_many, 2u32, mut cache)
+    assert cache.structs_indexed
+    assert !wire_type_exceeds_budget_cached(m_many, 2u32, mut cache)
+    assert wire_type_exceeds_budget_cached(m_many, 13u32, mut cache)
+}

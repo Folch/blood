@@ -549,7 +549,8 @@ test "a staged-const diff tolerates a native decline and refuses a disagreement"
 
 test "a staged byte array switches to the VM above the native result budget" {
     let m = blood.eval.interp_module([])
-    let n = blood.comptime.WIRE_MAX_ARRAY_ITEMS.to_u32()
+    // (64 MiB - 256) / (64 + 256) = 209_714 fits in the native result bridge; +1 switches to VM.
+    let n = 209_714u32
     m.types = [.Scalar(.U8), .Array { elem: 0, len: n }]
     let init = blood.eval.interp_function(0, [blood.eval.interp_block(0, [], blood.eval.interp_ret(0))], [1], [], [])
     m.consts = [compiler.BirConstDef { def: 0, ty: 1, init_fn: init.function, value: .None, blob: .None, baked: .None }]

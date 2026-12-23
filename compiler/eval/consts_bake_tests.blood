@@ -1522,7 +1522,8 @@ test "const bake accepts large flat arrays and structs of tables past EVAL_PLAN_
         _ => false
     }
 
-    // 4. A struct wrapping a nested [u8; 262_145] array bakes cleanly.
+    // 4. A struct wrapping a nested [u8; 350_000] array bakes cleanly with wide byte headroom.
+    let wrap_len: u64 = 350_000
     let wrap_hash = blood.Hash { a: 79, b: 1, c: 2, d: 3 }
     let wrap_owner = blood.codec.empty_def()
     wrap_owner.slots = [blood.Slot { target: wrap_hash, iface: true, body: false, calls: false }]
@@ -1531,7 +1532,7 @@ test "const bake accepts large flat arrays and structs of tables past EVAL_PLAN_
     let wrap_def = blood.codec.empty_def()
     wrap_def.types = [
         std.meta.TyNode.Scalar { kind: .U8 }
-        std.meta.TyNode.Array { elem: std.meta.Ty { id: 0 }, len: n.to_u32() }
+        std.meta.TyNode.Array { elem: std.meta.Ty { id: 0 }, len: wrap_len.to_u32() }
     ]
     wrap_def.kind = .Struct {
         origin: [0; 16]
@@ -1543,7 +1544,7 @@ test "const bake accepts large flat arrays and structs of tables past EVAL_PLAN_
     w4.defs.insert(wrap_hash, wrap_def)
     let wrap_ty = const_bake_tree([.Named { slot: blood.SlotPath { slots: [0] }, args: [] }])
     let h4 = heap_new()
-    let nested_bytes = heap_put(mut h4, .Record(Vec.filled(n, .Bits(7))))
+    let nested_bytes = heap_put(mut h4, .Record(Vec.filled(wrap_len, .Bits(7))))
     let wrap_val = heap_put(mut h4, .Record([nested_bytes]))
     let wrap_baked = const_bake(w4, const_bake_hash(), wrap_ty, wrap_val, h4)?
     assert match wrap_baked.nodes[wrap_baked.root.to_u64()] {
@@ -1623,4 +1624,68 @@ test "const bake validates empty array and simd element types" {
     let good_simd = const_bake_tree([blood.TyNode.Unit, blood.TyNode.Simd { lane: blood.Ordinal.of(0), width: 0 }])
     let simd = const_bake(w, d, good_simd, empty, h)?
     assert match simd.nodes[simd.root.to_u64()] { compiler.BirConstNode.Array { items } => items.len() == 0, _ => false }
+}
+
+test "const_bake_walk restores bake_visits and ty_visits on both success and failure" {
+    let ty = const_bake_tree([
+        blood.TyNode.Int { signed: false, bits: 64 },
+        blood.TyNode.Array { elem: blood.Ordinal.of(0), len: 2 },
+    ])
+    let h = heap_new()
+    let good = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: 1 }, Val.Bits { bits: 2 }] })
+    let bad = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: 1 }] })
+    let out = ConstBake { bake_visits: 17u64, ty_visits: 42u64 }
+    let _ = const_bake_walk(empty_world(), const_bake_hash(), ty, good, h, [], mut out)?
+    assert out.bake_visits == 17u64 && out.ty_visits == 42u64
+
+    let out_err = ConstBake { bake_visits: 19u64, ty_visits: 53u64 }
+    assert try {
+        let _ = const_bake_walk(empty_world(), const_bake_hash(), ty, bad, h, [], mut out_err)?
+        false
+    } catch { Gap { what } => what == "const array length" }
+    assert out_err.bake_visits == 19u64 && out_err.ty_visits == 53u64
+}
+
+test "const bake enforces CONST_BAKE_MAX_BYTES before allocating large field names, strings, and keys" {
+    let long_name = std.text.repeat("f", 4096u64)
+    let rec_hash = blood.Hash { a: 88, b: 1, c: 2, d: 3 }
+    let owner = blood.codec.empty_def()
+    owner.slots = [blood.Slot { target: rec_hash, iface: true, body: false, calls: false }]
+    let w = empty_world()
+    w.defs.insert(const_bake_hash(), owner)
+    let rec_def = blood.codec.empty_def()
+    rec_def.types = [std.meta.TyNode.Scalar { kind: .U64 }]
+    rec_def.kind = .Struct {
+        origin: [0; 16],
+        type_params: [],
+        ownership: .Affine,
+        fields: [const_bake_field(long_name, 0)],
+        interior_mut: false,
+    }
+    w.defs.insert(rec_hash, rec_def)
+    let rec_ty = const_bake_tree([blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }])
+    let h = heap_new()
+    let rec_val = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: 11 }] })
+
+    // 1. Tight byte budget fails closed before cloning the 4 KiB field name and rolls back state.
+    let tight = ConstBake { bake_bytes: CONST_BAKE_MAX_BYTES - 2048u64 }
+    assert try {
+        let _ = const_bake_walk(w, const_bake_hash(), rec_ty, rec_val, h, [], mut tight)?
+        false
+    } catch { Gap { what } => what == "const bake byte limit" }
+    assert tight.bake_bytes == CONST_BAKE_MAX_BYTES - 2048u64 && tight.nodes.len() == 0 && tight.refs.len() == 0
+
+    // 2. With room for the ref, field clone, scalar, aggregate key, and struct node, baking succeeds.
+    let ok_out = ConstBake { bake_bytes: CONST_BAKE_MAX_BYTES - 16_384u64 }
+    let root = const_bake_walk(w, const_bake_hash(), rec_ty, rec_val, h, [], mut ok_out)?
+    assert root.to_u64() < ok_out.nodes.len() && ok_out.bake_bytes > CONST_BAKE_MAX_BYTES - 16_384u64
+
+    // 3. String interning charges 2x string bytes + node before cloning and rolls back on failure.
+    let str_ty = const_bake_tree([blood.TyNode.Str])
+    let str_out = ConstBake { bake_bytes: CONST_BAKE_MAX_BYTES - 4096u64 }
+    assert try {
+        let _ = const_bake_walk(empty_world(), const_bake_hash(), str_ty, Val.Str { s: long_name }, h, [], mut str_out)?
+        false
+    } catch { Gap { what } => what == "const bake byte limit" }
+    assert str_out.bake_bytes == CONST_BAKE_MAX_BYTES - 4096u64 && str_out.nodes.len() == 0
 }

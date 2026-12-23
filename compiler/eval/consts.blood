@@ -49,6 +49,7 @@ priv struct ConstBake {
     priv ty_stable: u64 = 0,
     priv bake_visits: u64 = 0,
     priv ty_visits: u64 = 0,
+    priv bake_bytes: u64 = 0,
     max_depth: u64 = 0,
     refs: Vec<blood.UnitRef> = [],
     ref_index: Map<Vec<u8>, u32> = Map.new<Vec<u8>, u32>(),
@@ -74,12 +75,31 @@ priv fn const_bake_agg_key(node: compiler.BirConstNode) -> Vec<u8> fails { Gap }
     }
 }
 
+priv fn const_bake_agg_key_bytes(node: compiler.BirConstNode) -> u64 fails { Gap } {
+    match node {
+        compiler.BirConstNode.Array { items } | compiler.BirConstNode.Tuple { items } =>
+            std.u64.saturating_add(1u64, std.u64.saturating_mul(4u64, items.len()))
+        compiler.BirConstNode.Struct { fields, .. } => {
+            let total: u64 = 5u64
+            for f in fields { total = std.u64.saturating_add(total, std.u64.saturating_add(8u64, f.name.len())) }
+            total
+        }
+        compiler.BirConstNode.Enum { variant, fields, .. } => {
+            let total: u64 = std.u64.saturating_add(9u64, variant.len())
+            for f in fields { total = std.u64.saturating_add(total, std.u64.saturating_add(8u64, f.name.len())) }
+            total
+        }
+        _ => fail Gap { what: "const node key" }
+    }
+}
+
 priv fn const_bake_push_u8(mut out: ConstBake, byte: u8) -> u32 fails { Gap } {
     if out.nodes.len() >= std.u32.MAX.to_u64() { fail Gap { what: "const node arena full" } }
     let b = byte.to_u64()
     if out.u8_ids.len() == 0 { out.u8_ids = Vec.filled(256, std.u32.MAX) }
     let id = out.u8_ids[b]
     if id != std.u32.MAX { return id }
+    const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
     let next = out.nodes.len().to_u32()
     out.nodes.push(compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: b })
     out.u8_ids[b] = next; next
@@ -88,6 +108,8 @@ priv fn const_bake_push_u8(mut out: ConstBake, byte: u8) -> u32 fails { Gap } {
 priv fn const_bake_push_str(mut out: ConstBake, s: str) -> u32 fails { Gap } {
     if out.nodes.len() >= std.u32.MAX.to_u64() { fail Gap { what: "const node arena full" } }
     if out.strs.get_cloned(s) is .Some(value) { return value }
+    let need = std.u64.saturating_add(CONST_BAKE_NODE_BYTES, std.u64.saturating_mul(s.len(), 2u64))
+    const_bake_charge_bytes(mut out, need)?
     let id = out.nodes.len().to_u32()
     out.nodes.push(compiler.BirConstNode.Str { value: s.clone() }); out.strs.insert(s.clone(), id); id
 }
@@ -97,11 +119,13 @@ priv fn const_bake_push(mut out: ConstBake, move node: compiler.BirConstNode) ->
     match node {
         compiler.BirConstNode.Unit => {
             if out.unit_id != std.u32.MAX { return out.unit_id }
+            const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
             let id = out.nodes.len().to_u32(); out.nodes.push(node); out.unit_id = id; id
         }
         compiler.BirConstNode.Bool { value } => {
             let id = if value { out.bool_true } else { out.bool_false }
             if id != std.u32.MAX { return id }
+            const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
             let next = out.nodes.len().to_u32(); out.nodes.push(node)
             if value { out.bool_true = next } else { out.bool_false = next }; next
         }
@@ -109,12 +133,16 @@ priv fn const_bake_push(mut out: ConstBake, move node: compiler.BirConstNode) ->
             if scalar is compiler.BirScalar.U8 && bits < 256 { return const_bake_push_u8(mut out, bits.to_u8())? }
             let key = BakeScalarKey { tag: compiler.scalar_tag(scalar).to_u8(), bits }
             if out.scalars.get_cloned(key) is .Some(value) { return value }
+            const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
             let id = out.nodes.len().to_u32(); out.nodes.push(node); out.scalars.insert(key, id); id
         }
         compiler.BirConstNode.Str { value } => const_bake_push_str(mut out, value)?
         _ => {
+            let key_bytes = const_bake_agg_key_bytes(node)?
+            const_bake_charge_bytes(mut out, key_bytes)?
             let key = const_bake_agg_key(node)?
             if out.aggregates.get_cloned(key) is .Some(value) { return value }
+            const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
             let id = out.nodes.len().to_u32(); out.nodes.push(node); out.aggregates.insert(key, id); id
         }
     }
@@ -143,6 +171,7 @@ priv fn const_bake_buf(w: World, def: blood.Hash, mut types: blood.Types, elem: 
     let is_u8 = types.nodes[elem.raw.to_u64()] is blood.TyNode.Int { signed: false, bits: 8 }
     match heap_bake_shape(h, id)? {
         HeapBakeShape.Bytes { len } => {
+            const_bake_charge_bytes(mut out, std.u64.saturating_mul(len, CONST_BAKE_ITEM_BYTES))?
             let items: Vec<u32> = Vec.with_capacity(len)
             if is_u8 {
                 if out.u8_ids.len() == 0 { out.u8_ids = Vec.filled(256, std.u32.MAX) }
@@ -153,6 +182,7 @@ priv fn const_bake_buf(w: World, def: blood.Hash, mut types: blood.Types, elem: 
             compiler.BirConstNode.Array { items }
         }
         HeapBakeShape.Prefix { len: n } => {
+            const_bake_charge_bytes(mut out, std.u64.saturating_mul(n, CONST_BAKE_ITEM_BYTES))?
             let items: Vec<u32> = Vec.with_capacity(n)
             if is_u8 {
                 for i in 0..n { items.push(const_bake_u8_item(mut out, heap_prefix_at(h, id, i))?) }
@@ -162,7 +192,9 @@ priv fn const_bake_buf(w: World, def: blood.Hash, mut types: blood.Types, elem: 
             compiler.BirConstNode.Array { items }
         }
         HeapBakeShape.View | HeapBakeShape.DiffPrefix | HeapBakeShape.DiffBytes | HeapBakeShape.DiffOther => {
-            let n = heap_buf_len(h, v)?; let items: Vec<u32> = Vec.with_capacity(n)
+            let n = heap_buf_len(h, v)?
+            const_bake_charge_bytes(mut out, std.u64.saturating_mul(n, CONST_BAKE_ITEM_BYTES))?
+            let items: Vec<u32> = Vec.with_capacity(n)
             if is_u8 {
                 for i in 0..n { items.push(const_bake_u8_item(mut out, heap_buf_at(h, v, i)?)?) }
             } else {
@@ -437,6 +469,7 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
             (CellTyShape.Tuple { arity }, HeapBakeShape.Plain) => match heap_get(h, id)? {
                 Cell.Record { fields } => {
                     if fields.len() != arity { fail Gap { what: "const tuple arity" } }
+                    const_bake_charge_bytes(mut out, std.u64.saturating_mul(arity, CONST_BAKE_ITEM_BYTES))?
                     let items: Vec<u32> = Vec.with_capacity(arity)
                     for i in 0..arity {
                         let elem = match types.nodes[root.raw.to_u64()] {
@@ -453,6 +486,7 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                 Cell.Record { fields } => {
                     if fields.len() != len.to_u64() { fail Gap { what: "const array length" } }
                     if elem.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
+                    const_bake_charge_bytes(mut out, std.u64.saturating_mul(fields.len(), CONST_BAKE_ITEM_BYTES))?
                     // Only the root gets a flat write in LLVM. Nested arrays still
                     // charge each child so a wide aggregate cannot evade the visit cap.
                     let items = if active_len == 0 && types.nodes[elem.raw.to_u64()] is .Int { signed: false, bits: 8 } {
@@ -470,6 +504,7 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                 Cell.Record { fields } => {
                     if fields.len() != width.to_u64() { fail Gap { what: "const simd lane count" } }
                     if lane.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
+                    const_bake_charge_bytes(mut out, std.u64.saturating_mul(fields.len(), CONST_BAKE_ITEM_BYTES))?
                     compiler.BirConstNode.Array { items: [const_bake_walk_at(w, def, mut types, lane, f, h, mut active, mut out)? for f in fields] }
                 }
                 _ => fail Gap { what: "const aggregate shape" }
@@ -488,10 +523,26 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
     let _ = active.pop() ?? fail Gap { what: "const bake recursion stack underflow" }; res
 }
 
-/// Cumulative walk-entry cap for a single `const_bake_walk`, aligned with `SEQ_MAX_ITEMS`
+/// Inclusive walk-entry cap for a single `const_bake_walk` (up to `CONST_BAKE_VISIT_LIMIT`
+/// entries succeed; the next fails closed), aligned with `SEQ_MAX_ITEMS`
 /// (`compiler.MAX_SEQUENCE_ITEMS`) and LLVM's `BAKE_MAX_STEPS` (1,048,576) so flat arrays and
 /// structs of tables up to the VM/LLVM ceiling bake while exponential value graphs stay bounded.
 priv const CONST_BAKE_VISIT_LIMIT: u64 = SEQ_MAX_ITEMS
+
+/// Cumulative byte cap for variable-size allocations (nodes, strings, field/variant names,
+/// item lists, aggregate dedup keys, and ref keys) inside a `ConstBake`. Generous enough for
+/// 1M-element scalar/aggregate tables while refusing huge repeated field-name allocations.
+priv const CONST_BAKE_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const CONST_BAKE_NODE_BYTES: u64 = 64u64
+priv const CONST_BAKE_FIELD_BYTES: u64 = 32u64
+priv const CONST_BAKE_ITEM_BYTES: u64 = 4u64
+
+priv fn const_bake_charge_bytes(mut out: ConstBake, bytes: u64) fails { Gap } {
+    if bytes > CONST_BAKE_MAX_BYTES || out.bake_bytes > CONST_BAKE_MAX_BYTES - bytes {
+        fail Gap { what: "const bake byte limit" }
+    }
+    out.bake_bytes += bytes
+}
 
 /// Charges every walk entry against `CONST_BAKE_VISIT_LIMIT`; type-node digest work charges its
 /// own `EVAL_PLAN_VISIT_LIMIT` budget in `const_bake_ty_hash_inner` so a walk whose type hash
@@ -608,7 +659,7 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
     const_bake_push(mut out, move node)?
 }
 
-priv fn const_bake_rollback(mut out: ConstBake, saved_nodes: u64, saved_refs: u64, saved_refs_indexed: u64, saved_u8_len: u64, saved_unit: u32, saved_bool_false: u32, saved_bool_true: u32) {
+priv fn const_bake_rollback(mut out: ConstBake, saved_nodes: u64, saved_refs: u64, saved_refs_indexed: u64, saved_u8_len: u64, saved_unit: u32, saved_bool_false: u32, saved_bool_true: u32, saved_bytes: u64) {
     while out.nodes.len() > saved_nodes {
         let .Some(node) = out.nodes.try_pop() else { break }
         match node {
@@ -629,6 +680,7 @@ priv fn const_bake_rollback(mut out: ConstBake, saved_nodes: u64, saved_refs: u6
     out.unit_id = saved_unit
     out.bool_false = saved_bool_false
     out.bool_true = saved_bool_true
+    out.bake_bytes = saved_bytes
     if saved_u8_len == 0 { out.u8_ids = [] }
     if saved_refs_indexed > saved_refs {
         // The caller had already truncated `refs` before this walk. If nothing in the ref table
@@ -661,14 +713,30 @@ priv fn const_bake_walk(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: 
     let saved_unit = out.unit_id
     let saved_bool_false = out.bool_false
     let saved_bool_true = out.bool_true
-    errdefer const_bake_rollback(mut out, saved_nodes, saved_refs, saved_refs_indexed, saved_u8_len, saved_unit, saved_bool_false, saved_bool_true)
+    let saved_bytes = out.bake_bytes
+    errdefer const_bake_rollback(mut out, saved_nodes, saved_refs, saved_refs_indexed, saved_u8_len, saved_unit, saved_bool_false, saved_bool_true, saved_bytes)
     let saved_cells = std.mem.replace<Map<BakeCellKey, (u32, u32)>>(mut out.cells, Map.new<BakeCellKey, (u32, u32)>())
     let saved_ty = std.mem.replace<Map<u32, blood.Hash>>(mut out.ty_hashes, Map.new<u32, blood.Hash>())
     let saved_cache = std.mem.replace<Vec<Option<blood.Hash>>>(mut out.ty_cache, [])
     let saved_bad = std.mem.replace<Set<u32>>(mut out.bad_stable_tys, Set.new<u32>())
-    let saved_depth = out.max_depth; let saved_stable = out.ty_stable; let saved_visits = out.bake_visits; let saved_ty_visits = out.ty_visits
-    out.max_depth = active.len(); out.ty_stable = ty.types.nodes.len(); out.bake_visits = 0; out.ty_visits = 0
-    defer { out.cells = saved_cells; out.ty_hashes = saved_ty; out.ty_cache = saved_cache; out.bad_stable_tys = saved_bad; out.max_depth = saved_depth; out.ty_stable = saved_stable; out.bake_visits = saved_visits; out.ty_visits = saved_ty_visits }
+    let saved_depth = out.max_depth
+    let saved_stable = out.ty_stable
+    let saved_visits = out.bake_visits
+    let saved_ty_visits = out.ty_visits
+    out.max_depth = active.len()
+    out.ty_stable = ty.types.nodes.len()
+    out.bake_visits = 0
+    out.ty_visits = 0
+    defer {
+        out.cells = saved_cells
+        out.ty_hashes = saved_ty
+        out.ty_cache = saved_cache
+        out.bad_stable_tys = saved_bad
+        out.max_depth = saved_depth
+        out.ty_stable = saved_stable
+        out.bake_visits = saved_visits
+        out.ty_visits = saved_ty_visits
+    }
     let types = ty.types.clone(); let act = active.clone()
     const_bake_walk_at(w, def, mut types, ty.root, v, h, mut act, mut out)?
 }
@@ -858,8 +926,10 @@ priv fn const_layout_ref(slot: blood.SlotPath, args: Vec<blood.TyId>, types: blo
     if out.refs_indexed != out.refs.len() { const_ref_seed(mut out) }
     let ts: Vec<blood.TyTree> = if args.len() == 0 { [] } else { [const_detach_arg(types, root) for root in args] }
     let key = const_ref_key(slot, ts)
+    const_bake_charge_bytes(mut out, key.len())?
     if out.ref_index.get_cloned(key) is .Some(id) { return id }
     if out.refs.len() >= std.u32.MAX.to_u64() { fail Gap { what: "const ref table full" } }
+    const_bake_charge_bytes(mut out, CONST_BAKE_NODE_BYTES)?
     let id = out.refs.len().to_u32()
     out.refs.push(blood.UnitRef.Slot { slot: slot.clone(), type_args: move ts, evidence: [] })
     out.ref_index.insert(move key, id)
@@ -877,6 +947,7 @@ priv fn const_bake_nominal(w: World, owner: blood.Hash, mut types: blood.Types, 
         }
         (blood.DefKind.Enum { variants, type_params, .. }, Cell.Enum { variant: tag, fields: vs }) if type_params.len() == args.len() && tag.to_u64() < variants.len() => {
             let v = variants[tag.to_u64()]
+            const_bake_charge_bytes(mut out, v.name.len())?
             let (def, fields) = const_bake_fields(w, owner, mut types, slot, args, d, v.fields, vs, h, mut active, mut out)?
             compiler.BirConstNode.Enum { def, variant: v.name.clone(), fields }
         }
@@ -887,6 +958,7 @@ priv fn const_bake_nominal(w: World, owner: blood.Hash, mut types: blood.Types, 
 priv fn const_bake_fields(w: World, owner: blood.Hash, mut types: blood.Types, slot: blood.SlotPath, args: Vec<blood.TyId>, d: blood.Def, fs: Vec<blood.DefField>, vs: Vec<Val>, h: Heap, mut active: Vec<u32>, mut out: ConstBake) -> (u32, Vec<compiler.BirConstField>) fails { Gap } {
     if vs.len() != fs.len() { fail Gap { what: "const nominal field count" } }
     let def = const_layout_ref(slot, args, types, mut out)?
+    const_bake_charge_bytes(mut out, std.u64.saturating_mul(fs.len(), CONST_BAKE_FIELD_BYTES))?
     let fields: Vec<compiler.BirConstField> = Vec.with_capacity(fs.len())
     let base_len = types.nodes.len()
     defer {
@@ -900,6 +972,7 @@ priv fn const_bake_fields(w: World, owner: blood.Hash, mut types: blood.Types, s
             types.nodes.truncate(base_len)
             if out.ty_cache.len() > base_len { out.ty_cache.truncate(base_len) }
         }
+        const_bake_charge_bytes(mut out, fs[i].name.len())?
         let root = const_field_type(d, slot, fs[i].ty, args, mut types, 0)?
         fields.push(compiler.BirConstField { name: fs[i].name.clone(), value: const_bake_walk_at(w, owner, mut types, root, vs[i], h, mut active, mut out)? })
     }
