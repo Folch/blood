@@ -128,6 +128,24 @@ pub service Metal {
     /// Returns `maxTotalThreadsPerThreadgroup` for `pipe`.
     fn max_threads_per_threadgroup(pipe: gpu.ComputePipeline) -> u32 fails { gpu.Error }
 
+    /// Opens or replaces the active `MTLBinaryArchive` used to cache compute pipelines on this
+    /// scope. Pass an empty slice to start a fresh archive; non-empty slices are loaded from
+    /// serialized archive bytes (for example read via `std.sys.Fs`) and fail closed with
+    /// `gpu.Error.InvalidPipeline` (updating `last_error`, leaving any prior archive untouched)
+    /// when corrupt or incompatible with the current device or OS.
+    fn load_pipeline_cache(bytes: [u8]) fails { gpu.Error }
+
+    /// Serializes the active `MTLBinaryArchive` into owned bytes so callers can persist it via
+    /// their own storage capability (such as `std.sys.Fs`). Returns an empty `Vec<u8>` when the
+    /// cache was opened empty and no compute pipelines have been added yet; fails with
+    /// `gpu.Error.InvalidPipeline` if no cache has been opened with `load_pipeline_cache`.
+    fn save_pipeline_cache() -> Vec<u8> fails { gpu.Error }
+
+    /// Drops the cached shared staging buffer reused across `DevicePrivate` `write_buffer` and
+    /// `read_buffer` calls on this scope. Any in-flight transfer finishes safely before its
+    /// buffer is released.
+    fn clear_staging_cache()
+
     /// Returns opaque generational `(context_id, encoder_id)` for sibling Metal-backed packages
     /// (such as `gpu.mps`) encoding onto the same `MTLCommandBuffer` via `mac/metal_interop.h`.
     /// Carries no raw pointers and fails with `gpu.Error.InvalidHandle` for foreign encoders.
@@ -223,6 +241,26 @@ pub layer Live: gpu.Gpu, Metal needs { Sys } fails { gpu.Error } {
         let out: u32 = 0u32
         check_status(Sys.max_threads_per_threadgroup(ctx_id, pipe_id, mut out))?
         out
+    }
+
+    fn load_pipeline_cache(bytes: [u8]) fails { gpu.Error } {
+        if !(std.os.target() is .MacOs) { fail .NoDevice }
+        check_status(Sys.load_pipeline_cache(ctx_id, bytes))?
+    }
+
+    fn save_pipeline_cache() -> Vec<u8> fails { gpu.Error } {
+        if !(std.os.target() is .MacOs) { fail .NoDevice }
+        let snap_id: u64 = 0
+        let len: u64 = 0
+        check_status(Sys.save_pipeline_cache_begin(ctx_id, mut snap_id, mut len))?
+        if len == 0 { return [] }
+        let out: Vec<u8> = Vec.filled(len, 0)
+        check_status(Sys.save_pipeline_cache_take(ctx_id, snap_id, mut out[0..len]))?
+        out
+    }
+
+    fn clear_staging_cache() {
+        if std.os.target() is .MacOs { Sys.clear_staging_cache(ctx_id) }
     }
 
     fn encoder_ids(e: gpu.Encoder) -> (u64, u64) fails { gpu.Error } {

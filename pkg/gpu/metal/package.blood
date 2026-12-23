@@ -4,7 +4,7 @@
 ///
 /// Compute and buffer-copy only in v1 (textures and render passes fail closed with
 /// `gpu.Error.InvalidDesc`). Compiles `mac/metal_gpu.m` (ARC) on macOS and links `Foundation`
-/// and `Metal`, binding only the exact 36 `blood_gpu_metal_*` entry points. On non-Darwin
+/// and `Metal`, binding only the exact 40 `blood_gpu_metal_*` entry points. On non-Darwin
 /// targets, `Sys` calls are gated behind `@target(os: "macos")` and `std.os.target() is .MacOs`
 /// so `Live` fails closed with `gpu.Error.NoDevice` without linking Metal.
 ///
@@ -29,8 +29,12 @@ Package {
             "blood_gpu_metal_destroy_buffer",
             "blood_gpu_metal_write_buffer",
             "blood_gpu_metal_read_buffer",
+            "blood_gpu_metal_clear_staging_cache",
             "blood_gpu_metal_compile_shader",
             "blood_gpu_metal_destroy_shader",
+            "blood_gpu_metal_load_pipeline_cache",
+            "blood_gpu_metal_save_pipeline_cache_begin",
+            "blood_gpu_metal_save_pipeline_cache_take",
             "blood_gpu_metal_create_compute_pipeline",
             "blood_gpu_metal_destroy_compute_pipeline",
             "blood_gpu_metal_max_threads_per_threadgroup",

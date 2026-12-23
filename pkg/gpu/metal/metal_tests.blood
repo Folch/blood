@@ -379,3 +379,208 @@ test "cross-issuer handles fail on borrow, trap on unwrap, and destroy_device ha
     } catch { e => Result.Err(e) }
     check_live_result(res)
 }
+
+
+priv fn run_add_mask(pipe: gpu.ComputePipeline, src: gpu.Buffer, dst: gpu.Buffer, byte_len: u64) needs { gpu.Gpu, Metal } fails { gpu.Error } {
+    let count: u32 = (byte_len / 4).to_u32()
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let b_err: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut bgb, 0, src, 0, byte_len)?
+        gpu.Gpu.bind_buffer(mut bgb, 1, dst, 0, byte_len)?
+        .None
+    } catch { e => .Some(e) }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+    if b_err is .Some(e) { fail e }
+
+    let param: Vec<u8> = Vec.with_capacity(4)
+    param.push_u32_le(count)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let cp = gpu.Gpu.begin_compute(move enc)?
+    let c_err: Option<gpu.Error> = try {
+        gpu.Gpu.set_compute_pipeline(mut cp, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut cp, 0, bg)?
+        Metal.set_bytes(mut cp, 2, param.view_of())?
+        let groups: u32 = (count + 255) / 256
+        Metal.dispatch_threadgroups(mut cp, groups, 1, 1, 256, 1, 1)?
+        .None
+    } catch { e => .Some(e) }
+    let enc2 = gpu.Gpu.end_compute(move cp)?
+    if c_err is .Some(e) {
+        gpu.Gpu.discard_encoder(move enc2)
+        fail e
+    }
+    let fence = gpu.Gpu.submit(move gpu.Gpu.finish(move enc2)?)?
+    gpu.Gpu.wait_fence(fence)?
+}
+
+priv fn make_pattern(byte_len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+    let i: u64 = 0
+    while i < byte_len {
+        let v: u8 = ((i * 31 + seed.to_u64() * 17 + (i >> 8)) & 255).to_u8()
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn check_add_mask_output(src: [u8], got: [u8]) needs { std.r#test.Asserts } {
+    assert src.len() == got.len()
+    let mask: [u8; 4] = [0x34, 0x12, 0x5A, 0xA5]
+    let i: u64 = 0
+    while i < src.len() {
+        assert got[i] == (src[i] ^ mask[i & 3])
+        i += 1
+    }
+}
+
+test "pipeline binary cache round-trips across fresh Live scopes and executes cleanly" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        let msl = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void add_mask(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < count) { dst[i] = src[i] ^ 0xA55A1234u; } }\n"
+        let empty: [u8; 0] = []
+
+        let saved: Vec<u8> = provide { Sys, Live } {
+            Metal.load_pipeline_cache(empty)?
+            let initial = Metal.save_pipeline_cache()?
+            assert initial.len() == 0
+
+            let sh = gpu.Gpu.compile_shader(.Msl, msl)?
+            defer gpu.Gpu.destroy_shader(move sh)
+            let pipe = gpu.Gpu.create_compute_pipeline(sh, "add_mask")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            let pipe_again = gpu.Gpu.create_compute_pipeline(sh, "add_mask")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe_again)
+
+            let first_save = Metal.save_pipeline_cache()?
+            // Saving twice without adding new pipelines succeeds without re-reading an unlinked file.
+            let second_save = Metal.save_pipeline_cache()?
+            assert first_save.len() == second_save.len()
+            first_save
+        }
+        assert saved.len() > 0
+
+        provide { Sys, Live } {
+            Metal.load_pipeline_cache(saved.view_of())?
+            let resaved = Metal.save_pipeline_cache()?
+            assert resaved.len() == saved.len()
+
+            let sh = gpu.Gpu.compile_shader(.Msl, msl)?
+            defer gpu.Gpu.destroy_shader(move sh)
+            let pipe = gpu.Gpu.create_compute_pipeline(sh, "add_mask")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            let nbytes: u64 = 1024
+            let input = make_pattern(nbytes, 7)
+            let src = make_buf(nbytes, BUF_RW, .HostVisible)?
+            defer gpu.Gpu.destroy_buffer(move src)
+            let dst = make_buf(nbytes, BUF_RW, .HostVisible)?
+            defer gpu.Gpu.destroy_buffer(move dst)
+            gpu.Gpu.write_buffer(mut src, 0, input.view_of())?
+
+            run_add_mask(pipe, src, dst, nbytes)?
+            let got = read_vec(dst, 0, nbytes)?
+            check_add_mask_output(input.view_of(), got.view_of())
+
+            // Adding a second kernel to a loaded archive and saving again merges cleanly.
+            let msl2 = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void add_one(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = x[i] + 1u; }\n"
+            let sh2 = gpu.Gpu.compile_shader(.Msl, msl2)?
+            defer gpu.Gpu.destroy_shader(move sh2)
+            let pipe2 = gpu.Gpu.create_compute_pipeline(sh2, "add_one")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe2)
+            let merged = Metal.save_pipeline_cache()?
+            assert merged.len() > saved.len()
+            let merged_again = Metal.save_pipeline_cache()?
+            assert merged_again.len() == merged.len()
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    check_live_result(res)
+}
+
+test "pipeline cache fails closed before load and on corrupt bytes, then recovers" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { Sys, Live } {
+            assert (try Metal.save_pipeline_cache()) is .Err(.InvalidPipeline)
+            assert Metal.last_error().len() > 0
+
+            assert (try Metal.load_pipeline_cache(b"corrupt")) is .Err(.InvalidPipeline)
+            assert Metal.last_error().len() > 0
+
+            let empty: [u8; 0] = []
+            Metal.load_pipeline_cache(empty)?
+            let sh = gpu.Gpu.compile_shader(.Msl, b"#include <metal_stdlib>\nusing namespace metal;\nkernel void id_k(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = x[i] + 1u; }\n")?
+            defer gpu.Gpu.destroy_shader(move sh)
+            let pipe = gpu.Gpu.create_compute_pipeline(sh, "id_k")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            // Failed load leaves the existing valid archive intact.
+            assert (try Metal.load_pipeline_cache(b"not-a-metal-archive")) is .Err(.InvalidPipeline)
+            assert Metal.last_error().len() > 0
+            let kept = Metal.save_pipeline_cache()?
+            assert kept.len() > 0
+
+            // Resetting to an empty archive clears the cached entries cleanly.
+            Metal.load_pipeline_cache(empty)?
+            assert Metal.save_pipeline_cache()?.len() == 0
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    check_live_result(res)
+}
+
+test "DevicePrivate staging reuse and clear_staging_cache match bit-for-bit across sizes" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { Sys, Live } {
+            // Clearing before any DevicePrivate transfer is a safe no-op.
+            Metal.clear_staging_cache()
+
+            let msl = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void add_mask(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < count) { dst[i] = src[i] ^ 0xA55A1234u; } }\n"
+            let sh = gpu.Gpu.compile_shader(.Msl, msl)?
+            defer gpu.Gpu.destroy_shader(move sh)
+            let pipe = gpu.Gpu.create_compute_pipeline(sh, "add_mask")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            let sizes: [u64; 5] = [4, 65536, 4194304, 65536, 4]
+            let idx: u64 = 0
+            while idx < sizes.len() {
+                let sz = sizes[idx]
+                let input = make_pattern(sz, (idx + 1).to_u8())
+                let src = make_buf(sz, BUF_RW, .DevicePrivate)?
+                defer gpu.Gpu.destroy_buffer(move src)
+                let dst = make_buf(sz, BUF_RW, .DevicePrivate)?
+                defer gpu.Gpu.destroy_buffer(move dst)
+
+                gpu.Gpu.write_buffer(mut src, 0, input.view_of())?
+                run_add_mask(pipe, src, dst, sz)?
+                let got = read_vec(dst, 0, sz)?
+                check_add_mask_output(input.view_of(), got.view_of())
+
+                if idx == 2 {
+                    Metal.clear_staging_cache()
+                }
+                idx += 1
+            }
+
+            // Non-zero offset round-trip after clearing the staging cache.
+            let sub = make_pattern(256, 99)
+            let big = make_buf(512, BUF_RW, .DevicePrivate)?
+            defer gpu.Gpu.destroy_buffer(move big)
+            gpu.Gpu.write_buffer(mut big, 128, sub.view_of())?
+            let got_sub = read_vec(big, 128, 256)?
+            let j: u64 = 0
+            while j < sub.len() {
+                assert got_sub[j] == sub[j]
+                j += 1
+            }
+            Metal.clear_staging_cache()
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    check_live_result(res)
+}

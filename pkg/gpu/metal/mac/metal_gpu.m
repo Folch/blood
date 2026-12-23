@@ -3,21 +3,27 @@
  * Maintains isolated, ARC-refcounted device contexts with generation-tagged 64-bit slot handles
  * (bit 63 always clear, never 0) so stale or forged IDs fail closed without dereferencing raw
  * pointers. Each context serializes mutations with a `pthread_mutex_t`; `wait_fence`, shader
- * compilation, pipeline creation, and `DevicePrivate` staging waits release the lock before
- * blocking. Completed fence prefixes drain into `completed_through` so long-running contexts do
- * not accumulate completed `BloodMetalFence` or `MTLCommandBuffer` objects.
+ * compilation, pipeline creation, `MTLBinaryArchive` I/O, and `DevicePrivate` staging waits
+ * release `lock` before blocking. `archive_lock` serializes `MTLBinaryArchive` reads, additions,
+ * and serialization and is never nested with `lock`. Completed fence prefixes drain into
+ * `completed_through` so long-running contexts do not accumulate completed `BloodMetalFence` or
+ * `MTLCommandBuffer` objects.
  */
 #include "metal_interop.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define HANDLE_INDEX_BITS 24u
 #define HANDLE_INDEX_MASK ((1ULL << HANDLE_INDEX_BITS) - 1ULL)
@@ -37,6 +43,9 @@
 #define METAL_TG_MEM_ALIGN  16ULL
 #define METAL_DEFAULT_TG_X  256u
 #define METAL_ERR_CAP       1024u
+
+#define METAL_MIN_CACHED_STAGE_BYTES (64ULL * 1024ULL)
+#define METAL_MAX_CACHED_STAGE_BYTES (64ULL * 1024ULL * 1024ULL)
 
 #define ENC_OPEN     1u
 #define ENC_COMPUTE  2u
@@ -167,6 +176,8 @@ typedef struct {
 @public
     pthread_mutex_t lock;
     bool lock_init;
+    pthread_mutex_t archive_lock;
+    bool archive_lock_init;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     uint64_t device_gen;
@@ -174,6 +185,21 @@ typedef struct {
     uint64_t next_serial;
     uint64_t completed_through;
     bool supports_nonuniform_tg;
+
+    id<MTLBuffer> stage_buf;
+    uint64_t stage_cap;
+    bool stage_in_use;
+
+    id<MTLBinaryArchive> binary_archive;
+    /* Last loaded or serialized bytes for `binary_archive`. Metal's `serializeToURL:` attempts to
+     * copy from its prior URL when an archive has no new entries; keeping the latest immutable
+     * snapshot lets us unlink every temporary file immediately while still supporting repeated
+     * `save_pipeline_cache` calls and no-op saves after `load_pipeline_cache`. */
+    NSData *archive_saved;
+    uint64_t archive_seq;
+    uint64_t archive_saved_seq;
+    ObjSlot *archive_blobs;
+    size_t archive_blobs_cap;
 
     BufferSlot *buffers;
     size_t buffers_cap;
@@ -239,9 +265,19 @@ static void encoder_clear(EncoderSlot *e) {
         for (size_t i = 0; i < fences_len; ++i) release_bridged(&fences[i].obj);
         free(fences);
         free(failed_serials);
+        for (size_t i = 0; i < archive_blobs_cap; ++i) release_bridged(&archive_blobs[i].obj);
+        free(archive_blobs);
+        binary_archive = nil;
+        archive_saved = nil;
+        archive_seq = 0ULL;
+        archive_saved_seq = 0ULL;
+        stage_buf = nil;
+        stage_cap = 0ULL;
+        stage_in_use = false;
         queue = nil;
         device = nil;
     }
+    if (archive_lock_init) pthread_mutex_destroy(&archive_lock);
     if (lock_init) pthread_mutex_destroy(&lock);
 }
 @end
@@ -425,6 +461,8 @@ int32_t blood_gpu_metal_create_device(uint64_t *out_ctx) {
         if (!ctx) return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
         if (pthread_mutex_init(&ctx->lock, NULL) != 0) return BLOOD_GPU_METAL_ERR_NO_DEVICE;
         ctx->lock_init = true;
+        if (pthread_mutex_init(&ctx->archive_lock, NULL) != 0) return BLOOD_GPU_METAL_ERR_NO_DEVICE;
+        ctx->archive_lock_init = true;
         ctx->device = dev;
         ctx->queue = q;
         ctx->device_gen = 1ULL;
@@ -539,6 +577,25 @@ void blood_gpu_metal_destroy_buffer(uint64_t ctx_id, uint64_t buf_id) {
     }
 }
 
+static uint64_t next_stage_cap(uint64_t len, uint64_t limit) {
+    uint64_t cap = METAL_MIN_CACHED_STAGE_BYTES;
+    while (cap < len && cap < limit) {
+        if (cap > limit / 2ULL) return limit;
+        cap *= 2ULL;
+    }
+    return (cap > limit) ? limit : cap;
+}
+
+void blood_gpu_metal_clear_staging_cache(uint64_t ctx_id) {
+    @autoreleasepool {
+        BloodMetalCtx *ctx = ctx_lock(ctx_id);
+        if (!ctx) return;
+        ctx->stage_buf = nil;
+        ctx->stage_cap = 0ULL;
+        pthread_mutex_unlock(&ctx->lock);
+    }
+}
+
 /* Transfers `len` bytes between `host_ptr` and `buf` at `offset` (used by write/read_buffer). */
 static int32_t transfer_buffer(
     uint64_t ctx_id,
@@ -564,17 +621,55 @@ static int32_t transfer_buffer(
 
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)s->obj;
         if (s->memory == METAL_MEM_DEVICE_PRIVATE) {
-            id<MTLBuffer> stage = is_write
-                ? [ctx->device newBufferWithBytes:host_ptr length:(NSUInteger)len options:MTLResourceStorageModeShared]
-                : [ctx->device newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
-            if (!stage) {
-                ctx_set_err(ctx, is_write ? "staging buffer allocation failed in write_buffer" : "staging buffer allocation failed in read_buffer");
+            uint64_t max_buf = (uint64_t)ctx->device.maxBufferLength;
+            uint64_t cache_limit = (max_buf < METAL_MAX_CACHED_STAGE_BYTES)
+                ? max_buf
+                : METAL_MAX_CACHED_STAGE_BYTES;
+            id<MTLBuffer> stage = nil;
+            bool used_cached = false;
+
+            if (!ctx->stage_in_use && len <= cache_limit) {
+                if (!ctx->stage_buf || ctx->stage_cap < len) {
+                    uint64_t cap = next_stage_cap(len, cache_limit);
+                    ctx->stage_buf = nil;
+                    ctx->stage_cap = 0ULL;
+                    id<MTLBuffer> fresh = [ctx->device newBufferWithLength:(NSUInteger)cap
+                                                                   options:MTLResourceStorageModeShared];
+                    if (!fresh) {
+                        ctx_set_err(ctx, is_write ? "staging buffer allocation failed in write_buffer" : "staging buffer allocation failed in read_buffer");
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+                    }
+                    ctx->stage_buf = fresh;
+                    ctx->stage_cap = cap;
+                }
+                stage = ctx->stage_buf;
+                ctx->stage_in_use = true;
+                used_cached = true;
+            } else {
+                stage = [ctx->device newBufferWithLength:(NSUInteger)len
+                                                 options:MTLResourceStorageModeShared];
+                if (!stage) {
+                    ctx_set_err(ctx, is_write ? "staging buffer allocation failed in write_buffer" : "staging buffer allocation failed in read_buffer");
+                    pthread_mutex_unlock(&ctx->lock);
+                    return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+                }
+            }
+
+            void *stage_ptr = stage.contents;
+            if (!stage_ptr) {
+                if (used_cached) ctx->stage_in_use = false;
+                ctx_set_err(ctx, "staging buffer contents was nil");
                 pthread_mutex_unlock(&ctx->lock);
                 return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+            }
+            if (is_write) {
+                memcpy(stage_ptr, host_ptr, (size_t)len);
             }
             id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
             id<MTLBlitCommandEncoder> blit = cmd ? [cmd blitCommandEncoder] : nil;
             if (!blit) {
+                if (used_cached) ctx->stage_in_use = false;
                 ctx_set_err(ctx, is_write ? "failed to create staging blit encoder in write_buffer" : "failed to create staging blit encoder in read_buffer");
                 pthread_mutex_unlock(&ctx->lock);
                 return BLOOD_GPU_METAL_ERR_ENCODER_FAILED;
@@ -587,13 +682,21 @@ static int32_t transfer_buffer(
             [blit endEncoding];
             [cmd commit];
             pthread_mutex_unlock(&ctx->lock);
+
             [cmd waitUntilCompleted];
-            if (cmd.status != MTLCommandBufferStatusCompleted) {
-                ctx_set_nserr_unlocked(ctx, is_write ? "write_buffer staging blit failed" : "read_buffer staging blit failed", cmd.error);
-                return BLOOD_GPU_METAL_ERR_SUBMIT_FAILED;
+            bool ok = (cmd.status == MTLCommandBufferStatusCompleted);
+            if (ok && !is_write) {
+                memcpy(host_ptr, stage_ptr, (size_t)len);
             }
-            if (!is_write) memcpy(host_ptr, stage.contents, (size_t)len);
-            return BLOOD_GPU_METAL_OK;
+            if (used_cached || !ok) {
+                pthread_mutex_lock(&ctx->lock);
+                if (used_cached) ctx->stage_in_use = false;
+                if (!ok) {
+                    ctx_set_nserr(ctx, is_write ? "write_buffer staging blit failed" : "read_buffer staging blit failed", cmd.error);
+                }
+                pthread_mutex_unlock(&ctx->lock);
+            }
+            return ok ? BLOOD_GPU_METAL_OK : BLOOD_GPU_METAL_ERR_SUBMIT_FAILED;
         }
 
         void *contents = buf.contents;
@@ -708,6 +811,287 @@ void blood_gpu_metal_destroy_shader(uint64_t ctx_id, uint64_t shader_id) {
     destroy_obj_table(ctx_id, shader_id, false);
 }
 
+static char *make_temp_path(const char *dir, const char *leaf) {
+    if (!dir || dir[0] == '\0' || !leaf) return NULL;
+    size_t dlen = strlen(dir);
+    size_t llen = strlen(leaf);
+    bool need_sep = (dir[dlen - 1u] != '/');
+    size_t extra = (need_sep ? 1u : 0u) + llen + 1u;
+    if (dlen > SIZE_MAX - extra) return NULL;
+    char *out = (char *)malloc(dlen + extra);
+    if (!out) return NULL;
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (need_sep) out[pos++] = '/';
+    memcpy(out + pos, leaf, llen + 1u);
+    return out;
+}
+
+static bool write_all_fd(int fd, const uint8_t *bytes, size_t len) {
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = write(fd, bytes + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static NSData *read_regular_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return nil;
+    }
+    uint64_t total = (uint64_t)st.st_size;
+    if (total == 0ULL) {
+        close(fd);
+        return [NSData data];
+    }
+    if (total > (uint64_t)SIZE_MAX) {
+        close(fd);
+        return nil;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)total);
+    if (!buf) {
+        close(fd);
+        return nil;
+    }
+    size_t got = 0u;
+    while (got < (size_t)total) {
+        ssize_t n = read(fd, buf + got, (size_t)total - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return nil;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            return nil;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    return [NSData dataWithBytesNoCopy:buf length:got freeWhenDone:YES];
+}
+
+int32_t blood_gpu_metal_load_pipeline_cache(uint64_t ctx_id, const uint8_t *bytes, uint64_t len) {
+    if (len > 0ULL && !bytes) return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+    @autoreleasepool {
+        BloodMetalCtx *ctx = ctx_acquire(ctx_id);
+        if (!ctx) return BLOOD_GPU_METAL_ERR_INVALID_HANDLE;
+
+        NSError *err = nil;
+        id<MTLBinaryArchive> archive = nil;
+        if (len == 0ULL) {
+            MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+            desc.url = nil;
+            archive = [ctx->device newBinaryArchiveWithDescriptor:desc error:&err];
+            if (!archive) {
+                ctx_set_nserr_unlocked(ctx, "failed to create empty pipeline cache", err);
+                return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+            }
+        } else {
+            NSString *tmp_root = NSTemporaryDirectory();
+            const char *root_fs = (tmp_root && tmp_root.length > 0u) ? tmp_root.fileSystemRepresentation : NULL;
+            char *tmp_path = make_temp_path(root_fs, "blood-metal-cache-XXXXXX.metallib");
+            if (!tmp_path) {
+                ctx_set_err_unlocked(ctx, "failed to build temporary path for pipeline cache");
+                return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+            }
+            int fd = mkstemps(tmp_path, 9);
+            if (fd < 0) {
+                free(tmp_path);
+                ctx_set_err_unlocked(ctx, "failed to create temporary file for pipeline cache");
+                return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+            }
+            bool wrote = write_all_fd(fd, bytes, (size_t)len);
+            int close_rc = close(fd);
+            if (!wrote || close_rc != 0) {
+                unlink(tmp_path);
+                free(tmp_path);
+                ctx_set_err_unlocked(ctx, "failed to write pipeline cache bytes to temporary file");
+                return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+            }
+            NSURL *url = [NSURL fileURLWithFileSystemRepresentation:tmp_path isDirectory:NO relativeToURL:nil];
+            if (url) {
+                MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+                desc.url = url;
+                archive = [ctx->device newBinaryArchiveWithDescriptor:desc error:&err];
+            }
+            unlink(tmp_path);
+            free(tmp_path);
+            if (!archive) {
+                ctx_set_nserr_unlocked(ctx, "pipeline cache load failed", err);
+                return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+            }
+        }
+
+        NSData *seed = (len == 0ULL)
+            ? [NSData data]
+            : [NSData dataWithBytes:bytes length:(size_t)len];
+        if (!seed) {
+            ctx_set_err_unlocked(ctx, "failed to retain pipeline cache snapshot");
+            return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+        }
+
+        pthread_mutex_lock(&ctx->lock);
+        id<MTLBinaryArchive> prev = ctx->binary_archive;
+        NSData *prev_saved = ctx->archive_saved;
+        ctx->binary_archive = archive;
+        ctx->archive_saved = seed;
+        ctx->archive_seq++;
+        ctx->archive_saved_seq = ctx->archive_seq;
+        pthread_mutex_unlock(&ctx->lock);
+        (void)prev;
+        (void)prev_saved;
+        return BLOOD_GPU_METAL_OK;
+    }
+}
+
+static int32_t store_archive_blob(BloodMetalCtx *ctx, NSData *data, uint64_t *out_snap_id, uint64_t *out_len) {
+    uint64_t n = (uint64_t)data.length;
+    if (n == 0ULL) return BLOOD_GPU_METAL_OK;
+    pthread_mutex_lock(&ctx->lock);
+    int32_t rc = insert_obj_slot(&ctx->archive_blobs, &ctx->archive_blobs_cap, &ctx->next_gen, data, out_snap_id);
+    pthread_mutex_unlock(&ctx->lock);
+    if (rc == BLOOD_GPU_METAL_OK) *out_len = n;
+    return rc;
+}
+
+int32_t blood_gpu_metal_save_pipeline_cache_begin(uint64_t ctx_id, uint64_t *out_snap_id, uint64_t *out_len) {
+    if (!out_snap_id || !out_len) return BLOOD_GPU_METAL_ERR_INVALID_DESC;
+    *out_snap_id = 0ULL;
+    *out_len = 0ULL;
+    @autoreleasepool {
+        BloodMetalCtx *ctx = ctx_acquire(ctx_id);
+        if (!ctx) return BLOOD_GPU_METAL_ERR_INVALID_HANDLE;
+
+        pthread_mutex_lock(&ctx->lock);
+        id<MTLBinaryArchive> archive = ctx->binary_archive;
+        NSData *saved = ctx->archive_saved;
+        uint64_t seq = ctx->archive_seq;
+        uint64_t saved_seq = ctx->archive_saved_seq;
+        pthread_mutex_unlock(&ctx->lock);
+        if (!archive) {
+            ctx_set_err_unlocked(ctx, "no pipeline cache loaded");
+            return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+        }
+        if (saved && seq == saved_seq) {
+            return store_archive_blob(ctx, saved, out_snap_id, out_len);
+        }
+
+        NSString *tmp_root = NSTemporaryDirectory();
+        const char *root_fs = (tmp_root && tmp_root.length > 0u) ? tmp_root.fileSystemRepresentation : NULL;
+        char *dir_path = make_temp_path(root_fs, "blood-metal-cache-XXXXXX");
+        if (!dir_path) {
+            ctx_set_err_unlocked(ctx, "failed to build temporary directory path for pipeline cache");
+            return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+        }
+        if (!mkdtemp(dir_path)) {
+            free(dir_path);
+            ctx_set_err_unlocked(ctx, "failed to create temporary directory for pipeline cache");
+            return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+        }
+        char *file_path = make_temp_path(dir_path, "archive.metallib");
+        if (!file_path) {
+            rmdir(dir_path);
+            free(dir_path);
+            ctx_set_err_unlocked(ctx, "failed to build archive path for pipeline cache");
+            return BLOOD_GPU_METAL_ERR_OUT_OF_MEMORY;
+        }
+
+        NSError *err = nil;
+        BOOL ok = NO;
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:file_path isDirectory:NO relativeToURL:nil];
+        if (url) {
+            pthread_mutex_lock(&ctx->archive_lock);
+            ok = [archive serializeToURL:url error:&err];
+            pthread_mutex_unlock(&ctx->archive_lock);
+        }
+        NSData *data = ok ? read_regular_file(file_path) : nil;
+
+        unlink(file_path);
+        if (rmdir(dir_path) != 0) {
+            NSURL *dir_url = [NSURL fileURLWithFileSystemRepresentation:dir_path isDirectory:YES relativeToURL:nil];
+            if (dir_url) {
+                [[NSFileManager defaultManager] removeItemAtURL:dir_url error:nil];
+            }
+        }
+        free(file_path);
+        free(dir_path);
+
+        if (ok) {
+            if (!data) {
+                ctx_set_err_unlocked(ctx, "failed to read serialized pipeline cache");
+                return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+            }
+            pthread_mutex_lock(&ctx->lock);
+            NSData *prev_saved = nil;
+            if (ctx->binary_archive == archive && seq > ctx->archive_saved_seq) {
+                prev_saved = ctx->archive_saved;
+                ctx->archive_saved = data;
+                ctx->archive_saved_seq = seq;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            (void)prev_saved;
+            return store_archive_blob(ctx, data, out_snap_id, out_len);
+        }
+
+        /* When a concurrent miss race adds an already-present pipeline, Metal keeps the archive
+         * clean and fails `serializeToURL:` with `NSFileNoSuchFileError` while trying to copy
+         * from the already-unlinked backing URL. Reuse the latest saved snapshot in that case. */
+        bool unchanged = (err && [err.domain isEqualToString:NSCocoaErrorDomain]
+            && err.code == NSFileNoSuchFileError);
+        if (unchanged && saved) {
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->binary_archive == archive && ctx->archive_saved) {
+                data = ctx->archive_saved;
+                if (seq > ctx->archive_saved_seq) ctx->archive_saved_seq = seq;
+            } else {
+                data = saved;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            return store_archive_blob(ctx, data, out_snap_id, out_len);
+        }
+
+        ctx_set_nserr_unlocked(ctx, "pipeline cache serialization failed", err);
+        return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
+    }
+}
+
+int32_t blood_gpu_metal_save_pipeline_cache_take(uint64_t ctx_id, uint64_t snap_id, uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        BloodMetalCtx *ctx = ctx_lock(ctx_id);
+        if (!ctx) return BLOOD_GPU_METAL_ERR_INVALID_HANDLE;
+        ObjSlot *s = find_obj(ctx->archive_blobs, ctx->archive_blobs_cap, snap_id);
+        if (!s) {
+            pthread_mutex_unlock(&ctx->lock);
+            return BLOOD_GPU_METAL_ERR_INVALID_HANDLE;
+        }
+        NSData *data = (__bridge_transfer NSData *)s->obj;
+        s->obj = NULL;
+        s->head.live = false;
+        pthread_mutex_unlock(&ctx->lock);
+
+        if ((uint64_t)data.length != cap || (cap > 0ULL && !out)) {
+            return BLOOD_GPU_METAL_ERR_INVALID_DESC;
+        }
+        if (cap > 0ULL) {
+            memcpy(out, data.bytes, (size_t)cap);
+        }
+        return BLOOD_GPU_METAL_OK;
+    }
+}
+
 int32_t blood_gpu_metal_create_compute_pipeline(
     uint64_t ctx_id, uint64_t shader_id, const uint8_t *entry, uint64_t entry_len, uint64_t *out_id
 ) {
@@ -725,6 +1109,7 @@ int32_t blood_gpu_metal_create_compute_pipeline(
         pthread_mutex_lock(&ctx->lock);
         ObjSlot *sh = find_obj(ctx->shaders, ctx->shaders_cap, shader_id);
         id<MTLLibrary> lib = sh ? (__bridge id<MTLLibrary>)sh->obj : nil;
+        id<MTLBinaryArchive> archive = ctx->binary_archive;
         pthread_mutex_unlock(&ctx->lock);
         if (!lib) return BLOOD_GPU_METAL_ERR_INVALID_HANDLE;
 
@@ -734,7 +1119,39 @@ int32_t blood_gpu_metal_create_compute_pipeline(
             return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;
         }
         NSError *err = nil;
-        id<MTLComputePipelineState> pso = [ctx->device newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLComputePipelineState> pso = nil;
+        if (archive) {
+            MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+            desc.computeFunction = fn;
+            desc.binaryArchives = @[archive];
+            NSError *miss_err = nil;
+            pthread_mutex_lock(&ctx->archive_lock);
+            pso = [ctx->device newComputePipelineStateWithDescriptor:desc
+                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                          reflection:nil
+                                                               error:&miss_err];
+            pthread_mutex_unlock(&ctx->archive_lock);
+            if (!pso) {
+                desc.binaryArchives = nil;
+                pso = [ctx->device newComputePipelineStateWithDescriptor:desc
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&err];
+                if (pso) {
+                    NSError *add_err = nil;
+                    pthread_mutex_lock(&ctx->archive_lock);
+                    BOOL added = [archive addComputePipelineFunctionsWithDescriptor:desc error:&add_err];
+                    pthread_mutex_unlock(&ctx->archive_lock);
+                    if (added) {
+                        pthread_mutex_lock(&ctx->lock);
+                        if (ctx->binary_archive == archive) ctx->archive_seq++;
+                        pthread_mutex_unlock(&ctx->lock);
+                    }
+                }
+            }
+        } else {
+            pso = [ctx->device newComputePipelineStateWithFunction:fn error:&err];
+        }
         if (!pso) {
             ctx_set_nserr_unlocked(ctx, "compute pipeline creation failed", err);
             return BLOOD_GPU_METAL_ERR_INVALID_PIPELINE;

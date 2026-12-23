@@ -52,9 +52,25 @@ with a fresh `gpu.HostIssuer` and releases it when the scope exits.
 - **Shaders:** `compile_shader` accepts `.Msl` (compiled with `MTLMathModeSafe` on macOS 15+,
   `fastMathEnabled = NO` on earlier releases, and `MTLLanguageVersion3_1` on macOS 14+) and
   `.Metallib`. Other `ShaderFormat` variants fail closed with `gpu.Error.InvalidShader`.
-- **Private buffers:** `MemoryHint.DevicePrivate` maps to `MTLResourceStorageModePrivate`;
-  `write_buffer` and `read_buffer` use a transient shared staging blit. `HostVisible` and
-  `Readback` map to `MTLResourceStorageModeShared`.
+- **Pipeline binary cache:** call `Metal.load_pipeline_cache([])` to attach a fresh
+  `MTLBinaryArchive` (or pass previously saved bytes read via `std.sys.Fs` without giving
+  `gpu.metal` filesystem paths). While attached, `create_compute_pipeline` checks the archive first
+  and records newly compiled compute pipelines on miss. Call `Metal.save_pipeline_cache()` to
+  serialize the archive back to `Vec<u8>` (returns an empty `Vec<u8>` when no pipelines have been
+  added to a freshly opened archive, and fails with `gpu.Error.InvalidPipeline` when no cache is
+  loaded). Corrupt or incompatible cache bytes fail closed with `gpu.Error.InvalidPipeline` and
+  populate `Metal.last_error()` while leaving any prior archive intact. Because Apple's
+  `MTLBinaryArchive` API only accepts file URLs, `load_pipeline_cache` and `save_pipeline_cache`
+  stage bytes through exclusive private temporary files in `NSTemporaryDirectory()` and unlink
+  them immediately on both success and failure.
+- **Private buffers:** `MemoryHint.DevicePrivate` maps to `MTLResourceStorageModePrivate`.
+  `write_buffer` and `read_buffer` automatically reuse a cached `MTLResourceStorageModeShared`
+  staging buffer per context (power-of-two capacity from 64 KiB up to `min(64 MiB, maxBufferLength)`)
+  to avoid per-call allocation overhead. Transfers above 64 MiB or overlapping concurrent calls
+  use a one-shot shared staging buffer instead of blocking or pinning extra memory. Call
+  `Metal.clear_staging_cache()` to drop the cached staging buffer explicitly; any in-flight
+  transfer finishes safely first. `HostVisible` and `Readback` map to
+  `MTLResourceStorageModeShared`.
 - **Platform support:** `package.blood` compiles `mac/metal_gpu.m` (ARC) and links `Foundation`
   and `Metal` on macOS only. On non-Darwin targets, `Sys` calls are gated behind
   `@target(os: "macos")` and `std.os.target() is .MacOs`, so `Live` fails closed with
@@ -64,7 +80,7 @@ with a fresh `gpu.HostIssuer` and releases it when the scope exits.
 
 - **Trusted native code (`allow_ffi: true`):** `mac/metal_gpu.m` and Apple's Metal framework run
   as native code with host process privileges. `pkg/gpu/metal` declares `caps: []`, uses zero
-  `std.Unsafe`, and restricts `ffi.symbols` to the exact 36 `blood_gpu_metal_*` entry points.
+  `std.Unsafe`, and restricts `ffi.symbols` to the exact 40 `blood_gpu_metal_*` entry points.
 - **No raw pointers in Blood:** handles across FFI are opaque generation-tagged 64-bit slot IDs
   (with bit 63 clear, never colliding with `Gpu.Sim`). Stale or unknown IDs fail closed with
   `gpu.Error.InvalidHandle`. Passing a `move`-consumed handle into another `Live` scope traps;

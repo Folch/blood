@@ -29,10 +29,18 @@ pub shareable extern service Sys {
         "blood_gpu_metal_write_buffer"
     priv fn read_buffer(ctx_id: u64, buf_id: u64, offset: u64, mut dst: [u8]) -> i32 =
         "blood_gpu_metal_read_buffer"
+    priv fn clear_staging_cache(ctx_id: u64) = "blood_gpu_metal_clear_staging_cache"
 
     priv fn compile_shader(ctx_id: u64, format: u32, bytes: [u8], mut out_id: u64) -> i32 =
         "blood_gpu_metal_compile_shader"
     priv fn destroy_shader(ctx_id: u64, shader_id: u64) = "blood_gpu_metal_destroy_shader"
+
+    priv fn load_pipeline_cache(ctx_id: u64, bytes: [u8]) -> i32 =
+        "blood_gpu_metal_load_pipeline_cache"
+    priv fn save_pipeline_cache_begin(ctx_id: u64, mut out_snap_id: u64, mut out_len: u64) -> i32 =
+        "blood_gpu_metal_save_pipeline_cache_begin"
+    priv fn save_pipeline_cache_take(ctx_id: u64, snap_id: u64, mut out: [u8]) -> i32 =
+        "blood_gpu_metal_save_pipeline_cache_take"
 
     priv fn create_compute_pipeline(ctx_id: u64, shader_id: u64, entry: [u8], mut out_id: u64) -> i32 =
         "blood_gpu_metal_create_compute_pipeline"
