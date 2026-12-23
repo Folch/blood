@@ -97,31 +97,49 @@ priv fn block_skip_from_brace(c: ParseCursor, start: u64, n: u64) -> Option<u64>
     }
 }
 
-/// Skip a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
-/// returning the index after `)`; shared by `$(...)` quote splices, `if`-condition lookahead, and
-/// attribute lookahead in [[skip_attrs_at]].
+/// Outcome of scanning a balanced parenthesized group starting at `(`.
+@derive(Copy)
+priv enum ExprParenScan {
+    Matched { next: u64 }
+    Stopped { at: u64 }
+}
+
+/// Scan a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning `Matched { next }` (one past `)`) or `Stopped { at }` (the furthest scanned index on
+/// mismatch, EOF, or nesting depth `>= 128`); shared by [[block_skip_expr_parens_in]] and attribute
+/// lookahead in [[skip_attrs_at]] so failed scans stay linear without blinding the remaining tokens.
 @overflow(wrap)
-priv fn block_skip_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> Option<u64> {
+priv fn block_scan_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> ExprParenScan {
     let bound = if n < tokens.len() { n } else { tokens.len() }
-    if open_idx >= bound || !(tokens[open_idx].kind is Tok.Punct { p: Punct.LParen }) { return .None }
-    let stack: [u8; 128] = [0u8; 128]
-    stack[0] = 0u8
+    if open_idx >= bound || !(tokens[open_idx].kind is .Punct { p: .LParen }) {
+        return .Stopped { at: open_idx }
+    }
+    let stack: [u8; 128] = [0; 128]
     loop (i: u64 = open_idx + 1, sp: u64 = 1) {
-        if i >= bound { break .None }
+        if i >= bound { break .Stopped { at: bound } }
         match tokens[i].kind {
-            Tok.End => break .None
-            Tok.Punct { p: Punct.LParen } => { if sp >= 128 { break .None }; stack[sp] = 0u8; continue(i + 1, sp + 1) }
-            Tok.Punct { p: Punct.LBracket } => { if sp >= 128 { break .None }; stack[sp] = 1u8; continue(i + 1, sp + 1) }
-            Tok.Punct { p: Punct.LBrace } => { if sp >= 128 { break .None }; stack[sp] = 2u8; continue(i + 1, sp + 1) }
-            Tok.Punct { p: Punct.RParen } => {
-                if stack[sp - 1] != 0u8 { break .None }
-                if sp == 1 { break .Some(i + 1) }
+            .End => break .Stopped { at: i + 1 }
+            .Punct { p: .LParen } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 0; continue(i + 1, sp + 1) }
+            .Punct { p: .LBracket } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 1; continue(i + 1, sp + 1) }
+            .Punct { p: .LBrace } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 2; continue(i + 1, sp + 1) }
+            .Punct { p: .RParen } => {
+                if stack[sp - 1] != 0 { break .Stopped { at: i + 1 } }
+                if sp == 1 { break .Matched { next: i + 1 } }
                 continue(i + 1, sp - 1)
             }
-            Tok.Punct { p: Punct.RBracket } => { if stack[sp - 1] != 1u8 { break .None }; continue(i + 1, sp - 1) }
-            Tok.Punct { p: Punct.RBrace } => { if stack[sp - 1] != 2u8 { break .None }; continue(i + 1, sp - 1) }
+            .Punct { p: .RBracket } => { if stack[sp - 1] != 1 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
+            .Punct { p: .RBrace } => { if stack[sp - 1] != 2 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
             _ => continue(i + 1, sp)
         }
+    }
+}
+
+/// Skip a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning the index after `)`.
+priv fn block_skip_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> Option<u64> {
+    match block_scan_expr_parens_in(tokens, open_idx, n) {
+        .Matched { next } => .Some(next)
+        .Stopped { .. } => .None
     }
 }
 

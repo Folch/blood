@@ -209,13 +209,13 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     let s1 = "struct A {\n    x: u64\n\nstruct B {\n    y: u64\n}\n"
     assert pc_refuses(s1).len() == 1
     assert pc_code(s1) is .Some(.UnclosedDelimiter)
-    assert pc_offset(s1) == 9u32 && pc_word(s1).contains("missing `}`") && !pc_word(s1).contains("r#struct")
+    assert pc_offset(s1) == 9 && pc_word(s1).contains("missing `}`") && !pc_word(s1).contains("r#struct")
 
     // Missing `}` in fn mid-file before next fn (previously `unsupported word in this position: fn`).
     let s2 = "fn a() -> u64 {\n    let x = 1\n    x\n\nfn b() -> u64 {\n    2\n}\n"
     assert pc_refuses(s2).len() == 1
     assert pc_code(s2) is .Some(.UnclosedDelimiter)
-    assert pc_offset(s2) == 14u32 && pc_word(s2).contains("missing `}`") && !pc_word(s2).contains("unsupported word")
+    assert pc_offset(s2) == 14 && pc_word(s2).contains("missing `}`") && !pc_word(s2).contains("unsupported word")
 
     // Missing `}` in `if` inside `fn`: indentation reports `Code.UnclosedDelimiter` at an
     // unclosed `{` rather than `unsupported word: fn`.
@@ -234,13 +234,13 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     let s5 = "fn a() -> u64 { 1 }\n}\nfn b() -> u64 { 2 }\n"
     assert pc_refuses(s5).len() == 1
     assert pc_code(s5) is .Some(.UnclosedDelimiter)
-    assert pc_offset(s5) == 20u32 && pc_word(s5).contains("unmatched closing delimiter `}`")
+    assert pc_offset(s5) == 20 && pc_word(s5).contains("unmatched closing delimiter `}`")
 
     // Missing `)` in call before next `let` statement.
     let s6 = "fn a() -> u64 {\n    let y = g(1, 2\n    let z = 3\n    y + z\n}\n"
     assert pc_refuses(s6).len() == 1
     assert pc_code(s6) is .Some(.UnclosedDelimiter)
-    assert pc_offset(s6) == 29u32 && pc_word(s6).contains("missing `)`")
+    assert pc_offset(s6) == 29 && pc_word(s6).contains("missing `)`")
 
     // Balanced file with genuine keyword-as-identifier typo still reports `Code.Syntax`.
     let balanced = "struct A {\n    struct: u64\n}\n"
@@ -257,7 +257,7 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
 
     // Many valid sibling functions followed by a stray `}` complete in linear time and report `}`.
     let many: str = ""
-    for i in 0u64..400u64 {
+    for i in 0..400 {
         many.push("fn f_${i}() -> u64 { ${i} }\n")
     }
     let stray_off = many.len().to_u32()
@@ -283,18 +283,19 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     assert pc_code(attr_arg_field) is .Some(.Syntax)
     assert pc_word(attr_arg_field).contains("r#struct")
 
-    // Same-line `@inline fn` stays recognized as an item boundary (even with a col-0 `}` later).
     let attr_item = "struct A {\n    x: u64\n@inline\nfn b() -> u64 { 1 }\n"
     assert pc_refuses(attr_item).len() == 1
     assert pc_code(attr_item) is .Some(.UnclosedDelimiter)
     assert pc_offset(attr_item) == 9 && pc_word(attr_item).contains("missing `}`")
 
+    // Same-line `@inline fn` stays recognized as an item boundary (even with a col-0 `}` later).
     let attr_inline_item = "struct A {\nstruct: u64\n@inline fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
     assert pc_refuses(attr_inline_item).len() == 1
     assert pc_code(attr_inline_item) is .Some(.UnclosedDelimiter)
     assert pc_offset(attr_inline_item) == 9 && pc_word(attr_inline_item).contains("missing `}`")
 
-    // Unclosed `@(` lines and stacked `@` attributes inside a balanced struct stay linear.
+    // 120 stacked `@` attributes inside a balanced struct stay linear, and mismatched `@foo([)` is
+    // rejected as an attribute run without blinding a later valid `@inline fn` item boundary.
     let stacked: str = "struct A {\nstruct: u64\n"
     for i in 0..120 {
         stacked.push("@attr_${i}\n")
@@ -304,6 +305,23 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
 
     let bad_attr = "struct A {\nstruct: u64\n@foo([) fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
     assert pc_code(bad_attr) is .Some(.Syntax) && pc_word(bad_attr).contains("r#struct")
+
+    let bad_then_item = "struct A {\nstruct: u64\n@foo([)\n@inline fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(bad_then_item).len() == 1
+    assert pc_code(bad_then_item) is .Some(.UnclosedDelimiter)
+    assert pc_offset(bad_then_item) == 9 && pc_word(bad_then_item).contains("missing `}`")
+
+    let bare_at_then_item = "struct A {\nstruct: u64\n@\n@inline fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(bare_at_then_item).len() == 1
+    assert pc_code(bare_at_then_item) is .Some(.UnclosedDelimiter)
+    assert pc_offset(bare_at_then_item) == 9 && pc_word(bare_at_then_item).contains("missing `}`")
+
+    // Mixed-indent attribute run (`    @cfg(foo)\n@inline fn b()`): the col-0 `@inline` still
+    // terminates `brace_closes_locally` even though the leading `@cfg(foo)` is indented deeper.
+    let mixed_attr = "struct A {\nstruct: u64\n    @cfg(foo)\n@inline fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(mixed_attr).len() == 1
+    assert pc_code(mixed_attr) is .Some(.UnclosedDelimiter)
+    assert pc_offset(mixed_attr) == 9 && pc_word(mixed_attr).contains("missing `}`")
 
     // Missing inner `}` on a non-final method inside `impl` or `trait` must not be swallowed by
     // the enclosing outer `}` at smaller indentation.
