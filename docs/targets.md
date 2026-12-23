@@ -38,7 +38,6 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- On WebAssembly, `std.tasks` runs tasks one after another, so a task can't wait for one that comes later.
 - `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
