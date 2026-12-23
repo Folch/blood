@@ -234,3 +234,518 @@ test "pat view binds: CFG emits deterministic Lend of VariantField" {
     assert ib.cfg.closures.rows.len() == 1
     assert !pv_has_variant_lend(ib.cfg.closures.rows[0].body)
 }
+
+test "pat view binds: calls returning Option<view T>, [view T], and view-holding structs promote payloads" {
+    let pre = """
+        struct DocBox { items: std.Vec<u64> }
+        enum Val { Doc(DocBox), Leaf(u64), Null }
+        struct ValHit { v: view u64 }
+        struct ViewDoc { xs: buf<view u64> }
+        enum ViewVal { Doc(ViewDoc), Null }
+        fn first_item(d: DocBox) -> std.Option<view u64> {
+            if std.buf_len<u64>(d.items.items) == 0 { return .None }
+            .Some(d.items.items[0])
+        }
+        fn wrap_item(d: DocBox) -> ValHit { ValHit { v: d.items.items[0] } }
+        fn view_slice(d: ViewDoc) -> [view u64] { std.buf_slice<view u64>(d.xs, 0, std.buf_len<view u64>(d.xs)) }
+
+        """
+    let errs: u64 = 0
+    let p_opt = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: Val) -> std.Option<view u64> { match v { .Doc(d) => first_item(d), .Leaf(n) => .Some(n), .Null => .None } }", ".f")?
+    pv_chk(mut errs, "call_opt_view", p_opt.verdict, "accepted")
+    assert pv_has_variant_lend(p_opt.cfg)
+    pv_chk(mut errs, "call_opt_view_from", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: Val) -> std.Option<view u64> from { v } { match v { .Doc(d) => first_item(d), .Leaf(n) => .Some(n), .Null => .None } }", ".f")?.verdict, "accepted")
+    pv_chk(mut errs, "call_opt_view_param", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: view Val) -> std.Option<view u64> { match v { .Doc(d) => first_item(d), .Leaf(n) => .Some(n), .Null => .None } }", ".f")?.verdict, "accepted")
+    let p_struct = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: Val) -> std.Option<ValHit> { match v { .Doc(d) => .Some(wrap_item(d)), _ => .None } }", ".f")?
+    pv_chk(mut errs, "call_struct_view", p_struct.verdict, "accepted")
+    assert pv_has_variant_lend(p_struct.cfg)
+    let p_slice = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: ViewVal) -> std.Option<[view u64]> { match v { .Doc(d) => .Some(view_slice(d)), .Null => .None } }", ".f")?
+    pv_chk(mut errs, "call_slice_view", p_slice.verdict, "accepted")
+    assert pv_has_variant_lend(p_slice.cfg)
+    pv_chk(mut errs, "call_nested_opt_view", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(o: std.Option<Val>) -> std.Option<view u64> { match o { .Some(.Doc(d)) => first_item(d), _ => .None } }", ".f")?.verdict, "accepted")
+    // Isolate `Doc` arm from `Leaf` so refusal depends strictly on `first_item(d)`.
+    pv_chk(mut errs, "esc_local_scrutinee_doc_only", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f() -> std.Option<view u64> { let v = Val.Null; match v { .Doc(d) => first_item(d), _ => .None } }", ".f")?.verdict, "view_escapes")
+    pv_chk(mut errs, "esc_wrong_from", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(a: Val, b: Val) -> std.Option<view u64> from { a } { match b { .Doc(d) => first_item(d), _ => .None } }", ".f")?.verdict, "view_escapes")
+    pv_chk(mut errs, "live_view_overwrite", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut v: Val) -> bool { match v { .Doc(d) => { let hit = first_item(d); v = .Null; hit is .Some(_) }, _ => false } }", ".f")?.verdict, "live_view")
+    if errs != 0 { fail PvMismatch { msg: "call opt view" } }
+}
+
+test "pat view binds: detached Copy keys and non-lending formals preserve overwrite and sibling mut" {
+    let pre = """
+        struct Table { items: std.Vec<u64> }
+        @derive(Copy)
+        struct KeyId { raw: u64 }
+        type SmallKey = u64 where self < 1000
+        enum Key { Num(u64), Id(KeyId), Small(SmallKey), Col(Color), Arr([u64; 2]), Own(std.Vec<u64>), None }
+        @derive(Copy)
+        enum CopyInner { Arr([u64; 2]), None }
+        @derive(Copy)
+        enum CopyOuter { Wrap(CopyInner), Empty }
+        struct PlainKey { x: u64, y: u64 }
+        enum PlainEntry { Hit(PlainKey), Empty }
+        struct PlainHolder { e: PlainEntry, data: buf<u64>, n: u64 }
+        struct KeyRow { key: Key, tag: u64 }
+        struct KeyStore { items: [KeyRow; 2], other: u64 }
+        struct SpanKey { s: view u64, n: u64 }
+        enum SpanEntry { Hit(SpanKey), Empty }
+        struct OwnedDoc { items: std.Vec<u64> }
+        enum OwnedVal { Doc(OwnedDoc), Null }
+        enum CbSibling { Hit(PlainKey), Hook { c: () -> u64 } }
+        struct CbPayload { cb: () -> u64, p: PlainKey }
+        enum CbEntry { Hit(CbPayload), Empty }
+        struct CbFieldHolder { cb: () -> u64, x: u64 }
+        struct CbEntryHolder { cb: () -> u64, e: PlainEntry }
+        struct State { key: Key, items: std.Vec<u64>, other: u64 }
+        fn peek_plain(k: PlainKey) -> std.Option<view u64> { .Some(k.x) }
+        fn peek_span(k: SpanKey) -> std.Option<view u64> { .Some(k.n) }
+        fn first_owned(d: OwnedDoc) -> std.Option<view u64> {
+            if std.buf_len<u64>(d.items.items) == 0 { return .None }
+            .Some(d.items.items[0])
+        }
+        fn lookup_u64(tbl: Table, k: u64) -> std.Option<view u64> {
+            let _ = k
+            if std.buf_len<u64>(tbl.items.items) == 0 { return .None }
+            .Some(tbl.items.items[0])
+        }
+        fn lookup_id(tbl: Table, k: KeyId) -> std.Option<view u64> {
+            let _ = k
+            if std.buf_len<u64>(tbl.items.items) == 0 { return .None }
+            .Some(tbl.items.items[0])
+        }
+        fn lookup_small(tbl: Table, k: SmallKey) -> std.Option<view u64> {
+            let _ = k
+            if std.buf_len<u64>(tbl.items.items) == 0 { return .None }
+            .Some(tbl.items.items[0])
+        }
+        fn lookup_color(tbl: Table, c: Color) -> std.Option<view u64> {
+            let _ = c
+            if std.buf_len<u64>(tbl.items.items) == 0 { return .None }
+            .Some(tbl.items.items[0])
+        }
+        fn lookup_arr(tbl: Table, k: [u64; 2]) -> std.Option<view u64> {
+            if std.buf_len<u64>(tbl.items.items) == 0 || k[0] == 99 { return .None }
+            .Some(tbl.items.items[0])
+        }
+        fn lookup_mut_id(mut st: State, k: KeyId) -> std.Option<view u64> {
+            st.other += k.raw
+            if std.buf_len<u64>(st.items.items) == 0 { return .None }
+            .Some(st.items.items[0])
+        }
+        fn lookup_mut_arr(mut st: State, k: [u64; 2]) -> std.Option<view u64> {
+            st.other += k[0]
+            if std.buf_len<u64>(st.items.items) == 0 { return .None }
+            .Some(st.items.items[0])
+        }
+        fn peek_arr(k: [u64; 2]) -> std.Option<view u64> { .Some(k[0]) }
+
+        """
+    let errs: u64 = 0
+    // Immutable scrutinee + by-value formals (Copy newtype, refined scalar, fieldless Copy enum)
+    // pin `sig_view_formal_may_lend` and `body_view_formal_may_lend` independently of source mutation.
+    let p_imm_slot = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, key: Key) -> std.Option<view u64> { match key { .Num(k) => lookup_u64(tbl, k), .Id(id) => lookup_id(tbl, id), .Small(s) => lookup_small(tbl, s), .Col(c) => lookup_color(tbl, c), _ => .None } }", ".f")?
+    pv_chk(mut errs, "copy_by_value_imm_slot", p_imm_slot.verdict, "accepted")
+    assert !pv_has_variant_lend(p_imm_slot.cfg)
+    let p_imm_self = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, key: Key, id: KeyId) -> std.Option<view u64> { let _ = id; match key { .Id(x) => f(tbl, .None, x), _ => if std.buf_len<u64>(tbl.items.items) == 0 { .None } else { .Some(tbl.items.items[0]) } } }", ".f")?
+    assert p_imm_self.cfg.ops.rows.any({ op => op is .Call { callee: .SelfRef, .. } })
+    assert !pv_has_variant_lend(p_imm_self.cfg)
+
+    // By-value scalar / ID newtype / refined scalar / fieldless Copy enum formals never promote.
+    let p_u64 = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Num(k) => { key = .None; lookup_u64(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_u64_overwrite", p_u64.verdict, "accepted")
+    assert !pv_has_variant_lend(p_u64.cfg)
+    let p_id = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Id(id) => { let hit = lookup_id(tbl, id); key = .None; hit is .Some(_) && id.raw == 1 }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_id_overwrite", p_id.verdict, "accepted")
+    assert !pv_has_variant_lend(p_id.cfg)
+    let p_small = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Small(s) => { key = .None; lookup_small(tbl, s) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_refined_scalar_overwrite", p_small.verdict, "accepted")
+    assert !pv_has_variant_lend(p_small.cfg)
+    let p_col = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Col(c) => { key = .None; lookup_color(tbl, c) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_color_overwrite", p_col.verdict, "accepted")
+    assert !pv_has_variant_lend(p_col.cfg)
+    let p_id_mut = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut st: State) -> bool { match st.key { .Id(id) => lookup_mut_id(mut st, id) is .Some(_), _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_id_sibling_mut", p_id_mut.verdict, "accepted")
+    assert !pv_has_variant_lend(p_id_mut.cfg)
+
+    // Fixed-array `[u64; 2]` keys stay detached under overwrite, sibling `mut`, nested-match
+    // intervening overwrite, local slice handle, or local embedded-view handle; they still promote
+    // when the scrutinee is immutable so `peek_arr(k)` can return `Option<view u64>`.
+    let p_arr_ow_before = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Arr(k) => { key = .None; lookup_arr(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_overwrite_before", p_arr_ow_before.verdict, "accepted")
+    assert !pv_has_variant_lend(p_arr_ow_before.cfg)
+    let p_arr_ow_after = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { match key { .Arr(k) => { let hit = lookup_arr(tbl, k); key = .None; hit is .Some(_) && k[0] == 1 }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_overwrite_after", p_arr_ow_after.verdict, "accepted")
+    assert !pv_has_variant_lend(p_arr_ow_after.cfg)
+    let p_arr_sib = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut st: State) -> bool { match st.key { .Arr(k) => lookup_mut_arr(mut st, k) is .Some(_), _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_sibling_mut", p_arr_sib.verdict, "accepted")
+    assert !pv_has_variant_lend(p_arr_sib.cfg)
+    // Positive + negative pair for whole-struct match with sibling field mutation (tracked `Key`).
+    let p_arr_field_ok = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(st: State) -> std.Option<view u64> { match st { State { key: .Arr(k), .. } => peek_arr(k), _ => .None } }", ".f")?
+    pv_chk(mut errs, "copy_arr_whole_struct_promotes", p_arr_field_ok.verdict, "accepted")
+    assert pv_has_variant_lend(p_arr_field_ok.cfg)
+    let p_arr_field = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut st: State) -> bool { match st { State { key: .Arr(k), .. } => { let hit = lookup_arr(tbl, k); st.other += 1; hit is .Some(_) && k[0] == 1 }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_whole_sibling_field_mut", p_arr_field.verdict, "accepted")
+    assert !pv_has_variant_lend(p_arr_field.cfg)
+    // Nested Copy match: positive control promotes, while overwrite between outer and inner matches
+    // keeps `mid` and `k` detached.
+    let p_nested_copy_ok = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(o: CopyOuter) -> std.Option<view u64> { match o { .Wrap(mid) => match mid { .Arr(k) => peek_arr(k), .None => .None }, .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "copy_nested_read_only_promotes", p_nested_copy_ok.verdict, "accepted")
+    assert pv_has_variant_lend(p_nested_copy_ok.cfg)
+    let p_nested_copy_ow = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut o: CopyOuter) -> bool { match o { .Wrap(mid) => { o = .Empty; match mid { .Arr(k) => peek_arr(k) is .Some(_), .None => false } }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "copy_nested_intervening_overwrite", p_nested_copy_ow.verdict, "accepted")
+    assert !pv_has_variant_lend(p_nested_copy_ow.cfg)
+    // Local slice `[Key]` and local embedded-view `Option<view Key>` handles do not pin upstream owners.
+    let p_slice_handle = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut keys: std.Vec<Key>) -> bool { let ks: [Key] = std.buf_slice<Key>(keys.items, 0, std.buf_len<Key>(keys.items)); match ks[0] { .Arr(k) => { keys = std.Vec.new<Key>(); lookup_arr(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_local_slice_handle", p_slice_handle.verdict, "accepted")
+    assert !pv_has_variant_lend(p_slice_handle.cfg)
+    let p_embed_view = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut key: Key) -> bool { let ov: std.Option<view Key> = .Some(key); match ov { .Some(.Arr(k)) => { key = .None; lookup_arr(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_local_embedded_view", p_embed_view.verdict, "accepted")
+    assert !pv_has_variant_lend(p_embed_view.cfg)
+    // Writable reference-bearing parameter (`mut ks: [Key]`) copied to an alias `ws` stays
+    // detached, while a read-only `[Key]` parameter still promotes cleanly.
+    let p_mut_slice_param = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut ks: [Key]) -> bool { let ws = ks; match ks[0] { .Arr(k) => { ws[0] = .None; lookup_arr(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "copy_arr_mut_slice_param_alias", p_mut_slice_param.verdict, "accepted")
+    assert !pv_has_variant_lend(p_mut_slice_param.cfg)
+    let p_ro_slice_param = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(ks: [Key]) -> std.Option<view u64> { match ks[0] { .Arr(k) => peek_arr(k), _ => .None } }", ".f")?
+    pv_chk(mut errs, "copy_arr_ro_slice_param_promotes", p_ro_slice_param.verdict, "accepted")
+    assert pv_has_variant_lend(p_ro_slice_param.cfg)
+    // Non-`@derive(Copy)` physical `CopyKind.Bits` struct/enum stays detached across overwrite,
+    // and still promotes when read-only.
+    let p_plain_bits_ow = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut e: PlainEntry) -> bool { match e { .Hit(k) => { e = .Empty; peek_plain(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "plain_bits_overwrite_detached", p_plain_bits_ow.verdict, "accepted")
+    assert !pv_has_variant_lend(p_plain_bits_ow.cfg)
+    let p_plain_bits_ok = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(e: PlainEntry) -> std.Option<view u64> { match e { .Hit(k) => peek_plain(k), .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "plain_bits_read_only_promotes", p_plain_bits_ok.verdict, "accepted")
+    assert pv_has_variant_lend(p_plain_bits_ok.cfg)
+    let p_plain_last_use = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(move b: PlainHolder) -> bool { match b.e { .Hit(k) => { let next = b; let ok = peek_plain(k) is .Some(_); ok && next.n != 0 }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "plain_bits_owned_last_use_move", p_plain_last_use.verdict, "accepted")
+    assert !pv_has_variant_lend(p_plain_last_use.cfg)
+    // Projected scalar field read (`let n = b.n`) on an owned non-`Copy` struct is `Release.Copy`
+    // (not a move), so promotion still fires.
+    let p_plain_scalar_read = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(move b: PlainHolder) -> bool { match b.e { .Hit(k) => { let n = b.n; let ok = peek_plain(k) is .Some(_); ok && n != 0 }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "plain_bits_owned_scalar_field_read_promotes", p_plain_scalar_read.verdict, "accepted")
+    assert pv_has_variant_lend(p_plain_scalar_read.cfg)
+    // Inline-block closure inside a match arm: a capture-free closure still allows promotion,
+    // whereas an inline closure capturing `e` (recorded `.View` until expansion) blocks promotion
+    // so `e = .Empty` stays valid on detached `PlainEntry`.
+    let p_inline_nocap = compile_probe_expanded("${PAT_VIEW_STD}${pre}@inline fn run_once(cb: () -> ()) { cb() }\nfn f(e: PlainEntry) -> std.Option<view u64> { match e { .Hit(k) => { run_once({ => () }); peek_plain(k) }, .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "inline_closure_capture_free_promotes", p_inline_nocap.verdict, "accepted")
+    assert pv_has_variant_lend(p_inline_nocap.cfg)
+    // Two-parameter capture-free closure inside a one-parameter function must not mask local 1
+    // (the enclosing `PatternRoot`) via the closure's own `header.param_count == 2`.
+    let p_inline_2arg = compile_probe_expanded("${PAT_VIEW_STD}${pre}fn f(e: PlainEntry) -> std.Option<view u64> { match e { .Hit(k) => { let _ = apply2_u64({ _a: u64, _b: u64 => 0 }); peek_plain(k) }, .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "inline_closure_two_param_promotes", p_inline_2arg.verdict, "accepted")
+    assert pv_has_variant_lend(p_inline_2arg.cfg)
+    let p_inline_ow = compile_probe_expanded("${PAT_VIEW_STD}${pre}@inline fn run_once(cb: () -> ()) { cb() }\nfn f(mut e: PlainEntry) -> bool { match e { .Hit(k) => { run_once({ => e = .Empty }); peek_plain(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "inline_closure_overwrite_detached", p_inline_ow.verdict, "accepted")
+    assert !pv_has_variant_lend(p_inline_ow.cfg)
+    // Generic `T: std.Copy` (`CopyKind.MoveOnly`, `implicit_copy == true`): stays detached across
+    // overwrite of `mut e`, and promotes cleanly on an immutable scrutinee.
+    let gen_pre = """
+        namespace std
+        trait Clone {}
+        trait Copy {}
+        trait Discard {}
+        namespace p
+        @derive(Copy)
+        struct GenCopyKey<T> { x: u64, y: T }
+        @derive(Copy)
+        enum GenCopyEntry<T> { Hit(GenCopyKey<T>), Empty }
+        fn peek_gen<T: std.Copy>(k: GenCopyKey<T>) -> std.Option<view u64> { .Some(k.x) }
+
+        """
+    let p_gen_copy_ow = compile_probe_closed("${gen_pre}fn f<T: std.Copy>(mut e: GenCopyEntry<T>) -> bool { match e { .Hit(k) => { e = .Empty; peek_gen<T>(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "generic_copy_overwrite_detached", p_gen_copy_ow.verdict, "accepted")
+    assert !pv_has_variant_lend(p_gen_copy_ow.cfg)
+    let p_gen_copy_ok = compile_probe_closed("${gen_pre}fn f<T: std.Copy>(e: GenCopyEntry<T>) -> std.Option<view u64> { match e { .Hit(k) => peek_gen<T>(k), .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "generic_copy_read_only_promotes", p_gen_copy_ok.verdict, "accepted")
+    assert pv_has_variant_lend(p_gen_copy_ok.cfg)
+    // Lent ordinary-local aliases (`let saved = b`, `let it = st.items[0]`) trace upstream to the
+    // real owner so mutating or moving the owner keeps detached bindings unpromoted, while a
+    // read-only alias still promotes cleanly.
+    let p_lent_alias_e = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut b: PlainHolder) -> bool { let saved = b; match saved.e { .Hit(k) => { b.e = .Empty; peek_plain(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "lent_local_alias_overwrite_field", p_lent_alias_e.verdict, "accepted")
+    assert !pv_has_variant_lend(p_lent_alias_e.cfg)
+    let p_lent_alias_sib = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut b: PlainHolder) -> bool { let c = b; match c.e { .Hit(k) => { b.n = 1; peek_plain(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "lent_local_alias_sibling_write", p_lent_alias_sib.verdict, "accepted")
+    assert !pv_has_variant_lend(p_lent_alias_sib.cfg)
+    let p_lent_alias_move = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(move b: PlainHolder) -> bool { let c = b; match c.e { .Hit(k) => { let next = b; let ok = peek_plain(k) is .Some(_); ok && next.n != 0 }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "lent_local_alias_owned_move", p_lent_alias_move.verdict, "accepted")
+    assert !pv_has_variant_lend(p_lent_alias_move.cfg)
+    let p_lent_elem_alias = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(tbl: Table, mut st: KeyStore) -> bool { let it = st.items[0]; match it.key { .Arr(k) => { st.other += 1; lookup_arr(tbl, k) is .Some(_) }, _ => false } }", ".f")?
+    pv_chk(mut errs, "lent_container_elem_alias", p_lent_elem_alias.verdict, "accepted")
+    assert !pv_has_variant_lend(p_lent_elem_alias.cfg)
+    let p_lent_alias_ro = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(b: PlainHolder) -> bool { let c = b; match c.e { .Hit(k) => peek_plain(k) is .Some(_), .Empty => false } }", ".f")?
+    pv_chk(mut errs, "lent_local_alias_read_only_promotes", p_lent_alias_ro.verdict, "accepted")
+    assert pv_has_variant_lend(p_lent_alias_ro.cfg)
+    // Reference-bearing, non-`@derive(Copy)` `CopyKind.Bits` struct stays detached across
+    // overwrite and writable slice-parameter aliasing, and still promotes when read-only.
+    let p_span_ow = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut e: SpanEntry) -> bool { match e { .Hit(k) => { e = .Empty; peek_span(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "span_bits_overwrite_detached", p_span_ow.verdict, "accepted")
+    assert !pv_has_variant_lend(p_span_ow.cfg)
+    let p_span_slice_alias = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut ks: [SpanEntry]) -> bool { let ws = ks; match ks[0] { .Hit(k) => { ws[0] = .Empty; peek_span(k) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "span_bits_mut_slice_alias", p_span_slice_alias.verdict, "accepted")
+    assert !pv_has_variant_lend(p_span_slice_alias.cfg)
+    let p_span_ok = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(e: SpanEntry) -> std.Option<view u64> { match e { .Hit(k) => peek_span(k), .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "span_bits_read_only_promotes", p_span_ok.verdict, "accepted")
+    assert pv_has_variant_lend(p_span_ok.cfg)
+    // Owned local / `move` param (`RootCap.Owned`) preserves `Release.Take` before whole-local refill.
+    let p_owned_take_local = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(move input: OwnedVal) -> bool { let v = move input; match v { .Doc(d) => { v = .Null; first_owned(d) is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "owned_local_take_refill", p_owned_take_local.verdict, "accepted")
+    assert !pv_has_variant_lend(p_owned_take_local.cfg)
+    let p_owned_take_move = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(move v: OwnedVal) -> bool { match v { .Doc(d) => { v = .Null; first_owned(d) is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "owned_move_param_take_refill", p_owned_take_move.verdict, "accepted")
+    assert !pv_has_variant_lend(p_owned_take_move.cfg)
+    // Closure-bearing enums/payloads never speculatively promote (`ViewPromotable.ForbidsView`
+    // avoids synthesizing forbidden `view` wrappers / `SecondClassClosure` and keeps overwrites valid).
+    let p_cb_sib = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(e: CbSibling) -> bool { match e { .Hit(k) => peek_plain(k) is .Some(_), _ => false } }", ".f")?
+    pv_chk(mut errs, "closure_sibling_no_second_class_view", p_cb_sib.verdict, "accepted")
+    assert !pv_has_variant_lend(p_cb_sib.cfg)
+    let p_cb_direct = compile_probe_expanded("${PAT_VIEW_STD}${pre}fn f(e: CbSibling) -> u64 { match e { .Hit(k) => { let _ = apply2_u64({ _a: u64, _b: u64 => 0 }); let v: view PlainKey = k; v.x }, _ => 0 } }", ".f")?
+    pv_chk(mut errs, "direct_lend_closure_sibling_no_second_class_view", p_cb_direct.verdict, "accepted")
+    assert !pv_has_variant_lend(p_cb_direct.cfg)
+    // Pure field-only `direct_root` lend from a closure-bearing struct still promotes `x` directly
+    // to `Lend(h.x)` without ever promoting the enclosing `CbFieldHolder` staging root.
+    let p_cb_field_direct = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(h: CbFieldHolder) -> view u64 from { h } { let CbFieldHolder { x, .. } = h; let v: view u64 = x; v }", ".f")?
+    pv_chk(mut errs, "direct_root_field_from_closure_holder", p_cb_field_direct.verdict, "accepted")
+    // Call-driven twin: `e` lends `h.e` via `direct_root` without promoting `CbEntryHolder`.
+    let p_cb_entry_call = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(h: CbEntryHolder) -> std.Option<view u64> from { h } { let CbEntryHolder { e, .. } = h; match e { .Hit(k) => peek_plain(k), .Empty => .None } }", ".f")?
+    pv_chk(mut errs, "call_lend_direct_root_from_closure_holder", p_cb_entry_call.verdict, "accepted")
+    assert pv_has_variant_lend(p_cb_entry_call.cfg)
+    // Conservative boundary: a loop-local `Op.Read` alias (`let it = input`) re-initialized on the
+    // loop back-edge stays unpromoted, while the identical straight-line alias promotes cleanly.
+    let p_straight_alias = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(input: OwnedVal) -> bool { let it = input; match it { .Doc(d) => first_owned(d) is .Some(_), .Null => false } }", ".f")?
+    pv_chk(mut errs, "straight_line_local_alias_promotes", p_straight_alias.verdict, "accepted")
+    assert pv_has_variant_lend(p_straight_alias.cfg)
+    let p_loop_alias = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(input: OwnedVal) -> bool { let i: u64 = 0; let found = false; while i < 2 { let it = input; match it { .Doc(d) => { if first_owned(d) is .Some(_) { found = true } }, .Null => () }; i += 1 }; found }", ".f")?
+    pv_chk(mut errs, "loop_local_alias_conservative_unpromoted", p_loop_alias.verdict, "accepted")
+    assert !pv_has_variant_lend(p_loop_alias.cfg)
+    let p_cb_pay = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut e: CbEntry) -> bool { match e { .Hit(k) => { e = .Empty; peek_plain(k.p) is .Some(_) }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "closure_payload_overwrite_detached", p_cb_pay.verdict, "accepted")
+    assert !pv_has_variant_lend(p_cb_pay.cfg)
+    let p_arr_lend = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(key: Key) -> std.Option<view u64> { match key { .Arr(k) => peek_arr(k), _ => .None } }", ".f")?
+    pv_chk(mut errs, "copy_arr_read_only_promotes", p_arr_lend.verdict, "accepted")
+    assert pv_has_variant_lend(p_arr_lend.cfg)
+    if errs != 0 { fail PvMismatch { msg: "detached copy keys" } }
+}
+
+test "pat view binds: callee ceilings, trait/service ops, and closure SelfRef contracts" {
+    let pre = """
+        struct DocBox { items: std.Vec<u64> }
+        enum Val { Doc(DocBox), Null }
+        fn no_lend(d: DocBox) -> std.Option<view u64> from {} {
+            let _ = d
+            .None
+        }
+        fn pick_first(a: DocBox, b: DocBox) -> std.Option<view u64> from { a } {
+            let _ = b
+            if std.buf_len<u64>(a.items.items) == 0 { return .None }
+            .Some(a.items.items[0])
+        }
+        trait Lookup {
+            fn find(me: Self, key: DocBox) -> std.Option<view u64>
+            fn empty_from(me: Self, key: DocBox) -> std.Option<view u64> from {}
+        }
+        impl Lookup for DocBox {
+            fn find(me: Self, key: DocBox) -> std.Option<view u64> {
+                let _ = key
+                if std.buf_len<u64>(me.items.items) == 0 { return .None }
+                .Some(me.items.items[0])
+            }
+            fn empty_from(me: Self, key: DocBox) -> std.Option<view u64> {
+                let _ = me
+                let _ = key
+                .None
+            }
+        }
+        service Vault {
+            fn sole(d: DocBox) -> std.Option<view u64>
+            fn none_from(d: DocBox) -> std.Option<view u64> from {}
+        }
+
+        """
+    let errs: u64 = 0
+    // Explicit `from {}` and excluded argument on `Callee.Slot` never promote.
+    let p_empty = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut v: Val) -> bool { match v { .Doc(d) => { let hit = no_lend(d); v = .Null; hit is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "slot_from_empty", p_empty.verdict, "accepted")
+    assert !pv_has_variant_lend(p_empty.cfg)
+    let p_excl = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(a: DocBox, mut v: Val) -> bool { match v { .Doc(d) => { let hit = pick_first(a, d); v = .Null; hit is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "slot_excluded_arg", p_excl.verdict, "accepted")
+    assert !pv_has_variant_lend(p_excl.cfg)
+
+    // Trait op: canonical `Self` default lends arg 0 and excludes arg 1; explicit `from {}` lends neither.
+    let p_op_self = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: Val, key: DocBox) -> std.Option<view u64> { match v { .Doc(d) => Lookup.find(d, key), .Null => .None } }", ".f")?
+    pv_chk(mut errs, "trait_op_self_default", p_op_self.verdict, "accepted")
+    assert pv_has_variant_lend(p_op_self.cfg)
+    let p_op_other = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(s: DocBox, mut v: Val) -> bool { match v { .Doc(d) => { let hit = Lookup.find(s, d); v = .Null; hit is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "trait_op_non_self_excluded", p_op_other.verdict, "accepted")
+    assert !pv_has_variant_lend(p_op_other.cfg)
+    let p_op_empty = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut v: Val, key: DocBox) -> bool { match v { .Doc(d) => { let hit = Lookup.empty_from(d, key); v = .Null; hit is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "trait_op_from_empty", p_op_empty.verdict, "accepted")
+    assert !pv_has_variant_lend(p_op_empty.cfg)
+
+    // Service op: sole lendable input promotes; explicit `from {}` does not.
+    let p_svc_sole = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(v: Val) -> std.Option<view u64> needs { Vault } { match v { .Doc(d) => Vault.sole(d), .Null => .None } }", ".f")?
+    pv_chk(mut errs, "service_op_sole_lend", p_svc_sole.verdict, "accepted")
+    assert pv_has_variant_lend(p_svc_sole.cfg)
+    let p_svc_empty = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut v: Val) -> bool needs { Vault } { match v { .Doc(d) => { let hit = Vault.none_from(d); v = .Null; hit is .Some(_) }, .Null => false } }", ".f")?
+    pv_chk(mut errs, "service_op_from_empty", p_svc_empty.verdict, "accepted")
+    assert !pv_has_variant_lend(p_svc_empty.cfg)
+
+    // Closure `Callee.SelfRef` consults the enclosing function's `from` header, not the closure's.
+    // Match an unmutated scrutinee (no overwrite) so ONLY the enclosing `from` ceiling suppresses
+    // promotion in `p_cl_empty` and `p_cl_arg`, contrasting directly with `p_cl_self_pass`.
+    let p_cl_empty = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(d: DocBox, flag: bool) -> std.Option<view u64> from {} { if flag { let _ = run_u64({ => let v = Val.Null; match v { .Doc(x) => if f(x, false) is .Some(_) { 1 } else { 0 }, .Null => 0 } }) }; let _ = d; .None }", ".f")?
+    assert p_cl_empty.cfg.closures.rows.len() == 1
+    assert p_cl_empty.cfg.closures.rows[0].body.ops.rows.any({ op => op is .Call { callee: .SelfRef, .. } })
+    assert !pv_has_variant_lend(p_cl_empty.cfg.closures.rows[0].body)
+    let p_cl_arg = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(keep: DocBox, other: DocBox, flag: bool) -> std.Option<view u64> from { keep } { if flag { let _ = run_u64({ => let v = Val.Null; match v { .Doc(x) => if f(keep, x, false) is .Some(_) { 1 } else { 0 }, .Null => 0 } }) }; let _ = other; if std.buf_len<u64>(keep.items.items) == 0 { return .None }; .Some(keep.items.items[0]) }", ".f")?
+    assert p_cl_arg.cfg.closures.rows.len() == 1
+    assert p_cl_arg.cfg.closures.rows[0].body.ops.rows.any({ op => op is .Call { callee: .SelfRef, .. } })
+    assert !pv_has_variant_lend(p_cl_arg.cfg.closures.rows[0].body)
+    let p_cl_self_pass = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(d: DocBox, flag: bool) -> std.Option<view u64> { if flag { let _ = run_u64({ => let v = Val.Null; match v { .Doc(x) => if f(x, false) is .Some(_) { 1 } else { 0 }, .Null => 0 } }) }; if std.buf_len<u64>(d.items.items) == 0 { .None } else { .Some(d.items.items[0]) } }", ".f")?
+    assert p_cl_self_pass.cfg.closures.rows.len() == 1
+    assert p_cl_self_pass.cfg.closures.rows[0].body.ops.rows.any({ op => op is .Call { callee: .SelfRef, .. } })
+    assert pv_has_variant_lend(p_cl_self_pass.cfg.closures.rows[0].body)
+    if errs != 0 { fail PvMismatch { msg: "callee contracts" } }
+}
+
+test "pat view binds: nested match over call-returned view does not promote transitively" {
+    let pre = """
+        struct DocBox { items: std.Vec<u64> }
+        enum Val { Doc(DocBox), Null }
+        enum Outer { Wrap(Val), Empty }
+        struct Store { outer: Outer }
+        fn get_outer(s: Store) -> view Outer { s.outer }
+        fn get_opt_val(s: Store) -> std.Option<view Val> {
+            match s.outer {
+                .Wrap(v) => .Some(v)
+                .Empty => .None
+            }
+        }
+        fn first_item(d: DocBox) -> std.Option<view u64> {
+            if std.buf_len<u64>(d.items.items) == 0 { return .None }
+            .Some(d.items.items[0])
+        }
+
+        """
+    let errs: u64 = 0
+    let p_direct = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(s: Store) -> bool { match get_outer(s) { .Wrap(mid) => match mid { .Doc(d) => first_item(d) is .Some(_), .Null => false }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "nested_match_call_view_direct", p_direct.verdict, "accepted")
+    assert !pv_has_variant_lend(p_direct.cfg)
+    let p_local = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(s: Store) -> bool { let ov = get_outer(s); match ov { .Wrap(mid) => match mid { .Doc(d) => first_item(d) is .Some(_), .Null => false }, .Empty => false } }", ".f")?
+    pv_chk(mut errs, "nested_match_call_view_local", p_local.verdict, "accepted")
+    assert !pv_has_variant_lend(p_local.cfg)
+    let p_opt_view = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(s: Store) -> bool { match get_opt_val(s) { .Some(v) => match v { .Doc(d) => first_item(d) is .Some(_), .Null => false }, .None => false } }", ".f")?
+    pv_chk(mut errs, "nested_match_call_opt_view", p_opt_view.verdict, "accepted")
+    assert !pv_has_variant_lend(p_opt_view.cfg)
+    let p_opt_local = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(s: Store) -> bool { let ov = get_opt_val(s); match ov { .Some(.Doc(d)) => first_item(d) is .Some(_), _ => false } }", ".f")?
+    pv_chk(mut errs, "nested_match_call_opt_view_local", p_opt_local.verdict, "accepted")
+    assert !pv_has_variant_lend(p_opt_local.cfg)
+    if errs != 0 { fail PvMismatch { msg: "nested match call view" } }
+}
+
+test "pat view binds: preserves unpromoted Term.Switch temp roots across pat_view_apply" {
+    let pre = """
+        enum Arch { X64, Arm64 }
+        struct Store { paths: std.Option<std.Vec<u64>> }
+        fn parse_arch(s: str) -> std.Option<Arch> {
+            if s == "x64" { .Some(.X64) } else { .None }
+        }
+        fn peek_first(xs: std.Vec<u64>) -> std.Option<view u64> {
+            if std.buf_len<u64>(xs.items) == 0 { return .None }
+            .Some(xs.items[0])
+        }
+
+        """
+    let errs: u64 = 0
+    pv_chk(mut errs, "nested_is_with_direct_lend", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(o: std.Option<u64>, triple: str) -> std.Option<view u64> { let is_x64 = parse_arch(triple) is .Some(.X64); let _ = is_x64; match o { .Some(x) => .Some(x), .None => .None } }", ".f")?.verdict, "accepted")
+    pv_chk(mut errs, "nested_is_with_call_lend", compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(mut st: Store, triple: str) -> bool { let is_x64 = parse_arch(triple) is .Some(.X64); let covered = match st.paths { .Some(xs) => match peek_first(xs) { .Some(p) => p > 0, .None => false }, .None => false }; is_x64 && covered }", ".f")?.verdict, "accepted")
+    if errs != 0 { fail PvMismatch { msg: "switch temp roots" } }
+}
+
+test "pat view binds: plain slice-returning calls do not promote nested match payloads" {
+    let pre = """
+        enum InnerPre { Exact { needle: std.Vec<u64> }, None }
+        enum OuterPat { Regex { pre: InnerPre, tag: u64 }, Empty }
+        fn slice_of(xs: std.Vec<u64>) -> [u64] { std.buf_slice<u64>(xs.items, 0, std.buf_len<u64>(xs.items)) }
+
+        """
+    let errs: u64 = 0
+    // Mirrors `apps/bfd/out.blood` (`Compiled.Regex { pre, .. } => match pre { Exact { needle } => h_nv = needle.view_of() }`):
+    // `slice_of` returns `[u64]` (heap-element borrow), not `view T`, so `needle` must not promote
+    // into a stack-slot `Lend` on `pre`.
+    let p_slice = compile_probe_closed("${PAT_VIEW_STD}${pre}fn f(p: OuterPat, empty: [u64]) -> u64 { let h_nv: [u64] = empty; match p { .Regex { pre, .. } => match pre { .Exact { needle } => { h_nv = slice_of(needle) }, .None => () }, .Empty => () }; h_nv[0] }", ".f")?
+    pv_chk(mut errs, "nested_slice_view_of", p_slice.verdict, "accepted")
+    assert !pv_has_variant_lend(p_slice.cfg)
+    if errs != 0 { fail PvMismatch { msg: "nested slice view_of" } }
+}
+
+test "pat view binds: executed returned-view reads across call-promoted and mutually recursive matches" {
+    let std_buf = """
+        namespace std
+        pub fn buf_new<T>() -> buf<T> = @intrinsic("buf_new")
+        pub fn buf_push<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+        """
+    let src = """
+        namespace pvrun
+        enum Opt<T> { Some(T), None }
+        pub enum Value { Document(Doc), Leaf(u64), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            step(d.items[0])
+        }
+        priv fn step(v: Value) -> Opt<view Value> {
+            match v {
+                .Document(d) => get(d),
+                .Leaf(_) => .Some(v),
+                .Null => .None,
+            }
+        }
+        @inline fn run_cb(f: () -> u64) -> u64 { f() }
+        fn self_empty(d: Doc, depth: u64) -> Opt<view Value> from {} {
+            if depth > 0 {
+                let _ = run_cb({ =>
+                    let v: Value = .Null
+                    let ok = match v {
+                        .Document(x) => self_empty(x, 0) is .Some(_),
+                        _ => false,
+                    }
+                    v = .Null
+                    if ok { 1 } else { 0 }
+                })
+            }
+            let _ = d
+            .None
+        }
+        fn peer_drop(d: Doc) -> Opt<view Value> from {} {
+            let _ = d
+            .None
+        }
+        fn peer_overwrite(mut v: Value) -> u64 {
+            let ok = match v {
+                .Document(d) => peer_drop(d) is .Some(_),
+                _ => false,
+            }
+            v = .Null
+            if ok { 1 } else { 7 }
+        }
+        pub fn entry() -> u64 {
+            let inner_buf = std.buf_new<Value>()
+            std.buf_push<Value>(mut inner_buf, .Leaf(42))
+            let outer_buf = std.buf_new<Value>()
+            std.buf_push<Value>(mut outer_buf, .Document(Doc { items: move inner_buf, count: 1 }))
+            let root = Doc { items: move outer_buf, count: 1 }
+            let got: u64 = match get(root) {
+                .Some(.Leaf(n)) => n,
+                _ => 0,
+            }
+            let tmp_buf = std.buf_new<Value>()
+            std.buf_push<Value>(mut tmp_buf, .Null)
+            let mv: Value = .Document(Doc { items: move tmp_buf, count: 1 })
+            let _ = self_empty(root, 1)
+            got + peer_overwrite(mut mv)
+        }
+        """
+    assert blood.check.check_k2_run([("buf.blood", std_buf), ("rt.blood", blood.check.COERCE_EQ_E2E_RT)], src, "pvrun.entry", 200000)? == 49
+}

@@ -1102,6 +1102,98 @@ test "cp19 P1-4 a law callee may trap as its clause may, and is still held to pu
     assert cp_contract_status(std_src, "struct Key { n: u64 }\nfn ok(x: Key) -> bool { if x.n == 0u64 { true } else { ok(Key { n: x.n - 1u64 }) } }\nfn f(a: Key) -> u64 requires ok(a) { a.n }\nfn entry() -> u64 { f(Key { n: 2u64 }) }\n", 19406) == "rejected totality_violation in ro.f"
 }
 
+test "pat_view_walk_ty distinguishes Yes, No, and Unknown across depth and budget bounds" {
+    let deep = """
+        struct Wrap<T> { inner: T }
+        struct Plain { x: u64 }
+        enum Rec { Nil, Cons(Rec) }
+        struct Pair8<T> { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+        fn f(
+            a: Plain,
+            b: Rec,
+            c: Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<view u64>>>>>>>,
+            d: Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u64>>>>>>>>,
+            e: Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<view u64>>>>>>>>,
+            g: (Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u64>>>>>>>>, view u64),
+            h: Pair8<Pair8<u64>>,
+        ) -> u64 {
+            let _ = (a, b, c, d, e, g, h)
+            0
+        }
+        """
+    let fx = cp_source(deep)?
+    let ts = fx.cfg.types
+    let ty_plain = fx.cfg.locals.rows[0].ty
+    let ty_rec = fx.cfg.locals.rows[1].ty
+    let ty_depth_in_view = fx.cfg.locals.rows[2].ty
+    let ty_depth_cut_u64 = fx.cfg.locals.rows[3].ty
+    let ty_depth_cut_view = fx.cfg.locals.rows[4].ty
+    let ty_sibling_join = fx.cfg.locals.rows[5].ty
+    let ty_wide_budget = fx.cfg.locals.rows[6].ty
+
+    // Proven absence on plain and recursive view-free / cell-free types.
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_plain) is .No
+    assert pat_view_walk_ty(fx.env, ts, .InlineCellClosed, ty_plain) is .No
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_rec) is .No
+    assert pat_view_walk_ty(fx.env, ts, .InlineCellClosed, ty_rec) is .No
+
+    // Each generic `Wrap<T>` consumes 2 depth steps (`Named` + `Param`), so 7 layers (14 steps)
+    // reach the leaf `view u64` within the 16-step cap.
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_depth_in_view) is .Yes
+    assert pat_view_walk_ty(fx.env, ts, .InlineCellClosed, ty_depth_in_view) is .No
+
+    // 8 layers (16 steps) exhaust the depth cap and report `Unknown` (never `No`): `InlineCell`
+    // fails closed to `true`, while `pat_view_returns_view` fails closed to `false`.
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_depth_cut_u64) is .Unknown
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_depth_cut_view) is .Unknown
+    assert pat_view_walk_ty(fx.env, ts, .InlineCellClosed, ty_depth_cut_u64) is .Unknown
+    assert pat_view_has_inline_cell(fx.env, ts, ty_depth_cut_u64, .InlineCellClosed)
+    let g_ret = fx.cfg.clone()
+    let t_in: blood.cfg.TempId = blood.push_id(mut g_ret.temps, ty_depth_in_view)
+    let t_cut: blood.cfg.TempId = blood.push_id(mut g_ret.temps, ty_depth_cut_view)
+    let cache = pat_view_ty_cache_new(fx.env, g_ret)
+    assert pat_view_returns_view(fx.env, g_ret, g_ret.types, mut cache, t_in)
+    assert !pat_view_returns_view(fx.env, g_ret, g_ret.types, mut cache, t_cut)
+
+    // Sibling join: a depth-cut first tuple element (`Unknown`) still allows a later `Yes`.
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_sibling_join) is .Yes
+
+    // Budget exhaustion on >64 visited nodes reports `Unknown` rather than `No`.
+    assert pat_view_walk_ty(fx.env, ts, .MayHoldView, ty_wide_budget) is .Unknown
+    assert pat_view_walk_ty(fx.env, ts, .InlineCellClosed, ty_wide_budget) is .Unknown
+    assert pat_view_has_inline_cell(fx.env, ts, ty_wide_budget, .InlineCellClosed)
+}
+
+test "pat_view_walk_ty scopes Variant cycles separately from whole-enum and sibling variants" {
+    let src = """
+        struct Cell { v: u64 }
+        enum ECell { A(ECell), B(Cell) }
+        enum EView { A(EView), B(view u64) }
+        fn f(a: ECell, b: EView) -> u64 {
+            let _ = a
+            let _ = b
+            0
+        }
+        """
+    let fx = cp_source(src)?
+    let env = fx.env
+    let .Struct { origin, fields, ownership, repr, align, lang, attrs, .. } = env.sigs.sigs[0].node.clone() else { assert false; return }
+    env.sigs.sigs[0].node = .Struct { origin, fields, ownership, repr, align, interior_mut: true, lang, attrs }
+    let ts = fx.cfg.types.clone()
+    let .Named { slot: s_cell, .. } = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.locals.rows[0].ty)] else { assert false; return }
+    let .Named { slot: s_view, .. } = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.locals.rows[1].ty)] else { assert false; return }
+    let v_cell_a: blood.TyId = blood.Ordinal.of(ts.nodes.len())
+    ts.nodes.push(.Variant { slot: s_cell.clone(), variant: 0 })
+    let v_view_a: blood.TyId = blood.Ordinal.of(ts.nodes.len())
+    ts.nodes.push(.Variant { slot: s_view.clone(), variant: 0 })
+
+    // `ECell::A` holds a recursive whole `ECell` which may be `B(Cell)`: must report `Yes`.
+    assert pat_view_walk_ty(env, ts, .InlineCellClosed, v_cell_a) is .Yes
+    assert pat_view_has_inline_cell(env, ts, v_cell_a, .InlineCellClosed)
+    // `EView::A` holds a recursive whole `EView` which may be `B(view u64)`: must report `Yes`.
+    assert pat_view_walk_ty(env, ts, .MayHoldView, v_view_a) is .Yes
+}
+
 test "CFG ranges evaluate Scalar.Const so if x < MAX narrows x to NonMaxU32 without a trap" {
     let span = cp_range("const MAX: u32 = 4294967295\nfn f(x: u32) -> u32 { if x < MAX { x } else { 0u32 } }")? ?? IntSpan { lo: 1, hi: 1 }
     assert span.lo == 0 && span.hi == 4294967294

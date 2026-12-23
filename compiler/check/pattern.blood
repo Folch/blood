@@ -90,7 +90,7 @@ priv fn pat_tag_only(pats: Vec<std.meta.PatNode>, p: std.meta.Pat, trail: PatTra
 priv fn pat_tag_view(env: Env, mut s: State, value: u32, t: blood.TyId, pats: Vec<std.meta.Pat>) -> (u32, blood.TyId) fails { blood.Rejected, blood.Unsupported } {
     if !coerce_addressable(s, value) || !pat_view_is_enum(env, s.b.g.types, t) { return (value, t) }
     for p in pats { if !pat_tag_only(env.d.pats, p, PatTrail { ids: [] }) { return (value, t) } }
-    if !pat_view_has_inline_cell(env, s.b.g.types, t, true) { return (value, t) }
+    if !pat_view_has_inline_cell(env, s.b.g.types, t, .InlineCellOpen) { return (value, t) }
     let origin = v_origin(s, value)
     let vt = ty(mut s, blood.TyNode.View { elem: t }, site(origin))?
     (coerce_view(env, mut s, value, vt, blood.Binder.View, origin)?, vt)

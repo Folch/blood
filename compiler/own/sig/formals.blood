@@ -180,14 +180,19 @@ priv fn sg_callee_formal(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee
         _ => Option.None
     }
 }
-/// The signature row of this body's recursion-group member `index`: the row defining the
+/// The signature row of recursion-group member `index` in `group`: the row defining the
 /// member's hash (`blood.member_hash`), as the linker finds it.
-priv fn sg_member_row(g: blood.cfg.Cfg, env: blood.Sigs, index: u32) -> Option<u32> {
-    let gm = g.header.group ?? return Option.None
-    if index >= gm.count { return Option.None }
+pub fn group_member_row(group: Option<blood.GroupMember>, env: blood.Sigs, index: u32) -> Option<u32> {
+    let gm = group ?? return .None
+    if index >= gm.count { return .None }
     let want = blood.member_hash(gm.group_hash, index.to_u64())
-    for r: u64 in 0..env.defs.len() { if env.defs[r] == want { return Option.Some { value: r.to_u32() } } }
-    Option.None
+    for r in 0..env.defs.len() { if env.defs[r] == want { return .Some(r.to_u32()) } }
+    .None
+}
+
+/// The signature row of this body's recursion-group member `index`.
+priv fn sg_member_row(g: blood.cfg.Cfg, env: blood.Sigs, index: u32) -> Option<u32> {
+    group_member_row(g.header.group, env, index)
 }
 /// Intern a signature row's own frame with each generic parameter mapped to itself inside
 /// the new frame (using `fallback` for any generic slot absent from `sig.types.nodes`).

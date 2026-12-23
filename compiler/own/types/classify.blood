@@ -434,49 +434,49 @@ priv fn follow_refined_row(env: blood.Sigs, start: u64) -> u64 {
     nr
 }
 
-/// Whether `ty` in signature row `row` is a refined chain whose base is a plain scalar or unit.
-priv fn sig_ty_refined_scalar(env: blood.Sigs, start_row: u32, ty: blood.TyId) -> bool {
-    let sr = start_row.to_u64()
-    if sr >= env.sig_count() { return false }
+/// Whether `ty` in `nodes` (`start_row == std.u32.MAX` for a body table, else signature row
+/// `start_row`) is a refined chain whose base is a plain scalar or unit.
+priv fn ty_is_refined_scalar(nodes: Vec<blood.TyNode>, env: blood.Sigs, start_row: u32, ty: blood.TyId) -> bool {
     let i = blood.Ordinal.index(ty)
-    let start_sig = env.sig_view(sr)
-    let nodes = start_sig.types.nodes
     if i >= nodes.len() { return false }
-    let slot = match nodes[i] {
-        blood.TyNode.Named { slot, .. } => slot.clone()
-        _ => return false
-    }
-    if slot.slots.len() == 0 { return false }
+    let .Named { slot, args } = nodes[i] else { return false }
+    if slot.slots.len() == 0 || args.len() != 0 { return false }
     let .Some(first) = blood.row_from(env, start_row, slot) else { return false }
     let first_r = first.to_u64()
     if first_r >= env.sig_count() { return false }
     let nr = follow_refined_row(env, first_r)
     let base_sig = env.sig_view(nr)
-    if base_sig.node is blood.SigNode.Refined { base } && blood.Ordinal.index(base) < base_sig.types.nodes.len() {
-        match base_sig.types.nodes[blood.Ordinal.index(base)] {
-            blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => true
-            _ => false
+    base_sig.node is .Refined { base }
+        && blood.Ordinal.index(base) < base_sig.types.nodes.len()
+        && base_sig.types.nodes[blood.Ordinal.index(base)] is .Unit | .Bool | .Int | .Float
+}
+
+/// Whether `ty` in `types` (`row == std.u32.MAX` for a body table, else signature row `row`) is
+/// passed by value for a `view` parameter (matching `flow_by_value`).
+priv fn ty_by_value_in(types: blood.Types, env: blood.Sigs, row: u32, is_trait: bool, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return false }
+    match types.nodes[i] {
+        .Unit | .Never | .Bool | .Int | .Float => true
+        .Named { slot, .. } => {
+            if is_trait && slot.slots.len() == 0 { return false }
+            ty_is_refined_scalar(types.nodes, env, row, ty) || tm_is_value_nominal_in(types, env, row, ty) is .Yes
         }
-    } else { false }
+        .Variant { .. } => tm_is_value_nominal_in(types, env, row, ty) is .Yes
+        _ => false
+    }
 }
 
 /// Whether `ty` in signature row `row` is passed by value for a `view` parameter (matching `flow_by_value`).
 priv fn sig_ty_by_value(env: blood.Sigs, row: u32, is_trait: bool, ty: blood.TyId) -> bool {
     let r = row.to_u64()
     if r >= env.sig_count() { return false }
-    let sig = env.sig_view(r)
-    let nodes = sig.types.nodes
-    let i = blood.Ordinal.index(ty)
-    if i >= nodes.len() { return false }
-    match nodes[i] {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => true
-        blood.TyNode.Named { slot, .. } => {
-            if is_trait && slot.slots.len() == 0 { return false }
-            sig_ty_refined_scalar(env, row, ty) || tm_is_value_nominal_in(sig.types, env, row, ty) is ValueNominal.Yes
-        }
-        blood.TyNode.Variant { .. } => tm_is_value_nominal_in(sig.types, env, row, ty) is ValueNominal.Yes
-        _ => false
-    }
+    ty_by_value_in(env.sig_view(r).types, env, row, is_trait, ty)
+}
+
+/// Whether `ty` in a body's own type table is passed by value for a `view` parameter (matching `flow_by_value`).
+priv fn body_ty_by_value(types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    ty_by_value_in(types, env, std.u32.MAX, false, ty)
 }
 
 /// Whether `ty` in a trait's type table denotes trait `Self` (empty-slot `TyNode.Named`),
@@ -704,6 +704,41 @@ pub fn TypeQuery.copy_facts_in(grants: TypeGrants, types: blood.Types, env: bloo
 
 pub fn TypeQuery.copy_facts(mut q: TypeQuery, grants: TypeGrants, types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> Option<CopyFacts> {
     TypeQuery.copy_facts_in(grants, types, env, mut q.memo, mut q.stack, ty)
+}
+
+/// How promoting a local of type `ty` to `view ty` interacts with `blood.own`:
+/// - `ForbidsView`: `ty` reaches a `TyNode.Closure` (or cannot be classified cleanly), so wrapping
+///   it in `view ty` would trigger `SecondClassClosure` (`check_body_wrapped_closure_walk`).
+/// - `Detached`: reading/binding `ty` takes no storage loan on its scrutinee: either
+///   `own_kind_bits` (clean `CopyKind.Bits`, non-linear, closure-free) or an implicit-copy type
+///   (including generic `T: std.Copy` whose physical kind is `MoveOnly`, matching
+///   `mode_classify_releases`'s `Release.Copy` and `flow/step.blood`'s `Op.Read`/`Op.Bind`).
+/// - `Borrowing`: reading/binding `ty` borrows its scrutinee (`Owner` / non-`Copy` `MoveOnly` / `Linear`).
+@derive(Eq, Copy)
+pub enum ViewPromotable { ForbidsView, Detached, Borrowing }
+
+pub fn TypeQuery.view_promotable(
+    mut q: TypeQuery,
+    grants: TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    ty: blood.TyId,
+) -> ViewPromotable {
+    if blood.Ordinal.index(ty) >= types.nodes.len() { return .ForbidsView }
+    let om = origin_memo_new()
+    if key_has_origin(grants.def_hash, types, env, mut q.memo, mut om, ArgKey { home: 0, ty }, .Closure, 0) {
+        return .ForbidsView
+    }
+    let raw = try { query_basic_in(grants, types, env, mut q.memo, mut q.stack, .Kind, ty)? }
+        catch { blood.Unsupported { .. } => return .ForbidsView }
+    let linear = try { query_basic_in(grants, types, env, mut q.memo, mut q.stack, .Linear, ty)? != 0 }
+        catch { blood.Unsupported { .. } => return .ForbidsView }
+    let kind = copy_kind_of(raw)
+    if !linear && kind is .Bits { return .Detached }
+    if !linear && classify_copy_flags(grants, types, env, mut q.memo, mut q.stack, ty, true, kind, false).implicit_copy {
+        return .Detached
+    }
+    .Borrowing
 }
 
 /// Joint `(Kind, Reference, HasClosure)` resolution shared by `type_own_range` and

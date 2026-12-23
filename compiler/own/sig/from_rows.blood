@@ -22,12 +22,25 @@ priv fn op_param_is_callable(env: blood.Sigs, row: u32, ty: blood.TyId) -> bool 
     i < sig.types.nodes.len() && sig.types.nodes[i] is blood.TyNode.Fn | blood.TyNode.Closure
 }
 
+/// Whether a read-only (`Binder.View`) formal of `ty` in signature row `row` can lend into a
+/// returned view: true when `ty` may borrow (including open type params or scope refs) or is
+/// caller-backed rather than passed by value (`flow_by_value`).
+pub fn sig_view_formal_may_lend(env: blood.Sigs, row: u32, is_trait: bool, ty: blood.TyId) -> bool {
+    sig_ty_may_borrow(env, row, is_trait, ty) || !sig_ty_by_value(env, row, is_trait, ty)
+}
+
+/// Whether a read-only (`Binder.View`) formal of `ty` in a body's own type table can lend into a
+/// returned view (`Callee.SelfRef`), matching `sig_view_formal_may_lend` and `flow_by_value`.
+pub fn body_view_formal_may_lend(types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    body_ty_holds_ref(types, env, ty, true) || !body_ty_by_value(types, env, ty)
+}
+
 priv fn op_param_may_lend(env: blood.Sigs, row: u32, is_trait: bool, p: blood.SigParam) -> bool {
     if op_param_is_callable(env, row, p.ty) { return false }
     match p.binder {
-        blood.Binder.Mut => true
-        blood.Binder.Move => sig_ty_may_borrow(env, row, is_trait, p.ty)
-        blood.Binder.View => sig_ty_may_borrow(env, row, is_trait, p.ty) || !sig_ty_by_value(env, row, is_trait, p.ty)
+        .Mut => true
+        .Move => sig_ty_may_borrow(env, row, is_trait, p.ty)
+        .View => sig_view_formal_may_lend(env, row, is_trait, p.ty)
     }
 }
 

@@ -1702,3 +1702,325 @@ test "access_ring defers rejected and blocked entries across IterateSurvivors wi
         }
     }
 }
+
+priv fn scc_ring_cfg_has_variant_lend(cfg: blood.cfg.Cfg) -> bool {
+    for op in cfg.ops.rows {
+        let .Intrinsic { row: .Lend, args, .. } = op else { continue }
+        if args.len() != 1 { continue }
+        let .Site { site } = args[0] else { continue }
+        let pl = cfg.places.rows[blood.Ordinal.index(cfg.uses.rows[blood.Ordinal.index(site)].place)]
+        if pl.steps.any({ st => st is .VariantField }) { return true }
+    }
+    false
+}
+
+priv fn scc_ring_member_has_variant_lend(
+    mut sess: QuerySession,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { NotFound, blood_core.ReadFault } {
+    let id = find_def_id(mut sess, name, 16)?
+    let .Some(rows) = sess.reader.wave.computed.get_view(member_product(id, .Check)) else { fail NotFound {} }
+    let bytes: Option<Vec<u8>> = for row in rows.view_of() {
+        if row.facet is .TypedCore && row.answer is .Ready(b) { break .Some(b.clone()) }
+    } else { .None }
+    let .Some(raw) = bytes else { fail NotFound {} }
+    let .Checked { cfg, .. } = decode_answer<CheckCore>(raw)?.types else { fail NotFound {} }
+    scc_ring_cfg_has_variant_lend(cfg)
+}
+
+priv fn scc_ring_check_mutrec(
+    src: str,
+    min_ring_done: u64,
+    check_member: str,
+    want_variant_lend: bool,
+) fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound, blood_core.ReadFault } {
+    let (clean, ring_calls, ring_done, has_lend) = provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let sess = real_check(src, cutoff_request())?
+            defer sess.close()
+            let lent = if sess.is_clean() { scc_ring_member_has_variant_lend(mut sess, check_member)? } else { false }
+            (sess.is_clean(), sess.result.stats.ring_calls, sess.result.stats.ring_done, lent)
+        }
+    }
+    assert clean
+    assert ring_calls >= 1
+    assert ring_done >= min_ring_done
+    assert has_lend == want_variant_lend
+}
+
+priv fn scc_ring_expect_peer_escape(
+    src: str,
+    root_name: str,
+    blocked_names: Vec<str>,
+    expected_summary: str,
+) fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound } {
+    let (ring_calls, ring_done, root_summary, peers_ok) = provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let sess = QuerySession.inspect(real_owner(src)?, cutoff_request())?
+            defer sess.close()
+            let root_id = find_def_id(mut sess, root_name, 12)?
+            let root_fault = scc_ring_root_fault(sess.result.issues.view_of(), root_id)
+            let summary = match root_fault {
+                .Some(fs) => scc_ring_fault_summary(fs.view_of())
+                .None => ""
+            }
+            let ok = root_fault is .Some(_)
+            if root_fault is .Some(fs) {
+                for peer in blocked_names {
+                    let pid = find_def_id(mut sess, peer, 12)?
+                    if !(scc_ring_root_fault(sess.result.issues.view_of(), pid) is .None) { ok = false }
+                    if scc_ring_blocked_fault(sess.reader.wave, pid) != .Some(fs.clone()) { ok = false }
+                }
+            }
+            (sess.result.stats.ring_calls, sess.result.stats.ring_done, summary, ok)
+        }
+    }
+    assert ring_calls == 1
+    assert ring_done == 0
+    assert root_summary == expected_summary
+    assert peers_ok
+}
+
+test "access_ring converges on mutually recursive Option<view T> functions (#1125)" {
+    let opt_std = "enum Opt<T> { Some(T), None }\n"
+
+    // 1. Reduced #1125 repro (no-std `buf<Value>`/`Opt<T>` mirror of `Vec<Value>`/`Option<T>`).
+    let reduced_1125 = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            step(d.items[0])
+        }
+        priv fn step(v: Value) -> Opt<view Value> {
+            match v {
+                .Document(d) => get(d),
+                .Null => .Some(v),
+            }
+        }
+        """
+    scc_ring_check_mutrec(reduced_1125, 2, "step", true)?
+
+    // 2. Same 2-way mutual recursion with a `view Value` parameter.
+    let view_param = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            step(d.items[0])
+        }
+        priv fn step(v: view Value) -> Opt<view Value> {
+            match v {
+                .Document(d) => get(d),
+                .Null => .Some(v),
+            }
+        }
+        """
+    scc_ring_check_mutrec(view_param, 2, "step", true)?
+
+    // 3. 3-way mutual recursion and direct self-recursion returning `Opt<view T>`.
+    let three_way = """
+        ${opt_std}
+        pub enum Node { Doc(DocBox), Arr(ArrBox), Leaf(u64) }
+        pub struct DocBox { pub items: buf<Node>, pub count: u64 }
+        pub struct ArrBox { pub elems: buf<Node>, pub count: u64 }
+        pub fn from_doc(d: DocBox) -> Opt<view u64> {
+            if d.count == 0 { return .None }
+            from_node(d.items[0])
+        }
+        priv fn from_arr(a: ArrBox) -> Opt<view u64> {
+            if a.count == 0 { return .None }
+            from_node(a.elems[0])
+        }
+        priv fn from_node(n: Node) -> Opt<view u64> {
+            match n {
+                .Doc(d) => from_doc(d),
+                .Arr(a) => from_arr(a),
+                .Leaf(x) => .Some(x),
+            }
+        }
+        pub fn walk_self(n: Node) -> Opt<view u64> {
+            match n {
+                .Doc(d) => {
+                    if d.count == 0 { return .None }
+                    walk_self(d.items[0])
+                }
+                .Arr(a) => {
+                    if a.count == 0 { return .None }
+                    walk_self(a.elems[0])
+                }
+                .Leaf(x) => .Some(x),
+            }
+        }
+        """
+    scc_ring_check_mutrec(three_way, 3, "from_node", true)?
+
+    // 4. Mutually recursive peer (`Callee.Member`) honoring written `from {}` ceiling.
+    let member_ceiling = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn peer_empty(d: Doc, depth: u64) -> Opt<view Value> from {} {
+            if depth > 0 {
+                let v: Value = .Null
+                let _ = step_empty(mut v, d)
+            }
+            .None
+        }
+        priv fn step_empty(mut v: Value, keep: Doc) -> Opt<view Value> from { keep } {
+            let ok = match v {
+                .Document(d) => peer_empty(d, 0) is .Some(_),
+                .Null => false,
+            }
+            v = .Null
+            let _ = ok
+            .None
+        }
+        """
+    scc_ring_check_mutrec(member_ceiling, 2, "step_empty", false)?
+
+    // 5. Mutually recursive peer (`Callee.Member`) honoring an excluded argument (`from { keep }`).
+    let member_excluded = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn peer_keep(keep: Doc, other: Doc, depth: u64) -> Opt<view Value> from { keep } {
+            if depth > 0 {
+                let v: Value = .Null
+                let _ = step_keep(keep, mut v)
+            }
+            let _ = other
+            if keep.count == 0 { return .None }
+            .Some(keep.items[0])
+        }
+        priv fn step_keep(keep: Doc, mut v: Value) -> Opt<view Value> from { keep } {
+            let ok = match v {
+                .Document(d) => peer_keep(keep, d, 0) is .Some(_),
+                .Null => false,
+            }
+            v = .Null
+            if ok && keep.count != 0 { .Some(keep.items[0]) } else { .None }
+        }
+        """
+    scc_ring_check_mutrec(member_excluded, 2, "step_keep", false)?
+
+    // 6. Mutually recursive peer (`Callee.Member`) taking a Copy single-scalar newtype formal
+    // (`KeyId`, which stays an `Arg.Site` past `v_small`) with no written `from` ceiling and an
+    // immutable scrutinee: pins by-value filtering on `Callee.Member`.
+    let member_by_value = """
+        ${opt_std}
+        @derive(Copy)
+        pub struct KeyId { pub raw: u64 }
+        pub struct Table { pub items: buf<u64>, pub count: u64 }
+        pub enum Key { Id(KeyId), None }
+        pub fn peer_lookup(t: Table, k: KeyId) -> Opt<view u64> {
+            if k.raw == 99 { return step_lookup(t, .None) }
+            if t.count == 0 { return .None }
+            .Some(t.items[0])
+        }
+        priv fn step_lookup(t: Table, key: Key) -> Opt<view u64> {
+            match key {
+                .Id(id) => peer_lookup(t, id),
+                .None => .None,
+            }
+        }
+        """
+    scc_ring_check_mutrec(member_by_value, 2, "step_lookup", false)?
+}
+
+test "access_ring rejects local and moved-scrutinee escapes in mutually recursive Option<view T> pairs (#1125)" {
+    let opt_std = "enum Opt<T> { Some(T), None }\n"
+
+    // 1. Local `Doc` escape inside the reduced #1125 enum/struct mutually recursive pair.
+    let local_doc = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            step(d.items[0])
+        }
+        priv fn step(v: Value) -> Opt<view Value> {
+            match v {
+                .Document(d) => {
+                    let local_doc = Doc { items: d.items.clone(), count: 0 }
+                    get(local_doc)
+                }
+                .Null => .Some(v),
+            }
+        }
+        """
+    scc_ring_expect_peer_escape(local_doc, "step", ["get"], "access:main:app.step:view_escapes")?
+
+    // 2. Matched payload from a local scrutinee passed to mutually recursive peer whose base case
+    // returns a view into `d`.
+    let local_scrutinee = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            if d.count == 1 { return .Some(d.items[0]) }
+            step(d.items[0])
+        }
+        priv fn step(v: Value) -> Opt<view Value> {
+            let local_v: Value = match v {
+                .Document(d) => .Document(Doc { items: d.items.clone(), count: 1 }),
+                .Null => .Null,
+            }
+            match local_v {
+                .Document(d) => get(d),
+                .Null => .None,
+            }
+        }
+        """
+    scc_ring_expect_peer_escape(local_scrutinee, "step", ["get"], "access:main:app.step:view_escapes")?
+
+    // 3. Matched payload from a `move` scrutinee passed to mutually recursive peer whose base case
+    // returns a view into `d`.
+    let moved_scrutinee = """
+        ${opt_std}
+        pub enum Value { Document(Doc), Null }
+        pub struct Doc { pub items: buf<Value>, pub count: u64 }
+        pub fn get(d: Doc) -> Opt<view Value> {
+            if d.count == 0 { return .None }
+            if d.count == 1 { return .Some(d.items[0]) }
+            let copy_v: Value = .Document(Doc { items: d.items.clone(), count: d.count })
+            step(move copy_v)
+        }
+        priv fn step(move v: Value) -> Opt<view Value> {
+            match v {
+                .Document(d) => get(d),
+                .Null => .None,
+            }
+        }
+        """
+    scc_ring_expect_peer_escape(moved_scrutinee, "step", ["get"], "access:main:app.step:view_escapes")?
+
+    // 4. 3-way mutual recursion escaping a local in the middle member.
+    let three_way_esc = """
+        ${opt_std}
+        pub struct BoxA { pub x: u64 }
+        pub fn f1(a: BoxA) -> Opt<view u64> { f2(a) }
+        priv fn f2(a: BoxA) -> Opt<view u64> {
+            if a.x == 0 {
+                let local = BoxA { x: 7 }
+                return f3(local)
+            }
+            f3(a)
+        }
+        priv fn f3(a: BoxA) -> Opt<view u64> {
+            if a.x == 1 { return f1(a) }
+            .Some(a.x)
+        }
+        """
+    scc_ring_expect_peer_escape(three_way_esc, "f2", ["f1", "f3"], "access:main:app.f2:view_escapes")?
+}

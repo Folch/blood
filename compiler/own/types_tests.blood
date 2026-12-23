@@ -2540,7 +2540,7 @@ test "own types: cell inline walks treat View and Mut as non-inline matching nom
     }
 }
 
-test "own types: sig_ty_refined_scalar and type_own_range agree across refined chains and cycles" {
+test "own types: ty_is_refined_scalar and type_own_range agree across refined chains and cycles" {
     let sigs: Vec<blood.Sig> = []
     let edges: Vec<Vec<Option<u32>>> = []
 
@@ -2612,7 +2612,7 @@ test "own types: sig_ty_refined_scalar and type_own_range agree across refined c
     sigs.push(tt_refined_sig(200u64 + r_lin_over, [tt_named0(0)], 0))
     edges.push([Option.Some(r_lin_cap.to_u32())])
 
-    // Holder signature listing every row above for `sig_ty_refined_scalar`.
+    // Holder signature listing every row above for `ty_is_refined_scalar`.
     let n_targets = sigs.len()
     let holder_nodes: Vec<blood.TyNode> = []
     let holder_edges: Vec<Option<u32>> = []
@@ -2640,7 +2640,7 @@ test "own types: sig_ty_refined_scalar and type_own_range agree across refined c
     let own = type_own_tail(g, types, env, mut m, 0)
 
     for k in 0u64..n_targets {
-        assert own[k].refined_scalar == sig_ty_refined_scalar(env, holder_row, blood.Ordinal.of(k))
+        assert own[k].refined_scalar == ty_is_refined_scalar(env.sig_view(holder_row.to_u64()).types.nodes, env, holder_row, blood.Ordinal.of(k))
     }
     assert own[0].refined_scalar
     assert own[1].refined_scalar

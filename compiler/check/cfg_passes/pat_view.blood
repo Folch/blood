@@ -1,5 +1,5 @@
 /// Promote read-only, non-captured pattern bindings (and their `PatternRoot { exit: Whole }`
-/// staging locals) whose address is lent via `IntrinsicId.Lend` from `T` to `view T`, emitting
+/// staging locals) lent directly or through a call from `T` to `view T`, emitting
 /// `Lend` directly on the scrutinee's place instead of borrowing a `LendingTemp` stack slot.
 /// Fail-closed: any local that is mutated, moved, captured, escaped into spliced-call metadata,
 /// non-thin when dereferenced, or not backed by a single-fill `PatternRoot { exit: Whole }` stays
@@ -50,6 +50,7 @@ priv struct PatViewScan {
     local_bad: Vec<bool>
     local_partial_or_mut: Vec<bool>
     local_lent: Vec<bool>
+    priv call_lent: Vec<bool>
     local_needs_deref: Vec<bool>
     local_defs: Vec<Vec<u32>>
     local_kind: Vec<PatViewTyKind>
@@ -60,6 +61,8 @@ priv struct PatViewScan {
     site_read_ops: Vec<u32>
     site_arg_ops: Vec<u32>
     site_whole_lend: Vec<bool>
+    priv temp_wants_own: Vec<bool>
+    priv local_wants_own: Vec<bool>
 }
 
 priv fn pat_view_is_read(how: blood.cfg.Use) -> bool {
@@ -299,7 +302,7 @@ priv enum CellArg {
 }
 
 @derive(Copy)
-priv struct CellSeen { row: u32, env_id: u64 }
+priv struct CellSeen { priv row: u32, priv env_id: u64, priv variant: Option<u32> }
 
 priv fn pat_view_is_closed(env: Env, types: blood.Types, from: Option<u32>, id: blood.TyId, fuel: u64) -> bool {
     if fuel == 0 { return false }
@@ -336,125 +339,501 @@ priv fn pat_view_same_cell_env(a: Vec<CellArg>, b: Vec<CellArg>) -> bool {
     true
 }
 
-priv fn pat_view_cell_seen(envs: Vec<Vec<CellArg>>, seen: Vec<CellSeen>, row: u32, sub: Vec<CellArg>) -> bool {
+/// True when `(row, sub, variant)` is already active in `seen`. A whole-enum entry
+/// (`s.variant is .None`) subsumes both whole-enum and single-variant revisits of the same
+/// instantiation, whereas a single-variant entry (`s.variant is .Some(sv)`) matches only the
+/// exact same variant so sibling variants and recursive whole-enum fields still expand.
+priv fn pat_view_cell_seen(
+    envs: Vec<Vec<CellArg>>,
+    seen: Vec<CellSeen>,
+    row: u32,
+    sub: Vec<CellArg>,
+    variant: Option<u32>,
+) -> bool {
     for s in seen {
-        if s.row == row && pat_view_same_cell_env(envs[s.env_id], sub) { return true }
+        if s.row != row { continue }
+        let scope_match = match s.variant {
+            .None => true
+            .Some(sv) => variant is .Some(v) && sv == v
+        }
+        if scope_match && pat_view_same_cell_env(envs[s.env_id], sub) { return true }
     }
     false
 }
 
-/// Conservative over-approximation of `blood.own`'s `TypeQ.InlineCell`: returns true whenever `id`
-/// may reach an inline `@interior_mut` struct (stopping at `View | Mut | Slice | Buf | Str | Fn |
-/// Closure`, matching `memo.blood:670-725`, and failing closed on depth/budget exhaustion,
-/// `SHELL_NEEDS_FIELDS`, or unknown signatures) so owned matches holding `Atomic`/`Mutex` fields
-/// keep their `Release.Take` / `mode_bind_moves` path. When `param_is_cell` is true (owned
-/// scrutinee), unbound `TyNode.Param`s also fail closed so monomorphizing `T` to `Atomic<U>`
-/// cannot regress.
-priv fn pat_view_has_inline_cell_rec(env: Env, types: blood.Types, from: Option<u32>, id: blood.TyId, env_id: u64, mut envs: Vec<Vec<CellArg>>, seen: Vec<CellSeen>, depth: u64, mut budget: u64, param_is_cell: bool) -> bool {
-    if depth == 0 || budget == 0 { return true }
+/// Three-valued outcome of a bounded type walk: proven present (`Yes`), proven absent (`No`),
+/// or inconclusive (`Unknown`: depth/budget exhaustion or unresolved/unopenable signature).
+/// - `InlineCell` fails closed on `Unknown` (treats `Yes | Unknown` as inline cell present so
+///   `Atomic`/`Mutex` moves keep their `Release.Take` path).
+/// - `MayHoldView` fails closed on `Unknown` (treats only `Yes` as view-bearing so speculative
+///   call promotion skips deep or unopenable types instead of over-promoting).
+@derive(Eq, Copy)
+priv enum PatViewWalk { Yes, No, Unknown }
+
+/// Query mode for `pat_view_walk_ty_rec`:
+/// - `InlineCellOpen`: conservative inline-cell check for owned scrutinees (`RootCap.Owned`) and
+///   tag-only view staging (`pat_tag_view`), where unbound `TyNode.Param`s fail closed to `Yes` so
+///   monomorphizing `T` to an `@interior_mut` cell such as `Atomic<U>` cannot regress.
+/// - `InlineCellClosed`: inline-cell check for borrowed scrutinees, where unbound `TyNode.Param`s
+///   return `No`.
+/// - `MayHoldView`: reachability of `TyNode.View` for speculative call-result promotion.
+@derive(Eq, Copy)
+priv enum PatViewTyQuery { InlineCellOpen, InlineCellClosed, MayHoldView }
+
+/// Enclosing function/operation signature context preserved across nested closures so
+/// `Callee.SelfRef` and `Callee.Member` consult the enclosing definition rather than a closure header.
+priv struct PatViewRoot {
+    priv from: Vec<blood.SigFromRow>
+    priv param_count: u64
+    priv param_tys: Vec<blood.TyId>
+    priv group: Option<blood.GroupMember>
+    /// Per-closure inline flag from the root graph's flat closure pool (`cl.inline is .Some(_)`),
+    /// preserved across recursive closure-body scans whose own `closures` table is empty.
+    priv inline_closures: Vec<bool>
+}
+
+/// Per-`TyId` memoization cache shared across the root body and its closures for one pass.
+priv struct PatViewTyCache {
+    priv returns_view: Vec<Option<bool>>
+    priv inline_cell_open: Vec<Option<bool>>
+    priv inline_cell_closed: Vec<Option<bool>>
+    priv implicit_copy: Vec<Option<bool>>
+    priv view_promotable: Vec<Option<blood.own.ViewPromotable>>
+    priv may_borrow: Vec<Option<bool>>
+    priv type_query: blood.own.TypeQuery
+    priv grants: blood.own.TypeGrants
+}
+
+priv fn pat_view_root_of(env: Env, g: blood.cfg.Cfg) -> PatViewRoot {
+    let pc = g.header.param_count.to_u64()
+    let param_tys = match g.header.self_formals {
+        .Some(formals) => formals.clone()
+        .None => [g.locals.rows[i].ty for i in 0..pc if i < g.locals.rows.len()]
+    }
+    PatViewRoot {
+        from: g.header.from.clone(),
+        param_count: pc,
+        param_tys,
+        group: match g.header.group { .Some(gm) => .Some(gm), .None => env.d.group },
+        inline_closures: [cl.inline is .Some(_) for cl in g.closures.rows],
+    }
+}
+
+priv fn pat_view_ty_cache_new(env: Env, g: blood.cfg.Cfg) -> PatViewTyCache {
+    let n = g.types.nodes.len()
+    PatViewTyCache {
+        returns_view: Vec.filled(n, Option<bool>.None),
+        inline_cell_open: Vec.filled(n, Option<bool>.None),
+        inline_cell_closed: Vec.filled(n, Option<bool>.None),
+        implicit_copy: Vec.filled(n, Option<bool>.None),
+        view_promotable: Vec.filled(n, Option<blood.own.ViewPromotable>.None),
+        may_borrow: Vec.filled(n, Option<bool>.None),
+        type_query: blood.own.TypeQuery.new(),
+        grants: blood.own.type_grants(g.header.hash, g.types, env.sigs, g.evidence, g.header.linear_params),
+    }
+}
+
+priv fn pat_view_walk_join(cur: PatViewWalk, next: PatViewWalk) -> PatViewWalk {
+    match (cur, next) {
+        (.Yes, _) | (_, .Yes) => .Yes
+        (.Unknown, _) | (_, .Unknown) => .Unknown
+        (.No, .No) => .No
+    }
+}
+
+/// Whether `id` is any `TyNode.View` (unlike `pat_view_ty_is_view_of` which matches a specific
+/// element type, or `pat_view_elem_is_thin` which also requires a thin pointee).
+priv fn pat_view_is_view_ty(types: blood.Types, id: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(id)
+    i < types.nodes.len() && types.nodes[i] is .View
+}
+
+/// Unified bounded type walker for `InlineCell` (matching `memo.blood`'s `TypeQ.InlineCell`,
+/// stopping at `View | Mut | Slice | Buf | Str | Fn | Closure`) and `MayHoldView` (reaching any
+/// `TyNode.View` through tuples, arrays, slices, buffers, structs, enums, refined types, and
+/// substituted generics, while excluding plain `[T]`, `Mut`, and unbound `Param`).
+priv fn pat_view_walk_ty_rec(
+    env: Env,
+    types: blood.Types,
+    query: PatViewTyQuery,
+    from: Option<u32>,
+    id: blood.TyId,
+    env_id: u64,
+    mut envs: Vec<Vec<CellArg>>,
+    seen: Vec<CellSeen>,
+    depth: u64,
+    mut budget: u64,
+) -> PatViewWalk {
+    if depth == 0 || budget == 0 { return .Unknown }
     budget -= 1
-    let .Some(n) = pat_view_node_clone(env, types, from, id) else { return true }
+    let .Some(n) = pat_view_node_clone(env, types, from, id) else { return .Unknown }
+    let want_view = query is .MayHoldView
     match n {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
-        | blood.TyNode.Float | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice
-        | blood.TyNode.Buf | blood.TyNode.Str | blood.TyNode.Fn | blood.TyNode.Closure => false
-        blood.TyNode.Simd { lane, .. } => self(env, types, from, lane, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell)
-        blood.TyNode.Array { elem, .. } => self(env, types, from, elem, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell)
-        blood.TyNode.Tuple { items } => {
-            for it in items { if self(env, types, from, it, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell) { return true } }
-            false
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Fn | .Closure => .No
+        .View => if want_view { .Yes } else { .No }
+        .Mut => .No
+        .Slice { elem } | .Buf { elem } =>
+            if want_view { self(env, types, query, from, elem, env_id, mut envs, seen, depth - 1, mut budget) } else { .No }
+        .Simd { lane, .. } =>
+            if want_view { .No } else { self(env, types, query, from, lane, env_id, mut envs, seen, depth - 1, mut budget) }
+        .Array { elem, .. } =>
+            self(env, types, query, from, elem, env_id, mut envs, seen, depth - 1, mut budget)
+        .Tuple { items } => {
+            let out: PatViewWalk = .No
+            for it in items {
+                out = pat_view_walk_join(out, self(env, types, query, from, it, env_id, mut envs, seen, depth - 1, mut budget))
+                if out is .Yes { return .Yes }
+            }
+            out
         }
-        blood.TyNode.Param { index } => {
+        .Param { index } => {
             let k = index.to_u64()
             let cur = envs[env_id]
             if k < cur.len() && cur[k] is .Bound { from: pf, ty: pt, env_id: pe, seen_len } {
-                if seen_len > seen.len() { return true }
+                if seen_len > seen.len() { return .Unknown }
                 let s_trim = [seen[j] for j in 0..seen_len]
-                self(env, types, pf, pt, pe, mut envs, s_trim, depth - 1, mut budget, param_is_cell)
-            } else { param_is_cell }
+                self(env, types, query, pf, pt, pe, mut envs, s_trim, depth - 1, mut budget)
+            } else if query is .InlineCellOpen {
+                .Yes
+            } else {
+                .No
+            }
         }
-        blood.TyNode.Named { slot, args } => {
-            if from is .None && slot.slots.len() == 0 { return true }
+        .Named { slot, args } => {
+            if from is .None && slot.slots.len() == 0 { return .Unknown }
             let row_opt = match from {
                 .None => blood.row_at(env.sigs, slot)
                 .Some(owner) => blood.sig_walk(env.sigs, owner, slot, 0)
             }
-            let .Some(row) = row_opt else { return true }
-            if row.to_u64() >= env.sigs.sig_count() { return true }
+            let .Some(row) = row_opt else { return .Unknown }
+            if row.to_u64() >= env.sigs.sig_count() { return .Unknown }
             if env.sigs.shell(row.to_u64()) is .Some(facts) {
-                return (16u64 - depth) + facts.height().to_u64() >= 64u64
-                    || facts.has(blood.SHELL_NEEDS_FIELDS)
-                    || facts.has(blood.SHELL_INLINE_CELL)
+                if !want_view {
+                    if (16 - depth) + facts.height().to_u64() >= 64 || facts.has(blood.SHELL_NEEDS_FIELDS) {
+                        return .Unknown
+                    }
+                    return if facts.has(blood.SHELL_INLINE_CELL) { .Yes } else { .No }
+                }
+                // Normal shell installation excludes reference-bearing nominals (`shell_value` in
+                // `compiler/query/stage/sig/view.blood`); defensively treat `SHELL_NEEDS_FIELDS`
+                // as unknown and inspect any generic arguments.
+                if facts.has(blood.SHELL_NEEDS_FIELDS) { return .Unknown }
+                let out: PatViewWalk = .No
+                for a in args {
+                    out = pat_view_walk_join(out, self(env, types, query, from, a, env_id, mut envs, seen, depth - 1, mut budget))
+                    if out is .Yes { return .Yes }
+                }
+                return out
             }
             let sub: Vec<CellArg> = Vec.with_capacity(args.len())
             for a in args {
                 match pat_view_node_clone(env, types, from, a) {
-                    .Some(blood.TyNode.Param { index }) => {
+                    .Some(.Param { index }) => {
                         let k = index.to_u64()
-                        sub.push(if k < envs[env_id].len() { envs[env_id][k] } else { CellArg.Unbound { index } })
+                        sub.push(if k < envs[env_id].len() { envs[env_id][k] } else { .Unbound { index } })
                     }
                     .Some(_) => {
-                        let a_env = if env_id != 0u64 && pat_view_is_closed(env, types, from, a, 8u64) { 0u64 } else { env_id }
-                        sub.push(CellArg.Bound { from, ty: a, env_id: a_env, seen_len: seen.len() })
+                        let a_env = if env_id != 0 && pat_view_is_closed(env, types, from, a, 8) { 0 } else { env_id }
+                        sub.push(.Bound { from, ty: a, env_id: a_env, seen_len: seen.len() })
                     }
-                    .None => return true
+                    .None => return .Unknown
                 }
             }
-            if pat_view_cell_seen(envs, seen, row, sub) { return false }
-            let is_cell = false
+            if pat_view_cell_seen(envs, seen, row, sub, .None) { return .No }
+            let found = false
             let ok = true
             let kids: Vec<blood.TyId> = []
             {
                 let sig = env.sigs.sig_view(row.to_u64())
                 match sig.node {
-                    blood.SigNode.Struct { fields, interior_mut, .. } => {
-                        if interior_mut { is_cell = true }
-                        else { for fi in 0..fields.len() { kids.push(fields[fi].ty) } }
+                    .Struct { fields, interior_mut, .. } => {
+                        if !want_view && interior_mut { found = true }
+                        else { for f in fields { kids.push(f.ty) } }
                     }
-                    blood.SigNode.Enum { variants, .. } => {
-                        for vi in 0..variants.len() {
-                            for fi in 0..variants[vi].fields.len() { kids.push(variants[vi].fields[fi].ty) }
+                    .Enum { variants, .. } => {
+                        for v in variants {
+                            for f in v.fields { kids.push(f.ty) }
                         }
                     }
-                    blood.SigNode.Refined { base, .. } => {
+                    .Refined { base, .. } => {
                         if args.len() == 0 { kids.push(base) } else { ok = false }
                     }
                     _ => { ok = false }
                 }
             }
-            if is_cell || !ok { return true }
-            if kids.len() == 0 { return false }
-            let next_env_id = 0u64
+            if found { return .Yes }
+            if !ok { return .Unknown }
+            if kids.len() == 0 { return .No }
+            let next_env_id = 0
             if sub.len() != 0 {
                 next_env_id = envs.len()
                 envs.push(move sub)
             }
             let next_seen = seen.clone()
-            next_seen.push(CellSeen { row, env_id: next_env_id })
+            next_seen.push(CellSeen { row, env_id: next_env_id, variant: .None })
+            let out: PatViewWalk = .No
             for kt in kids {
-                if self(env, types, .Some(row), kt, next_env_id, mut envs, next_seen, depth - 1, mut budget, param_is_cell) { return true }
+                out = pat_view_walk_join(out, self(env, types, query, .Some(row), kt, next_env_id, mut envs, next_seen, depth - 1, mut budget))
+                if out is .Yes { return .Yes }
             }
-            false
+            out
         }
-        _ => true
+        .Variant { slot, variant } => {
+            if from is .None && slot.slots.len() == 0 { return .Unknown }
+            let row_opt = match from {
+                .None => blood.row_at(env.sigs, slot)
+                .Some(owner) => blood.sig_walk(env.sigs, owner, slot, 0)
+            }
+            let .Some(row) = row_opt else { return .Unknown }
+            if row.to_u64() >= env.sigs.sig_count() { return .Unknown }
+            if pat_view_cell_seen(envs, seen, row, [], .Some(variant)) { return .No }
+            let kids: Vec<blood.TyId> = []
+            {
+                let sig = env.sigs.sig_view(row.to_u64())
+                let .Enum { variants, .. } = sig.node else { return .Unknown }
+                let vi = variant.to_u64()
+                if vi >= variants.len() { return .Unknown }
+                for f in variants[vi].fields { kids.push(f.ty) }
+            }
+            if kids.len() == 0 { return .No }
+            let next_seen = seen.clone()
+            next_seen.push(CellSeen { row, env_id: 0, variant: .Some(variant) })
+            let out: PatViewWalk = .No
+            for kt in kids {
+                out = pat_view_walk_join(out, self(env, types, query, .Some(row), kt, 0, mut envs, next_seen, depth - 1, mut budget))
+                if out is .Yes { return .Yes }
+            }
+            out
+        }
+        _ => .Unknown
     }
 }
 
-priv fn pat_view_has_inline_cell(env: Env, types: blood.Types, id: blood.TyId, param_is_cell: bool) -> bool {
+priv fn pat_view_walk_ty(env: Env, types: blood.Types, query: PatViewTyQuery, id: blood.TyId) -> PatViewWalk {
     let envs: Vec<Vec<CellArg>> = [[]]
-    let budget = 64u64
-    pat_view_has_inline_cell_rec(env, types, .None, id, 0u64, mut envs, [], 16u64, mut budget, param_is_cell)
+    let budget: u64 = 64
+    pat_view_walk_ty_rec(env, types, query, .None, id, 0, mut envs, [], 16, mut budget)
 }
 
-priv fn pat_view_has_site_lend(g: blood.cfg.Cfg) -> bool {
+priv fn pat_view_has_inline_cell(env: Env, types: blood.Types, id: blood.TyId, query: PatViewTyQuery) -> bool {
+    !(pat_view_walk_ty(env, types, query, id) is .No)
+}
+
+priv fn pat_view_has_inline_cell_cached(
+    env: Env,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    id: blood.TyId,
+    query: PatViewTyQuery,
+) -> bool {
+    let ti = blood.Ordinal.index(id)
+    if query is .InlineCellOpen {
+        compiler.grow_to(mut cache.inline_cell_open, ti + 1, .None)
+        if cache.inline_cell_open[ti] is .Some(hit) { return hit }
+        let ans = pat_view_has_inline_cell(env, types, id, .InlineCellOpen)
+        cache.inline_cell_open[ti] = .Some(ans)
+        ans
+    } else {
+        compiler.grow_to(mut cache.inline_cell_closed, ti + 1, .None)
+        if cache.inline_cell_closed[ti] is .Some(hit) { return hit }
+        let ans = pat_view_has_inline_cell(env, types, id, .InlineCellClosed)
+        cache.inline_cell_closed[ti] = .Some(ans)
+        ans
+    }
+}
+
+/// Whether call result `dst` is proven to hold a `view` type. `Unknown` (depth/budget
+/// exhaustion or unresolved signature) fails closed to `false`, skipping speculative call promotion.
+priv fn pat_view_returns_view(
+    env: Env,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    dst: blood.cfg.TempId,
+) -> bool {
+    let id = g.temp_ty(dst)
+    let ti = blood.Ordinal.index(id)
+    compiler.grow_to(mut cache.returns_view, ti + 1, .None)
+    if cache.returns_view[ti] is .Some(hit) { return hit }
+    let ans = pat_view_walk_ty(env, types, .MayHoldView, id) is .Yes
+    cache.returns_view[ti] = .Some(ans)
+    ans
+}
+
+priv fn pat_view_is_implicit_copy(
+    env: Env,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    id: blood.TyId,
+) -> bool {
+    let ti = blood.Ordinal.index(id)
+    compiler.grow_to(mut cache.implicit_copy, ti + 1, .None)
+    if cache.implicit_copy[ti] is .Some(hit) { return hit }
+    let ans = match blood.own.TypeQuery.copy_facts(mut cache.type_query, cache.grants, types, env.sigs, id) {
+        .Some(facts) => facts.implicit_copy
+        .None => false
+    }
+    cache.implicit_copy[ti] = .Some(ans)
+    ans
+}
+
+/// Canonical `blood.own` view-promotion and detachment classification for `id`, cached per `TyId`.
+priv fn pat_view_promotable(
+    env: Env,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    id: blood.TyId,
+) -> blood.own.ViewPromotable {
+    let ti = blood.Ordinal.index(id)
+    compiler.grow_to(mut cache.view_promotable, ti + 1, .None)
+    if cache.view_promotable[ti] is .Some(hit) { return hit }
+    let ans = blood.own.TypeQuery.view_promotable(mut cache.type_query, cache.grants, types, env.sigs, id)
+    cache.view_promotable[ti] = .Some(ans)
+    ans
+}
+
+priv fn pat_view_may_borrow(
+    env: Env,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    id: blood.TyId,
+) -> bool {
+    let ti = blood.Ordinal.index(id)
+    compiler.grow_to(mut cache.may_borrow, ti + 1, .None)
+    if cache.may_borrow[ti] is .Some(hit) { return hit }
+    let ans = blood.own.TypeQuery.may_borrow(mut cache.type_query, cache.grants, types, env.sigs, id)
+    cache.may_borrow[ti] = .Some(ans)
+    ans
+}
+
+/// Whether a stated `Result` `from` ceiling names argument `arg` as a lender.
+priv fn pat_view_from_lends(from: Vec<blood.SigFromRow>, arg: u64) -> bool {
+    for edge in from {
+        if edge.root is .Result && edge.origins.any({ o => o.param.to_u64() == arg }) { return true }
+    }
+    false
+}
+
+/// Whether formal `arg` of function signature row `row` can lend into its result:
+/// honors any written `Result` ceiling (including `from {}`) and otherwise filters non-lending
+/// by-value formals via `blood.own.sig_view_formal_may_lend`.
+priv fn pat_view_sig_row_lends(env: Env, row: u32, arg: u64) -> bool {
+    if row.to_u64() >= env.sigs.sig_count() { return false }
+    let .Fn { params, from, .. } = env.sigs.sig_view(row.to_u64()).node else { return false }
+    if arg >= params.len() { return false }
+    if from_root_stated(from, .Result) { return pat_view_from_lends(from, arg) }
+    blood.own.sig_view_formal_may_lend(env.sigs, row, false, params[arg].ty)
+}
+
+/// Whether formal `arg` of the enclosing definition (`Callee.SelfRef`) can lend into its result.
+priv fn pat_view_root_lends(env: Env, root: PatViewRoot, types: blood.Types, arg: u64) -> bool {
+    if arg >= root.param_tys.len() { return false }
+    if from_root_stated(root.from, .Result) { return pat_view_from_lends(root.from, arg) }
+    blood.own.body_view_formal_may_lend(types, env.sigs, root.param_tys[arg])
+}
+
+/// Whether a read-only argument `arg` of `callee` can lend into the call's view-bearing result:
+/// - `Slot` / `Member`: resolve the callee signature row (by slot or `blood.member_hash`),
+///   respect written `Result` ceilings (`from_root_stated`), and exclude by-value non-borrowing formals.
+/// - `SelfRef`: consult the enclosing definition's `PatViewRoot` (even inside nested closures).
+/// - `Op`: consult canonical `blood.own.effective_op_from` for trait/service default & written rules.
+/// - `Local`: excluded (local callable values stay out of speculative call promotion).
+priv fn pat_view_call_lends(
+    env: Env,
+    root: PatViewRoot,
+    types: blood.Types,
+    callee: blood.Callee,
+    arg: u64,
+) -> bool {
+    match callee {
+        .Slot { slot } => {
+            let .Some(row) = blood.row_at(env.sigs, blood.SlotPath { slots: [slot] }) else { return false }
+            pat_view_sig_row_lends(env, row, arg)
+        }
+        .SelfRef => pat_view_root_lends(env, root, types, arg)
+        .Member { index } => match blood.own.group_member_row(root.group, env.sigs, index) {
+            .Some(row) => pat_view_sig_row_lends(env, row, arg)
+            .None => false
+        }
+        .Op { slot, op } => {
+            let .Some(row) = blood.row_at(env.sigs, blood.SlotPath { slots: [slot] }) else { return false }
+            if row.to_u64() >= env.sigs.sig_count() { return false }
+            match env.sigs.sig_view(row.to_u64()).node {
+                .Trait { ops, .. } | .Service { ops, .. } => {
+                    let oi = op.to_u64()
+                    if oi >= ops.len() || arg >= ops[oi].params.len() { return false }
+                    match blood.own.effective_op_from(env.sigs, row, ops[oi]) {
+                        .Rows { rows } => pat_view_from_lends(rows, arg)
+                        .Ambiguous { .. } => false
+                    }
+                }
+                _ => false
+            }
+        }
+        .Local { .. } => false
+    }
+}
+
+priv fn pat_view_has_whole_root(g: blood.cfg.Cfg) -> bool {
+    for loc in g.locals.rows {
+        if loc.role is .PatternRoot { exit: .Whole } { return true }
+    }
+    false
+}
+
+priv fn pat_view_call_site_local(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> Option<u64> {
+    let .Site { site } = arg else { return .None }
+    let pl = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
+    if pl.root is .Local { local } { .Some(blood.Ordinal.index(local)) } else { .None }
+}
+
+priv fn pat_view_is_user_cand_local(g: blood.cfg.Cfg, root_param_count: u64, li: u64) -> bool {
+    li >= root_param_count && li < g.locals.rows.len() && g.locals.rows[li].role is .User
+}
+
+priv fn pat_view_body_has_lend(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+) -> bool {
     for op in g.ops.rows {
-        if op is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, args, .. }
-            && args.len() == 1 && args[0] is blood.cfg.Arg.Site {
+        if op is .Intrinsic { row: .Lend, args, .. } && args.len() == 1 && args[0] is .Site {
             return true
         }
+        if op is .Call { dst, callee, args, conventions, .. } && !(callee is .Local) {
+            let has_cand = for j in 0..args.len() {
+                if j >= conventions.len() || !(conventions[j] is .View) { continue }
+                if pat_view_call_site_local(g, args[j]) is .Some(li) && pat_view_is_user_cand_local(g, root.param_count, li) {
+                    break true
+                }
+            } else { false }
+            if has_cand && pat_view_returns_view(env, g, types, mut cache, dst) {
+                for j in 0..args.len() {
+                    if j >= conventions.len() || !(conventions[j] is .View) { continue }
+                    if pat_view_call_site_local(g, args[j]) is .Some(li)
+                        && pat_view_is_user_cand_local(g, root.param_count, li)
+                        && pat_view_call_lends(env, root, types, callee, j) {
+                        return true
+                    }
+                }
+            }
+        }
     }
-    for i in 0..g.closures.rows.len() {
-        if self(g.closures.rows[i].body) { return true }
+    false
+}
+
+priv fn pat_view_has_site_lend(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+) -> bool {
+    if pat_view_body_has_lend(env, root, g, types, mut cache) { return true }
+    for cl in g.closures.rows {
+        if self(env, root, cl.body, types, mut cache) { return true }
     }
     false
 }
@@ -463,19 +842,38 @@ priv fn pat_view_mark(mut flags: Vec<bool>, idx: u64) {
     if idx < flags.len() { flags[idx] = true }
 }
 
+/// Mark every local actually referenced by `g` (skipping unused bare `Root.Local` rows that
+/// `CfgBuilder.detached_unseeded` pre-interns for every parent local in a closure's place table,
+/// and leaving parameter marking to the root caller / `cl.params` since a closure's
+/// `header.param_count` is its own arity rather than a prefix of the shared local table).
 priv fn pat_view_mark_body_locals(g: blood.cfg.Cfg, mut flags: Vec<bool>) {
-    let pc = g.header.param_count.to_u64()
-    for p in 0..pc { pat_view_mark(mut flags, p) }
     if g.header.publish_local is .Some(pl) { pat_view_mark(mut flags, pl.to_u64()) }
-    for pl in g.places.rows {
-        if pl.root is blood.cfg.Root.Local { local } { pat_view_mark(mut flags, blood.Ordinal.index(local)) }
+    for u in g.uses.rows {
+        let pl = g.places.rows[blood.Ordinal.index(u.place)]
+        if pl.root is .Local { local } { pat_view_mark(mut flags, blood.Ordinal.index(local)) }
     }
     for op in g.ops.rows {
         match op {
-            blood.cfg.Op.Bind { local, .. } => pat_view_mark(mut flags, blood.Ordinal.index(local))
-            blood.cfg.Op.ScopeEnd { locals } => for l in locals { pat_view_mark(mut flags, blood.Ordinal.index(l)) }
-            blood.cfg.Op.Call { callee: blood.Callee.Local { local }, .. } => pat_view_mark(mut flags, local.to_u64())
+            .Fill { dst, .. } => {
+                let pl = g.places.rows[blood.Ordinal.index(dst)]
+                if pl.root is .Local { local } { pat_view_mark(mut flags, blood.Ordinal.index(local)) }
+            }
+            .Bind { local, .. } => pat_view_mark(mut flags, blood.Ordinal.index(local))
+            .ScopeEnd { locals } => for l in locals { pat_view_mark(mut flags, blood.Ordinal.index(l)) }
+            .Call { callee: .Local { local }, .. } => pat_view_mark(mut flags, local.to_u64())
             _ => ()
+        }
+    }
+    for scl in g.spliced_calls {
+        for a in scl.args {
+            if a.place is .Some(p) && g.places.rows[blood.Ordinal.index(p)].root is .Local { local } {
+                pat_view_mark(mut flags, blood.Ordinal.index(local))
+            }
+        }
+        for c in scl.captures {
+            if g.places.rows[blood.Ordinal.index(c.place)].root is .Local { local } {
+                pat_view_mark(mut flags, blood.Ordinal.index(local))
+            }
         }
     }
 }
@@ -517,7 +915,14 @@ priv fn pat_view_bump_val(mut sc: PatViewScan, t: blood.cfg.TempId) {
     pat_view_bump_temp(mut sc.temp_val_uses, t)
 }
 
-priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected: Vec<bool>) -> PatViewScan {
+priv fn pat_view_scan(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    protected: Vec<bool>,
+) -> PatViewScan {
     let nl = g.locals.rows.len()
     let no = g.ops.rows.len()
     let nt = g.temps.rows.len()
@@ -532,6 +937,7 @@ priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected:
         local_bad: Vec.filled(nl, false),
         local_partial_or_mut: Vec.filled(nl, false),
         local_lent: Vec.filled(nl, false),
+        call_lent: Vec.filled(nl, false),
         local_needs_deref: Vec.filled(nl, false),
         local_defs: Vec.filled(nl, Vec.new<u32>()),
         local_kind: Vec.with_capacity(nl),
@@ -542,6 +948,8 @@ priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected:
         site_read_ops: Vec.filled(nu, 0u32),
         site_arg_ops: Vec.filled(nu, 0u32),
         site_whole_lend: Vec.filled(nu, false),
+        temp_wants_own: Vec.new<bool>(),
+        local_wants_own: Vec.new<bool>(),
     }
     for i in 0..nl {
         if (i < protected.len() && protected[i]) || i < g.header.param_count.to_u64() { sc.local_bad[i] = true }
@@ -609,7 +1017,7 @@ priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected:
                 else { sc.temp_def[ti] = .Some(oi.to_u32()) }
             }
         }
-        pat_view_scan_op(g, types, oi, op, mut sc)
+        pat_view_scan_op(env, root, g, types, mut cache, oi, op, mut sc)
     }
     // A by-place `Arg.Site` in `Call`/`Intrinsic`/`Pure` may legitimately share one `UseId` with
     // its acquisition `Op.Read` (`Cfg.use_consumers`). Remapping `u.place` updates both ops at
@@ -827,6 +1235,8 @@ priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected:
     for i in 0..nl {
         if local_wants_own[i] { sc.local_bad[i] = true }
     }
+    sc.temp_wants_own = move temp_wants_own
+    sc.local_wants_own = move local_wants_own
     for bi in 0..g.blocks.rows.len() {
         let blood.cfg.Term.Switch { on, .. } = g.blocks.rows[bi].term else { continue }
         let ti = blood.Ordinal.index(on)
@@ -881,7 +1291,16 @@ priv fn pat_view_note_site(g: blood.cfg.Cfg, site: blood.cfg.UseId, mut sc: PatV
     }
 }
 
-priv fn pat_view_scan_op(g: blood.cfg.Cfg, types: blood.Types, oi: u64, op: blood.cfg.Op, mut sc: PatViewScan) {
+priv fn pat_view_scan_op(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    oi: u64,
+    op: blood.cfg.Op,
+    mut sc: PatViewScan,
+) {
     match op {
         blood.cfg.Op.Fill { dst, src } => {
             pat_view_bump_val(mut sc, src)
@@ -915,17 +1334,37 @@ priv fn pat_view_scan_op(g: blood.cfg.Cfg, types: blood.Types, oi: u64, op: bloo
                 }
             }
         }
-        blood.cfg.Op.Call { callee, args, conventions, .. } => {
+        .Call { dst, callee, args, conventions, .. } => {
             pat_view_bump_args(mut sc.temp_uses, mut sc.temp_val_uses, args)
-            if callee is blood.Callee.Local { local } {
+            if callee is .Local { local } {
                 pat_view_mark(mut sc.local_partial_or_mut, local.to_u64())
                 pat_view_mark(mut sc.local_bad, local.to_u64())
             }
+            let ret_view: Option<bool> = .None
             for j in 0..args.len() {
-                if args[j] is blood.cfg.Arg.Site { site } {
+                if args[j] is .Site { site } {
                     sc.site_arg_ops[blood.Ordinal.index(site)] += 1u32
-                    let ok = j < conventions.len() && conventions[j] is blood.Binder.View
+                    let ok = j < conventions.len() && conventions[j] is .View
                     pat_view_note_site(g, site, mut sc, ok)
+                    if ok && !(callee is .Local) {
+                        let pl = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
+                        if pl.root is .Local { local } {
+                            let li = blood.Ordinal.index(local)
+                            if pat_view_is_user_cand_local(g, root.param_count, li) {
+                                let may_lend = match ret_view {
+                                    .Some(v) => v
+                                    .None => {
+                                        let v = pat_view_returns_view(env, g, types, mut cache, dst)
+                                        ret_view = .Some(v)
+                                        v
+                                    }
+                                }
+                                if may_lend && pat_view_call_lends(env, root, types, callee, j) {
+                                    sc.call_lent[li] = true
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1028,7 +1467,15 @@ priv fn pat_view_no_intervening_write(g: blood.cfg.Cfg, sc: PatViewScan, read_oi
     true
 }
 
-priv fn pat_view_root_cand(env: Env, types: blood.Types, g: blood.cfg.Cfg, sc: PatViewScan, root_param_count: u64, li: u64) -> Option<RootCand> {
+priv fn pat_view_root_cand(
+    env: Env,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    g: blood.cfg.Cfg,
+    sc: PatViewScan,
+    root_param_count: u64,
+    li: u64,
+) -> Option<RootCand> {
     if sc.local_bad[li] || !(sc.local_kind[li] is .Thin) || sc.local_defs[li].len() != 1 { return .None }
     if !(g.locals.rows[li].role is blood.LocalRole.PatternRoot { exit: blood.PatternExit.Whole }) { return .None }
     let fill_oi = sc.local_defs[li][0]
@@ -1050,8 +1497,8 @@ priv fn pat_view_root_cand(env: Env, types: blood.Types, g: blood.cfg.Cfg, sc: P
     }
     if !pat_view_no_intervening_write(g, sc, read_oi, fill_oi, has_elem) { return .None }
     let sl_idx = blood.Ordinal.index(sl)
-    let src_owned = sl_idx >= root_param_count || g.locals.rows[sl_idx].binder is blood.Binder.Move
-    if pat_view_has_inline_cell(env, types, g.locals.rows[li].ty, src_owned) { return .None }
+    let cell_q: PatViewTyQuery = if sl_idx >= root_param_count || g.locals.rows[sl_idx].binder is .Move { .InlineCellOpen } else { .InlineCellClosed }
+    if pat_view_has_inline_cell_cached(env, types, mut cache, g.locals.rows[li].ty, cell_q) { return .None }
     .Some(RootCand { read_oi, fill_oi, src_temp: src, site, src_place: u.place, src_loc: blood.Ordinal.index(sl).to_u32(), src_whole: pl.steps.len() == 0, src_has_elem: has_elem })
 }
 
@@ -1193,17 +1640,344 @@ priv fn pat_view_can_direct_lend(g: blood.cfg.Cfg, sc: PatViewScan, rc: RootCand
     true
 }
 
-priv fn cfg_lower_pat_view_body(env: Env, mut g: blood.cfg.Cfg, mut types: blood.Types, root_param_count: u64, protected: Vec<bool>) -> Option<Vec<u64>> {
-    if g.capture_facts.len() != 0 { return .None }
-    let has_lend = for op in g.ops.rows {
-        if op is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, args, .. }
-            && args.len() == 1 && args[0] is blood.cfg.Arg.Site { break true }
-    } else { false }
-    if !has_lend { return .None }
-    let sc = pat_view_scan(env, g, types, protected)
-    if !sc.local_lent.any(|x| x) { return .None }
+/// One terminal backing local and the earliest acquisition op (`read_oi`) at which the promotion
+/// dependency chain borrows it, plus whether any promoted dependency along that path binds
+/// detached (`blood.own.ViewPromotable.Detached`).
+@derive(Eq, Copy)
+priv struct PatViewBackCheck {
+    priv base: u64
+    priv read_oi: u32
+    priv has_detached: bool
+}
+
+/// Record terminal backing local `base` into `checks`, rejecting writable (`mut`/`move`)
+/// reference-bearing parameters when `has_detached` is set (e.g. `mut ks: [Key]`, whose slice
+/// handle can be copied into another local and written through that alias).
+priv fn pat_view_record_base(
+    env: Env,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    root_param_count: u64,
+    base: u64,
+    read_oi: u32,
+    has_detached: bool,
+    mut checks: Vec<PatViewBackCheck>,
+) -> bool {
+    if has_detached && base < root_param_count
+        && !(g.locals.rows[base].binder is .View)
+        && pat_view_may_borrow(env, types, mut cache, g.locals.rows[base].ty) {
+        return false
+    }
+    let item = PatViewBackCheck { base, read_oi, has_detached }
+    if !checks.contains(item) { checks.push(item) }
+    true
+}
+
+/// Validate transitively that `start_pr` and every `bind_cand` / `root_cand` / `view` local /
+/// lent local alias along its promotion dependency chain are backed by local place reads,
+/// excluding call-returned views, call-returned temporaries, non-parameter reference-bearing
+/// locals, and writable reference-bearing parameters for detached bindings. Promoted-type
+/// closure checks (`ForbidsView`) are enforced separately by `pat_view_chain_allows_view` so
+/// unpromoted `direct_root` staging roots still pass through to their backing locals.
+priv fn pat_view_backing_sources(
+    env: Env,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    sc: PatViewScan,
+    root_cand: Vec<Option<RootCand>>,
+    bind_cand: Vec<Option<Vec<BindDef>>>,
+    root_param_count: u64,
+    start_pr: u64,
+    start_detached: bool,
+) -> Option<Vec<PatViewBackCheck>> {
     let nl = g.locals.rows.len()
-    let root_cand: Vec<Option<RootCand>> = [pat_view_root_cand(env, types, g, sc, root_param_count, i) for i in 0..nl]
+    // Bit 0: visited with `has_detached = false`; bit 1: visited with `has_detached = true`.
+    let seen_mask: Vec<u8> = Vec.filled(nl, 0)
+    let work: Vec<(u64, bool)> = [(start_pr, start_detached)]
+    let checks: Vec<PatViewBackCheck> = []
+    let wi = 0
+    while wi < work.len() {
+        let (cur, any_detached) = work[wi]
+        wi += 1
+        if cur >= nl { continue }
+        let bit: u8 = if any_detached { 2 } else { 1 }
+        if (seen_mask[cur] & bit) != 0 { continue }
+        seen_mask[cur] = seen_mask[cur] | bit
+        if root_cand[cur] is .Some(rc) {
+            let step_detached = any_detached || pat_view_promotable(env, types, mut cache, g.locals.rows[cur].ty) is .Detached
+            let sl = rc.src_loc.to_u64()
+            if bind_cand[sl] is .Some(_) || root_cand[sl] is .Some(_)
+                || (sl >= root_param_count && pat_view_is_view_ty(types, g.locals.rows[sl].ty)) {
+                work.push((sl, step_detached))
+            } else if sl >= root_param_count && pat_view_may_borrow(env, types, mut cache, g.locals.rows[sl].ty) {
+                return .None
+            } else if !pat_view_record_base(env, g, types, mut cache, root_param_count, sl, rc.read_oi, step_detached, mut checks) {
+                return .None
+            } else if sl >= root_param_count {
+                // Non-parameter ordinary locals (e.g. `let saved = b`, `let it = st.items[i]`) can
+                // themselves be in-place `Release.Read` borrows of an upstream local; trace their
+                // definition transitively so upstream mutations/moves are also checked.
+                work.push((sl, step_detached))
+            }
+            continue
+        }
+        if bind_cand[cur] is .Some(defs) {
+            let step_detached = any_detached || pat_view_promotable(env, types, mut cache, g.locals.rows[cur].ty) is .Detached
+            for bd in defs { work.push((bd.pat_root.to_u64(), step_detached)) }
+            continue
+        }
+        if sc.local_defs[cur].len() != 1 { return .None }
+        let cur_is_view = pat_view_is_view_ty(types, g.locals.rows[cur].ty)
+        let cur_is_owned_local = !cur_is_view && !(g.locals.rows[cur].role is .PatternRoot)
+        let def_oi = sc.local_defs[cur][0]
+        let (src_place, src_ok, is_lend, hop_oi): (blood.cfg.PlaceId, bool, bool, u32) = match g.ops.rows[def_oi.to_u64()] {
+            .Fill { src, .. } => {
+                let .Some(src_oi) = sc.temp_def[blood.Ordinal.index(src)] else { return .None }
+                match g.ops.rows[src_oi.to_u64()] {
+                    .Read { site, .. } => {
+                        let u = g.uses.rows[blood.Ordinal.index(site)]
+                        if cur_is_owned_local && (u.how is .Move | .Copy) { continue }
+                        (u.place, pat_view_is_borrow_read(u.how), false, src_oi)
+                    }
+                    .Intrinsic { row: .Lend, args, .. } if args.len() == 1 => {
+                        let .Site { site } = args[0] else { return .None }
+                        let u = g.uses.rows[blood.Ordinal.index(site)]
+                        (u.place, pat_view_is_read(u.how), true, src_oi)
+                    }
+                    .Make | .Pure if cur_is_owned_local => continue,
+                    .Call if cur_is_owned_local => {
+                        if !pat_view_may_borrow(env, types, mut cache, g.locals.rows[cur].ty) { continue }
+                        return .None
+                    }
+                    _ => return .None
+                }
+            }
+            .Bind { site, .. } => {
+                let u = g.uses.rows[blood.Ordinal.index(site)]
+                if cur_is_owned_local && (u.how is .Move | .Copy) { continue }
+                (u.place, pat_view_is_borrow_read(u.how), false, def_oi)
+            }
+            _ => return .None
+        }
+        if !src_ok { return .None }
+        let pl = g.places.rows[blood.Ordinal.index(src_place)]
+        let .Local { local: next } = pl.root else { return .None }
+        let next_li = blood.Ordinal.index(next)
+        if next_li < root_param_count {
+            if !pat_view_record_base(env, g, types, mut cache, root_param_count, next_li, hop_oi, any_detached, mut checks) {
+                return .None
+            }
+        } else if bind_cand[next_li] is .Some(_) || root_cand[next_li] is .Some(_)
+            || pat_view_is_view_ty(types, g.locals.rows[next_li].ty)
+            || g.locals.rows[next_li].role is .PatternRoot {
+            work.push((next_li, any_detached))
+        } else if (!is_lend && pl.steps.len() != 0 && cur_is_view)
+            || pat_view_may_borrow(env, types, mut cache, g.locals.rows[next_li].ty) {
+            return .None
+        } else if !pat_view_record_base(env, g, types, mut cache, root_param_count, next_li, hop_oi, any_detached, mut checks) {
+            return .None
+        } else {
+            work.push((next_li, any_detached))
+        }
+    }
+    .Some(checks)
+}
+
+priv fn pat_view_site_targets(
+    g: blood.cfg.Cfg,
+    site: blood.cfg.UseId,
+    target: u64,
+) -> Option<(blood.cfg.Use, blood.TyId)> {
+    let u = g.uses.rows[blood.Ordinal.index(site)]
+    let pl = g.places.rows[blood.Ordinal.index(u.place)]
+    if pl.root is .Local { local } && blood.Ordinal.index(local) == target { .Some((u.how, pl.ty)) } else { .None }
+}
+
+/// Whether op `oi` mutates or moves local `target` (including partial writes, `mut`/`move`
+/// call/intrinsic/closure sites, and taking or last-use `Use.Value` reads of non-`Copy` places
+/// rooted at an owned `target` where `mode/solve.blood` may lower to `Release.Take`).
+priv fn pat_view_op_mutates_local(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    sc: PatViewScan,
+    oi: u64,
+    target: u64,
+    target_owned: bool,
+) -> bool {
+    match g.ops.rows[oi] {
+        .Fill { dst, .. } => {
+            let pl = g.places.rows[blood.Ordinal.index(dst)]
+            pl.root is .Local { local } && blood.Ordinal.index(local) == target
+        }
+        .Call { callee, args, conventions, .. } => {
+            if callee is .Local { local } && local.to_u64() == target { return true }
+            for j in 0..args.len() {
+                let .Site { site } = args[j] else { continue }
+                let .Some((how, _)) = pat_view_site_targets(g, site, target) else { continue }
+                let view_ok = j < conventions.len() && conventions[j] is .View
+                if !view_ok || !pat_view_is_read(how) { return true }
+            }
+            false
+        }
+        .Intrinsic { row, args, .. } => {
+            let ir = blood.intrinsics.row_at(row)
+            let unsafe_cap: blood.Cap = .Unsafe
+            let pure_read = ir.deterministic && (ir.caps & unsafe_cap.bit()) == 0 && !ir.writes_elements
+            for j in 0..args.len() {
+                let .Site { site } = args[j] else { continue }
+                let .Some((how, _)) = pat_view_site_targets(g, site, target) else { continue }
+                let view_ok = (row is .Lend && args.len() == 1 && j == 0)
+                    || (pure_read && blood.intrinsics.accepts_id(row, args.len()) && blood.intrinsics.binder_at(row, args.len(), j) is .View)
+                if !view_ok || !pat_view_is_read(how) { return true }
+            }
+            false
+        }
+        .Read { dst, site } => {
+            let .Some((how, place_ty)) = pat_view_site_targets(g, site, target) else { return false }
+            if !pat_view_is_read(how) { return true }
+            let may_take = sc.temp_wants_own[blood.Ordinal.index(dst)] || (target_owned && how is .Value)
+            may_take && !pat_view_is_implicit_copy(env, types, mut cache, place_ty)
+        }
+        .Bind { local: dst_l, site } => {
+            if blood.Ordinal.index(dst_l) == target { return true }
+            let .Some((how, place_ty)) = pat_view_site_targets(g, site, target) else { return false }
+            if !pat_view_is_read(how) { return true }
+            let may_take = sc.local_wants_own[blood.Ordinal.index(dst_l)] || (target_owned && how is .Value)
+            may_take && !pat_view_is_implicit_copy(env, types, mut cache, place_ty)
+        }
+        .Pure { args, .. } => {
+            for a in args {
+                if a is .Site { site } && pat_view_site_targets(g, site, target) is .Some((how, _)) && !pat_view_is_read(how) {
+                    return true
+                }
+            }
+            false
+        }
+        .Closure { closure, captures, .. } => {
+            // Inline-block closures record writes/moves as `.View` captures until expansion
+            // (`vals/body.blood`). Look up inline metadata in `root.inline_closures` (the root
+            // graph's flat pool) and fail closed when out of range.
+            let ci = blood.Ordinal.index(closure)
+            let is_inline = ci >= root.inline_closures.len() || root.inline_closures[ci]
+            for site in captures {
+                if pat_view_site_targets(g, site, target) is .Some((how, _)) && (is_inline || !pat_view_is_read(how)) {
+                    return true
+                }
+            }
+            false
+        }
+        .SpliceMut { site } => pat_view_site_targets(g, site, target) is .Some(_),
+        _ => false
+    }
+}
+
+/// Whether backing local `target` is mutated or moved at any op reachable after `read_oi`.
+/// Used to preserve detached semantics when speculative call promotion would otherwise pin an
+/// immutable borrow onto a scrutinee that is overwritten, moved, or passed `mut`.
+/// Conservative: a loop-local alias re-initialized on the loop back-edge is also treated as
+/// mutated and stays unpromoted.
+priv fn pat_view_source_mutated_after(
+    env: Env,
+    root: PatViewRoot,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    sc: PatViewScan,
+    read_oi: u32,
+    target: u64,
+    target_owned: bool,
+) -> bool {
+    let start_b = sc.op_block[read_oi.to_u64()]
+    if start_b == std.u32.MAX { return true }
+    let sb = start_b.to_u64()
+    let start_pos = sc.op_pos[read_oi.to_u64()].to_u64()
+    let start_ops = g.blocks.rows[sb].ops
+    for pos in (start_pos + 1)..start_ops.len() {
+        if pat_view_op_mutates_local(env, root, g, types, mut cache, sc, blood.Ordinal.index(start_ops[pos]), target, target_owned) { return true }
+    }
+    let nb = g.blocks.rows.len()
+    let visited = Vec.filled(nb, false)
+    let work: Vec<u64> = []
+    let edge = 0
+    while pat_view_edge_target(g.blocks.rows[sb].term, edge) is .Some(to_id) {
+        let ti = blood.Ordinal.index(to_id)
+        if !visited[ti] { visited[ti] = true; work.push(ti) }
+        edge += 1
+    }
+    let wi = 0
+    while wi < work.len() {
+        let bi = work[wi]
+        wi += 1
+        for op_id in g.blocks.rows[bi].ops {
+            if pat_view_op_mutates_local(env, root, g, types, mut cache, sc, blood.Ordinal.index(op_id), target, target_owned) { return true }
+        }
+        let e = 0
+        while pat_view_edge_target(g.blocks.rows[bi].term, e) is .Some(to_id) {
+            let ti = blood.Ordinal.index(to_id)
+            if !visited[ti] { visited[ti] = true; work.push(ti) }
+            e += 1
+        }
+    }
+    false
+}
+
+/// Whether promoting binding `start` and every non-`direct_root` `root_cand` / `bind_cand`
+/// dependency it would transitively promote avoids wrapping any `ViewPromotable.ForbidsView`
+/// (closure-bearing) type, while preserving `direct_root` field-only lends that never promote
+/// the enclosing staging root.
+priv fn pat_view_chain_allows_view(
+    env: Env,
+    g: blood.cfg.Cfg,
+    types: blood.Types,
+    mut cache: PatViewTyCache,
+    root_cand: Vec<Option<RootCand>>,
+    bind_cand: Vec<Option<Vec<BindDef>>>,
+    start: u64,
+) -> bool {
+    let nl = g.locals.rows.len()
+    let seen = Vec.filled(nl, false)
+    let work: Vec<u64> = [start]
+    let wi = 0
+    while wi < work.len() {
+        let cur = work[wi]
+        wi += 1
+        if cur >= nl || seen[cur] { continue }
+        seen[cur] = true
+        if pat_view_promotable(env, types, mut cache, g.locals.rows[cur].ty) is .ForbidsView { return false }
+        if bind_cand[cur] is .Some(defs) {
+            for d in defs {
+                if d.direct_root { continue }
+                let pr = d.pat_root.to_u64()
+                if root_cand[pr] is .Some(_) { work.push(pr) }
+            }
+        }
+        if root_cand[cur] is .Some(rc) {
+            let sl = rc.src_loc.to_u64()
+            if bind_cand[sl] is .Some(_) || root_cand[sl] is .Some(_) { work.push(sl) }
+        }
+    }
+    true
+}
+
+priv fn cfg_lower_pat_view_body(
+    env: Env,
+    root: PatViewRoot,
+    mut g: blood.cfg.Cfg,
+    mut types: blood.Types,
+    mut cache: PatViewTyCache,
+    protected: Vec<bool>,
+) -> Option<Vec<u64>> {
+    if g.capture_facts.len() != 0 { return .None }
+    if !pat_view_body_has_lend(env, root, g, types, mut cache) { return .None }
+    let sc = pat_view_scan(env, root, g, types, mut cache, protected)
+    if !sc.local_lent.any({ x => x }) && !sc.call_lent.any({ x => x }) { return .None }
+    let nl = g.locals.rows.len()
+    let root_cand: Vec<Option<RootCand>> = [pat_view_root_cand(env, types, mut cache, g, sc, root.param_count, i) for i in 0..nl]
     let bind_cand: Vec<Option<Vec<BindDef>>> = [pat_view_bind_cand(env, g, types, sc, root_cand, i) for i in 0..nl]
     for i in 0..nl {
         if bind_cand[i] is .Some(defs) {
@@ -1225,7 +1999,28 @@ priv fn cfg_lower_pat_view_body(env: Env, mut g: blood.cfg.Cfg, mut types: blood
     let promote = Vec.filled(nl, false)
     let any = false
     for i in 0..nl {
-        if sc.local_lent[i] && bind_cand[i] is .Some { promote[i] = true; any = true }
+        let .Some(defs) = bind_cand[i] else { continue }
+        if !sc.local_lent[i] && !sc.call_lent[i] { continue }
+        if !pat_view_chain_allows_view(env, g, types, mut cache, root_cand, bind_cand, i) { continue }
+        if sc.local_lent[i] { promote[i] = true; any = true; continue }
+        // Only follow a call back through an enum payload backed transitively by local place
+        // reads; skip whenever any promoted detached dependency (`ViewPromotable.Detached`) or
+        // owned scrutinee (`RootCap.Owned`: local or `move` parameter, where `mode/solve.blood`
+        // may lower a dead read to `Release.Take` before a refill) has its backing scrutinee
+        // mutated or moved after that dependency's acquisition read.
+        let is_detached = pat_view_promotable(env, types, mut cache, g.locals.rows[i].ty) is .Detached
+        let payload = for d in defs {
+            if !d.steps.any({ st => st is .VariantField }) { break false }
+            let .Some(checks) = pat_view_backing_sources(env, g, types, mut cache, sc, root_cand, bind_cand, root.param_count, d.pat_root.to_u64(), is_detached) else { break false }
+            let blocked = for chk in checks {
+                let owned_base = chk.base >= root.param_count || g.locals.rows[chk.base].binder is .Move
+                if (chk.has_detached || owned_base) && pat_view_source_mutated_after(env, root, g, types, mut cache, sc, chk.read_oi, chk.base, owned_base) {
+                    break true
+                }
+            } else { false }
+            if blocked { break false }
+        } else { true }
+        if payload { promote[i] = true; any = true }
     }
     if !any { return .None }
     let ch = true
@@ -1419,6 +2214,15 @@ priv fn pat_view_apply(env: Env, mut g: blood.cfg.Cfg, mut types: blood.Types, s
             }
         }
     }
+    // Preserve bare `Root.Temp` roots from `old_places` (such as `Term.Switch` subjects interned
+    // by `decide.blood` without a direct `UseSite`) so `flow_switch_subject` still finds them.
+    for pl in old_places {
+        if pl.steps.len() != 0 { continue }
+        let .Temp { temp } = pl.root else { continue }
+        let ti = blood.Ordinal.index(temp)
+        let rty = if ti < switch_view_ty.len() && switch_view_ty[ti] is .Some(vt) { vt } else { pl.ty }
+        let _ = ix.root(mut g, pl.root, rty)
+    }
     let blocks = blood.Column.take_rows(mut g.blocks)
     for bi in 0..blocks.len() {
         let needs = for op_id in blocks[bi].ops {
@@ -1449,6 +2253,8 @@ priv fn pat_view_sync_locals(mut g: blood.cfg.Cfg, root_nl: u64, types: blood.Ty
     if g.locals.rows.len() == root_nl {
         if g.types.nodes.len() < types.nodes.len() { g.types = types.clone() }
         for u in updates { blood.cfg.cfg_set_row(mut g.locals, blood.Ordinal.of(u.0), u.1) }
+        // Keep every local's bare `Root.Local` place row aligned with its synchronized local type.
+        blood.cfg.cfg_sync_local_places(mut g)
     }
     if g.closures.rows.len() != 0 {
         let cls = blood.Column.take_rows(mut g.closures)
@@ -1457,17 +2263,29 @@ priv fn pat_view_sync_locals(mut g: blood.cfg.Cfg, root_nl: u64, types: blood.Ty
     }
 }
 
-priv fn cfg_lower_pat_view_tree(env: Env, mut g: blood.cfg.Cfg, mut types: blood.Types, root_param_count: u64, protected: Vec<bool>, mut updates: Vec<(u64, blood.cfg.CfgLocal)>) {
+priv fn cfg_lower_pat_view_tree(
+    env: Env,
+    root: PatViewRoot,
+    mut g: blood.cfg.Cfg,
+    mut types: blood.Types,
+    mut cache: PatViewTyCache,
+    protected: Vec<bool>,
+    mut updates: Vec<(u64, blood.cfg.CfgLocal)>,
+) {
     if g.capture_facts.len() != 0 { return }
-    if cfg_lower_pat_view_body(env, mut g, mut types, root_param_count, protected) is .Some(promoted) {
+    if cfg_lower_pat_view_body(env, root, mut g, mut types, mut cache, protected) is .Some(promoted) {
         for i in promoted { updates.push((i, g.locals.rows[i])) }
     }
     if g.closures.rows.len() != 0 {
         let nl = g.locals.rows.len()
         let cls = blood.Column.take_rows(mut g.closures)
-        let child_has_lend: Vec<bool> = [pat_view_has_site_lend(cls[i].body) && cls[i].body.locals.rows.len() == nl for i in 0..cls.len()]
-        if child_has_lend.any(|x| x) {
+        let child_has_lend: Vec<bool> = [
+            cls[i].body.locals.rows.len() == nl && pat_view_has_site_lend(env, root, cls[i].body, types, mut cache)
+            for i in 0..cls.len()
+        ]
+        if child_has_lend.any({ x => x }) {
             let base_prot = Vec.filled(nl, false)
+            for p in 0..root.param_count { pat_view_mark(mut base_prot, p) }
             for k in 0..protected.len() { if protected[k] { pat_view_mark(mut base_prot, k) } }
             pat_view_mark_body_locals(g, mut base_prot)
             let sib_count = Vec.filled(nl, 0u32)
@@ -1488,21 +2306,24 @@ priv fn cfg_lower_pat_view_tree(env: Env, mut g: blood.cfg.Cfg, mut types: blood
                 for u in updates { pat_view_mark(mut cprot, u.0) }
                 for l in cls[i].captures { pat_view_mark(mut cprot, blood.Ordinal.index(l)) }
                 for l in cls[i].params { pat_view_mark(mut cprot, blood.Ordinal.index(l)) }
-                self(env, mut cls[i].body, mut types, root_param_count, cprot, mut updates)
+                self(env, root, mut cls[i].body, mut types, mut cache, cprot, mut updates)
             }
         }
         g.closures = blood.Column.from_rows(move cls)
     }
 }
 
-/// Promote read-only pattern bindings that are lent via `IntrinsicId.Lend` to `view T` locals
+/// Promote read-only pattern bindings lent directly or through a call to `view T` locals
 /// pointing directly at the scrutinee's place. Runs right after `lower_int_min_max_cfg`.
 priv fn lower_pat_view_binds_cfg(env: Env, mut g: blood.cfg.Cfg) fails { blood.Unsupported } {
-    if !pat_view_has_site_lend(g) { return }
+    if !pat_view_has_whole_root(g) { return }
+    let root = pat_view_root_of(env, g)
+    let cache = pat_view_ty_cache_new(env, g)
+    if !pat_view_has_site_lend(env, root, g, g.types, mut cache) { return }
     let types = g.types.clone()
     let prot = Vec.filled(g.locals.rows.len(), false)
     let updates: Vec<(u64, blood.cfg.CfgLocal)> = []
-    cfg_lower_pat_view_tree(env, mut g, mut types, g.header.param_count.to_u64(), prot, mut updates)
+    cfg_lower_pat_view_tree(env, root, mut g, mut types, mut cache, prot, mut updates)
     if updates.len() == 0 { return }
     pat_view_sync_locals(mut g, g.locals.rows.len(), types, updates)
     g.validate_shape()?
