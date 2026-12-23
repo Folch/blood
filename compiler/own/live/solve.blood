@@ -52,7 +52,8 @@ priv fn live_enum_make_variant(g: blood.cfg.Cfg, mut makes: LiveEnumMakes, src: 
 }
 /// Whether the enum at `path`'s `projection` step holds that step's variant after the first
 /// `count` ops of `block`: every way there passes a switch edge that selects it on that place
-/// (or on a single `view` handle whose `Deref` is that place, matching `Term.Switch` on `view E`),
+/// (including the original `Root.Temp` before canonicalization, or a single `view` handle
+/// whose `Deref` is that place, matching `Term.Switch` on `view E`),
 /// or a fill of the place with that variant made here, with nothing writing the place since.
 priv fn variant_known(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, block: blood.cfg.BlockId, count: u64, path: OwnPathId, projection: u64) -> bool {
     let makes = LiveEnumMakes { ready: false, by_temp: [] }
@@ -63,7 +64,8 @@ priv fn variant_known_with(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, b
     let blood.PathStep.VariantField { variant } = d.tree.paths[path_i].steps[projection] else { return false }
     let prefix = [d.tree.paths[path_i].steps[i] for i in 0..projection]
     let root = flow_root(d, d.tree.paths[path_i].root) ?? return false
-    let expected = flow_canonical_path(g, d, flow_extend(d, root, prefix) ?? return false)
+    let subject = flow_extend(d, root, prefix) ?? return false
+    let expected = flow_canonical_path(g, d, subject)
     makes.queue.clear()
     let stamp: u32 = 0
     let qi: u64 = 0
@@ -83,8 +85,12 @@ priv fn variant_known_with(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, b
             let pi = blood.Ordinal.index(pred)
             if !mode.rpo.reached[pi] || (stamp != 0 && makes.seen_gen[pi] == stamp) { continue }
             let guarded = false
-            if flow_edge_variant(g, d, pred, at) is .Some((selected, tag)) && tag == variant.to_u64() {
-                guarded = selected == expected || (path_handle(d, selected) == HandleKind.View && path_handle(d, expected) == HandleKind.Storage && flow_extend(d, selected, [blood.PathStep.Deref]) is .Some(deref) && deref == expected)
+            if flow_edge_variant(g, d, pred, at) is .Some((selected, tag)) {
+                // Across cleanup blocks the switch proves the tag of the temp itself,
+                // even when it no longer proves anything about the place read into it.
+                if selected == subject && subject != expected && tag != variant.to_u64() { return false }
+                guarded = tag == variant.to_u64() && (selected == subject || selected == expected
+                    || (path_handle(d, selected) == HandleKind.View && path_handle(d, expected) == HandleKind.Storage && flow_extend(d, selected, [blood.PathStep.Deref]) is .Some(deref) && deref == expected))
             }
             if !guarded {
                 if stamp == 0 { stamp = live_bfs_next_stamp(mut makes, g.blocks.rows.len()) }

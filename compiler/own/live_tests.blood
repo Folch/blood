@@ -1346,6 +1346,78 @@ test "variant_written invalidates known enum variant on Access.Define (Op.Bind) 
     assert live_drop_target(gs, ds2, ms2, lending_s2, ab, 1, leaf_s2, mut makes_s2) == Option.Some(x_root_s2)
 }
 
+test "a switch guards its own temp after cleanup, only for the selected tag" {
+    let src = """
+namespace p
+priv enum Outcome { Ok(str), Err(str) }
+priv fn unwrap(ok: bool, mut seen: bool) -> Outcome {
+    let value = {
+        defer { seen = true }
+        if ok { Outcome.Ok("ok") } else { Outcome.Err("error") }
+    }?
+    Outcome.Ok(value)
+}
+priv fn fallback(ok: bool, mut seen: bool) -> str {
+    {
+        defer { seen = true }
+        if ok { Option.Some("ok") } else { Option<str>.None }
+    } ?? "empty"
+}
+"""
+    let p = compile_probe_closed(src, ".unwrap")?
+    let _ = gate_run_body(p.clone())?
+    let _ = gate_run_body(compile_probe_closed(src, ".fallback")?)?
+    // The same switch cannot justify a projection on the opposite edge.
+    let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+    let swapped: u64 = 0
+    for i in 0..p.cfg.blocks.rows.len() {
+        let block = p.cfg.blocks.rows[i].clone()
+        if block.term is blood.cfg.Term.Switch { on, arms, default } && arms.len() == 2 {
+            let .Some(raw) = flow_root(d, blood.cfg.Root.Temp { temp: on }) else { assert false; continue }
+            assert flow_switch_subject(p.cfg, d, blood.Ordinal.of(i), on) == Option.Some(raw)
+            assert raw != flow_canonical_path(p.cfg, d, raw)
+            let a = blood.cfg.Arm { tag: arms[0].tag, to: arms[1].to }
+            let b = blood.cfg.Arm { tag: arms[1].tag, to: arms[0].to }
+            block.term = blood.cfg.Term.Switch { on, arms: [a, b], default }
+            blood.put(mut p.cfg.blocks, blood.Ordinal.of(i), move block)?
+            swapped += 1
+        }
+    }
+    assert swapped == 1
+    assert try { let _ = check_body(p.cfg, p.env, p.callees)?; false } catch {
+        blood.Unsupported { rule, .. } => blood.partial_gap_reason(rule) is .Some(blood.PartialGap.BranchFieldState)
+        _ => ?
+    }
+}
+
+test "cleanup cannot overwrite the lent slot of a live enum read" {
+    let src = """
+namespace p
+priv enum Outcome<T> { Ok(T), Err(u64) }
+priv fn coalesce(a: Option<str>, b: Option<str>) -> u64 {
+    let x = a
+    let v = { defer { x = b }; x } ?? "fb"
+    let n = v.len
+    let _ = x is .None
+    n
+}
+priv fn propagate(a: Outcome<str>, b: Outcome<str>) -> Outcome<u64> {
+    let x = a
+    let v = { defer { x = b }; x }?
+    let _ = x is .Err(_)
+    .Ok(v.len)
+}
+priv fn named(a: Option<str>, b: Option<str>) -> u64 {
+    let x = a
+    let r = { defer { x = b }; x }
+    match r { .Some(s) => s.len, .None => 0 }
+}
+"""
+    for name in [".coalesce", ".propagate", ".named"] {
+        assert probe_actual(compile_probe_closed(src, name)?) == "live_view"
+    }
+}
+
 /// Regression (b393): `flow_switch_subject` must treat a same-block `Access.Define` (`Op.Bind`)
 /// after the switch temp's defining read as overwriting the switched local (falling back to the
 /// switch temp), while still ignoring an intervening `Op.Read` temp alias, on both CSR and

@@ -131,24 +131,26 @@ priv fn plan_staged_slice_elem(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx
     ti < lent.len() && lent[ti]
 }
 
-/// Temps an unstaged `Read` or `Bind` projects (`t.f`, no `Deref` or `Element`) where some
-/// step's value may be counted. That projection lowers to `ExtractField`/`ExtractEnumField` into
-/// an owned register, which a borrowed temp may never hand out (`own_extracts_lent_owner`), so a
-/// staged view read into such a temp keeps its copy. A chain of more than one step counts, since
-/// its inner registers are laid out owned (`lower_proj_steps`).
+/// Base of an unstaged projection that can extract a counted field. A chain
+/// counts because its intermediate registers are owned (`lower_proj_steps`).
+priv fn plan_extracted_temp(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, i: u64, mut memo: compiler.AbiMemo) -> Option<blood.cfg.TempId> fails { blood.Unsupported } {
+    let site = match g.ops.rows[i] {
+        blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => site
+        _ => return .None
+    }
+    if i < env.ops.len() && env.ops[i].slot is Option.Some { return .None }
+    let place = g.place_view(g.use_site(site).place)
+    let blood.cfg.Root.Temp { temp } = place.root else { return .None }
+    if blood.Ordinal.index(temp) >= g.temps.rows.len() || place.steps.len() == 0 || !blood.cfg.cfg_defines(env, temp) { return .None }
+    if place.steps.len() > 1 || blood.cfg.lower_storage(env, place.ty, mut memo)? is blood.cfg.TempStorage.Counted { .Some(temp) } else { .None }
+}
+
+/// A staged view read into one of these temps keeps its copy: an owned register
+/// cannot extract a counted field from a borrowed one (`own_extracts_lent_owner`).
 priv fn plan_extracting_temps(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) -> Vec<bool> fails { blood.Unsupported } {
     let out = Vec.filled(g.temps.rows.len(), false)
     for i in 0..g.ops.rows.len() {
-        let site = match g.ops.rows[i] {
-            blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => site
-            _ => continue
-        }
-        if i < env.ops.len() && env.ops[i].slot is Option.Some { continue }
-        let place = g.place_view(g.use_site(site).place)
-        let blood.cfg.Root.Temp { temp } = place.root else { continue }
-        let ti = blood.Ordinal.index(temp)
-        if ti >= out.len() || place.steps.len() == 0 || !blood.cfg.cfg_defines(env, temp) { continue }
-        if place.steps.len() > 1 || blood.cfg.lower_storage(env, place.ty, mut memo)? is blood.cfg.TempStorage.Counted { out[ti] = true }
+        if plan_extracted_temp(g, env, i, mut memo)? is .Some(temp) { out[blood.Ordinal.index(temp)] = true }
     }
     out
 }
@@ -162,6 +164,7 @@ priv fn plan_use_taken_root(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> Option<b
 priv fn plan_op_mutates_root(g: blood.cfg.Cfg, op: blood.cfg.Op, root: blood.cfg.Root) -> bool {
     match op {
         blood.cfg.Op.Fill { dst } => g.place_view(dst).root == root
+        blood.cfg.Op.ScopeEnd { locals } => root is blood.cfg.Root.Local { local } && locals.contains(local)
         blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => {
             if op is blood.cfg.Op.Bind { local } && (blood.cfg.Root.Local { local } == root) { return true }
             plan_use_taken_root(g, site) is .Some(found) && found == root
@@ -345,6 +348,7 @@ priv fn plan_borrow_index_ensure(mut idx: PlanBorrowIndex, env: blood.cfg.WriteE
     for i in 0..g.ops.rows.len() {
         match g.ops.rows[i] {
             blood.cfg.Op.Fill { dst } => idx.muts.add(g.place_view(dst).root, 1u32, nl, nt, nb)
+            blood.cfg.Op.ScopeEnd { locals } => for local in locals { idx.muts.add(blood.cfg.Root.Local { local }, 1u32, nl, nt, nb) }
             blood.cfg.Op.Bind { local, site } => {
                 idx.muts.add(blood.cfg.Root.Local { local }, 1u32, nl, nt, nb)
                 if plan_use_taken_root(g, site) is .Some(root) {
@@ -564,10 +568,14 @@ priv fn plan_borrowed_place_impl(ctx: PlanBorrowCtx, g: blood.cfg.Cfg, drops: Ve
                     suffix = combined
                     continue
                 }
-                if through_buf && !plan_root_unchanged_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) { return .None }
+                // A loan preserves the referent, but cleanup can repoint the handle.
+                let thin = plan_is_thin_view(ctx.env, pl.ty)
+                if !(rel is blood.Release.Read || (thin && rel is blood.Release.Copy)) { return .None }
+                if thin || plan_is_slice(ctx.env, pl.ty) || combined.any(|s| s is blood.cfg.Step.Element || s is blood.cfg.Step.Deref) {
+                    if !plan_root_unchanged_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) { return .None }
+                    if !plan_root_drop_movable_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) { return .None }
+                }
                 if outlives && !plan_root_stands_or(use_index, mut bidx, ctx.env, g, drops, pl.root) { return .None }
-                let thin_ok = plan_is_thin_view(ctx.env, pl.ty) && rel is blood.Release.Copy && plan_root_unchanged_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi) && plan_root_drop_movable_or(use_index, mut bidx, ctx.env, g, drops, ctx.ix, pl.root, def_oi, use_oi)
-                if !(rel is blood.Release.Read) && !thin_ok { return .None }
                 if !plan_place_addressable(ctx.env, pl.root, combined, mut memo) { return .None }
                 return Option.Some(BorrowedPlace { root: pl.root, steps: combined, copied_at: if rel is blood.Release.Read { Option<blood.cfg.OpId>.None } else { Option.Some(def_oi) } })
             }

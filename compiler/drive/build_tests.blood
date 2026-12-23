@@ -441,6 +441,228 @@ priv fn k2_build_expect_ok_std(dir: str, db: str, cmd: Command, mut lib: QuerySt
     assert rep.code == 0u8
 }
 
+test "drive e2e: propagate a scope result after cleanup on VM and native" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }" } else { "Workspace { members: [\"std\", \"app\"] }" })?
+        tgt_app("$dir/app", [("scope.blood", """
+namespace app
+
+priv struct Bad { why: str }
+
+priv fn work(ok: bool) -> u32 fails { Bad } {
+    if !ok { fail Bad { why: "error" } }
+    7
+}
+
+priv fn outer(ok: bool) -> u32 needs { std.tasks.Tasks } fails { Bad } {
+    scope { try work(ok) }?
+}
+
+priv fn text(ok: bool) -> str fails { Bad } {
+    let s = "a payload long enough to require a heap allocation"
+    s.push("!")
+    if !ok { fail Bad { why: s } }
+    s
+}
+
+priv fn nested(ok: bool) -> Option<str> fails { Bad } { .Some(text(ok)?) }
+
+priv fn wrap(ok: bool) -> Option<str> needs { std.tasks.Tasks } fails { Bad } {
+    scope {
+        let t = fork { 1u32 }
+        let _ = std.tasks.Task.join_ok(move t)
+        try nested(ok)
+    }?
+}
+
+priv fn repeat(ok: bool, mut count: u32) -> str needs { std.tasks.Tasks } fails { Bad } {
+    errdefer { count *= 10 }
+    loop {
+        let s = scope {
+            defer { count += 1 }
+            try text(ok || count < 2)
+        }?
+        if count == 3 { break s }
+    }
+}
+
+priv enum Value<T> { Ok(T), Err((u64, u64, u64)) }
+priv struct Row { inner: Value<str>, field: str }
+priv struct Window { s: [Value<str>] }
+
+priv fn slice_repoint(a: [Value<str>], b: [Value<str>]) -> Value<u64> {
+    let s = a
+    let v = { defer { s = b }; s[0] }?
+    let _ = s.len()
+    .Ok(v.len())
+}
+
+priv fn scoped(a: [Value<str>], b: [Value<str>]) -> Value<u64> needs { std.tasks.Tasks } {
+    let s = a
+    let v = scope { defer { s = b }; s[0] }?
+    let _ = s.len()
+    .Ok(v.len())
+}
+
+priv fn loop_repoint(a: [Value<str>], b: [Value<str>]) -> Value<u64> {
+    let s = a
+    let n = 0u64
+    loop {
+        let v = { defer { s = b }; s[0] }?
+        n += v.len()
+        if n > 512 { break .Ok(n) }
+    }
+}
+
+priv fn through_field(a: [Value<str>], b: [Value<str>]) -> Value<u64> {
+    let w = Window { s: a }
+    let v = { defer { w.s = b }; w.s[0] }?
+    let _ = w.s.len()
+    .Ok(v.len())
+}
+
+priv fn by_index(s: [Value<str>]) -> Value<u64> {
+    let i = 0u64
+    let v = { defer { i = 1 }; s[i] }?
+    .Ok(v.len() + i)
+}
+
+priv fn by_view(a: view Row, b: view Row) -> Value<u64> {
+    let v: view Row = a
+    let x = { defer { v = b }; v.inner }?
+    let _ = v.field.len()
+    .Ok(x.len())
+}
+
+priv fn chain(a: [Row], b: [Row]) -> Value<u64> {
+    let s = a
+    let v = { defer { s = b }; s[0].inner }?
+    let _ = s.len()
+    .Ok(v.len())
+}
+
+priv fn field(a: [Row], b: [Row]) -> u64 {
+    let s = a
+    let v = { defer { s = b }; s[0] }.field
+    let _ = s.len()
+    v.len()
+}
+
+priv fn alt(a: [Option<str>], b: [Option<str>]) -> u64 {
+    let s = a
+    let v = { defer { s = b }; s[0] } ?? "fb"
+    let _ = s.len()
+    v.len()
+}
+
+priv fn view_value(a: view Value<str>, b: view Value<str>) -> u64 {
+    let v: view Value<str> = a
+    match ({ defer { v = b }; v }) { .Ok(s) => s.len(), .Err(_) => 0 }
+}
+
+priv fn moved(move x: Option<str>) -> u64 {
+    let v = { defer { x = .Some("new") }; move x } ?? "fb"
+    let _ = x is .Some(_)
+    v.len()
+}
+
+priv fn discard(ok: bool) needs { std.tasks.Tasks } fails { Bad } {
+    let _ = scope { try text(ok) }?
+}
+
+priv fn snapshots() needs { std.tasks.Tasks, std.test.Asserts } {
+    let payload = text(true) ?? ""
+    let a: [Value<str>; 2] = [.Ok(payload.clone()), .Err((111, 222, 333))]
+    let b: [Value<str>; 1] = [.Err((111, 222, 333))]
+    let empty: [Value<str>; 0] = []
+    let first: [Row; 1] = [Row { inner: .Ok(payload.clone()), field: payload.clone() }]
+    let other: [Row; 1] = [Row { inner: .Err((111, 222, 333)), field: "wrong" }]
+    let some: [Option<str>; 1] = [.Some(payload.clone())]
+    let none: [Option<str>; 1] = [.None]
+    let n = payload.len()
+    assert n > 23
+    assert slice_repoint(a, b) is .Ok(x) && x == n
+    assert slice_repoint(b, a) is .Err((111, 222, 333))
+    assert slice_repoint(a, empty) is .Ok(x) && x == n
+    assert scoped(a, b) is .Ok(x) && x == n
+    assert scoped(b, a) is .Err((111, 222, 333))
+    assert loop_repoint(a, b) is .Err((111, 222, 333))
+    assert through_field(a, b) is .Ok(x) && x == n
+    assert by_index(a) is .Ok(x) && x == n + 1
+    assert by_view(first[0], other[0]) is .Ok(x) && x == n
+    assert chain(first, other) is .Ok(x) && x == n
+    assert field(first, other) == n
+    assert alt(some, none) == n
+    assert view_value(a[0], b[0]) == n
+    assert moved(.None) == 2
+    assert (try discard(true)) is .Ok(_)
+    assert (try discard(false)) is .Err(_)
+}
+
+priv fn cases() needs { std.tasks.Tasks, std.test.Asserts } {
+    snapshots()
+    let want = "a payload long enough to require a heap allocation!"
+    for ok in [true, false] {
+        match (try outer(ok)) {
+            .Ok(n) => { assert ok && n == 7 }
+            .Err(e) => { assert !ok && e.why == "error" }
+        }
+        match (try wrap(ok)) {
+            .Ok(.Some(s)) => { assert ok && s == want }
+            .Ok(.None) => { assert false }
+            .Err(e) => { assert !ok && e.why == want }
+        }
+        let count: u32 = 0
+        match (try repeat(ok, mut count)) {
+            .Ok(s) => { assert ok && s == want && count == 3 }
+            .Err(e) => { assert !ok && e.why == want && count == 30 }
+        }
+    }
+}
+
+test "scope exits before propagation on fibers" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { cases() }
+}
+
+test "scope exits before propagation on threads" {
+    provide { std.tasks.PoolTasks } { cases() }
+}
+""")])?
+        let disk = blood.drive_core.system_disk()
+        for engine in [blood.runner.TestEngine.Vm, .Native] {
+            let filter = if engine is .Vm { "fibers" } else { "threads" }
+            let req = TestRequest { targets: ["app/scope.blood"], filter: [filter], engine }
+            let inv = tgt_inv("$dir/db", Command.Test { req: req.clone() })
+            let receipt = k2_test_checkout(mut disk, inv, req, dir, dir, mut lib, id, mut tgt_profile())?
+            if !receipt.ok { std.os.eprint(k2_render(receipt, .Compact).text)? }
+            assert receipt.ok && receipt.passed == 1
+        }
+        tgt_write("$dir/app/rebind.blood", """
+namespace app
+priv fn borrowed(a: Value<str>, b: Value<str>) -> Value<u64> needs { std.tasks.Tasks } {
+    let x = a
+    let v = scope { defer { x = b }; x }?
+    let _ = x is .Err(_)
+    .Ok(v.len())
+}
+priv fn repoint(mut s: [Value<str>], b: [Value<str>]) { s = b }
+priv fn by_call(a: [Value<str>], b: [Value<str>]) -> Value<u64> {
+    let s = a
+    let v = { defer { repoint(mut s, b) }; s[0] }?
+    .Ok(v.len())
+}
+""")?
+        for (name, code) in [("borrowed", "live_view"), ("by_call", "cannot_mutate_immutable_borrow")] {
+            let inv = tgt_inv("$dir/db", Command.Check { names: ["app.$name"] })
+            let rep = tgt_run_with_std(inv, dir, mut lib, id)?
+            assert rep.code == 1 && rep.text.contains(code) && !rep.text.contains("[lower]")
+        }
+    }
+}
+
 test "drive e2e: borrowed enum tags leave mutex payloads intact in check and native tests" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = build_scratch()?

@@ -985,7 +985,7 @@ priv fn check_exclusive(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck,
             if at.refill is Option.Some && !check_store_reaches_opaque(ctx.domains, at.path) { continue }
             if !check_opaque_conflict(ctx.domains, ctx.flow, cur, li, at.path) { continue }
         }
-        if at.refill is Option.Some && check_through_handle(ctx.g, ctx.domains, ctx.mode, ctx.flow, li, at.path) { continue }
+        if at.refill is Option.Some && check_through_handle(ctx.g, ctx.domains, ctx.mode, ctx.flow, li, at) { continue }
         if check_split_whole_rebind_clear(ctx.g, ctx.domains, ctx.flow, cur, li, at.path, overlapped) { continue }
         let conflict = at.exclusive
         if !conflict && meta.kind == blood.LoanKind.Mut {
@@ -1100,13 +1100,30 @@ priv fn root_is_closure_own(g: blood.cfg.Cfg, d: BodyDomains, root: blood.cfg.Ro
     ti >= d.type_own.len() || is_closure_own_root(d.type_own[ti])
 }
 
+/// A derived loan can outlive its read (e.g. a slice kept across iterations).
+/// Only the still-live read register needs the lent slot to stay unchanged.
+priv fn check_read_live_after(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id: blood.cfg.OpId, temp: blood.cfg.TempId) -> bool {
+    let bi = blood.Ordinal.index(mode.rpo.op_block[blood.Ordinal.index(id)])
+    let block = g.blocks.rows[bi]
+    let w = mode.live_val.word_stride.to_u64()
+    let bits = [mode.live_val.exit_words[bi * w + k] for k in 0..w]
+    mode_term_gen(g, block, mut bits)
+    for back in 0..block.ops.len() {
+        let op = block.ops[block.ops.len() - 1 - back]
+        if op == id { break }
+        mode_reverse_op_id(g, d, op, mut bits)
+    }
+    own_bit(bits, 0, g.locals.rows.len() + blood.Ordinal.index(temp))
+}
+
 /// Overwriting a handle (`view`, slice or `mut`) or rebinding a lent local (an alias that owns
 /// no storage, such as a `match` scrutinee bound to `v[0]`) leaves what it refers to alone, so a
 /// borrow taken through it (`let a = h; h = other`, a loop's `continue(args)`) keeps only its
 /// referent's loans, as an assignment kills such loans in Rust. Closure-bearing owning/refused
 /// roots (`is_closure_own_root`) are not pure aliases even when `flow_root_lent` holds, and a
 /// borrow of a handle's own slot still conflicts.
-priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, li: u64, path: OwnPathId) -> bool {
+priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, li: u64, at: ExclusiveCheck) -> bool {
+    let path = at.path
     let meta = flow.loans.metas[li]
     if meta.lender_len == 0 { return false }
     let ix = blood.Ordinal.index(path)
@@ -1125,6 +1142,8 @@ priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult,
         else if d.tree.paths[ix].steps.len() == 0 && !root_is_closure_own(g, d, root) && flow_root_lent(mode, root) { meta.source is LoanSource.Reborrow || meta.source is LoanSource.LentHeap || meta.source is LoanSource.FrameLocal }
         else { false }
     if !through { return false }
+    if !(meta.source is LoanSource.Reborrow) && g.op_view(meta.site) is blood.cfg.Op.Read { dst }
+        && check_read_live_after(g, d, mode, at.id, dst) { return false }
     for k in 0..meta.lender_len.to_u64() {
         if !own_path_covers(d.tree, path, flow.loans.lender_pool[meta.lender_off.to_u64() + k]) { return false }
     }
