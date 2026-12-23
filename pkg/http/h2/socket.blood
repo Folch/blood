@@ -258,11 +258,11 @@ priv fn h2_socket_send(mut io: SocketIO, data: std.bytes.Bytes, deadline: u64)
     if result is .Err(err) { fail fetch_fault(move err) }
 }
 
-/// Flush pending frames, handling partial writes. A failed send is terminal.
+/// Flush pending frames, handling partial writes. A failed send or exhausted reset budget is terminal.
 pub fn H2Socket.flush(mut socket: H2Socket, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
     if socket.conn.pending_flush && !(socket.conn.phase is .Failed) && !(socket.conn.phase is .Finished) {
-        h2_flush(mut socket.conn, mut socket.output)
+        h2_flush(mut socket.conn, mut socket.output)?
     }
     if socket.output.len() == 0 && socket.io.transport is .Clear { .. } { return }
     try { h2_socket_send(mut socket.io, socket.output, deadline)? } catch {

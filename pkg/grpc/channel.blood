@@ -558,16 +558,23 @@ priv fn channel_flush_socket(mut ch: Channel, deadline: u64) -> ()
     }
     try {
         ch.socket.flush(deadline)?
-    } catch { err => {
-        let status: Status = channel_fetch_status(err)
-        let failed_status: Status = if status.code is .DeadlineExceeded {
-            Status.unavailable("connection write timed out")
-        } else {
-            status.clone()
-        }
-        channel_mark_failed(mut ch, failed_status)
-        fail status
-    } }
+    } catch {
+        http.H2Error { stream, code } => {
+            let status = channel_h2_status(http.H2Error { stream, code })
+            channel_mark_failed(mut ch, status.clone())
+            fail status
+        },
+        err => {
+            let status: Status = channel_fetch_status(err)
+            let failed_status: Status = if status.code is .DeadlineExceeded {
+                Status.unavailable("connection write timed out")
+            } else {
+                status.clone()
+            }
+            channel_mark_failed(mut ch, failed_status)
+            fail status
+        },
+    }
 }
 
 /// Poll one bounded streaming step. Timeout is returned, never treated as terminal.

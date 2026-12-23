@@ -126,7 +126,7 @@ test "HTTP/2 buffered server resets sent cursor when response finishes on half-o
     let .Some(slot1) = h2_find(server, s1) else { assert false; return }
     let early = H2Message.response(200, b"early-reply")
     early.trailers.push(H2Field.new("x-early", "yes"))
-    h2_enqueue(mut server, slot1, move early, mut s2c)
+    h2_enqueue(mut server, slot1, move early, mut s2c)?
 
     let .Some(slot1_after) = h2_find(server, s1) else { assert false; return }
     assert !(server.streams[slot1_after].incoming is .Complete)

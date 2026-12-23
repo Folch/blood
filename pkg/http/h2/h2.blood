@@ -696,11 +696,11 @@ priv fn h2_stream_push(mut c: H2Conn, move s: H2Stream) -> u64 {
 /// Flush ready outbound DATA frames when both a connection window and queued bytes exist,
 /// marking `made_progress` if at least one frame was emitted (avoiding a separate readiness scan).
 @inline
-priv fn h2_flush_track(mut c: H2Conn, mut out: std.bytes.Bytes, mut made_progress: bool) {
+priv fn h2_flush_track(mut c: H2Conn, mut out: std.bytes.Bytes, mut made_progress: bool) fails { H2Error } {
     c.pending_flush = false
     if c.send_window <= 0 || c.queued_send_total == 0 { return }
     let before = out.len()
-    h2_flush(mut c, mut out)
+    h2_flush(mut c, mut out)?
     if out.len() > before { made_progress = true }
 }
 
@@ -862,16 +862,37 @@ pub fn H2Conn.send_credit(c: H2Conn, id: u32) -> i64 {
     std.num.min<i64>(c.send_window, c.streams[i].send_window)
 }
 
+/// Whether an unapproved `100 Continue` expectation still has no request DATA.
+@inline(always)
+priv fn h2_continue_unstarted(c: H2Conn, slot: u64) -> bool {
+    c.streams[slot].incoming is .Body
+        && c.streams[slot].meta.expect is .Continue
+        && !c.streams[slot].continue_sent
+}
+
+/// Whether a server stream can still emit its requested `100 Continue`.
+@inline(always)
+priv fn h2_continue_eligible(c: H2Conn, slot: u64) -> bool {
+    c.role is .Server
+        && c.streams[slot].outgoing is .AwaitReply
+        && h2_continue_unstarted(c, slot)
+}
+
+/// Claim the one `100 Continue` response permitted for a stream.
+@inline(always)
+priv fn h2_begin_continue(mut c: H2Conn, slot: u64) -> bool {
+    if !h2_continue_eligible(c, slot) { return false }
+    c.streams[slot].continue_sent = true
+    true
+}
+
 /// True when `id` is a live server stream in `H2Mode.Streaming` whose request carried
 /// `expect: 100-continue`, whose request body has neither started nor ended, and to which neither
 /// `100 Continue` nor final response headers have been sent yet.
 pub fn H2Conn.expects_continue(c: H2Conn, id: u32) -> bool {
-    if !(c.role is .Server) || !(c.cfg.mode is .Streaming) { return false }
+    if !(c.cfg.mode is .Streaming) { return false }
     let .Some(slot) = h2_find(c, id) else { return false }
-    c.streams[slot].incoming is .Body
-        && c.streams[slot].outgoing is .AwaitReply
-        && c.streams[slot].meta.expect is .Continue
-        && !c.streams[slot].continue_sent
+    h2_continue_eligible(c, slot)
 }
 
 priv fn h2_goaway(mut c: H2Conn, code: H2Code, mut out: std.bytes.Bytes) {
@@ -956,7 +977,7 @@ priv fn h2_settings(mut c: H2Conn, flags: H2Flags, p: [u8], mut out: std.bytes.B
         c.peer_window = cur_win
     }
     h2_prefix(mut out, .Settings, H2_ACK, 0, 0)
-    h2_flush_track(mut c, mut out, mut made_progress)
+    h2_flush_track(mut c, mut out, mut made_progress)?
 }
 
 priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut made_progress: bool) fails { H2Error } {
@@ -984,7 +1005,7 @@ priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut
     }
     // Credit that turns a stalled stream into one that can send DATA is real progress, unlike
     // an idle WINDOW_UPDATE on a stream with nothing queued.
-    h2_flush_track(mut c, mut out, mut made_progress)
+    h2_flush_track(mut c, mut out, mut made_progress)?
 }
 
 /// Wipes every field's owned name and value buffers across full backing capacity.

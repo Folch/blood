@@ -717,7 +717,13 @@ test "HTTP/2 clear flush enforces expired deadline, handles WouldBlock and parti
             let s_to = H2Socket.accept(std.os.from_raw(43), H2Config {})?
             defer s_to.close()
             s_to.input.push_bytes(b"secret")
-            let r_to = try s_to.flush(1_000)
+            let r_to: Result<(), FetchError> = try {
+                s_to.flush(1_000)?
+                .Ok(())
+            } catch {
+                http.H2Error { .. } => { assert false; return },
+                err => .Err(err),
+            }
             assert r_to is .Err(FetchError.Timeout {}) && MockSockCtl.send_calls() == 0 && MockSockCtl.poll_wait_calls() == 0
             assert s_to.output.len() == 0 && s_to.input.len() == 0 && s_to.conn.phase is .Failed
 
@@ -726,7 +732,13 @@ test "HTTP/2 clear flush enforces expired deadline, handles WouldBlock and parti
             let s_short = H2Socket.accept(std.os.from_raw(44), H2Config {})?
             defer s_short.close()
             MockSockCtl.push_send(MockSendStep.Wrote { n: 0, advance_ns: 0 })
-            let r_short = try s_short.flush(10_000)
+            let r_short: Result<(), FetchError> = try {
+                s_short.flush(10_000)?
+                .Ok(())
+            } catch {
+                http.H2Error { .. } => { assert false; return },
+                err => .Err(err),
+            }
             assert r_short is .Err(FetchError.Short {}) && s_short.output.len() == 0 && s_short.conn.phase is .Failed
 
             // Non-retryable write error fails Network and clears.
@@ -734,7 +746,13 @@ test "HTTP/2 clear flush enforces expired deadline, handles WouldBlock and parti
             let s_err = H2Socket.accept(std.os.from_raw(45), H2Config {})?
             defer s_err.close()
             MockSockCtl.push_send(MockSendStep.BrokenPipe)
-            let r_err = try s_err.flush(10_000)
+            let r_err: Result<(), FetchError> = try {
+                s_err.flush(10_000)?
+                .Ok(())
+            } catch {
+                http.H2Error { .. } => { assert false; return },
+                err => .Err(err),
+            }
             assert r_err is .Err(FetchError.Network { .. }) && s_err.output.len() == 0 && s_err.conn.phase is .Failed
         }
     }

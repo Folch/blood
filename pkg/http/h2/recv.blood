@@ -376,17 +376,12 @@ priv fn h2_grpc_headers_finish(mut c: H2Conn, id: u32, end: bool, move head: H2G
         h2_decline(mut c, slot, status, end, mut out)?
         return false
     }
-    if !end && meta.expect is .Continue {
-        let info = H2Message.response(100, b"")
-        h2_emit(mut c, id, info.headers, false, mut out)
-        c.streams[slot].continue_sent = true
-    }
     c.streams[slot].meta = meta
+    c.streams[slot].incoming = if end { .Complete } else { .Body }
+    h2_maybe_auto_continue(mut c, slot, id, end, true, mut out)
     if end {
         h2_check_length(id, meta, 0, true)?
-        c.streams[slot].incoming = .Complete
     } else {
-        c.streams[slot].incoming = .Body
         c.last_stream_id = id
         c.last_stream_slot = slot.to_u32()
     }
@@ -898,6 +893,14 @@ priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8
     h2_section(mut c, slot, block.end, move fields, auto_continue, mut out, mut made_progress)?
 }
 
+/// Emit automatic `100 Continue` when this receive API enables it and the stream is eligible.
+priv fn h2_maybe_auto_continue(mut c: H2Conn, slot: u64, id: u32, end: bool, auto_continue: bool, mut out: std.bytes.Bytes) {
+    if end || !(c.cfg.mode is .Buffered || auto_continue) { return }
+    if !h2_begin_continue(mut c, slot) { return }
+    let info = H2Message.response(100, b"")
+    h2_emit(mut c, id, info.headers, false, mut out)
+}
+
 /// The server can decline a request without waiting for the body. The final
 /// response precedes the NO_ERROR reset (RFC 9113 §8.1).
 priv fn h2_decline(mut c: H2Conn, slot: u64, status: u16, end: bool, mut out: std.bytes.Bytes) fails { H2Error } {
@@ -943,33 +946,21 @@ priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field
         h2_decline(mut c, slot, 413, end, mut out)?
         return .None
     }
-    if server {
-        if meta.connect || meta.expect is .Unsupported {
-            h2_decline(mut c, slot, if meta.connect { 501 } else { 417 }, end, mut out)?
-            return .None
-        }
-        if (c.cfg.mode is .Buffered || auto_continue) && !end && meta.expect is .Continue {
-            let info = H2Message.response(100, b"")
-            h2_emit(mut c, id, info.headers, false, mut out)
-            c.streams[slot].continue_sent = true
-        }
+    if server && (meta.connect || meta.expect is .Unsupported) {
+        h2_decline(mut c, slot, if meta.connect { 501 } else { 417 }, end, mut out)?
+        return .None
     }
+    c.streams[slot].meta = meta
+    c.streams[slot].incoming = if end { .Complete } else { .Body }
+    if server { h2_maybe_auto_continue(mut c, slot, id, end, auto_continue, mut out) }
     if c.cfg.mode is .Streaming {
-        c.streams[slot].meta = meta
-        if end {
-            h2_check_length(id, meta, 0, true)?
-            c.streams[slot].incoming = .Complete
-        } else {
-            c.streams[slot].incoming = .Body
-        }
+        if end { h2_check_length(id, meta, 0, true)? }
         // A live stream that has opened its headers is progress; declined streams never reach here.
         made_progress = true
         if end { h2_retire(mut c, slot) }
         return .Some(H2RecvEvent.Headers { stream: id, headers: move fields, end_stream: end })
     }
     c.streams[slot].message.headers = move fields
-    c.streams[slot].meta = meta
-    c.streams[slot].incoming = .Body
     // A live stream that has opened its body is progress; a declined one never reaches here.
     made_progress = true
     if end { return h2_deliver(mut c, slot)? }
