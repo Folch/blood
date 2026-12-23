@@ -602,9 +602,10 @@ priv fn check_foreign_noalias(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
     if f.params.len() != args.len() { return false }
     let reach: Vec<Vec<OwnPathId>> = []
     let split_reach: Vec<Vec<SplitLender>> = []
+    let track_split = flow.has_split_half && args.len() >= 2
     for arg in args {
         let paths = match flow_arg_path(g, d, arg) { .Some(p) => check_resolved_paths(d, flow.loans, cur, [p], false), .None => [] }
-        if flow.has_split_half && args.len() >= 2 { split_reach.push(check_split_lender_paths(g, d, flow.loans, cur, paths, false)) }
+        if track_split { split_reach.push(check_split_lender_paths(g, d, flow.loans, cur, paths, false)) }
         reach.push(paths)
     }
     for (i, j) in blood.check.foreign_noalias_pairs(f) {
@@ -615,7 +616,7 @@ priv fn check_foreign_noalias(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
             _ => false
         }
         let overlaps = scoped || check_paths_overlap_any(d.tree, reach[iu], reach[ju])
-            || (flow.has_split_half && check_split_overlap(d.tree, flow.loans, split_reach[iu], reach[iu], split_reach[ju], reach[ju]))
+            || (track_split && check_split_overlap(d.tree, flow.loans, split_reach[iu], reach[iu], split_reach[ju], reach[ju]))
         if overlaps {
             out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: g.op_site(id), why: Why.Args { first: i, second: j } })
             return true
@@ -794,17 +795,15 @@ priv fn check_split_cut_pair(loans: LoanTable, n: u64, w: u64, pairs: Vec<(u64, 
         let a1 = check_loan_reaches(loans, w, la, s1)
         let b0 = check_loan_reaches(loans, w, lb, s0)
         let b1 = check_loan_reaches(loans, w, lb, s1)
-        let cut01 = a0 && !a1 && b1 && !b0
-            && !check_reaches_without(loans, n, w, la, sh_a, s0)
-            && !check_reaches_without(loans, n, w, lb, sh_b, s1)
-            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, s0)
-                && !check_reaches_without(loans, n, w, lb, sh_a, s1)))
-        let cut10 = !cut01 && a1 && !a0 && b0 && !b1
-            && !check_reaches_without(loans, n, w, la, sh_a, s1)
-            && !check_reaches_without(loans, n, w, lb, sh_b, s0)
-            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, s1)
-                && !check_reaches_without(loans, n, w, lb, sh_a, s0)))
-        if cut01 || cut10 { return true }
+        let (cut_a, cut_b) = if a0 && !a1 && b1 && !b0 { (s0, s1) }
+            else if a1 && !a0 && b0 && !b1 { (s1, s0) }
+            else { continue }
+        if !check_reaches_without(loans, n, w, la, sh_a, cut_a)
+            && !check_reaches_without(loans, n, w, lb, sh_b, cut_b)
+            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, cut_a)
+                && !check_reaches_without(loans, n, w, lb, sh_a, cut_b))) {
+            return true
+        }
     }
     false
 }
