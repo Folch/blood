@@ -13,7 +13,9 @@ Measure first: same machine, one change, old and new runs interleaved.
 | Which traps and spills are left? | `blood profile ENTRY --static`; `--prove` counts checks before LLVM |
 | What runs most in a PGO profile? | `blood profile --profdata PATH` (counts, not time) |
 | Did it get slower? | `--save TAG`, later `--compare TAG`: exits 2 when instructions, allocations or copies go up |
-| Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more). Add `--no-checksum` if their output varies |
+| Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more) |
+
+`blood profile` checks stdout across runs, rivals and baselines; add `--no-checksum` if it varies.
 
 Inside a program: the clock `std.perf.now_ns()`, and for the current thread `heap_allocs()`, `heap_bytes()` and `buffer_copies()`. Keep a number or `bool` alive with `x.black_box()`.
 
@@ -31,10 +33,10 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 }
 ```
 
-- Release builds keep overflow checks. Compare them with a rival that does too (`rustc -O -C overflow-checks=yes`) and targets the same CPU.
-- For a program, try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` followed by `--pgo use=merged.profdata`. Collect the profile again after a real change.
-- `BLOOD_THREADS` sets the `PoolTasks` width, `BLOOD_JOBS` the compiler's workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
-- To check a hot path for allocations, warm it up, then see that `heap_allocs()` and `buffer_copies()` don't move. In parallel code, check inside each worker.
+- Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
+- Try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
+- `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
+- To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
 

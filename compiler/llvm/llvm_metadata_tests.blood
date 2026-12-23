@@ -1746,6 +1746,66 @@ test "module_metadata_lines_for controls isOptimized and DISPFlagOptimized witho
     assert md_default.optimized && out_default == out_true
 }
 
+test "profile_subprogram_in keeps a sealed std leaf's own empty dir apart from its user compile unit's dir" {
+    let w = three_fn_wire(19, true)
+    let base = fixture_unit_input(w, 1, StepCount.Off, false)?
+    let leaf_in = fixture_unit_input(w, 2, StepCount.Off, false)?
+    let leaf_sym = unit_sym_text(base.callees[0].syms.fn_sym)
+    let caller_src = UnitSource {
+        file: "src/main.blood", name: "app.main", dir: "/home/user/proj", line: 10u32,
+        expr_locs: [SourceLineCol { line: 12u32, col: 5u32 }],
+    }
+    let std_leaf_src = UnitSource {
+        file: "std/tasks.blood", name: "std.tasks.helper", dir: "", line: 22u32,
+        expr_locs: [SourceLineCol { line: 24u32, col: 9u32 }],
+    }
+    let u = UnitInput {
+        locate: LocateMode.Profile,
+        source: Option.Some(caller_src),
+        leaves: [UnitLeaf { sym: leaf_sym.clone(), function: leaf_in.function.clone(), source: Option.Some(std_leaf_src) }],
+        ..base.clone()
+    }
+    let ir = emit_fn_unit(u)?
+    assert ir.contains("!DIFile(filename: \"src/main.blood\", directory: \"/home/user/proj\")")
+    assert ir.contains("!DIFile(filename: \"std/tasks.blood\", directory: \"\")")
+    assert !ir.contains("!DIFile(filename: \"std/tasks.blood\", directory: \"/home/user/proj\")")
+
+    // Mach-O `N_OSO` `"."` placeholder stays strictly on a sealed CU, never on child leaves
+    // (whether inlined into a user CU or into another sealed `std` CU).
+    let mac_leaf = UnitSource {
+        file: "std/tasks.blood", name: "std.tasks.helper", dir: ".", line: 22u32,
+        expr_locs: [SourceLineCol { line: 24u32, col: 9u32 }],
+    }
+    let u_user_mac = UnitInput {
+        locate: LocateMode.Profile,
+        source: Option.Some(UnitSource {
+            file: "src/main.blood", name: "app.main", dir: "/home/user/proj", line: 10u32,
+            expr_locs: [SourceLineCol { line: 12u32, col: 5u32 }],
+        }),
+        leaves: [UnitLeaf { sym: leaf_sym.clone(), function: leaf_in.function.clone(), source: Option.Some(mac_leaf.clone()) }],
+        ..base.clone()
+    }
+    let ir_user_mac = emit_fn_unit(u_user_mac)?
+    assert ir_user_mac.contains("!DIFile(filename: \"src/main.blood\", directory: \"/home/user/proj\")")
+    assert ir_user_mac.contains("!DIFile(filename: \"std/tasks.blood\", directory: \"\")")
+    assert !ir_user_mac.contains("!DIFile(filename: \"std/tasks.blood\", directory: \".\")")
+    assert !ir_user_mac.contains("!DIFile(filename: \"std/tasks.blood\", directory: \"/home/user/proj\")")
+
+    let u_std_mac = UnitInput {
+        locate: LocateMode.Profile,
+        source: Option.Some(UnitSource {
+            file: "std/vec.blood", name: "std.vec.push", dir: ".", line: 10u32,
+            expr_locs: [SourceLineCol { line: 12u32, col: 5u32 }],
+        }),
+        leaves: [UnitLeaf { sym: leaf_sym, function: leaf_in.function, source: Option.Some(mac_leaf) }],
+        ..base
+    }
+    let ir_std_mac = emit_fn_unit(u_std_mac)?
+    assert ir_std_mac.contains("!DIFile(filename: \"std/vec.blood\", directory: \".\")")
+    assert ir_std_mac.contains("!DIFile(filename: \"std/tasks.blood\", directory: \"\")")
+    assert !ir_std_mac.contains("!DIFile(filename: \"std/tasks.blood\", directory: \".\")")
+}
+
 priv fn unit_attr0_for(u: UnitUnwind, mode: LocateMode) -> str {
     let rows: Vec<EmitRow> = []
     push_unit_attr_rows(mut rows, u, LlvmTarget.X86_64Linux, mode, TargetCpuAttrs {}, Sanitizer.None)
@@ -4655,6 +4715,60 @@ test "negative soundness: non-triangular, wrapping, mutating-i, call-aliasing, u
         let out_sca_st = ""
         push_store_aligned(mut out_sca_st, mut fe, c, mm, mut memo, 1u32, "%dst_s", 8u64)?
         assert out_sca_st.contains("store double %r_1, ptr %dst_s, align 8, !alias.scope !5, !noalias !6")
+    }
+}
+
+/// `push_bool_load` and `push_bool_store` are the single emitters for `bool` memory ops, attaching
+/// optional `alias_md` only to the `load`/`store` instruction (before any `!dbg`) and matching
+/// `push_load` / `push_store_aligned` with `fe.active_alias_md` empty or populated.
+test "push_bool_load and push_bool_store attach optional alias_md only to the memory op" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Bool]
+    let memo = emit_memo(m)
+    let (c, fe) = wn_ctx(m, mut memo, [0u32])
+    for dbg_on in [false, true] {
+        fe.debug = if dbg_on { DebugInfo.Dwarfd { location: 42u64 } } else { DebugInfo.Off }
+        let dbg_sfx = if dbg_on { ", !dbg !42" } else { "" }
+        for (with_md, align) in [(false, 1u64), (true, 4u64)] {
+            let alias_md = if with_md { ", !alias.scope !5, !noalias !6" } else { "" }
+            fe.active_alias_md = ""
+            let want_ld = "  %r_0.b8 = load i8, ptr %bp, align ${align}, !range !{i8 0, i8 2}, !noundef !{}${alias_md}${dbg_sfx}\n  %r_0 = trunc i8 %r_0.b8 to i1${dbg_sfx}\n"
+            let want_st = "  %bz8_0 = zext i1 %r_0 to i8${dbg_sfx}\n  store i8 %bz8_0, ptr %bp, align ${align}${alias_md}${dbg_sfx}\n"
+
+            let dir_ld = ""
+            if with_md {
+                push_bool_load(mut dir_ld, fe, "%r_0", "%bp", align, alias_md)
+            } else {
+                push_bool_load(mut dir_ld, fe, "%r_0", "%bp", align)
+                let exp_ld = ""
+                push_bool_load(mut exp_ld, fe, "%r_0", "%bp", align, "")
+                assert exp_ld == want_ld
+            }
+            assert dir_ld == want_ld
+
+            let dir_st = ""
+            if with_md {
+                push_bool_store(mut dir_st, fe, "%r_0", "%bp", align, "%bz8_0", alias_md)
+            } else {
+                push_bool_store(mut dir_st, fe, "%r_0", "%bp", align, "%bz8_0")
+                let exp_st = ""
+                push_bool_store(mut exp_st, fe, "%r_0", "%bp", align, "%bz8_0", "")
+                assert exp_st == want_st
+            }
+            assert dir_st == want_st
+
+            // Route through `push_load` (align 1 for `bool`) and `push_store_aligned` (`align`).
+            let want_via_ld = "  %r_0.b8 = load i8, ptr %bp, align 1, !range !{i8 0, i8 2}, !noundef !{}${alias_md}${dbg_sfx}\n  %r_0 = trunc i8 %r_0.b8 to i1${dbg_sfx}\n"
+            fe.active_alias_md = alias_md
+            fe.frame.next = 0u64
+            let via_ld = ""
+            push_load(mut via_ld, fe, c, m, mut memo, 0u32, "%bp")?
+            assert via_ld == want_via_ld
+
+            let via_st = ""
+            push_store_aligned(mut via_st, mut fe, c, m, mut memo, 0u32, "%bp", align)?
+            assert via_st == want_st
+        }
     }
 }
 

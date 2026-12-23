@@ -74,7 +74,7 @@ priv fn ww_write_raw(raw: i32, at: u64, src: [u8]) needs { std.sys.Fs } fails { 
 }
 
 priv fn ww_truncate_fd(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.truncate(fd, len)? } catch { e => fail Error.Io }
+    try { std.sys.Fs.truncate(fd, len)? } catch { e => fail io_to_err(e) }
 }
 
 priv fn ww_truncate_raw(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
@@ -119,7 +119,7 @@ priv fn ww_stable_wal(p: Pager) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn ww_ordered(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail Error.Io }
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail io_to_err(e) }
 }
 
 /// The commit drain. PRAGMA fullfsync defaults to OFF: drains with an ordered
@@ -225,8 +225,8 @@ priv fn ww_retire_log(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if held is .Some(wal) { check_name(name, wal)? }
     if shm is .Some(f) { check_name(index, f)? }
     errdefer { p.phase = .Poisoned }
-    if held is .Some { try { std.sys.Fs.remove(name)? } catch { e => fail Error.Io } }
-    if shm is .Some { try { std.sys.Fs.remove(index)? } catch { e => fail Error.Io } }
+    if held is .Some { try { std.sys.Fs.remove(name)? } catch { e => fail io_to_err(e) } }
+    if shm is .Some { try { std.sys.Fs.remove(index)? } catch { e => fail io_to_err(e) } }
     if held is .Some || shm is .Some { sync_parent(name)? }
     close_slot(mut p.files.wal)
     if shm is .Some {

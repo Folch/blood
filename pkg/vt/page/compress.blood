@@ -1157,10 +1157,8 @@ pub fn Screen.compress_cold_scrollback(mut s: Screen, max_pages: u64) -> Compres
                 let pid: u64 = s.pages.ring[(s.pages.ring_head + rel) & s.pages.ring_mask].to_u64()
                 if s.pages.pages[pid].storage is .Live {
                     attempted += 1u64
-                    if s.pages.pages[pid].has_row_slots() {
-                        s.pages.pages[pid].normalize_slots(cols)
-                        s.invalidate_row_cache()
-                    }
+                    // `cm_encode_page_raw` reads cells and `cell_links` through `row_slots`, so
+                    // permuted pages encode directly in logical order.
                     match cm_encode_page(s.pages.pages[pid], cols, rows_cap, mut scratch, mut raw_buf, mut comp_buf) {
                         .Some(cold) => {
                             let before: u64 = cold.live_bytes

@@ -2754,3 +2754,244 @@ test "mutation UPDATE AS alias issue #1161 open_rw repro on scratch DB" {
         assert connection_int(mut db, "SELECT x FROM items WHERE id = 2")? == 10i64
     }
 }
+
+test "mu_account avoids histogram cloning across autocommit DML, aborts, transactions, and savepoints" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mt_1787_delta.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v TEXT CHECK(v != 'bad'), u INTEGER UNIQUE)")?
+        let _ = db.exec("CREATE TABLE unt(id INTEGER PRIMARY KEY, note TEXT)")?
+        let t = TableId { raw: 0 }
+        let ca = ColumnId { raw: 1 }
+        let cb = ColumnId { raw: 2 }
+
+        // 1. Autocommit INSERT/UPDATE/DELETE with mixed TEXT/INT/NULL keep exact committed counts.
+        let _ = db.exec("INSERT INTO t VALUES (1, 10, 20, 'ok', 100)")?
+        let _ = db.exec("INSERT INTO t VALUES (2, 10, NULL, 'ok', 200)")?
+        let _ = db.exec("INSERT INTO t VALUES (3, -1, 16384, 'ok', 300)")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 10) == .Some(2)
+        assert class_bound(db.session.facts, t, ca, -1) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 20) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 0) == .Some(1)
+
+        // Autocommit UPDATE changing both tracked columns and autocommit DELETE.
+        let _ = db.exec("UPDATE t SET a = 30, b = 40 WHERE id = 1")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 10) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 20) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 40) == .Some(1)
+
+        let _ = db.exec("DELETE FROM t WHERE id = 3")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, -1) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 0) == .Some(0)
+
+        // 2. Aborted autocommit (CHECK, UNIQUE, RAISE(ABORT)) leaves committed histograms untouched.
+        assert (try db.exec("INSERT INTO t VALUES (4, 77, 88, 'bad', 400)")) is .Err(_)
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 77) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 88) == .Some(0)
+
+        assert (try db.exec("INSERT INTO t VALUES (4, 77, 88, 'ok', 100)")) is .Err(_)
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 77) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 88) == .Some(0)
+
+        assert (try db.exec("UPDATE t SET a = 99, u = 200 WHERE id = 1")) is .Err(_)
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 99) == .Some(0)
+
+        // 3. Explicit BEGIN: single-row INSERT, 2-col UPDATE, same-bucket UPDATE cancellation,
+        //    NULL/untracked no-ops, and DELETE stay in .Delta/.Same (never clone into .Active!).
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("INSERT INTO unt VALUES (1, 'no tracked cols')")?
+        assert db.session.facts.current is .Same
+        let _ = db.exec("INSERT INTO t VALUES (10, NULL, NULL, 'nulls', 1000)")?
+        assert db.session.facts.current is .Same
+        // Same-bucket UPDATE (30 -> 30 + 16384, same 14-bit bucket) cancels -1 and +1 back to .Same!
+        let _ = db.exec("UPDATE t SET a = 16414 WHERE id = 1")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(1)
+        let _ = db.exec("INSERT INTO t VALUES (11, 55, 66, 'delta', 1100)")?
+        assert db.session.facts.current is .Delta(_)
+        assert class_bound(db.session.facts, t, ca, 55) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 66) == .Some(1)
+        // Deleting the just-inserted row cancels both pending delta entries back to .Same!
+        let _ = db.exec("DELETE FROM t WHERE id = 11")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 55) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 66) == .Some(0)
+        // Updating both tracked columns on an existing row fits in CLASS_DELTA_CAP == 4 without cloning!
+        let _ = db.exec("UPDATE t SET a = 31, b = 41 WHERE id = 1")?
+        assert db.session.facts.current is .Delta(_)
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(0)
+        assert class_bound(db.session.facts, t, ca, 31) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 40) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 41) == .Some(1)
+        // ROLLBACK discards .Delta cleanly without touching committed histograms.
+        let _ = db.exec("ROLLBACK")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 31) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 40) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 41) == .Some(0)
+
+        // 4. Explicit BEGIN with COMMIT applies .Delta in place.
+        let _ = db.exec("BEGIN; UPDATE t SET a = 32, b = 42 WHERE id = 1; COMMIT")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 30) == .Some(0)
+        assert class_bound(db.session.facts, t, ca, 32) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 40) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 42) == .Some(1)
+
+        // 5. Standalone SAVEPOINT + RELEASE commits .Delta without cloning;
+        //    nested SAVEPOINT + RELEASE preserves exact counts; ROLLBACK TO invalidates safely.
+        let _ = db.exec("SAVEPOINT sp_outer")?
+        let _ = db.exec("INSERT INTO t VALUES (20, 123, 456, 'sp', 2000)")?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("SAVEPOINT sp_inner")?
+        let _ = db.exec("UPDATE t SET a = 124 WHERE id = 20")?
+        assert db.session.facts.current is .Delta(_)
+        assert class_bound(db.session.facts, t, ca, 123) == .Some(0)
+        assert class_bound(db.session.facts, t, ca, 124) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 456) == .Some(1)
+        let _ = db.exec("RELEASE sp_inner")?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("RELEASE sp_outer")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 124) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 456) == .Some(1)
+
+        // Nested SAVEPOINT with ROLLBACK TO s2 -> RELEASE s1 -> ROLLBACK restores exact committed counts.
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("SAVEPOINT s1")?
+        let _ = db.exec("INSERT INTO t VALUES (21, 500, 600, 's1', 2100)")?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("SAVEPOINT s2")?
+        let _ = db.exec("INSERT INTO t VALUES (22, 501, 601, 's2', 2200)")?
+        let _ = db.exec("ROLLBACK TO s2")?
+        assert db.session.facts.current is .Unavailable
+        let _ = db.exec("RELEASE s1")?
+        assert db.session.facts.current is .Unavailable
+        let _ = db.exec("ROLLBACK")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 124) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 500) == .Some(0)
+        assert class_bound(db.session.facts, t, ca, 501) == .Some(0)
+
+        // 6. Negative .Delta preserved accurately across CREATE TABLE DDL in same transaction.
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("DELETE FROM t WHERE id = 20")?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("CREATE TABLE t_extra(id INTEGER PRIMARY KEY, z INTEGER)")?
+        let _ = db.exec("COMMIT")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 124) == .Some(0)
+        assert class_bound(db.session.facts, t, cb, 456) == .Some(0)
+
+        // 7. Delta overflow on a 2-col row materializes cleanly with zero double-counting,
+        //    and non-integer write retires ONLY that column while preserving sibling counts.
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("INSERT INTO t VALUES (30, 701, 801, 'r1', 3000)")?
+        let _ = db.exec("INSERT INTO t VALUES (31, 702, 802, 'r2', 3100)")?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("INSERT INTO t VALUES (32, 703, 803, 'r3', 3200)")?
+        assert db.session.facts.current is .Active(_)
+        assert class_bound(db.session.facts, t, ca, 701) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 702) == .Some(1)
+        assert class_bound(db.session.facts, t, ca, 703) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 801) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 802) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 803) == .Some(1)
+        let _ = db.exec("COMMIT")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 703) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 803) == .Some(1)
+
+        // Retiring column b via TEXT keeps column a exact.
+        let _ = db.exec("INSERT INTO t VALUES (33, 704, 'not-an-int', 'r4', 3300)")?
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, t, ca, 704) == .Some(1)
+        assert class_bound(db.session.facts, t, cb, 803) is .None
+
+        // 8. Trigger RAISE(ABORT) discards a live pending .Delta from row 1; RAISE(FAIL) commits the accepted prefix.
+        let setup = Database.open_writer("/mt_1787_trig.db", "")?
+        let r_setup = try {
+            let _ = setup.exec("CREATE TABLE tr(id INTEGER PRIMARY KEY, a INTEGER, v TEXT)")?
+            let _ = setup.exec("CREATE TRIGGER tr_abort BEFORE INSERT ON tr WHEN NEW.a = 901 BEGIN SELECT RAISE(ABORT, 'nope'); END")?
+            let _ = setup.exec("CREATE TRIGGER tr_fail BEFORE INSERT ON tr WHEN NEW.a = 902 BEGIN SELECT RAISE(FAIL, 'stop'); END")?
+        }
+        Database.close(move setup)
+        if r_setup is .Err(e) { fail e }
+        let db_tr = Database.open_writer("/mt_1787_trig.db", "")?
+        defer Database.close(move db_tr)
+        let tr_t = TableId { raw: 0 }
+        let tr_a = ColumnId { raw: 1 }
+        assert db_tr.session.facts.committed.len() == 1u64
+        assert (try db_tr.exec("INSERT INTO tr VALUES (1, 899, 'pending'), (2, 901, 'aborted')")) is .Err(_)
+        assert db_tr.session.facts.current is .Same
+        assert class_bound(db_tr.session.facts, tr_t, tr_a, 899) == .Some(0)
+        assert class_bound(db_tr.session.facts, tr_t, tr_a, 901) == .Some(0)
+        assert (try db_tr.exec("INSERT INTO tr VALUES (1, 900, 'kept'), (2, 902, 'stopped')")) is .Err(_)
+        assert db_tr.session.facts.current is .Same
+        assert class_bound(db_tr.session.facts, tr_t, tr_a, 900) == .Some(1)
+        assert class_bound(db_tr.session.facts, tr_t, tr_a, 902) == .Some(0)
+    }
+}
+
+test "multi-table DML keeps single-row writes in .Delta and matches full admitted histograms" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mt_1787_multitable.db", "")?
+        defer Database.close(move db)
+        for i in 0u64..16u64 {
+            let _ = db.exec("CREATE TABLE m_${i}(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, v TEXT)")?
+        }
+        assert db.session.facts.committed.len() == 32u64
+        // Run 200 autocommit INSERTs + 50 UPDATEs + 50 DELETEs against m_0 while 30 other
+        // class histograms exist; verify exact parity with fresh admission.
+        for i in 1i64..201i64 {
+            let _ = db.exec_params("INSERT INTO m_0(k1, k2, v) VALUES(?1, ?2, ?3)", [.Int(i % 17), .Int(i * 3), .Text([112u8, 97u8, 121u8])])?
+        }
+        for i in 1i64..51i64 {
+            let _ = db.exec_params("UPDATE m_0 SET k1 = ?1, k2 = ?2 WHERE id = ?3", [.Int((i + 5) % 17), .Int(i * 5), .Int(i)])?
+        }
+        for i in 1i64..51i64 {
+            let _ = db.exec_params("DELETE FROM m_0 WHERE id = ?1", [.Int(i)])?
+        }
+        // Inside an explicit BEGIN, a single INSERT/UPDATE/DELETE against m_0 stays .Delta (never clones 32 histograms!).
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec_params("INSERT INTO m_0(k1, k2, v) VALUES(?1, ?2, ?3)", [.Int(1000), .Int(2000), .Text([120u8])])?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("ROLLBACK")?
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec_params("UPDATE m_0 SET k1 = ?1, k2 = ?2 WHERE id = ?3", [.Int(1001), .Int(2001), .Int(60)])?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("ROLLBACK")?
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec_params("DELETE FROM m_0 WHERE id = ?1", [.Int(60)])?
+        assert db.session.facts.current is .Delta(_)
+        let _ = db.exec("ROLLBACK")?
+
+        // Verify bit-for-bit parity across all 32 committed class histograms and all CLASS_BUCKETS buckets.
+        let p = test_pager("/mt_1787_multitable.db", 8)?
+        defer Pager.close(move p)
+        let fresh = empty_evidence()
+        let _ = admit_writer(mut p, mut fresh)?
+        assert db.session.facts.committed.len() == fresh.committed.len()
+        for ci in 0u64..fresh.committed.len() {
+            let a = db.session.facts.committed[ci]
+            let b = fresh.committed[ci]
+            assert a.table == b.table && a.column.raw == b.column.raw
+            match (a.state, b.state) {
+                (.Ready(ca), .Ready(cb)) => {
+                    assert ca.len() == CLASS_BUCKETS && cb.len() == CLASS_BUCKETS
+                    for slot in 0u64..CLASS_BUCKETS { assert ca[slot] == cb[slot] }
+                }
+                _ => assert false,
+            }
+        }
+    }
+}

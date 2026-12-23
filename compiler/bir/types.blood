@@ -46,6 +46,10 @@ pub enum BirTypeNode {
 @derive(Eq, Hash, bind.Pack, Copy)
 pub struct BirFnParam { ty: u32, convention: ParamConvention }
 
+/// Maximum items in a sequence materialized as individual VM values. Fixed byte
+/// arrays use this representation too, so native constants must respect the same cap.
+pub const MAX_SEQUENCE_ITEMS: u64 = 1_048_576
+
 @derive(bind.Pack)
 pub enum BirConstNode {
     Unit, Bool { value: bool }, Scalar { scalar: BirScalar, bits: u64 },

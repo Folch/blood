@@ -6360,73 +6360,11 @@ priv fn own_cd_any_reg_in(regs: Vec<u32>, alias_r: Vec<u32>) -> bool {
     false
 }
 
-/// Exhaustive check for whether `op` touches any slot root in `alias_s` (no wildcard on `BirOp`).
+/// Whether `op` touches any bare slot or place root in `alias_s` (exhaustive over `BirOp`).
 priv fn own_cd_inst_alias_place(op: compiler.BirOp, alias_s: Vec<u32>) -> bool {
     if alias_s.len() == 0u64 { return false }
-    match op {
-        compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.LoadPlace { place, .. }
-        | compiler.BirOp.LendPlace { place, .. } | compiler.BirOp.AtomicAddr { place, .. }
-        | compiler.BirOp.ReadRecTag { place, .. } | compiler.BirOp.CheckBounds { place, .. }
-        | compiler.BirOp.RtSliceFromParts { place, .. } | compiler.BirOp.RtBindBorrow { place, .. } | compiler.BirOp.BufStrView { place, .. }
-        | compiler.BirOp.SliceLen { place, .. } | compiler.BirOp.BufSlice { place, .. }
-        | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.StrPush { place, .. }
-        | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.VolatileZero { place }
-        | compiler.BirOp.BufSet { place, .. } | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. }
-        | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
-        | compiler.BirOp.BufCopyBytes { place, .. } | compiler.BirOp.BufGrowU8 { place, .. } => alias_s.contains(place.root)
-        compiler.BirOp.TakeSlot { slot, .. } | compiler.BirOp.DropSlot { slot } => alias_s.contains(slot)
-        compiler.BirOp.TakeRec { owner, .. } => alias_s.contains(owner)
-        compiler.BirOp.SwapPlaces { a, b } => alias_s.contains(a.root) || alias_s.contains(b.root)
-        compiler.BirOp.BufLen { source, .. } | compiler.BirOp.BufGet { source, .. } => match source {
-            compiler.BirBufRead.Place { place } => alias_s.contains(place.root)
-            compiler.BirBufRead.Const { .. } => false
-        }
-        compiler.BirOp.AtomicLoad { target, .. } | compiler.BirOp.AtomicStore { target, .. }
-        | compiler.BirOp.AtomicRmw { target, .. } | compiler.BirOp.AtomicCmpXchg { target, .. } => match target {
-            compiler.AtomTarget.Place { place } => alias_s.contains(place.root)
-            compiler.AtomTarget.Addr { .. } => false
-        }
-        compiler.BirOp.LaneOp { place, .. } => match place {
-            Option.Some { value: p } => alias_s.contains(p.root)
-            Option.None => false
-        }
-        compiler.BirOp.CryptoSha256Blocks { state, .. } | compiler.BirOp.CryptoSha512Blocks { state, .. } | compiler.BirOp.CryptoSha1Blocks { state, .. } => alias_s.contains(state.root)
-        compiler.BirOp.CryptoAesCtrXor { dst, .. } => alias_s.contains(dst.root)
-        compiler.BirOp.CryptoGhashBlocks { tag, .. } => alias_s.contains(tag.root)
-        compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. }
-        | compiler.BirOp.CCall { args, .. } | compiler.BirOp.MakeStackFn { captures: args, .. } => {
-            for a in args { if a is compiler.BirCallArg.ByPlace { place, .. } && alias_s.contains(place.root) { return true } }
-            false
-        }
-        compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef
-        | compiler.BirOp.Copy | compiler.BirOp.Unary | compiler.BirOp.Binary
-        | compiler.BirOp.Cast | compiler.BirOp.MathUnary | compiler.BirOp.CarryArith | compiler.BirOp.BlackBox
-        | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
-        | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd
-        | compiler.BirOp.UnwindBegin | compiler.BirOp.InterruptTake | compiler.BirOp.UnwindEnd | compiler.BirOp.TraceFail
-        | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter
-        | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TargetOs
-        | compiler.BirOp.TypeSize | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas
-        | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.SiteHere
-        | compiler.BirOp.HostIo | compiler.BirOp.MakeStruct | compiler.BirOp.MakeTuple
-        | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.ConstructRec
-        | compiler.BirOp.MakeEnum | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField
-        | compiler.BirOp.StrConst | compiler.BirOp.StrLen | compiler.BirOp.StrSlice
-        | compiler.BirOp.StrEq | compiler.BirOp.StrByte | compiler.BirOp.StrConcat
-        | compiler.BirOp.StrFromChar | compiler.BirOp.StrFromUtf8Unchecked | compiler.BirOp.LoadLe
-        | compiler.BirOp.SliceSub | compiler.BirOp.BufNew | compiler.BirOp.BufFilled
-        | compiler.BirOp.ArenaSave | compiler.BirOp.ArenaRestore | compiler.BirOp.ArenaAllocSlice
-        | compiler.BirOp.ArenaEmptySlice | compiler.BirOp.MakeFn
-        | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtStoreU8
-        | compiler.BirOp.RtStoreU64 | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove
-        | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtFree
-        | compiler.BirOp.RtFreeGuarded | compiler.BirOp.RtAtomicLoadU64
-        | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64
-        | compiler.BirOp.RtStateGet | compiler.BirOp.RtStateSet | compiler.BirOp.RtTrap
-        | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtJobParts
-        | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicFence | compiler.BirOp.CellLoad
-        | compiler.BirOp.CellStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr => false
-    }
+    compiler.any_op_bare_slot(op) { s => alias_s.contains(s) }
+        || compiler.any_op_place(op) { p, _ => alias_s.contains(p.root) }
 }
 
 priv fn own_cd_fn_defs(g: compiler.BirFunction) -> (buf<u32>, buf<u32>, buf<bool>) {

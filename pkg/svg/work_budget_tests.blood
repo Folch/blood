@@ -5,11 +5,11 @@ priv fn wb_px_at(c: Canvas, x: u64, y: u64) -> u32 {
     std.bytes.load_u32_le(c.pixels, (y * c.width + x) << 2u64)
 }
 
-/// Document whose `<use>` tree repeats `<path id="p">` 4^8 times between a red and a blue rect.
-priv fn wb_use_bomb(path_attrs: [u8]) -> std.bytes.Bytes {
-    let doc = std.bytes.Bytes.with_capacity(path_attrs.len + 2048u64)
-    doc.push_str("<svg width=\"8\" height=\"4\"><rect width=\"2\" height=\"2\" fill=\"#ff0000\"/><defs><path id=\"p\" ")
-    doc.push_bytes(path_attrs)
+/// Document whose `<use>` tree repeats `<tag id="p">` 4^8 times between a red and a blue rect.
+priv fn wb_use_bomb(tag: str, elem_attrs: [u8]) -> std.bytes.Bytes {
+    let doc = std.bytes.Bytes.with_capacity(elem_attrs.len + 2048u64)
+    doc.push_str("<svg width=\"8\" height=\"4\"><rect width=\"2\" height=\"2\" fill=\"#ff0000\"/><defs><${tag} id=\"p\" ")
+    doc.push_bytes(elem_attrs)
     doc.push_str("/><g id=\"g0\"><use href=\"#p\"/></g>")
     for k in 1u64..9u64 {
         let p = k - 1u64
@@ -78,12 +78,33 @@ test "path and points parsing stop at MAX_PATH_COMMANDS" {
     assert p.cmds[p.cmds.len() - 1u64] is .Close
 }
 
+test "path parsing coalesces redundant close commands and rejects XML event amplification" {
+    let data = std.bytes.Bytes.with_capacity(MAX_PATH_COMMANDS + 16u64)
+    data.push_str("M0 0")
+    for _ in 0u64..MAX_PATH_COMMANDS + 1000u64 { data.push_byte('z') }
+    let p = path_buf_new(16u64)
+    parse_path_d(data.view_of(), Span { start: 0u64, end: data.len() }, mut p)
+    assert p.cmds.len() == 2u64 && p.cmds[0] is .Move { .. } && p.cmds[1] is .Close
+
+    data.clear()
+    data.push_str("<svg width=\"1\" height=\"1\">")
+    for _ in 0u64..MAX_SVG_XML_EVENTS + 1u64 { data.push_str("<a/>") }
+    data.push_str("</svg>")
+    assert (try render(data.view_of(), 1u64, 1u64)) is .Err(.CanvasTooLarge { .. })
+
+    data.clear()
+    data.push_str("<svg width=\"1\" height=\"1\">")
+    for _ in 0u64..1_048_576u64 { data.push_str("<g></g>") }
+    data.push_str("</svg>")
+    assert (try render(data.view_of(), 1u64, 1u64)) is .Err(.CanvasTooLarge { .. })
+}
+
 test "nested use of a long path stops at the path command budget" {
     let attrs = std.bytes.Bytes.with_capacity(16_384u64)
     attrs.push_str("fill=\"none\" d=\"M0 0h")
     for _ in 0u64..5000u64 { attrs.push_str("1 ") }
     attrs.push_str("\"")
-    let doc = wb_use_bomb(attrs.view_of())
+    let doc = wb_use_bomb("path", attrs.view_of())
 
     let ctx = svg_context_new()
     let vp = probe_svg_viewport(doc.view_of(), 0u64, 0u64)?
@@ -109,7 +130,7 @@ test "nested use of a curved path stops at the path segment budget" {
     attrs.push_str("d=\"M0 0")
     for _ in 0u64..50u64 { attrs.push_str("C1e9 1 1e9 2 0 4C1e9 2 1e9 1 0 0") }
     attrs.push_str("\"")
-    let doc = wb_use_bomb(attrs.view_of())
+    let doc = wb_use_bomb("path", attrs.view_of())
 
     let ctx = svg_context_new()
     let vp = probe_svg_viewport(doc.view_of(), 0u64, 0u64)?
@@ -136,6 +157,20 @@ test "path budgets charge stroke outlines and attribute bytes" {
     render_svg_into(padded.view_of(), vp, 0u32, true, mut c, mut ctx)
     assert ctx.path_commands >= 1000u64
     assert ctx.outline_commands == 0u64
+
+    // Transform and non-transform attribute bytes combine before dividing by ATTR_BYTES_PER_COMMAND
+    // (40 B transform + 40 B points = 80 B -> 1 command unit, not 0 + 0), and an exact-fit charge
+    // succeeds while the next unit stops cleanly.
+    let combined = "<svg width=\"8\" height=\"4\"><polygon transform=\"translate(0,0)                          \" points=\"0,0 4,0 4,4 0,4                         \"/></svg>"
+    render_svg_into(combined, vp, 0u32, true, mut c, mut ctx)
+    // 5 path commands (Move + 3 Line + Close) + 1 combined attribute-byte unit (80 / 64) == 6.
+    assert ctx.path_commands == 6u64
+
+    let budget = MAX_TOTAL_PATH_COMMANDS - 5u64
+    assert charge_path_commands(mut budget, 5u64)
+    assert budget == MAX_TOTAL_PATH_COMMANDS
+    assert !charge_path_commands(mut budget, 1u64)
+    assert budget > MAX_TOTAL_PATH_COMMANDS
 }
 
 test "stroke expansion saturates budget at MAX_STROKE_POINTS - 1 and on cap-triggered skips" {
@@ -192,4 +227,28 @@ test "stroke expansion charges cubic flattening and stops after hitting MAX_STRO
     let c_total = expand_stroke_in(curves, st, 0.25, tf_identity(), mut sc, mut out)
     assert c_total == MAX_STROKE_POINTS
     assert out.cmds.len() == 0u64
+}
+
+test "nested use of a group with entity-bearing transform stops at the path command budget" {
+    let attrs = std.bytes.Bytes.with_capacity(260_000u64)
+    attrs.push_str("transform=\"translate(0,&#10;0)")
+    for _ in 0u64..256_000u64 { attrs.push_byte(' ') }
+    attrs.push_str("\"")
+    let doc = wb_use_bomb("g", attrs.view_of())
+
+    let ctx = svg_context_new()
+    let vp = probe_svg_viewport(doc.view_of(), 0u64, 0u64)?
+    let c = canvas_try_new(vp.width, vp.height)?
+    render_svg_into(doc.view_of(), vp, 0u32, true, mut c, mut ctx)
+    assert ctx.path_commands >= MAX_TOTAL_PATH_COMMANDS
+    assert ctx.visit_count < 15_000u64
+    assert ctx.layers.len() == 0u64 && ctx.state_stack.len() == 0u64 && ctx.ancestor_starts.len() == 0u64
+    assert wb_px_at(c, 1u64, 1u64) == 0xFF00_00FFu32
+    assert wb_px_at(c, 5u64, 1u64) == 0u32
+
+    // Context remains reusable after hitting the transform budget.
+    let ok = "<svg width=\"8\" height=\"4\"><rect x=\"4\" width=\"2\" height=\"2\" fill=\"#0000ff\"/></svg>"
+    render_svg_into(ok, vp, 0u32, true, mut c, mut ctx)
+    assert ctx.path_commands < 16u64
+    assert wb_px_at(c, 5u64, 1u64) == 0xFFFF_0000u32
 }

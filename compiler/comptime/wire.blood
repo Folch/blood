@@ -28,6 +28,10 @@ priv const WIRE_NODE_COST: u64 = 256u64
 priv const WIRE_FIELD_COST: u64 = 64u64
 priv const WIRE_ITEM_COST: u64 = 8u64
 
+/// The native result bridge charges one root node, then at least one field
+/// and one node per array element, even for a flat byte array.
+pub const WIRE_MAX_ARRAY_ITEMS: u64 = (WIRE_MAX_BYTES - WIRE_NODE_COST) / (WIRE_FIELD_COST + WIRE_NODE_COST)
+
 /// Every refusal the structural wire codec reports.
 @derive(Copy, Eq)
 pub enum WireFault {

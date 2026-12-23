@@ -28,8 +28,9 @@ pub fn CFn.raw<F>(c: CFn<F>) -> u64 { c.addr }
 /// Whether this is the `NULL` a C table stores in an empty slot.
 pub fn CFn.is_null<F>(c: CFn<F>) -> bool { c.addr == 0u64 }
 
-/// The null pointer, for a table built whole; a nullable field wants `Option<CFn<F>>`'s `None`,
-/// which is the same word. Calling one traps in C, never in Blood.
+/// The null pointer, for a nullable `@repr(C)` record field or a table built whole (Blood's
+/// tagged `Option` cannot cross inside a C record; reserve `Option<CFn<F>>` for a standalone
+/// nullable function pointer across the C ABI). Calling one traps in C, never in Blood.
 pub fn CFn.null<F>() -> CFn<F> { CFn { addr: 0u64 } }
 
 /// The C function at `addr`, for a `dlsym` answer or a slot read out of a C vtable. Nothing

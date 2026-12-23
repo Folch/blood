@@ -43,6 +43,14 @@ priv enum ReqPhase {
 }
 
 @derive(Copy, Eq, Show)
+priv enum DatagramAssoc {
+    Disallowed,
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+@derive(Copy, Eq, Show)
 priv enum FrameMode {
     NeedHeader,
     InData { rem: u64 },
@@ -62,7 +70,7 @@ priv struct ReqStream {
     body_received: u64 = 0u64,
     is_head: bool = false,
     request_headers_seen: bool = false,
-    allows_datagram: bool = false,
+    datagram: DatagramAssoc = .Disallowed,
     no_body_status: bool = false,
     rx_fin: bool = false,
     tx_fin: bool = false,
@@ -349,6 +357,19 @@ priv fn State.drop_blocked_stream(mut s: State, raw: u64) {
     }
 }
 
+/// Finalizes an already-removed or absent aborted stream once critical TX budget passes.
+/// Inserts an aborted tombstone while `!rx_fin`, queues `ResetStream` and `StopSending`, and
+/// returns `true` when the stream abort was recorded (not suppressed by overflow/closure).
+priv fn State.finish_abort_stream(mut s: State, sid: quic.StreamId, rx_fin: bool, code: u64) -> bool {
+    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return false }
+    if !rx_fin {
+        s.streams.insert(sid.raw(), ReqStream { aborted: true })
+    }
+    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
+    s.actions.push(.StopSending { stream_id: sid, error_code: code })
+    true
+}
+
 priv fn State.abort_active_stream(
     mut s: State,
     sid: quic.StreamId,
@@ -383,15 +404,7 @@ priv fn State.abort_active_stream(
     if fin {
         st.rx_fin = true
     }
-    if !st.rx_fin {
-        s.streams.insert(raw, ReqStream { aborted: true })
-    } else {
-        let _ = s.streams.remove(raw)
-    }
-    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return }
-    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
-    s.actions.push(.StopSending { stream_id: sid, error_code: code })
-    if emit_event {
+    if s.finish_abort_stream(sid, st.rx_fin, code) && emit_event {
         s.events.push(.StreamReset { stream_id: sid, error_code: code })
     }
 }
@@ -403,14 +416,7 @@ priv fn State.abort_untracked_stream(mut s: State, sid: quic.StreamId, fin: bool
     if s.closed_err is .None && sid.is_bidirectional() && s.config.settings.qpack_max_table_capacity > 0u64 {
         s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
     }
-    if !fin {
-        s.streams.insert(raw, ReqStream { aborted: true })
-    } else {
-        let _ = s.streams.remove(raw)
-    }
-    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return }
-    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
-    s.actions.push(.StopSending { stream_id: sid, error_code: code })
+    let _ = s.finish_abort_stream(sid, fin, code)
 }
 
 /// Aborts a single request stream with `RESET_STREAM` + `STOP_SENDING`.
@@ -501,7 +507,7 @@ priv fn protocol_allows_datagram(protocol: str) -> bool {
         || std.text.eq_ignore_ascii_case(protocol, "connect-ethernet")
 }
 
-priv fn request_allows_datagram(headers: Vec<Header>) -> bool {
+priv fn request_datagram_assoc(headers: Vec<Header>) -> DatagramAssoc {
     let is_connect = false
     let has_protocol = false
     for h in headers {
@@ -511,7 +517,14 @@ priv fn request_allows_datagram(headers: Vec<Header>) -> bool {
             has_protocol = true
         }
     }
-    is_connect && has_protocol
+    if is_connect && has_protocol { .Pending } else { .Disallowed }
+}
+
+priv fn transition_datagram_assoc(cur: DatagramAssoc, status: u16) -> DatagramAssoc {
+    if !(cur is .Pending) || status < 200u16 {
+        return cur
+    }
+    if status < 300u16 { .Accepted } else { .Rejected }
 }
 
 /// Tracks a locally initiated request stream on a client (e.g. recording whether it is `HEAD`).
@@ -526,7 +539,7 @@ pub fn State.register_client_request(mut s: State, stream_id: quic.StreamId, hea
     s.streams.insert(stream_id.raw(), ReqStream {
         is_head,
         request_headers_seen: true,
-        allows_datagram: request_allows_datagram(headers),
+        datagram: request_datagram_assoc(headers),
     })
 }
 
@@ -535,7 +548,7 @@ priv fn state_register_client_method(mut s: State, stream_id: quic.StreamId, met
         is_head: method == "HEAD",
         request_headers_seen: true,
         // The Request convenience API cannot create Extended CONNECT with :protocol.
-        allows_datagram: false,
+        datagram: .Disallowed,
     })
 }
 
@@ -689,11 +702,18 @@ pub fn State.on_datagram(mut s: State, raw: [u8]) {
             if raw_sid % 4u64 != 0u64 { return }
             let .Some(st) = s.streams.get_view(raw_sid) else { return }
             if st.aborted || st.rx_fin || !st.request_headers_seen { return }
-            if !st.allows_datagram {
-                let .Some(st) = s.streams.remove(raw_sid) else { return }
-                let fin = st.rx_fin
-                s.abort_active_stream(d.stream_id, mut st, fin, ERR_DATAGRAM_ERROR, true)
-                return
+            let assoc = st.datagram
+            match assoc {
+                .Disallowed => {
+                    let .Some(st) = s.streams.remove(raw_sid) else { return }
+                    let fin = st.rx_fin
+                    s.abort_active_stream(d.stream_id, mut st, fin, ERR_DATAGRAM_ERROR, true)
+                    return
+                }
+                // Drop late in-flight datagrams silently after a final non-2xx rejection.
+                .Rejected => return,
+                .Pending => (),
+                .Accepted => (),
             }
             let payload = std.bytes.Bytes.with_capacity(raw.len() - d.payload_offset)
             payload.push_bytes(raw[d.payload_offset..raw.len()])
@@ -1146,7 +1166,7 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
         return
     }
     if st.rx_fin {
-        if !st.tx_fin {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         return
@@ -1342,13 +1362,13 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
             return
         }
         s.events.push(.Finished { stream_id })
-        if !st.tx_fin {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         return
     }
 
-    if !st.aborted && !(st.rx_fin && st.tx_fin) {
+    if keep_req_stream(st) {
         s.streams.insert(raw, move st)
     }
 }
@@ -1426,12 +1446,15 @@ priv fn State.deliver_decoded_headers(
             .Ok(meta) => {
                 if s.role is .Server {
                     st.request_headers_seen = true
-                    st.allows_datagram = request_allows_datagram(headers)
+                    st.datagram = request_datagram_assoc(headers)
                 }
                 if meta.is_informational {
                     // 1xx response headers: stay in AwaitHeaders
                     s.events.push(.InformationalHeaders { stream_id, status: meta.status, headers: move headers })
                     return
+                }
+                if s.role is .Client {
+                    st.datagram = transition_datagram_assoc(st.datagram, meta.status)
                 }
                 st.phase = .Body
                 st.expected_cl = meta.content_length
@@ -1510,7 +1533,7 @@ priv fn State.retry_blocked_streams(mut s: State) {
             continue
         }
         let process_trailing = !st.rx_fin && (trailing.len() > 0u64 || had_fin)
-        if !(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_) {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         if process_trailing {
@@ -1641,7 +1664,7 @@ priv fn state_on_stream_data_owned(
                             }
                         }
                         st.mode = if left == 0u64 { .NeedHeader } else { .InData { rem: left } }
-                        if !st.aborted && !(st.rx_fin && st.tx_fin) {
+                        if keep_req_stream(st) {
                             s.streams.insert(raw, move st)
                         }
                         s.events.push(.Data { stream_id, data: move chunk_buf, fin: is_final })
@@ -1650,7 +1673,7 @@ priv fn state_on_stream_data_owned(
                 }
             }
             let drop_chunk = st.aborted || st.rx_fin
-            if !st.aborted && !(st.rx_fin && st.tx_fin) {
+            if keep_req_stream(st) {
                 s.streams.insert(raw, move st)
             }
             if drop_chunk {
@@ -1663,21 +1686,64 @@ priv fn state_on_stream_data_owned(
     chunk_buf
 }
 
-/// Returns whether `stream_id` is an active Extended CONNECT association whose send side is open.
+/// Returns whether `stream_id` is an active Extended CONNECT association whose send side is
+/// open (servers require a sent 2xx response; clients may send optimistically while pending).
 priv fn state_can_send_datagram(s: State, stream_id: quic.StreamId) -> bool {
     let raw = stream_id.raw()
     if raw % 4u64 != 0u64 { return false }
     let .Some(st) = s.streams.get_view(raw) else { return false }
-    st.request_headers_seen && st.allows_datagram && !st.aborted && !st.tx_fin
+    let assoc_ok = match st.datagram {
+        .Accepted => true,
+        .Pending => s.role is .Client,
+        .Disallowed => false,
+        .Rejected => false,
+    }
+    st.request_headers_seen && assoc_ok && !st.aborted && !st.tx_fin
+}
+
+/// Records a server's committed response status on `raw` (`1xx` leaves `Pending` unchanged,
+/// `2xx` accepts, and `>= 300` rejects; non-`Pending` and non-server calls are no-ops).
+priv fn state_note_response_status(mut s: State, raw: u64, status: u16) {
+    if !(s.role is .Server) || status < 200u16 { return }
+    let is_pending = match s.streams.get_view(raw) {
+        .Some(cur) => cur.datagram is .Pending,
+        .None => false,
+    }
+    if !is_pending { return }
+    if s.streams.remove(raw) is .Some(st) {
+        st.datagram = transition_datagram_assoc(st.datagram, status)
+        s.streams.insert(raw, move st)
+    }
+}
+
+/// Returns whether a non-aborted request stream must stay tracked in `State.streams`
+/// (either direction is still open, or a QPACK-blocked header block is awaiting decoding).
+priv fn keep_req_stream(st: ReqStream) -> bool {
+    !st.aborted && (!(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_))
 }
 
 priv fn state_note_stream_tx_fin(mut s: State, raw: u64) {
     if s.streams.remove(raw) is .Some(st) {
         st.tx_fin = true
-        if !st.rx_fin || st.blocked_headers is .Some(_) {
+        // Keep aborted tombstones until peer `rx_fin` so `STOP_SENDING` cannot erase them early.
+        if (st.aborted && !st.rx_fin) || keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
     }
+}
+
+/// Rolls back a newly opened client stream rejected by `GOAWAY` or failed before its ID was
+/// returned. Returns `true` when the caller should flush control streams before applying queued
+/// actions (neither already closed nor protocol-closed by `cancel_stream`).
+priv fn state_abort_unsent_stream(mut state: State, sid: quic.StreamId, is_closed: bool) -> bool {
+    if is_closed || state.is_protocol_closed() {
+        let raw = sid.raw()
+        let _ = state.pending_tx.remove(raw)
+        let _ = state.streams.remove(raw)
+        return false
+    }
+    state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+    !state.is_protocol_closed()
 }
 
 priv fn state_has_pending_tx(s: State, raw: u64) -> bool {

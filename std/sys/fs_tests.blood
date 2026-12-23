@@ -1239,6 +1239,9 @@ test "win_ntstatus_to_errno, FILETIME conversion, name-surrogate mode/CStat pack
     assert std.sys.win_ntstatus_to_errno(0xC000_000Du32) == std.os.EINVAL
     assert std.sys.win_ntstatus_to_errno(0xC000_0106u32) == std.os.ENAMETOOLONG
     assert std.sys.win_ntstatus_to_errno(0x8000_002Du32) == std.os.ELOOP
+    assert std.sys.win_ntstatus_to_errno(0xC000_007Fu32) == std.os.ENOSPC
+    assert std.sys.win_ntstatus_to_errno(0xC000_0802u32) == std.os.ENOSPC
+    assert std.sys.win_ntstatus_to_errno(0xC000_0044u32) == std.os.EIO
 
     // FILETIME -> Unix timespec (zero, epoch, post-epoch with 100ns remainder, pre-1970).
     assert std.sys.win_filetime_to_timespec(0u32, 0u32) == (0i64, 0i64)

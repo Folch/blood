@@ -521,23 +521,28 @@ fn k2_prepare_choice_cohort(
         match move image {
             .Some((done, native)) => K2Exec.Image(done, native, blood.runner.ValidatedNativeCase.singleton(t)),
             .None => {
-                let (closed, bundle_sources) = match move direct_sources {
+                let (closed, bundle_sources, release_link) = match move direct_sources {
                     .Some(sources) => (
                         try { cs.closed_cohort_member(env.prod, env.hit.id)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } },
                         K2BundleSources.Ready(sources),
+                        Option<blood.query.LinkInputs>.None,
                     )
                     .None => if !(t.engine is .Vm) || blood.runner.may_cutover_native(t, h.policy) {
                         let sub_batch = try { cs.selected_test_batch(env.prod, [env.hit.id])? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
                         let closed = try { cs.closed_test_batch(sub_batch)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
-                        (closed, K2BundleSources.Deferred(k2_unit_source_pairs(sub_batch.link.units)))
+                        let pairs = k2_unit_source_pairs(sub_batch.link.units)
+                        let release_link: Option<blood.query.LinkInputs> = if t.effective_release() { .Some(move sub_batch.link) } else { .None }
+                        (closed, K2BundleSources.Deferred(pairs), release_link)
                     } else {
                         (
                             try { cs.closed_cohort_member(env.prod, env.hit.id)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } },
                             K2BundleSources.Empty,
+                            Option<blood.query.LinkInputs>.None,
                         )
                     }
                 }
                 if !blood.runner.matches_singleton_test(closed, t) { fail HostRefusal { text: "closed test does not match its link" } }
+                if release_link is .Some(link) { release_dbg_collect(mut h.release_dbg, link, closed) }
                 K2Exec.Bundle(closed, blood.runner.ValidatedNativeCase.singleton(t), move bundle_sources)
             }
         }
@@ -660,6 +665,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
                 try { cs.closed(product)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
             }
             if !blood.runner.matches_singleton_test(closed, t) { fail HostRefusal { text: "closed test does not match its link" } }
+            if t.effective_release() { release_dbg_collect(mut h.release_dbg, link, closed) }
             let bundle_sources = match move direct_sources {
                 .Some(sources) => K2BundleSources.Ready(sources)
                 .None => if !(t.engine is .Vm) || blood.runner.may_cutover_native(t, h.policy) {
@@ -793,9 +799,19 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         let queued: Vec<K2QueuedNative> = Vec.with_capacity(g.picks.len())
         let row_by_lin = Map.with_capacity<blood.ingest.Lineage, blood.query.TestManifestRow>(manifest.rows.len())
         for row in move manifest.rows { row_by_lin.insert(row.test_def, move row) }
-        let pick_ids: Vec<Option<blood_core.DefId>> = if is_last_group && !r.listing {
-            [if r.choices[j].cached { .None } else { .Some(selection.plan.picks[j].id) } for j in g.picks]
-        } else { [] }
+        let release_mode = h.policy.effective_release()
+        let need_pick_ids = is_last_group && !r.listing
+        let picked_ids = Set.with_capacity<blood_core.DefId>(if release_mode { g.picks.len() } else { 0u64 })
+        let pick_ids: Vec<Option<blood_core.DefId>> = Vec.with_capacity(if need_pick_ids { g.picks.len() } else { 0u64 })
+        if release_mode || need_pick_ids {
+            for j in g.picks {
+                let uncached: Option<blood_core.DefId> = if r.choices[j].cached { .None } else { .Some(selection.plan.picks[j].id) }
+                if release_mode {
+                    if uncached is .Some(id) { let _ = picked_ids.insert(id) }
+                }
+                if need_pick_ids { pick_ids.push(uncached) }
+            }
+        }
         let has_x64_queued = false
         for pi in 0u64..g.picks.len() {
             if r.stopped { break }
@@ -829,6 +845,7 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                 hit
                 listing: r.listing
                 choice_idx: i
+                picked_ids
                 session_lifetime
                 pick_ids
                 pick_pos: pi
@@ -2039,6 +2056,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         r.natives = match move h.verdicts { .Off => [], .On(store) => move store.rows }
         r.natives.append_move(move partial_natives)
         if h.slowest_limit > 0u64 { r.slowest = .Some(move h.slowest) }
+        if release_dbg_finish(h.release_dbg, .Test) is .Some(w) { r.warnings.push(w) }
     }
     k2_drop_superseded_reach_gaps(selection.roots.view_of(), mut r)
     k2_reduce(move r)

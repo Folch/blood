@@ -759,7 +759,7 @@ priv fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess) ->
 /// An earlier scratch failure takes precedence over a later SQL error of
 /// the same statement. Never retry an unsuccessful I/O operation.
 priv fn staged_outcome(result: Result<Outcome, Error>, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    if result is .Err(e) && (e is .Io | .BrokenPipe) { fail e }
+    if result is .Err(e) && (e is .Io | .Full | .BrokenPipe) { fail e }
     out.flush_ready()?
     match result {
         .Ok(done) => done,

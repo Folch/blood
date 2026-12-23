@@ -293,6 +293,26 @@ test "Runner.send drains FIFO, schedules Cmds.after, and propagates Cmds.quit" {
     }
 }
 
+test "an empty external image lets the first frame reveal the window and the runner wait" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let sh = ui.Window.open(160.0, 120.0, "unbound", .Dark, .Headless {})
+        if !sh.is_open() { sh.close(); return }
+        let _ = add_window_slot(mut r, .Main, "M", ui.app.WindowSpec.standard(160.0, 120.0), move sh)
+        r.live[0].pending_reveal = true
+        r.live[0].host_vis = .Hidden
+        assert r.begin_step() is .Draw { slot: 0 }
+        let image = ui.ImageId.external(ui.ExternalSlot { raw: 2 })
+        r.live[0].session.scene.draft.image("image", ui.Size { w: 60.0, h: 40.0 }, image)
+        assert r.after_step_draw() is .Done
+        assert r.live[0].sh.core.fb.images.len() == 1
+        assert !r.live[0].sh.has_pending_submit()
+        assert !r.live[0].pending_reveal && r.live[0].host_vis is .Visible
+        assert compute_wait_ms(r) > 0
+    }
+}
+
 test "diff_window_props updates title, theme, sidebar, and deferred reveal tracking" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<TWin, TMsg>()

@@ -482,8 +482,8 @@ priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sy
             }
         }
         .Err(e) => {
-            if p.phase is .Poisoned { fail Error.Io }
             if !(e is .Busy) { fail e }
+            if p.phase is .Poisoned { fail Error.Io }
         },
     }
     if p.phase is .Poisoned { fail Error.Io }
@@ -534,12 +534,12 @@ priv fn ww_enable_wal(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { 
 /// drain it, check it is still our empty file, then remove it.
 priv fn ww_probe_wal(name: str) needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 420)? } catch {
-        e => { if e.kind is .Exists { fail Error.Busy }; fail Error.Io }
+        e => { if e.kind is .Exists { fail Error.Busy }; fail io_to_err(e) }
     }
     defer std.sys.close_quiet(move fd)
     let drained = try stable(fd)
     if verify_locked_path(name, fd)?.len != 0 { fail Error.Busy }
-    try { std.sys.Fs.remove(name)? } catch { e => fail Error.Io }
+    try { std.sys.Fs.remove(name)? } catch { e => fail io_to_err(e) }
     if drained is .Err(e) { fail e }
 }
 

@@ -235,15 +235,16 @@ priv fn write_stream_qconn(
     fin: bool,
 ) needs { quic.Native } fails { Error } {
     let raw = stream_id.raw()
-    if fin { state_note_stream_tx_fin(mut state, raw) }
     if state_has_pending_tx(state, raw) {
         state_queue_stream_tx(mut state, raw, data, fin)
+        if fin { state_note_stream_tx_fin(mut state, raw) }
         flush_one_pending_qconn(mut qconn, mut state, stream_id)
         return
     }
     if data.len() == 0u64 {
         if fin {
             qconn.stream_finish(stream_id) catch { e => fail map_quic_err(e) }
+            state_note_stream_tx_fin(mut state, raw)
         }
         return
     }
@@ -251,6 +252,7 @@ priv fn write_stream_qconn(
     if n < data.len() {
         state_queue_stream_tx(mut state, raw, data[n..data.len()], fin)
     }
+    if fin { state_note_stream_tx_fin(mut state, raw) }
 }
 
 priv fn flush_one_pending_qconn(
@@ -464,32 +466,29 @@ priv fn Connection.finish_message_write(
     move fbuf: std.bytes.Bytes,
     body_v: [u8],
     trailers: Vec<Header>,
+    response_status: Option<u16>,
 ) -> std.bytes.Bytes needs { quic.Native } fails { Error } {
     let has_trailers = trailers.len() > 0u64
+    let single_write = body_v.len() <= COALESCE_BODY_MAX && !has_trailers
     let res: Result<(), Error> = try {
-        if body_v.len() > 0u64 && body_v.len() <= COALESCE_BODY_MAX && !has_trailers {
+        if body_v.len() > 0u64 && single_write {
             let _ = encode_data_frame(body_v, mut fbuf)?
+        } else if body_v.len() > 0u64 {
+            let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
+        }
+        flush_state_tx_qconn(mut c.qconn, mut c.state)
+        write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), single_write)?
+        if response_status is .Some(status) {
+            state_note_response_status(mut c.state, stream_id.raw(), status)
+        }
+        if !single_write && body_v.len() > 0u64 {
+            write_stream_qconn(mut c.qconn, mut c.state, stream_id, body_v, !has_trailers)?
+        }
+        if has_trailers {
+            fbuf.clear()
+            c.state.encode_headers_into(stream_id, trailers, mut fbuf)?
             flush_state_tx_qconn(mut c.qconn, mut c.state)
             write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), true)?
-        } else if body_v.len() == 0u64 && !has_trailers {
-            flush_state_tx_qconn(mut c.qconn, mut c.state)
-            write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), true)?
-        } else {
-            if body_v.len() > 0u64 {
-                let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
-                flush_state_tx_qconn(mut c.qconn, mut c.state)
-                write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), false)?
-                write_stream_qconn(mut c.qconn, mut c.state, stream_id, body_v, !has_trailers)?
-            } else {
-                flush_state_tx_qconn(mut c.qconn, mut c.state)
-                write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), false)?
-            }
-            if has_trailers {
-                fbuf.clear()
-                c.state.encode_headers_into(stream_id, trailers, mut fbuf)?
-                flush_state_tx_qconn(mut c.qconn, mut c.state)
-                write_stream_qconn(mut c.qconn, mut c.state, stream_id, fbuf.view_of(), true)?
-            }
         }
         .Ok(())
     } catch { e => .Err(e) }
@@ -502,6 +501,16 @@ priv fn Connection.finish_message_write(
             }
             fail e
         }
+    }
+}
+
+priv fn Connection.abort_unsent_stream(mut c: Connection, sid: quic.StreamId) needs { quic.Native } {
+    let closed = c.state.is_protocol_closed() || c.qconn.is_closed()
+    if state_abort_unsent_stream(mut c.state, sid, closed) {
+        flush_state_tx_qconn(mut c.qconn, mut c.state)
+        c.apply_actions()
+    } else if c.state.is_protocol_closed() {
+        c.apply_actions()
     }
 }
 
@@ -528,7 +537,10 @@ pub fn Connection.send_request_headers(
         .None => ()
     }
     c.state.register_client_request(sid, headers)
-    c.send_headers_frame(sid, headers, end_stream)?
+    c.send_headers_frame(sid, headers, end_stream) catch { e => {
+        c.abort_unsent_stream(sid)
+        fail e
+    } }
     sid
 }
 
@@ -573,15 +585,11 @@ pub fn Connection.send_request(
     } catch { e => .Err(e) }
     if enc_res is .Err(e) {
         c.state.frame_scratch = move fbuf
-        if c.state.is_protocol_closed() {
-            c.apply_actions()
-        }
+        c.abort_unsent_stream(sid)
         fail e
     }
-    let written = c.finish_message_write(sid, move fbuf, body_v, req.trailers) catch { e => {
-        if c.state.is_protocol_closed() {
-            c.apply_actions()
-        }
+    let written = c.finish_message_write(sid, move fbuf, body_v, req.trailers, .None) catch { e => {
+        c.abort_unsent_stream(sid)
         fail e
     } }
     c.state.frame_scratch = move written
@@ -600,8 +608,9 @@ pub fn Connection.send_response_headers(
     }
     c.ensure_local_streams()?
     c.ensure_open()?
-    let _ = validate_response_headers(headers)?
+    let meta = validate_response_headers(headers)?
     c.send_headers_frame(stream_id, headers, end_stream)?
+    state_note_response_status(mut c.state, stream_id.raw(), meta.status)
 }
 
 /// Sends a complete `Response` on `stream_id`, coalescing small/medium bodies into one QUIC write.
@@ -634,7 +643,7 @@ pub fn Connection.send_response(
         }
         fail e
     }
-    let written = c.finish_message_write(stream_id, move fbuf, body_v, resp.trailers) catch { e => {
+    let written = c.finish_message_write(stream_id, move fbuf, body_v, resp.trailers, .Some(resp.status)) catch { e => {
         if c.state.is_protocol_closed() {
             c.apply_actions()
         }

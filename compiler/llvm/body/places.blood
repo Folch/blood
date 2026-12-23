@@ -91,7 +91,7 @@ pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<Staged
 
 /// A register backed directly by a baked `const` struct's immutable `.rodata` global at byte
 /// offset `offset`: either a `LoadConstDef` root (`offset == 0`) or a chained `ExtractField`
-/// through stageable non-union, non-`std.Box`, non-interior-mutable structs.
+/// through non-compact fields of stageable non-union, non-`std.Box`, non-interior-mutable structs.
 @derive(Copy)
 pub struct StagedConstReg { pub reg: u32, pub def: u32, pub offset: u64 }
 
@@ -218,7 +218,7 @@ priv fn is_consume_drop_value(inst: BirInst, reg: u32) -> bool {
 
 /// Standalone baked `const` struct staging:
 /// - `StagedConstReg`: single-def `LoadConstDef` of a baked stageable struct (plus chained
-///   `ExtractField` through stageable structs) whose only reads are `ExtractField` (with
+///   `ExtractField` through non-compact fields of stageable structs) whose only reads are `ExtractField` (with
 ///   `ownership: None`), `DropValue(Consume)`, and at most one whole-slot `Consume` fill into an
 ///   eligible staged struct slot.
 /// - `StagedConst`: single-fill temp/local slots filled from such a `LoadConstDef` and used only
@@ -305,9 +305,11 @@ priv fn staged_const_structs(f: BirFunction, m: BirModule, mut memo: EmitMemo) -
                     if valid_field {
                         extract_reads[bu] = extract_reads[bu] + 1u64
                         let dty = f.reg_types[du]
-                        if stageable_struct_ty(m, mut memo.abi, dty) {
-                            if field_offset(m, mut memo.abi, base_ty, field_idx) is Option.Some(off) {
-                                parents[du] = Option<ExtractStep>.Some(ExtractStep { base, off })
+                        // Compact 32-bit C handle fields are narrower in `.rodata` than in Blood
+                        // cells, so stop chaining and let `push_extract_field` widen the load.
+                        if compact_field(m, memo.abi, base_ty, dty) is .None && stageable_struct_ty(m, mut memo.abi, dty) {
+                            if field_offset(m, mut memo.abi, base_ty, field_idx) is .Some(off) {
+                                parents[du] = .Some(ExtractStep { base, off })
                             }
                         }
                     } else {
@@ -601,17 +603,11 @@ priv fn emit_slice_pair_load(mut out: str, fe: FnEmitter, m: BirModule, mut memo
     }
 }
 
-/// Emits an element `getelementptr nuw` after bounds verification: narrows `idx` to `i32` on
-/// `PtrWidth.B32` (never before `bounds_branch`, so `idx >= 2^32` still traps) while keeping
-/// `PtrWidth.B64` byte-identical. LLVM reads an `inbounds` index as signed (`nusw`), so a 32-bit
-/// byte offset `>= 2 GiB` is `poison` and cannot fold into a Wasm load offset; `nuw` keeps the
-/// index unsigned, which every element of a real `< 4 GiB` allocation satisfies.
-priv fn emit_index_gep(mut out: str, fe: FnEmitter, tag: str, n: u64, elem_llvm: str, base: str, idx: str) {
-    if fe.ptr_width is PtrWidth.B32 {
-        emit_ir4(mut out, fe, "  %gepi_~0_~n = trunc i64 ~3 to i32\n  %gep_~0_~n = getelementptr nuw ~1, ptr ~2, i32 %gepi_~0_~n\n", n, tag, elem_llvm, base, idx)
-    } else {
-        emit_ir4(mut out, fe, "  %gep_~0_~n = getelementptr inbounds ~1, ptr ~2, i64 ~3\n", n, tag, elem_llvm, base, idx)
-    }
+/// Name the element pointer and its optional narrow index after the place projection.
+priv fn emit_index_gep(mut out: str, fe: FnEmitter, tag: str, n: u64, elem_llvm: str, base: str, idx: str) -> str {
+    let dst = "%gep_${tag}_$n"
+    emit_unsigned_gep(mut out, fe, dst, "%gepi_${tag}_$n", elem_llvm, base, idx)
+    dst
 }
 
 pub fn place_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, u32) fails { BodyGap } {
@@ -741,10 +737,9 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
             let idx = reg_ssa(fe, index)
             if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, len) }
             let n = fresh_tmp(mut fe)
-            emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), base, idx)
             first = step
             ty = elem_ty
-            ir_id("%gep_s_", n)
+            emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), base, idx)
         }
     }
     for i in first..place.projections.len() {
@@ -815,8 +810,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                             emit_slice_pair_load(mut out, fe, m, mut memo.abi, "sl", "slv", n, ptr, ty)
                             bounds_branch(mut out, mut fe, idx, ir_id("%sll_", n))
                         } else { emit_ir1(mut out, fe, "  %slp_~n = load ptr, ptr ~0, align ~p\n", n, ptr) }
-                        emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), ir_id("%slp_", n), idx)
-                        ptr = ir_id("%gep_s_", n)
+                        ptr = emit_index_gep(mut out, fe, "s", n, mem_ty(m, mut memo, elem_ty), ir_id("%slp_", n), idx)
                     }
                     BirTypeNode.Buf { elem: _ } => {
                         let need_cow = mutable && !buf_is_non_static_at(fe, c, place, i)
@@ -842,8 +836,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                             let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
                             hdr = buf_static_guard(mut out, mut fe, "bf", n, ptr, hdr, len, cap, sym, site, ir_id("bf_pre_", n), ir_id("bf_wr_", n), true)
                         }
-                        emit_index_gep(mut out, fe, "b", n, mem_ty(m, mut memo, elem_ty), hdr, idx)
-                        ptr = ir_id("%gep_b_", n)
+                        ptr = emit_index_gep(mut out, fe, "b", n, mem_ty(m, mut memo, elem_ty), hdr, idx)
                     }
                     _ => fail BodyGap { reason: "not indexable" }
                 }
@@ -1027,6 +1020,77 @@ pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32)
     ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
 }
 
+priv fn vec_cast_to_f32_src(m: BirModule, fe: FnEmitter, kind: BirCastKind, src_ty: u32, dst_ty: u32) -> Option<(BirCastKind, BirScalar)> {
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return .None }
+    if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .F32 }) { return .None }
+    match (kind, m.types[src_ty.to_u64()]) {
+        (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
+        (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
+        (.FloatExtend, .Scalar { scalar: .F16 }) if !fe.monotonic_contracts => .Some((kind, .F16))
+        _ => .None
+    }
+}
+
+/// Fold an `[f32; N]` (`N` in `{4, 8, 16}`) built element-by-element from same-block `i32`/`u32`
+/// `IntToFloat{Signed,Unsigned}` or `f16` `FloatExtend` casts into one vector conversion
+/// (`sitofp`/`uitofp`/`fpext` to `<N x float>`).
+///
+/// Emitting the vector conversion directly lets `InstCombine` fold `insertelement(extractelement)`
+/// back to the source vector and keeps WebAssembly SIMD128 selection out of LLVM 23's
+/// `WebAssemblyISelLowering::LowerConvertLow` bug (`llvm/llvm-project#129786`), which turns a
+/// `v4f32` `BUILD_VECTOR` of 4 lane-extracted `sitofp`/`uitofp`/`fpext` conversions into an
+/// unselectable `v4f32 = WebAssemblyISD::{CONVERT_LOW_S,CONVERT_LOW_U,PROMOTE_LOW}` node.
+priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elems: Vec<u32>) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if len < 4 || len > 16 || !lane_is_pow2(len) || len.to_u64() != elems.len() { return false }
+    if elem.to_u64() >= m.types.len() || !(m.types[elem.to_u64()] is .Scalar { scalar: .F32 }) { return false }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let insts = c.f.blocks[bi.to_u64()].insts
+
+    let srcs: Vec<u32> = Vec.with_capacity(elems.len())
+    let want: Option<(BirCastKind, BirScalar)> = .None
+    for k in 0..elems.len() {
+        let r = elems[k]
+        if reg_is_dest_field(fe, r, dst, k) { return false }
+        let .Some(cast_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
+        let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cast_pos.index].op else { return false }
+        if cdst != r { return false }
+        let .Some((ck, sc)) = vec_cast_to_f32_src(m, fe, kind, src_ty, dst_ty) else { return false }
+        match want {
+            .None => { want = .Some((ck, sc)) }
+            .Some((_, prev_sc)) => if prev_sc != sc { return false }
+        }
+        if src.to_u64() >= fe.frame.regs.len() || fe.frame.regs[src.to_u64()].len() == 0 { return false }
+        if lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) is .Some(src_pos) && src_pos.index > cast_pos.index {
+            return false
+        }
+        srcs.push(src)
+    }
+
+    let .Some((kind, src_sc)) = want else { return false }
+    let src_sc_text = llvm_scalar(src_sc)
+    let n = fresh_tmp(mut fe)
+    let svt = lane_ty_text("<", ">", src_sc_text, len)
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let prev = "poison"
+    for k in 0..srcs.len() {
+        let cur = "%vci_${n}_${k}"
+        out.push("  "); out.push(cur); out.push(" = insertelement "); out.push(svt); out.push(" "); out.push(prev)
+        out.push(", "); out.push(src_sc_text); out.push(" "); out.push(fe.frame.regs[srcs[k].to_u64()]); out.push(", i32 "); out.push_u64(k)
+        push_inst_end(mut out, fe)
+        prev = cur
+    }
+    let fv = ir_id("%vcf_", n)
+    emit_cast(mut out, fe, kind, src_sc, CastOperands { sty: svt, dty: fvt, s: prev, d: fv })
+    let da = type_size_align(m, mut memo.abi, dty).align
+    store_lane_vec(mut out, fe, dst, fvt, fv, da)
+    true
+}
+
 pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, regs: Vec<u32>, prefix: str) fails { BodyGap } {
     let dty = body_reg_ty(c, dst)
     for i in 0..regs.len() {
@@ -1184,7 +1248,9 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.CheckBounds { place, index } => push_check_bounds(mut out, mut fe, ctx, mut memo, place, index)?
         BirOp.SwapPlaces { a, b } => push_swap_places(mut out, mut fe, ctx, mut memo, a, b)?
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
-        BirOp.MakeTuple { dst, ty: _, elems } => push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+        .MakeTuple { dst, elems, .. } => if !maybe_push_vec_cast_to_f32_array(mut out, mut fe, c, m, mut memo, dst, elems) {
+            push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+        }
         BirOp.MakeStruct { dst, struct_hash: _, fields } => push_make_struct(mut out, mut fe, ctx, mut memo, dst, fields)?
         BirOp.MakeArrayRepeat { dst, elem_ty: _, len, elem } => push_make_array_repeat(mut out, mut fe, ctx, mut memo, dst, len, elem)?
         _ => fail BodyGap { reason: "place emitter received a foreign op" }

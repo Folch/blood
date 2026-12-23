@@ -122,6 +122,150 @@ test "dbg_in_release: strips dbg output in release, keeps side effects and retur
     }
 }
 
+priv fn test_dbg_run_capture(mut disk: blood.drive_core.Disk, mut lib: QueryStd, id: blood.emit.BinaryIdentity, db: str, root: str, format: blood.diag.RenderFormat, frozen: bool, req: TestRequest, err_path: str) -> (K2Receipt, blood.diag.Rendered, str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.Malformed, std.sys.IoError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal } {
+    let inv = CliInvocation { db: db.clone(), branch: "main", frozen, format, cmd: .Test { req: req.clone() } }
+    let prof = blood.drive_core.RunProfile.off()
+    let receipt = k2_test_remembered_with_fs(mut disk, inv, req, root, root, mut lib, id, mut prof, true)?
+    let saved = bp_capture_stderr_begin(err_path)?
+    defer { bp_capture_stderr_end(saved) }
+    let rendered = k2_render_and_replay_warnings(receipt, format, mut prof)
+    let raw = std.sys.Fs.read(err_path)?
+    let err_text = std.bytes.to_str(raw.view_of())?.clone()
+    (receipt, rendered, err_text)
+}
+
+test "dbg_in_release: blood test --release strips dbg, warns on direct and helper callers, and stays clean in dev and on clean picks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-test-dbg-rel")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let prev_cohort = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_COHORT") } ?? ""
+        defer { blood.drive_core.host_setenv("BLOOD_TEST_COHORT", prev_cohort) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn bump_dbg(mut n: u64) -> u64 {
+                n += 1u64
+                dbg(42u64)
+            }
+            test "clean" { assert 1u64 + 1u64 == 2u64 }
+            test "direct" {
+                let s: str = dbg("hello-test-dbg")
+                assert s == "hello-test-dbg"
+            }
+            test "via_helper" {
+                let n: u64 = 0u64
+                let v: u64 = bump_dbg(mut n)
+                assert v == 42u64 && n == 1u64
+            }
+            """)
+        let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+        let disk = blood.drive_core.system_disk()
+
+        let req_rel_direct = TestRequest { filter: ["direct"], engine: .Release, release: true, show_output: true }
+        let (r1, done1, err1) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_rel_direct, "$dir/err1.txt")?
+        assert r1.ok && r1.passed == 1u64 && r1.failed == 0u64 && r1.choices.len() == 1u64
+        let .Some(obs1) = r1.choices[0].observation else { fail std.sys.io(.NotFound, "missing direct release observation") }
+        assert !obs1.stderr.contains("hello-test-dbg")
+        assert !done1.text.contains("dbg_in_release")
+        assert r1.warnings.len() == 1u64
+        assert err1.contains("warning[dbg_in_release]") && err1.contains("app.direct") && err1.contains("omit `--release`")
+
+        let (r2, _, err2) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_rel_direct, "$dir/err2.txt")?
+        assert r2.ok && r2.passed == 1u64 && err2 == err1
+
+        let (rf, _, err_frozen) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, true, req_rel_direct, "$dir/err_frozen.txt")?
+        assert rf.ok && rf.passed == 1u64 && err_frozen == err1
+
+        let (rj, done_j, err_j) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Json, false, req_rel_direct, "$dir/errj.txt")?
+        assert rj.ok && done_j.code == 0u8 && !done_j.text.contains("dbg_in_release") && err_j == err1
+        let decoded = std.json.decode<K2ReceiptRow>(done_j.text.trim())?
+        assert decoded.ok && decoded.release && decoded.passed == 1u64 && decoded.choices.len() == 1u64 && decoded.choices[0].name == "app.direct"
+
+        let req_dev_direct = TestRequest { filter: ["direct"], show_output: true }
+        let (r_dev, _, err_dev) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_dev_direct, "$dir/err_dev.txt")?
+        assert r_dev.ok && r_dev.passed == 1u64 && r_dev.warnings.len() == 0u64 && err_dev == ""
+        let .Some(obs_dev) = r_dev.choices[0].observation else { fail std.sys.io(.NotFound, "missing direct dev observation") }
+        assert obs_dev.stderr.contains("hello-test-dbg")
+
+        let req_helper_native = TestRequest { filter: ["via_helper"], engine: .Native, release: true }
+        let (r_helper, _, err_helper) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_helper_native, "$dir/err_helper.txt")?
+        assert r_helper.ok && r_helper.passed == 1u64 && r_helper.warnings.len() == 1u64
+        assert err_helper.contains("warning[dbg_in_release]") && err_helper.contains("app.bump_dbg") && !err_helper.contains("app.direct")
+
+        // Widened cohort: clean pick stays silent, while partial dirty pick names only its own caller.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        let req_clean = TestRequest { filter: ["clean"], engine: .Release, release: true }
+        let (r_clean, _, err_clean) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_clean, "$dir/err_clean.txt")?
+        assert r_clean.ok && r_clean.passed == 1u64 && r_clean.warnings.len() == 0u64 && err_clean == ""
+
+        let req_widened_helper = TestRequest { filter: ["via_helper"], engine: .Release, release: true }
+        let (r_wh, _, err_wh) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_widened_helper, "$dir/err_wh.txt")?
+        assert r_wh.ok && r_wh.passed == 1u64 && r_wh.warnings.len() == 1u64
+        assert err_wh.contains("warning[dbg_in_release]") && err_wh.contains("app.bump_dbg") && !err_wh.contains("app.direct")
+
+        let req_all = TestRequest { engine: .Release, release: true }
+        let (r_all, _, err_all) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_all.txt")?
+        assert r_all.ok && r_all.passed == 3u64 && r_all.warnings.len() == 1u64
+        assert err_all.contains("app.bump_dbg, app.direct")
+
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let (r_single, _, err_single) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_single.txt")?
+        assert r_single.ok && r_single.passed == 3u64 && err_single == err_all
+
+        // Removing the last dbg invalidates the warm store cleanly with zero warnings.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn bump_dbg(mut n: u64) -> u64 {
+                n += 1u64
+                42u64
+            }
+            test "clean" { assert 1u64 + 1u64 == 2u64 }
+            test "direct" {
+                let s: str = "hello-test-dbg"
+                assert s == "hello-test-dbg"
+            }
+            test "via_helper" {
+                let n: u64 = 0u64
+                let v: u64 = bump_dbg(mut n)
+                assert v == 42u64 && n == 1u64
+            }
+            """)
+        let (r_removed, _, err_removed) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req_all, "$dir/err_removed.txt")?
+        assert r_removed.ok && r_removed.passed == 3u64 && r_removed.warnings.len() == 0u64 && err_removed == ""
+    }
+}
+
+test "dbg_in_release: blood test --release emits no warning for user-defined dbg" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-test-dbg-user")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put(root, "src/suite_tests.blood", """
+            namespace app
+            priv fn dbg(x: u64) -> u64 { x + 1u64 }
+            test "user_dbg" { assert dbg(41u64) == 42u64 }
+            """)
+        let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest { engine: .Release, release: true }
+        let (r, _, err) = test_dbg_run_capture(mut disk, mut std_lib, std_id, db, root, .Compact, false, req, "$dir/err.txt")?
+        assert r.ok && r.passed == 1u64 && r.warnings.len() == 0u64 && err == ""
+    }
+}
+
 test "dbg_in_release: clean release build emits no warning and user-defined dbg is untouched" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         if !(std.os.target() is .Linux | .MacOs) { return }
@@ -301,4 +445,31 @@ test "dbg_in_release: is_release_dbg_unit and strip_release_dbg_unit fail closed
     f21c.counted = Option.Some(move c21c)
     let u21c = dr_pack(t_copy.clone(), f21c, fr_copy.clone(), std_sym.clone(), blood.link.LinkOrigin.Plain)?
     assert dr_fail_at(u21c) == Option.Some(21u64)
+}
+
+test "dbg_in_release: strip_release_dbg_unit preserves LinkOrigin.Instance and inst_digest" {
+    let (t_take, f_take, fr_take) = dr_base(true)
+    let std_sym = Option.Some(compiler.public_symbol("std.dbg#01"))
+    let subject = blood.DefSubject.Definition { hi: 7u64, lo: 3u64 }
+    let inst_origin = blood.link.LinkOrigin.Instance { key: blood.link.key_blank(subject, Option.None) }
+    let digest = dr_h(0x99u64)
+    let u_inst = dr_pack(t_take, f_take, fr_take, std_sym, inst_origin)?
+    u_inst.inst_digest = Option.Some(digest)
+    assert blood.link.is_release_dbg_unit(u_inst)
+    let stripped = blood.link.strip_release_dbg_unit(u_inst)?
+    assert stripped.id == u_inst.id
+    assert stripped.symbol == u_inst.symbol
+    assert stripped.inst_digest == Option.Some(digest)
+    match stripped.origin {
+        blood.link.LinkOrigin.Instance { key } => {
+            assert key.def == subject
+            assert key.op is Option.None
+        }
+        _ => assert false
+    }
+    let u_plain = dr_pack(t_take, f_take, fr_take, std_sym, blood.link.LinkOrigin.Plain)?
+    assert u_plain.inst_digest is Option.None
+    let stripped_plain = blood.link.strip_release_dbg_unit(u_plain)?
+    assert stripped_plain.inst_digest is Option.None
+    assert stripped_plain.origin is blood.link.LinkOrigin.Plain
 }

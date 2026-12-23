@@ -325,7 +325,7 @@ priv fn ll_check_rows_and_leaves(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.eng
         }
         if !vis || !(r.w > 0.5 && r.h > 0.5) { continue }
         if (k is ui.engine.Kind.Text | ui.engine.Kind.Button) && d.text_len[i] > 0u32 && !ll_is_field(fields, i) {
-            if k is ui.engine.Kind.Text && s.style[i].text_trim != ui.TextTrim.Cap && r.h > d.font[i].effective_pt() * 2.2 {
+            if k is ui.engine.Kind.Text && s.style[i].text_trim != ui.TextTrim.Cap && r.h > d.font[i].effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO {
                 if i < l.nat.len() && l.nat[i].h > r.h + cfg.overflow_tol_pt {
                     ll_push(mut out, .ContentOverflow, i, i, "wrapped multiline text height exceeds assigned box", ui.Rect.new(r.x, r.y, r.w, l.nat[i].h), r, l.nat[i].h, r.h)
                 }

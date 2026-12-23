@@ -690,6 +690,91 @@ test "emit_no_buf_nominals proves plain layouts, rejects unsafe layouts, and inv
     let k_str = emit_buf_facts_graph_key(plan, inp_str, empty_all.view_of(), empty_order, empty_bm, empty_rt)
     assert !k_plain.eq(k_str)
 }
+test "emit_no_buf_nominals rejects duplicate layouts, synthetic box range, handles tuple DAGs, and rolls back dep mapping" {
+    let lid_dup = blood.link.LayoutId { hash: bfct_hash(9951u64) }
+    let lid_ref_dup = blood.link.LayoutId { hash: bfct_hash(9952u64) }
+    let lid_ok = blood.link.LayoutId { hash: bfct_hash(9953u64) }
+    let lid_synth_box = blood.link.LayoutId { hash: bfct_hash(9954u64) }
+    let lid_dag_ok = blood.link.LayoutId { hash: bfct_hash(9955u64) }
+    let lid_dag_miss = blood.link.LayoutId { hash: bfct_hash(9956u64) }
+    let lid_absent = blood.link.LayoutId { hash: bfct_hash(9957u64) }
+
+    let u64_ty: compiler.BirTypeNode = .Scalar { scalar: .U64 }
+
+    let dag: Vec<compiler.BirTypeNode> = [.Struct { def: 0u32 }]
+    for k in 1u32..17u32 {
+        dag.push(.Tuple { items: [k - 1u32, k - 1u32, k - 1u32, k - 1u32] })
+    }
+
+    let noms: Vec<blood.link.NominalLayout> = [
+        .Struct {
+            id: lid_dup,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty.clone()], defs: [],
+        },
+        .Struct {
+            id: lid_dup,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty.clone()], defs: [],
+        },
+        .Struct {
+            id: lid_ref_dup,
+            fields: [compiler.BirField { name: "d", ty: 0u32 }],
+            field_ranges: [], types: [.Struct { def: 0u32 }], defs: [lid_dup],
+        },
+        .Struct {
+            id: lid_ok,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty], defs: [],
+        },
+        .Struct {
+            id: lid_synth_box,
+            fields: [compiler.BirField { name: "slot", ty: 0u32 }],
+            field_ranges: [.Some(compiler.STD_BOX_FIELD_RANGE)],
+            types: [.Scalar { scalar: .U32 }], defs: [],
+        },
+        .Struct {
+            id: lid_dag_ok,
+            fields: [compiler.BirField { name: "root", ty: 16u32 }],
+            field_ranges: [], types: dag.clone(), defs: [lid_ok],
+        },
+        .Struct {
+            id: lid_dag_miss,
+            fields: [compiler.BirField { name: "root", ty: 16u32 }],
+            field_ranges: [], types: dag, defs: [lid_absent],
+        },
+    ]
+    let nb_slice = emit_no_buf_nominals_slice(noms.view_of())
+    assert nb_slice.contains(lid_ok)
+    assert !nb_slice.contains(lid_dup) && !nb_slice.contains(lid_ref_dup) && !nb_slice.contains(lid_synth_box)
+    assert nb_slice.contains(lid_dag_ok)
+    assert !nb_slice.contains(lid_dag_miss)
+
+    let idx_of_id = Map.new<blood.link.LayoutId, u64>()
+    idx_of_id.insert(lid_ok, 0u64)
+    idx_of_id.insert(lid_dup, std.u64.MAX)
+    let defs: Vec<blood.link.LayoutId> = [lid_ok, lid_absent, lid_dup]
+
+    let raw_missing: Vec<u32> = [0u32, 1u32]
+    let out_missing: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_missing.view_of(), defs.view_of(), idx_of_id, mut out_missing)
+    assert out_missing.len() == 1u64 && out_missing[0] == 99u64
+
+    let raw_dup: Vec<u32> = [0u32, 2u32]
+    let out_dup: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_dup.view_of(), defs.view_of(), idx_of_id, mut out_dup)
+    assert out_dup.len() == 1u64 && out_dup[0] == 99u64
+
+    let raw_oob: Vec<u32> = [0u32, 9u32]
+    let out_oob: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_oob.view_of(), defs.view_of(), idx_of_id, mut out_oob)
+    assert out_oob.len() == 1u64 && out_oob[0] == 99u64
+
+    let raw_ok: Vec<u32> = [0u32]
+    let out_ok: Vec<u64> = [99u64]
+    assert emit_map_no_buf_deps_into(raw_ok.view_of(), defs.view_of(), idx_of_id, mut out_ok)
+    assert out_ok.len() == 2u64 && out_ok[0] == 99u64 && out_ok[1] == 0u64
+}
 test "emit_direct_buf_facts propagates BUF_FRESH_RET, clean, and never_static across Alloc.new and StorePlace on Vec<Struct>" {
     let lid_node = blood.link.LayoutId { hash: bfct_hash(9931u64) }
     let lid_range = blood.link.LayoutId { hash: bfct_hash(9932u64) }
