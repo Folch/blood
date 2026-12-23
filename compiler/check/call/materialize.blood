@@ -719,40 +719,53 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
     v_carg_at(m, post, access)
 }
 
-/// Whether a generic call's bare `Param` return faces an unsigned widening operand hint (e.g.
-/// `x > std.num.min(k, 7u32)` or `x << std.num.min(k, 7u32)`), so pre-binding the return type
-/// must wait until arguments are checked.
-pub fn fn_ret_widen_ambig(s: State, r: Request, t: Target, written: Vec<std.meta.Ty>, hint: Option<blood.TyId>) -> bool {
-    if written.len() != 0 || t.sig.generics.len() == 0 { return false }
-    let Option.Some(value) = hint else { return false }
-    let blood.SigNode.Fn { ret, .. } = t.sig.node else { return false }
-    blood.Ordinal.index(ret) < t.sig.types.nodes.len()
-        && t.sig.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Param
-        && Mode.origin(r.ctx.elab) is Option.Some { value: ExpectOrigin.Widen { .. } }
-        && unsigned_bits(s.b.g.types, value) is Option.Some
+/// Whether `ret` is a bare `Param` whose pre-binding against `value` must wait for arguments:
+/// either a `view V` hint (so invariant containers like `buf<V>.get(i)` infer `T = V` first) or an
+/// unsigned widening operand hint (so `x > std.num.min(k, 7u32)` and `x << std.num.min(k, 7u32)`
+/// infer `T = u32` from arguments and let `widen_unsigned_pair` zero-extend).
+priv fn fn_ret_hint_ambig(s: State, r: Request, t: Target, ret: blood.TyId, value: blood.TyId) -> bool {
+    if blood.Ordinal.index(ret) >= t.sig.types.nodes.len()
+        || !(t.sig.types.nodes[blood.Ordinal.index(ret)] is .Param) { return false }
+    let is_view = blood.Ordinal.index(value) < s.b.g.types.nodes.len()
+        && s.b.g.types.nodes[blood.Ordinal.index(value)] is .View
+    let is_widen = Mode.origin(r.ctx.elab) is .Some { value: .Widen { .. } }
+        && unsigned_bits(s.b.g.types, value) is .Some(_)
+    is_view || is_widen
+}
+
+/// Omit an `ExpectOrigin.Widen` return hint once the bare `Param` return slot is already closed
+/// (e.g. `first_of<T, U>(k: u32, open_u)` where `T` is `u32` while `U` stays open), so widening
+/// does not reject `u32` against `u64`.
+priv fn fn_finish_ret_hint(mut s: State, r: Request, t: Target, inf: Infer, ret: blood.TyId, expected_wire: Option<blood.TyId>) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let .Some(value) = expected_wire else { return .None }
+    if Mode.origin(r.ctx.elab) is .Some { value: .Widen { .. } }
+        && unsigned_bits(s.b.g.types, value) is .Some(_)
+        && blood.Ordinal.index(ret) < t.sig.types.nodes.len()
+        && t.sig.types.nodes[blood.Ordinal.index(ret)] is .Param { index }
+        && index.to_u64() < inf.binds.len() {
+        let closed = match inf.binds[index.to_u64()] {
+            .Fixed { .. } => true
+            .Var { var } => elab_try_zonk(mut s, InferTable.ty_of(s.elab.inf, var))? is .Some(_)
+            .Open => false
+        }
+        if closed { return .None }
+    }
+    expected_wire
 }
 
 /// Start a function call's inference; defer pre-binding a bare `Param` return against a `view V`
-/// hint (so invariant containers like `buf<V>.get(i)` infer `T = V` from arguments first) or an
-/// unsigned widening operand hint (so `x > std.num.min(k, 7u32)` and `x << std.num.min(k, 7u32)`
-/// infer `T = u32` from arguments and let `widen_unsigned_pair` zero-extend).
+/// or unsigned widening operand hint so arguments infer the return parameter first.
 pub fn fn_call_start(env: Env, mut s: State, r: Request, t: Target, written: Vec<std.meta.Ty>, hint: Option<blood.TyId>) -> Infer fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let blood.SigNode.Fn { ret, needs, has_requires, intrinsic, .. } = t.sig.node else { fail missing(at, blood.Construct.Malformed) }
     main_callee_guard(env, r.in_plain_fn || body_no_authority(s), t.path, at)?
     for p in needs { provide_require(env, s, r, rebase(env, t.path, p, at)?, at)? }
-    if has_requires && intrinsic is Option.Some { fail missing(at, blood.Construct.Requires) }
+    if has_requires && intrinsic is .Some(_) { fail missing(at, blood.Construct.Requires) }
     let inf = infer_start(env, mut s, t.sig, written, MatchSelf.Closed, at)?
-    if written.len() == 0 && inf.binds.len() != 0 && hint is Option.Some(value) {
-        let ret_view_ambig = blood.Ordinal.index(ret) < t.sig.types.nodes.len()
-            && t.sig.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Param
-            && blood.Ordinal.index(value) < s.b.g.types.nodes.len()
-            && s.b.g.types.nodes[blood.Ordinal.index(value)] is blood.TyNode.View
-        if !ret_view_ambig && !fn_ret_widen_ambig(s, r, t, written, hint) {
-            let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }
-            let st = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
-            if match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, ret, value, mut st)? { infer_commit(env, mut s, mut inf, st, ExpectOrigin.Return { site: at })? }
-        }
+    if written.len() == 0 && inf.binds.len() != 0 && hint is .Some(value) && !fn_ret_hint_ambig(s, r, t, ret, value) {
+        let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }
+        let st = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
+        if match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, ret, value, mut st)? { infer_commit(env, mut s, mut inf, st, ExpectOrigin.Return { site: at })? }
     }
     inf
 }
@@ -884,10 +897,11 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
     let expected_wire = Mode.closed(mut s, r.ctx.elab)?
     let raised = call_finish_raised(env, t, s, checked, row, r.ctx.mode, at)?
     let sub: Subst = if inf.open() {
-        let r3_defer = expected_wire is Option.None && (s.elab.in_open_let > 0 || r.ctx.elab is Mode.Check)
+        let ret_hint = fn_finish_ret_hint(mut s, r, t, inf, ret, expected_wire)?
+        let r3_defer = expected_wire is .None && (s.elab.in_open_let > 0 || r.ctx.elab is .Check)
         let work = inf.clone()
         if !r3_defer {
-            infer_try_solve(env, mut s, t.sig, t.path, mut work, ret, expected_wire, at)?
+            infer_try_solve(env, mut s, t.sig, t.path, mut work, ret, ret_hint, at)?
         }
         let open_arg_defer = work.open() && !r3_defer
             && call_waits_on_open_arg(mut s, work, checked)?
@@ -905,7 +919,7 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
                 return elab_defer_call(env, mut s, r, t, work, checked, ret, raised, intrinsic)?
             }
         }
-        infer_finish(env, mut s, t.sig, t.path, work, ret, expected_wire, at)?
+        infer_finish(env, mut s, t.sig, t.path, work, ret, ret_hint, at)?
     } else {
         infer_finish(env, mut s, t.sig, t.path, inf, ret, expected_wire, at)?
     }

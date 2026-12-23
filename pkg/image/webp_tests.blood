@@ -188,7 +188,7 @@ priv fn webp_test_vp8x(w: u32, h: u32) -> Vec<u8> {
 priv fn webp_test_anmf(w: u32, h: u32, left: u32, children: Vec<u8>) -> Vec<u8> {
     let payload: Vec<u8> = Vec.with_capacity_u8(children.len() + 16)
     for shift in [0u32, 8, 16] { payload.push((left / 2 >> shift).to_u8()) }
-    for shift in [0u32, 8, 16] { payload.push((0 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push((0u32 >> shift).to_u8()) }
     for shift in [0u32, 8, 16] { payload.push(((w - 1) >> shift).to_u8()) }
     for shift in [0u32, 8, 16] { payload.push(((h - 1) >> shift).to_u8()) }
     payload.push_bytes(b"\x00\x00\x00\x00")

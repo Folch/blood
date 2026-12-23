@@ -155,8 +155,8 @@ pub fn webp_animation() -> Vec<u8> {
     chunks.push_bytes(webp_chunk(b"ANIM", b"\xff\xff\xff\xff\x00\x00"))
     let frame: Vec<u8> = Vec.with_capacity_u8(16)
     for _ in 0..6 { frame.push(0) }
-    for shift in [0u32, 8, 16] { frame.push((18 >> shift).to_u8()) }
-    for shift in [0u32, 8, 16] { frame.push((10 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { frame.push((18u32 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { frame.push((10u32 >> shift).to_u8()) }
     frame.push_bytes(b"\x00\x00\x00\x00")
     frame.push_bytes(webp_chunk(b"VP8 ", webp_lossy_payload(19, 11)))
     chunks.push_bytes(webp_chunk(b"ANMF", frame))

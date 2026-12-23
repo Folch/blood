@@ -149,10 +149,14 @@ pub fn call_arg_access(env: Env, mut s: State, r: Request, t: Target, mut inf: I
         let hint = infer_hint(env, mut s, t.sig, t.path, inf, p.ty, a)?
         let param_origin = ExpectOrigin.Param { site: a, index: i.to_u32() }
         let arg_mode: Mode = match hint {
-            Option.Some(h) => Mode.Check { expected: call_lent_text(env, mut s, t.sig, h, p, access, arg.value, receiver)?, origin: param_origin }
-            Option.None => if receiver is Option.None && t.sig.generics.len() != 0 && blood.Ordinal.index(p.ty) < t.sig.types.nodes.len() && (t.sig.types.nodes[blood.Ordinal.index(p.ty)] is blood.TyNode.Named || call_open_empty_list(env, t.sig, p.ty, access, arg.value)) && !call_arg_place(env, arg.value)? {
+            .Some(h) => Mode.Check { expected: call_lent_text(env, mut s, t.sig, h, p, access, arg.value, receiver)?, origin: param_origin }
+            .None => if receiver is .None && t.sig.generics.len() != 0 && blood.Ordinal.index(p.ty) < t.sig.types.nodes.len()
+                && (t.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Named
+                    || call_open_empty_list(env, t.sig, p.ty, access, arg.value)
+                    || call_open_widen_lit(env, r, t.sig, p.ty, arg.value))
+                && !call_arg_place(env, arg.value)? {
                 Mode.Check { expected: infer_param_cty(env, mut s, mut inf, t.sig, t.path, p.ty, param_origin)?, origin: param_origin }
-            } else if receiver is Option.None && call_open_enum_var(env, t.sig, inf, p.ty, access, arg.value) is Option.Some(var) {
+            } else if receiver is .None && call_open_enum_var(env, t.sig, inf, p.ty, access, arg.value) is .Some(var) {
                 Mode.Check { expected: InferTable.ty_of(s.elab.inf, var), origin: param_origin }
             } else { Mode.Synth }
         }
@@ -246,6 +250,15 @@ priv fn call_open_enum_var(env: Env, sig: blood.Sig, inf: Infer, pty: blood.TyId
         }
         _ => Option.None
     }
+}
+
+/// Whether an untyped scalar argument for an unbound `Param` parameter sits inside a widening
+/// call whose return pre-bind was deferred, so the literal defers to the parameter's inference
+/// variable without hijacking `in_open_let` for sibling calls.
+priv fn call_open_widen_lit(env: Env, r: Request, sig: blood.Sig, pty: blood.TyId, arg: std.meta.Expr) -> bool {
+    Mode.origin(r.ctx.elab) is .Some { value: .Widen { .. } }
+        && sig.types.nodes[blood.Ordinal.index(pty)] is .Param
+        && scalar_bare(env, arg)
 }
 
 /// An empty `[]` passed by read/move to a generic `[T]` or `[T; 0]` parameter before `T` is fixed

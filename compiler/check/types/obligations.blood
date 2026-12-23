@@ -334,6 +334,32 @@ pub fn elab_finalize(env: Env, mut s: State) fails { blood.Rejected, blood.Unsup
     elab_settle_closures(mut s)?
 }
 
+/// Close any still-open shift-count operand (`let p = 8; let m = 1 << p; m + 0u64`) to its
+/// already-closed LHS type once all other constraints have had a chance to type the count.
+priv fn elab_solve_open_shift_counts(env: Env, mut s: State) -> bool fails { blood.Rejected, blood.Unsupported } {
+    if s.elab.pending_ops.len() == 0 { return false }
+    let any = false
+    loop {
+        let step = false
+        for i in 0..s.elab.pending_ops.len() {
+            let PendingOpKind.Binary { op, lhs, rhs } = s.elab.pending_ops[i].kind else { continue }
+            if !is_shift_op(op) { continue }
+            let lt = node_ty(mut s, lhs)?
+            if ty_open(mut s, lt) { continue }
+            let rt = node_ty(mut s, rhs)?
+            if !ty_open(mut s, rt) { continue }
+            let origin = v_origin(s, s.elab.pending_ops[i].node)
+            let base = refine_unwrap(env, mut s, lt, site(origin))?
+            let want = scalar_lane(s.b.g.types, base, site(origin))? ?? base
+            elab_unify_cty(env, mut s, want, rt, Rel.Read, ExpectOrigin.Branch { site: site(origin) }, blood.Code.TypeMismatch)?
+            step = true
+            any = true
+        }
+        if !step { break }
+    }
+    any
+}
+
 /// One drain pass, the order a single pass used: settle the dots and obligations, finish every
 /// queued literal, call and empty list, then — only once no expression work is left — zonk the
 /// pending slots and lower the queued operators, whose lowering reads the types that zonk wrote.
@@ -378,6 +404,7 @@ priv fn elab_finalize_pass(env: Env, mut s: State) fails { blood.Rejected, blood
             }
             if s.elab.dots.len() != 0 { let more = std.mem.take(mut s.elab.dots); dots.append_move(move more); progressed = true }
             if !progressed && elab_solve_call_bounds(env, mut s)? { progressed = true }
+            if !progressed && elab_solve_open_shift_counts(env, mut s)? { progressed = true }
             if !progressed && elab_apply_unit_defaults(mut s)? { progressed = true }
             if !progressed && elab_apply_init_defaults(env, mut s)? { progressed = true }
             if !progressed || pass + 1 >= cap { break }
@@ -412,8 +439,10 @@ priv fn elab_finalize_pass(env: Env, mut s: State) fails { blood.Rejected, blood
         }
     }
     let _ = elab_solve_call_bounds(env, mut s)?
+    if elab_solve_open_shift_counts(env, mut s)? { let _ = elab_solve_call_bounds(env, mut s)? }
     if elab_apply_unit_defaults(mut s)? { let _ = elab_solve_call_bounds(env, mut s)? }
     if elab_apply_init_defaults(env, mut s)? { let _ = elab_solve_call_bounds(env, mut s)? }
+    let _ = elab_solve_open_shift_counts(env, mut s)?
     let calls = move s.elab.calls; let empties = move s.elab.empties; let inits = move s.elab.inits; let lits = move s.elab.lits
     s.elab.calls = []; s.elab.empties = []; s.elab.inits = []; s.elab.lits = []
     for pl in move lits {
