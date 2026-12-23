@@ -716,7 +716,7 @@ jobs:
   # service-wiring regression, and the compiler and std test files the PR touches
   # (tools/ci-select-compiler-tests.sh).
   compiler-tests:
-    name: compiler-tests (Stage-1 runs PR tests, Linux, shard ${{ matrix.shard }}/4)
+    name: compiler-tests (Stage-1 runs PR tests, Linux, shard ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true' || needs.scope.outputs.pr_tests == 'true'
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -730,7 +730,7 @@ jobs:
       # the 30 s default; 120 s also stays above the 60 s implicit sanitizer default.
       BLOOD_TEST_TIMEOUT_MS: "120000"
       CI_TEST_SHARD: ${{ matrix.shard }}
-      CI_TEST_SHARDS: "4"
+      CI_TEST_SHARDS: ${{ strategy.job-total }}
     steps:
       # Keep default credentials so the pull_request base `git fetch` and `git sparse-checkout disable`
       # work when the repository is private.
@@ -741,8 +741,10 @@ jobs:
             /*
             !/apps/
       # Partition focused and PR-touched test lists before downloading Stage-1 or running
-      # `blood load .` so empty shards (e.g. `pr_tests`-only PRs with < 4 files) exit immediately.
-      # `std service-wiring regression` runs on the final shard (lightest LPT bin on skewed suites).
+      # `blood load .` so empty shards (e.g. `pr_tests`-only PRs with fewer files than
+      # `CI_TEST_SHARDS`) exit immediately. `std service-wiring regression` runs on the final
+      # shard (`CI_TEST_SHARDS`) so it stays off shard 1, which gets the single largest file on
+      # skewed or small suites.
       - name: Select shard tests
         id: shard-plan
         env:
@@ -755,29 +757,25 @@ jobs:
           has_wiring=false
           has_pr=false
           : > "$RUNNER_TEMP/focused-tests-shard.txt"
-          : > "$RUNNER_TEMP/pr-all-changed.txt"
           : > "$RUNNER_TEMP/pr-tests.txt"
           : > "$RUNNER_TEMP/pr-tests-shard.txt"
           if [ "$SCOPE_COMPILER" = "true" ]; then
-            {
-              find compiler/query compiler/store_v2 compiler/dev_arm64 -type f \
-                \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \)
-              printf '%s\n' compiler/drive/query_v2_tests.blood compiler/own/strict_tests.blood std/core_tests.blood
-            } | LC_ALL=C sort -u > "$RUNNER_TEMP/focused-tests.txt"
+            sh tools/ci-shard-tests.sh --list-focused > "$RUNNER_TEMP/focused-tests.txt"
             sh tools/ci-shard-tests.sh "$CI_TEST_SHARD" "$CI_TEST_SHARDS" "$RUNNER_TEMP/focused-tests.txt" > "$RUNNER_TEMP/focused-tests-shard.txt"
             if [ -s "$RUNNER_TEMP/focused-tests-shard.txt" ]; then has_focused=true; fi
             if [ "$CI_TEST_SHARD" -eq "$CI_TEST_SHARDS" ]; then has_wiring=true; fi
           fi
           # Every test file under compiler/ and std/ the PR edits, plus the sibling test file of
-          # every source it edits, minus what the focused set and other jobs already run. The
-          # checkout is the PR's merge commit, one commit deep: its first parent is the base the
-          # PR merged onto (the event's base.sha is the fallback), fetched here for the selector.
+          # every source it edits, minus what the focused set and other jobs already run. Directly
+          # edited focused test files intentionally stay in `pr-tests.txt` so they also run with
+          # `--all-reaching` to exercise downstream callers of shared test helpers. The checkout is
+          # the PR's merge commit, one commit deep: its first parent is the base the PR merged onto
+          # (the event's base.sha is the fallback), fetched here for the selector.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git cat-file commit HEAD | sed -n '/^$/q; s/^parent //p')
             base=$BASE_SHA
             if [ "$(grep -c . <<< "$parents")" -eq 2 ]; then base=$(sed -n 1p <<< "$parents"); fi
             git fetch --no-tags --quiet --depth=1 origin "$base"
-            git diff --name-only "$base" HEAD > "$RUNNER_TEMP/pr-all-changed.txt"
             sh tools/ci-select-compiler-tests.sh "$base" HEAD > "$RUNNER_TEMP/pr-tests.txt"
             if [ -s "$RUNNER_TEMP/pr-tests.txt" ]; then
               sh tools/ci-shard-tests.sh "$CI_TEST_SHARD" "$CI_TEST_SHARDS" "$RUNNER_TEMP/pr-tests.txt" > "$RUNNER_TEMP/pr-tests-shard.txt"
@@ -848,9 +846,9 @@ jobs:
           mapfile -t tests < "$RUNNER_TEMP/pr-tests-shard.txt"
           # `compiler/syntax/parse_repo_tests.blood` (selected directly or reached from
           # `parse_repo_support_tests.blood` under `--all-reaching`) requires `apps/` on disk
-          # (`assert apps`), so restore the full checkout only when a PR touches either file.
+          # (`assert apps`), so restore the full checkout only on the shard running either file.
           need_apps=0
-          if grep -qxE 'compiler/syntax/parse_repo(_support)?_tests\.blood' "$RUNNER_TEMP/pr-tests-shard.txt" "$RUNNER_TEMP/pr-all-changed.txt"; then
+          if grep -qxE 'compiler/syntax/parse_repo(_support)?_tests\.blood' "$RUNNER_TEMP/pr-tests-shard.txt"; then
             need_apps=1
           else
             rc=$?
