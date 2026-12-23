@@ -19,40 +19,6 @@ test "drive test_runner: link scratch paths sit in the output parent with bounde
     assert bare.rsp.starts_with(".blood-link-") && !bare.rsp.contains("/")
 }
 
-test "drive test_runner: scratch cleanup removes the response file, its Apple filelist and the staged temp" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("apple-scratch-clean")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/app", 42i32, 77)
-        let rsp = scratch.rsp.clone()
-        let filelist = "${rsp}.filelist"
-        let tmp = scratch.tmp.clone()
-        write_rsp(rsp.clone(), "objs")?
-        write_rsp(filelist.clone(), "$dir/app.o\n")?
-        write_rsp(tmp.clone(), "binary")?
-        link_scratch_cleanup(scratch)?
-        assert !std.os.exists(rsp)?
-        assert !std.os.exists(filelist)?
-        assert !std.os.exists(tmp)?
-    }
-}
-
-/// Scratch removal is best effort: it runs after the binary is published (or after a linker's
-/// own diagnostic was captured), so a file it cannot remove must never fail the link.
-test "drive test_runner: a scratch path that cannot be removed is not a link failure" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("scratch-sweep")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/app", 42i32, 77)
-        // A non-empty directory where the response file goes: unlink refuses it, the shape a
-        // Windows indexer's open handle takes on a finished build's temp files.
-        let stuck = scratch.rsp.clone()
-        std.os.mkdir_all("$stuck/keep")?
-        link_scratch_sweep(scratch)
-        assert std.os.exists("$stuck/keep")?
-    }
-}
-
 /// The link seam's exit mapping, the shell convention a failed cc or test child reports through.
 test "drive test_runner: a child exit maps to its code, 128 plus its signal, or 255" {
     assert exit_code(std.sys.Exit.Code { code: 3 }) == 3
@@ -247,7 +213,6 @@ test "drive test_runner: publication leaves no .publish.lock beside the binary a
         let got = std.bytes.Bytes.new()
         std.os.read_file(out, mut got)?
         assert (got).to_str()? == "next"
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -274,7 +239,6 @@ test "drive test_runner: two publications of one output serialize on the temp lo
         std.os.read_file(out, mut kept)?
         assert (kept).to_str()? == "published"
         assert std.os.exists(scratch.tmp)?
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -334,36 +298,6 @@ priv fn link_test_set_tmp_env(tmpdir: str, temp: str, tmp: str) needs { std.os.L
     host_setenv("TMPDIR", tmpdir)
     host_setenv("TEMP", temp)
     host_setenv("TMP", tmp)
-}
-
-test "drive test_runner: scratch cleanup removes Apple prelink artifacts without touching unrelated files" {
-    provide { std.os.Libc } {
-        let dir = scratch_work_dir("apple-prelink-clean")?
-        defer { std.os.remove_all(dir) ?? () }
-        let scratch = LinkScratch.of("$dir/libfoo.a", 42i32, 77)
-        let prelink_exp = "${scratch.rsp}.prelink.exp"
-        let tmp_dir = "${scratch.tmp}.d"
-        let rsp_dir = "${scratch.rsp}.d"
-        let keep = "$dir/keep.txt"
-        write_rsp_exclusive(scratch.rsp.clone(), "objs")?
-        write_rsp_exclusive("${scratch.rsp}.filelist", "a.o\n")?
-        write_rsp_exclusive(prelink_exp.clone(), "_foo\n")?
-        write_rsp_exclusive(scratch.tmp.clone(), "ar")?
-        std.os.mkdir_all(tmp_dir)?
-        std.os.mkdir_all(rsp_dir)?
-        write_rsp_exclusive("$tmp_dir/nested.bin", "tmp")?
-        write_rsp_exclusive("$rsp_dir/prelink.o", "obj")?
-        write_rsp_exclusive(keep.clone(), "untouched")?
-        link_scratch_cleanup(scratch.clone())?
-        assert !std.os.exists(scratch.rsp)?
-        assert !std.os.exists("${scratch.rsp}.filelist")?
-        assert !std.os.exists(prelink_exp)?
-        assert !std.os.exists(scratch.tmp)?
-        assert !std.os.exists(tmp_dir)?
-        assert !std.os.exists(rsp_dir)?
-        assert std.os.exists(keep)?
-        assert link_test_read_text(keep)? == "untouched"
-    }
 }
 
 test "drive test_runner: publish lock refuses flat temp fallback when lock dir cannot be owned and rejects symlinks" {
@@ -707,7 +641,6 @@ test "drive test_runner: link_publish retries transient lock contention and succ
         }
         assert LockSleepCtrl.recorded() == [1_000_000u64]
         assert link_test_read_text(out)? == "new"
-        link_scratch_cleanup(scratch)?
     }
 }
 
@@ -2368,5 +2301,75 @@ test "link_objects_with eliminates bss-only PT_LOAD segments on Linux x86-64 acr
         let lto_info = letest_inspect_elf64(bin_lto)? ?? return assert false
         assert lto_info.bss_only_loads == 0u64 && lto_info.has_relro && lto_info.has_nx_stack && lto_info.trailing_rw_bss_backed
         assert exit_code(std.sys.Process.run_status(std.sys.command(bin_lto))?.status) == 0u32
+    }
+}
+
+test "link_objects_with directly sweeps stale dead-PID Blood scratch dirs beside output (#1850)" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let .Some(cur_scope) = link_stage_scope_with() else { assert false; return }
+        let dir = scratch_work_dir("link-exec-direct-sweep")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let fake_cc = path_join_sep(dir, "fake_cc.sh")
+        letest_write(fake_cc, "#!/bin/sh\nout=\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = \"-o\" ]; then out=\"$$2\"; shift 2; continue; fi\n  shift\ndone\n[ -n \"$$out\" ] && printf 'BIN' > \"$$out\"\n")?
+        {
+            let fd_cc = std.os.open(fake_cc, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+            defer std.os.close_quiet(move fd_cc)
+            std.os.fchmod(fd_cc.borrow().raw_fd(), 493)?
+        }
+
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "30")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let dead_pid = child.pid()
+        std.sys.IoChild.abort(move child)
+
+        let out = path_join_sep(dir, "app")
+        let dead_scratch = link_scratch_stem(out, dead_pid.to_i32(), 77)
+        std.os.mkdir(dead_scratch, 448)?
+        write_file_bytes(path_join_sep(dead_scratch, LINK_STAGE_OWNER_FILE), link_stage_owner_payload(.Scratch, dead_pid, cur_scope))?
+        write_file_bytes(path_join_sep(dead_scratch, "link.rsp"), b"stale")?
+
+        let unmarked = path_join_sep(dir, ".b2-link-${dead_pid.to_u64()}-99")
+        std.os.mkdir(unmarked, 448)?
+        write_file_bytes(path_join_sep(unmarked, "keep"), b"user")?
+
+        let r = link_objects_with(
+            LinkPlan { objects: [], out_path: out.clone(), purpose: .Dev, target: host_target(), kind: .Executable },
+            LinkInputs {},
+            fake_cc,
+        )?
+        assert r.bin_path == out && std.os.exists(out)?
+        assert !std.os.exists(dead_scratch)?
+        assert link_test_read_text(path_join_sep(unmarked, "keep"))? == "user"
+    }
+}
+
+test "link_scratch_lease_cleanup preserves a replacement directory swapped into scratch_dir without falling back to unpinned sweep (#1850)" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-scratch-swap")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let out = path_join_sep(dir, "app")
+        let plan = LinkPlan { objects: [], out_path: out, target: host_target() }
+        let moved_away = path_join_sep(dir, "moved-away")
+        let victim = path_join_sep(dir, "victim")
+        std.os.mkdir(victim, 448)?
+        write_file_bytes(path_join_sep(victim, "precious"), b"keep-victim")?
+
+        let scratch_path = {
+            let (scratch, lease) = link_open_scratch(plan, std.os.current_pid().to_i32(), 42, LinkInputs {})?
+            defer link_scratch_lease_cleanup(move lease)
+            let .Some(sp) = scratch.scratch_dir else { assert false; return }
+            write_file_bytes(path_join_sep(sp, "link.rsp"), b"rsp")?
+            std.os.rename(sp, moved_away)?
+            std.os.rename(victim, sp)?
+            sp
+        }
+
+        assert link_test_read_text(path_join_sep(scratch_path, "precious"))? == "keep-victim"
+        assert !std.os.exists(path_join_sep(moved_away, "link.rsp"))?
     }
 }

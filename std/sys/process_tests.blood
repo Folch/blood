@@ -3841,3 +3841,20 @@ test "RawCommand.env applies Some, empty, and None in run_bytes_batch and run_ra
         assert std.sys.Fs.read_text(out_path)? == "yes|UNSET"
     }
 }
+
+test "win_kill error classification fails closed on indeterminate OpenProcess and WaitForSingleObject failures" {
+    assert win_kill_open_errno(WINP_ERROR_ACCESS_DENIED) == std.os.EPERM
+    assert win_kill_open_errno(WINP_ERROR_INVALID_PARAMETER) == std.os.ESRCH
+    assert win_kill_open_errno(WINP_ERROR_INVALID_HANDLE) == std.os.EIO
+    assert win_kill_open_errno(32) == std.os.EIO // ERROR_SHARING_VIOLATION
+    assert win_kill_open_errno(0) == std.os.EIO
+
+    assert win_kill_wait_errno(WINP_WAIT_TIMEOUT) == .None
+    assert win_kill_wait_errno(WINP_WAIT_OBJECT_0) == .Some(std.os.ESRCH)
+    assert win_kill_wait_errno(0xffff_ffff) == .Some(std.os.EIO)
+    assert win_kill_wait_errno(0x0000_0080) == .Some(std.os.EIO)
+
+    assert win_kill_terminate_errno(WINP_ERROR_ACCESS_DENIED) == std.os.EPERM
+    assert win_kill_terminate_errno(WINP_ERROR_INVALID_PARAMETER) == std.os.EIO
+    assert win_kill_terminate_errno(WINP_ERROR_INVALID_HANDLE) == std.os.EIO
+}
