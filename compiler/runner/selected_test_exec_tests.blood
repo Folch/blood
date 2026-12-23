@@ -356,15 +356,17 @@ test "K2 a traced Auto case keeps the full VM step budget, not the cutover cap" 
     let t = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.single()), TestPolicy {})?
     let traced = TestPolicy { engine: .Auto, trace: true }
     assert vm_step_budget(t, traced, 1) == VM_TEST_STEPS && vm_step_budget(t, TestPolicy {}, 1) == vm_test_steps(1, false)
-    assert !vm_cutover_enabled(traced, false) && vm_cutover_enabled(TestPolicy {}, false) && !vm_cutover_enabled(TestPolicy {}, true)
+    let fiber = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan { uses_fibers: true, ..blood.query.TestCasePlan.single() }), TestPolicy {})?
+    let proc_t = SelectedTest { process: true, ..t.clone() }
+    assert !may_cutover_native(t, traced) && may_cutover_native(t, TestPolicy {}) && !may_cutover_native(fiber, TestPolicy {}) && !may_cutover_native(proc_t, TestPolicy {})
     // A width-0 taped prop plan stays on the VM without a native cutover cap, including a
     // VM-safe host-effectful plan.
     let taped = pw_resolve_prop(pw_link(.Pure, blood.query.TestCasePlan.seeded([], true)), TestPolicy { trusted_tape: true })?
-    assert taped.engine is .Vm && !vm_cutover_enabled(TestPolicy {}, taped.abi.vm_only() || taped.abi.has_tape || taped.process || !taped.cone.tier.cacheable())
+    assert taped.engine is .Vm && !may_cutover_native(taped, TestPolicy {})
     assert vm_step_budget(taped, TestPolicy {}, 1) == VM_TEST_STEPS
     let host_plan = blood.query.TestCasePlan { vm_safe: true, ..blood.query.TestCasePlan.seeded([], true) }
     let safe = pw_resolve_prop(pw_link(.HostEffectful, host_plan), TestPolicy { trusted_tape: true })?
-    assert safe.engine is .Vm && !vm_cutover_enabled(TestPolicy {}, safe.abi.vm_only() || safe.abi.has_tape || safe.process || !safe.cone.tier.cacheable())
+    assert safe.engine is .Vm && !may_cutover_native(safe, TestPolicy {})
     assert vm_step_budget(safe, TestPolicy {}, 1) == VM_TEST_STEPS
 }
 
@@ -1836,79 +1838,125 @@ test "K2 native prop outcome matching honors fail tags, untagged details and cra
     let tag_a = 0x000000000000000au64
     let tagged = "assert failed \x1eBLOOD_FAIL_TAG_V1\x1f000000000000000a\x1fbatch boom"
     let tag_res = blood.drive_core.TestOutcome.Fail { exit_code: 1u32, message: tagged.clone(), site: blood.drive_core.NO_TEST_SITE, elapsed_ms: 1u64 }
-    assert native_prop_outcome_matches(.Failed, "batch boom", .Some(tag_a), tag_res)
-    assert !native_prop_outcome_matches(.Failed, "batch boom", .Some(tag_a + 1u64), tag_res)
-    assert !native_prop_outcome_matches(.Failed, tagged, .None, tag_res)
+    assert native_prop_outcome_matches(.Failed, "batch boom", native_prop_failure_sig("batch boom", "batch boom"), .Some(tag_a), tag_res, tagged)
+    assert !native_prop_outcome_matches(.Failed, "batch boom", native_prop_failure_sig("batch boom", "batch boom"), .Some(tag_a + 1u64), tag_res, tagged)
+    assert !native_prop_outcome_matches(.Failed, tagged, native_prop_failure_sig(tagged, tagged), .None, tag_res, tagged)
     let untagged = blood.drive_core.TestOutcome.Fail { exit_code: 3u32, message: "batch boom", site: blood.drive_core.NO_TEST_SITE, elapsed_ms: 1u64 }
-    assert native_prop_outcome_matches(.Failed, "batch boom", .None, untagged)
-    assert !native_prop_outcome_matches(.Failed, "other boom", .None, untagged)
+    assert native_prop_outcome_matches(.Failed, "batch boom", native_prop_failure_sig("batch boom", "batch boom"), .None, untagged, "batch boom")
+    assert !native_prop_outcome_matches(.Failed, "other boom", native_prop_failure_sig("other boom", "other boom"), .None, untagged, "batch boom")
     let silent = blood.drive_core.TestOutcome.Fail { exit_code: 2u32, message: "", site: blood.drive_core.NO_TEST_SITE, elapsed_ms: 1u64 }
-    assert native_prop_outcome_matches(.Failed, "exit 2", .None, silent)
-    assert !native_prop_outcome_matches(.Failed, "exit 3", .None, silent)
+    assert native_prop_outcome_matches(.Failed, "exit 2", native_prop_failure_sig("", "exit 2"), .None, silent, "")
+    assert !native_prop_outcome_matches(.Failed, "exit 3", native_prop_failure_sig("", "exit 3"), .None, silent, "")
     let crash11 = blood.drive_core.TestOutcome.Crash { signal: 11u8, message: "boom", elapsed_ms: 1u64 }
-    assert native_prop_outcome_matches(.Crash, "signal 11: boom", .None, crash11)
-    assert !native_prop_outcome_matches(.Crash, "signal 6: boom", .None, crash11)
+    assert native_prop_outcome_matches(.Crash, "signal 11: boom", native_prop_failure_sig("", "signal 11: boom"), .None, crash11, "")
+    assert !native_prop_outcome_matches(.Crash, "signal 6: boom", native_prop_failure_sig("", "signal 6: boom"), .None, crash11, "")
 
+    let assert_err = "blood failure: assert failed in app.p (p.blood:4)\n57 != 0\n"
     let assert_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 1u32,
-        message: "blood failure: assert failed in app.p (p.blood:4)\n57 != 0\n",
+        message: assert_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n", .None, assert_res)
-    assert !native_prop_outcome_matches(.Failed, "blood failure: assert failed in app.p (p.blood:9)\n1 != 0\n", .None, assert_res)
+    let assert_want = "blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n"
+    assert native_prop_outcome_matches(.Failed, assert_want, native_prop_failure_sig(assert_want, assert_want), .None, assert_res, assert_err)
+    let assert_want9 = "blood failure: assert failed in app.p (p.blood:9)\n1 != 0\n"
+    assert !native_prop_outcome_matches(.Failed, assert_want9, native_prop_failure_sig(assert_want9, assert_want9), .None, assert_res, assert_err)
 
+    let trap_err = "blood trap: index out of bounds in app.p at p.blood:5: index 57 out of bounds for len 10\n"
     let trap_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 1u32,
-        message: "blood trap: index out of bounds in app.p at p.blood:5: index 57 out of bounds for len 10\n",
+        message: trap_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "blood trap: index out of bounds in app.p at p.blood:5: index 10 out of bounds for len 10\n", .None, trap_res)
-    assert !native_prop_outcome_matches(.Failed, "blood trap: index out of bounds in app.p at p.blood:6: index 10 out of bounds for len 10\n", .None, trap_res)
+    let trap_want = "blood trap: index out of bounds in app.p at p.blood:5: index 10 out of bounds for len 10\n"
+    assert native_prop_outcome_matches(.Failed, trap_want, native_prop_failure_sig(trap_want, trap_want), .None, trap_res, trap_err)
+    let trap_want6 = "blood trap: index out of bounds in app.p at p.blood:6: index 10 out of bounds for len 10\n"
+    assert !native_prop_outcome_matches(.Failed, trap_want6, native_prop_failure_sig(trap_want6, trap_want6), .None, trap_res, trap_err)
 
+    let bc_err = "blood trap: bounds_check in rt.idx at src/a: index b.blood:4: index 57 out of bounds for len 10\n"
     let bc_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 101u32,
-        message: "blood trap: bounds_check in rt.idx at src/a: index b.blood:4: index 57 out of bounds for len 10\n",
+        message: bc_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "blood trap: bounds_check in rt.idx at src/a: index b.blood:4: index 1 out of bounds for len 10\n", .None, bc_res)
-    assert !native_prop_outcome_matches(.Failed, "blood trap: bounds_check in rt.idx at src/a: index b.blood:9: index 1 out of bounds for len 10\n", .None, bc_res)
+    let bc_want = "blood trap: bounds_check in rt.idx at src/a: index b.blood:4: index 1 out of bounds for len 10\n"
+    assert native_prop_outcome_matches(.Failed, bc_want, native_prop_failure_sig(bc_want, bc_want), .None, bc_res, bc_err)
+    let bc_want9 = "blood trap: bounds_check in rt.idx at src/a: index b.blood:9: index 1 out of bounds for len 10\n"
+    assert !native_prop_outcome_matches(.Failed, bc_want9, native_prop_failure_sig(bc_want9, bc_want9), .None, bc_res, bc_err)
 
+    let decoy_err = "blood failure: assert failed in app.p (x.blood:1)\nblood failure: assert failed in app.p (p.blood:4)\n57 != 0\n"
     let decoy_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 1u32,
-        message: "blood failure: assert failed in app.p (x.blood:1)\nblood failure: assert failed in app.p (p.blood:4)\n57 != 0\n",
+        message: decoy_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n", .None, decoy_res)
-    assert !native_prop_outcome_matches(.Failed, "blood failure: assert failed in app.p (x.blood:1)\n1 != 0\n", .None, decoy_res)
+    let decoy_want = "blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n"
+    assert native_prop_outcome_matches(.Failed, decoy_want, native_prop_failure_sig(decoy_want, decoy_want), .None, decoy_res, decoy_err)
+    let decoy_want_x = "blood failure: assert failed in app.p (x.blood:1)\n1 != 0\n"
+    assert !native_prop_outcome_matches(.Failed, decoy_want_x, native_prop_failure_sig(decoy_want_x, decoy_want_x), .None, decoy_res, decoy_err)
 
+    let nonl_err = "val=57blood failure: assert failed in app.p (p.blood:4)\n57 != 0\n"
     let nonl_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 1u32,
-        message: "val=57blood failure: assert failed in app.p (p.blood:4)\n57 != 0\n",
+        message: nonl_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "val=1blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n", .None, nonl_res)
+    let nonl_want = "val=1blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n"
+    assert native_prop_outcome_matches(.Failed, nonl_want, native_prop_failure_sig(nonl_want, nonl_want), .None, nonl_res, nonl_err)
+    let nonl_want9 = "val=1blood failure: assert failed in app.p (p.blood:9)\n1 != 0\n"
+    assert !native_prop_outcome_matches(.Failed, nonl_want9, native_prop_failure_sig(nonl_want9, nonl_want9), .None, nonl_res, nonl_err)
 
+    let decoy_out = "blood failure: assert failed in app.p (decoy.blood:1)\nval=57"
+    let err_p4 = "blood failure: assert failed in app.p (p.blood:4)\n57 != 0\n"
+    let err_p4_small = "blood failure: assert failed in app.p (p.blood:4)\n1 != 0\n"
+    let err_p9 = "blood failure: assert failed in app.p (p.blood:9)\n1 != 0\n"
+    let want_sig = native_prop_failure_sig(err_p4, "${decoy_out}${err_p4}")
+    let res_p4 = blood.drive_core.TestOutcome.Fail {
+        exit_code: 1u32,
+        message: "${decoy_out}${err_p4_small}",
+        site: blood.drive_core.NO_TEST_SITE,
+        elapsed_ms: 1u64,
+    }
+    let res_p9 = blood.drive_core.TestOutcome.Fail {
+        exit_code: 1u32,
+        message: "${decoy_out}${err_p9}",
+        site: blood.drive_core.NO_TEST_SITE,
+        elapsed_ms: 1u64,
+    }
+    assert native_prop_outcome_matches(.Failed, "${decoy_out}${err_p4}", want_sig, .None, res_p4, err_p4_small)
+    assert !native_prop_outcome_matches(.Failed, "${decoy_out}${err_p4}", want_sig, .None, res_p9, err_p9)
+
+    let q_err = "blood failure: assert failed in app.p (p.blood:4)\n\"blood failure: assert failed in app.p (fake.blood:1)\" != \"x\"\n"
+    let q_err9 = "blood failure: assert failed in app.p (p.blood:9)\n\"blood failure: assert failed in app.p (fake.blood:1)\" != \"x\"\n"
+    assert native_prop_failure_sig(q_err, q_err) == "blood failure: assert failed in app.p (p.blood:4)"
+    assert native_prop_failure_sig(q_err, q_err) != native_prop_failure_sig(q_err9, q_err9)
+    assert native_prop_failure_sig("", err_p4) == err_p4
+    assert native_prop_failure_sig("", err_p4) != native_prop_failure_sig("", err_p4_small)
+
+    let returned_err = "blood failure: test app.p returned error Boom (tag 1), propagated by '?' or 'fail'\n"
     let returned_res = blood.drive_core.TestOutcome.Fail {
         exit_code: 1u32,
-        message: "blood failure: test app.p returned error Boom (tag 1), propagated by '?' or 'fail'\n",
+        message: returned_err.clone(),
         site: blood.drive_core.NO_TEST_SITE,
         elapsed_ms: 1u64,
     }
-    assert native_prop_outcome_matches(.Failed, "blood failure: test app.p returned error Boom (tag 1), propagated by '?' or 'fail'\n", .None, returned_res)
-    assert !native_prop_outcome_matches(.Failed, "blood failure: test app.p returned error Boom (tag 2), propagated by '?' or 'fail'\n", .None, returned_res)
+    assert native_prop_outcome_matches(.Failed, returned_err, native_prop_failure_sig(returned_err, returned_err), .None, returned_res, returned_err)
+    let returned_err2 = "blood failure: test app.p returned error Boom (tag 2), propagated by '?' or 'fail'\n"
+    assert !native_prop_outcome_matches(.Failed, returned_err2, native_prop_failure_sig(returned_err2, returned_err2), .None, returned_res, returned_err)
 
-    assert is_zero_probe_rerun("app.p", "blood test ${sim_shell_arg("app.p")} --trials 1")
-    assert is_zero_probe_rerun("app.p", "blood test ${sim_shell_arg("app.p")} --trials 1 --engine native")
-    assert is_zero_probe_rerun("foo --trials 1", "blood test ${sim_shell_arg("foo --trials 1")} --trials 1 --engine native")
-    assert !is_zero_probe_rerun("foo --trials 1", "blood test ${sim_shell_arg("foo --trials 1")} --engine native")
-    assert !is_zero_probe_rerun("app.p", "blood test ${sim_shell_arg("app.p")} --trials 10 --engine native")
     assert !must_run_native(TestPolicy {}, .Pure, true, blood.query.TestCasePlan { uses_fibers: true, kind: .Single })
     assert must_run_native(TestPolicy {}, .Pure, true, blood.query.TestCasePlan { uses_fibers: false, kind: .Single })
+    let taped_vm = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], true)), TestPolicy { trusted_tape: true })?
+    let taped_prop_vm = pw_resolve_prop(pw_link(.Pure, blood.query.TestCasePlan.seeded([], true)), TestPolicy { trusted_tape: true })?
+    let fiber_vm = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan { uses_fibers: true, ..blood.query.TestCasePlan.single() }), TestPolicy {})?
+    assert selected_test_vm_only(taped_vm)
+    assert !selected_test_vm_only(taped_prop_vm)
+    assert selected_test_vm_only(fiber_vm)
 }
 
 priv fn run_prop_stub(t: SelectedTest, p: TestPolicy, dispatch: u32, stub: str, cwd: str) -> TestObservation needs { std.os.Libc } {
@@ -2218,6 +2266,7 @@ test "K2 native prop lane validates slots, rejects malformed children, and isola
             "  if (disp == 14) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, tseed(seed, zp, 2), 2, 0); fprintf(stderr, \"quiet iso boom\\n\"); return 1; } return 0; }",
             "  if (disp == 15) { if (zp != 0) { write_slot(slot, 2, 0, nonce, max, seed, 1, max - 1); return 0; } return 0; }",
             "  if (disp == 16) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, tseed(seed, zp, 2), 2, 0); fprintf(stderr, \"active iso boom\\n\"); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return 0; }",
+            "  if (disp == 17) { write_slot(slot, 1, zp, nonce, 0, zp ? 0 : seed, 0, 0); printf(\"blood failure: assert failed in app.p (decoy.blood:1)\\nval=57\"); fflush(stdout); fprintf(stderr, \"blood failure: assert failed in app.p (p.blood:4)\\n57 != 0\\n\"); return 1; }",
             "  return 3;",
             "}",
         ], "\n")
@@ -2283,7 +2332,7 @@ test "K2 native prop lane validates slots, rejects malformed children, and isola
         // 4. A silent exit 2 with an Active slot stays a failure, not drift or a gap.
         let silent_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), prop_policy)?
         let silent_obs = run_prop_stub(silent_t, prop_policy, 13u32, stub_abs.clone(), cwd)
-        assert silent_obs.stop is .Failed && silent_obs.detail == "exit 2"
+        assert silent_obs.stop is .Failed && silent_obs.detail == "exit 2" && silent_obs.zero_probe && silent_obs.seed is .None && silent_obs.failure_sig == "exit 2"
 
         // 5. A non-cacheable host-effectful tier forces one trial per child even with an override.
         let host_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), prop_policy)?
@@ -2316,7 +2365,7 @@ test "K2 native prop lane validates slots, rejects malformed children, and isola
         // 9. A non-zero exit after writing Done reports the post-Done failure and clears the seed.
         let post_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(5u64), seed: .Some(20u64) }), prop_policy)?
         let post_obs = run_prop_stub(post_t, prop_policy, 12u32, stub_abs.clone(), cwd)
-        assert post_obs.stop is .Failed && post_obs.seed is .None && post_obs.detail.contains("after completing progress slot")
+        assert post_obs.stop is .Failed && post_obs.seed is .None && !post_obs.zero_probe && post_obs.detail.contains("after completing progress slot")
 
         // 10. An isolated rerun that exits 0 without a slot preserves the original batch failure.
         let iso0_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(5u64), seed: .Some(20u64) }), prop_policy)?
@@ -2331,7 +2380,13 @@ test "K2 native prop lane validates slots, rejects malformed children, and isola
 
         // 12. An isolated rerun that exits 0 with an Active slot (even on the final trial) preserves the batch failure.
         let iso_act_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), prop_policy)?
-        let iso_act_obs = run_prop_stub(iso_act_t, prop_policy, 16u32, stub_abs.clone(), cwd)
+        let iso_act_obs = run_prop_stub(iso_act_t, prop_policy, 16u32, stub_abs, cwd)
         assert iso_act_obs.stop is .Failed && iso_act_obs.ran == 3u64 && iso_act_obs.detail.contains("active iso boom")
+
+        // 13. Native failure_sig preserves the stdout/stderr boundary even when output capture is off.
+        let sig_policy = TestPolicy { engine: .Native, trusted_tape: true }
+        let sig_t = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(3u64), seed: .Some(20u64) }), sig_policy)?
+        let sig_obs = run_prop_stub(sig_t, sig_policy, 17u32, stub_abs, cwd)
+        assert sig_obs.stop is .Failed && sig_obs.zero_probe && sig_obs.stderr == "" && sig_obs.failure_sig == "blood failure: assert failed in app.p (p.blood:4)"
     }
 }

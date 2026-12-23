@@ -461,10 +461,6 @@ priv enum K2BundleSources {
     Ready(Map<blood.link.UnitId, compiler.UnitSource>),
 }
 
-priv fn k2_may_cutover_native(t: blood.runner.SelectedTest, p: blood.runner.TestPolicy) -> bool {
-    p.engine is .Auto && p.source is .Default && !p.trace && !t.abi.vm_only() && !t.abi.has_tape && !t.process && t.cone.tier.cacheable()
-}
-
 /// What one selected test carries into [[k2_observe]]: a ready direct native image, an already-
 /// linked cohort LLVM executable, or a closed executable bundle for VM / singleton LLVM fallback.
 enum K2Exec {
@@ -743,7 +739,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
         let t0 = k2_obs_start(h, prof)
         let o = blood.runner.observe_selected_vm(closed, t, h.policy)
-        let will_cutover = o.stop is .Gap && k2_may_cutover_native(t, h.policy)
+        let will_cutover = o.stop is .Gap && blood.runner.may_cutover_native(t, h.policy)
         k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "vm", !will_cutover)
         if !will_cutover { return o }
         // No verdict: only Auto can choose a different engine. Forced, traced, replay

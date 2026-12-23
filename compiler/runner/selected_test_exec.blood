@@ -306,6 +306,12 @@ pub struct TestObservation {
     budget_reached: bool = false
     detail: str = ""
     seed: Option<u64> = .None
+    /// True when the observed outcome came from the trial-0 all-zero probe (not literal `@seed(0)`).
+    zero_probe: bool = false
+    /// Normalized failure header from `stderr` (or `detail` verbatim when `stderr` lacks one),
+    /// keeping the `stdout`/`stderr` boundary intact for native replay confirmation even when full
+    /// stream output is omitted.
+    failure_sig: str = ""
     stdout: str = ""
     stderr: str = ""
     rerun: str = ""
@@ -768,16 +774,19 @@ fn run_native_prop_child(
     .Some((row, slot))
 }
 
-fn finish_native_prop_fail(
+priv fn finish_native_prop_fail(
     mut out: TestObservation,
     t: SelectedTest,
     fail_seed: u64,
     fail_zp: bool,
     replay_tok: Option<str>,
+    stderr: str,
     guard: GuardMode,
     sanitizer: compiler.Sanitizer,
 ) {
+    out.failure_sig = if out.stop is .Failed { native_prop_failure_sig(stderr, out.detail) } else { "" }
     if replay_tok is .Some(tok) {
+        out.zero_probe = false
         out.seed = .Some(fail_seed)
         out.original = tok.clone()
         let cmd = "blood test --replay ${sim_shell_arg(tok)} --engine vm"
@@ -785,11 +794,13 @@ fn finish_native_prop_fail(
         return
     }
     if fail_zp {
+        out.zero_probe = true
         out.seed = .None
         let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --trials 1", out.engine, guard, sanitizer)
         out.rerun = if out.stop is .Timeout { format_timeout_rerun_flag(cmd, t.name, t.limit_ms) } else { cmd }
         return
     }
+    out.zero_probe = false
     out.seed = .Some(fail_seed)
     let cmd = selected_rerun_cmd("${sim_shell_arg(t.name)} --seeds $fail_seed:1", out.engine, guard, sanitizer)
     out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
@@ -872,7 +883,7 @@ fn run_native_prop(
                             out.stdout.push(row.stdout)
                             out.stderr.push(row.stderr)
                         }
-                        finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, replay_tok, guard, sanitizer)
+                        finish_native_prop_fail(mut out, t, s.seed, s.zero_probe, replay_tok, "", guard, sanitizer)
                         return out
                     }
                     out.stop = .Failed
@@ -969,7 +980,7 @@ fn run_native_prop(
                                 out.stdout.push(row.stdout)
                                 out.stderr.push(row.stderr)
                             }
-                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, guard, sanitizer)
+                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, "", guard, sanitizer)
                             return out
                         }
                         // An isolated rerun that returned Pass without a valid Done slot (even with an Active slot) preserves the original batch failure.
@@ -977,7 +988,7 @@ fn run_native_prop(
                             out.ran = global_trial + 1u64
                             observe_child(mut out, t, fail_seed, ires, irow, p.output, guard, sanitizer)
                             if out.stop is .Gap { return out }
-                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, guard, sanitizer)
+                            finish_native_prop_fail(mut out, t, fail_seed, false, replay_tok, irow.stderr, guard, sanitizer)
                             return out
                         }
                     }
@@ -985,7 +996,7 @@ fn run_native_prop(
                 out.ran = global_trial + 1u64
                 observe_child(mut out, t, fail_seed, res, row, p.output, guard, sanitizer)
                 if out.stop is .Gap { return out }
-                finish_native_prop_fail(mut out, t, fail_seed, fail_zp, replay_tok, guard, sanitizer)
+                finish_native_prop_fail(mut out, t, fail_seed, fail_zp, replay_tok, row.stderr, guard, sanitizer)
                 return out
             }
             if s.kind is .Done {
@@ -1604,22 +1615,20 @@ priv fn bounds_suffix_end(line: str) -> u64 {
     idx_start - head.len()
 }
 
-/// Normalize an untagged failure detail to its final structured failure header line so earlier
-/// printed lines and trailing rendered values (`57 != 0` vs `1 != 0`, bounds index/len) do not
-/// mask or distinguish the same site.
-priv fn native_prop_failure_sig(detail: str) -> str {
-    let n = detail.len()
+/// Normalize a native failure to the final structured `blood failure:` or `blood trap:` header
+/// on `stderr` (stripping any trailing bounds index/len suffix), falling back to `fallback`
+/// verbatim when `stderr` has no structured header. Prefers line-start headers so a quoted
+/// assertion operand cannot override its own header; falls back to the final substring header
+/// only when no `stderr` line begins with one (e.g. an unterminated stderr write before assert).
+priv fn native_prop_failure_sig(stderr: str, fallback: str) -> str {
+    let n = stderr.len()
     let best_start = n
-    let best_end = n
     let start: u64 = 0u64
     while start <= n {
-        let nl: u64 = std.text.find_byte_in(detail, start, n, 10u8)
-        let line_end = nl
-        if line_end > start && detail.byte(line_end - 1u64) == 13u8 { line_end -= 1u64 }
-        let line = detail[start..line_end]
+        let nl = std.text.find_byte_in(stderr, start, n, 10u8)
+        let line = stderr[start..nl]
         if line.starts_with("blood failure: ") || line.starts_with("blood trap: ") {
             best_start = start
-            best_end = line_end
         }
         if nl >= n { break }
         start = nl + 1u64
@@ -1628,30 +1637,30 @@ priv fn native_prop_failure_sig(detail: str) -> str {
         for hdr in ["blood failure: ", "blood trap: "] {
             let from: u64 = 0u64
             while from < n {
-                let .Some(at) = detail.find_sub_in(from, n, hdr) else { break }
+                let .Some(at) = stderr.find_sub_in(from, n, hdr) else { break }
                 if best_start == n || at > best_start { best_start = at }
                 from = at + 1u64
             }
         }
-        if best_start == n { return detail.clone() }
-        best_end = std.text.find_byte_in(detail, best_start, n, 10u8)
-        if best_end > best_start && detail.byte(best_end - 1u64) == 13u8 { best_end -= 1u64 }
+        if best_start == n { return fallback.clone() }
     }
-    let line = detail[best_start..best_end]
+    let line_end = std.text.find_byte_in(stderr, best_start, n, 10u8)
+    if line_end > best_start && stderr.byte(line_end - 1u64) == 13u8 { line_end -= 1u64 }
+    let line = stderr[best_start..line_end]
     if line.starts_with("blood trap: ") {
         return line[0u64..bounds_suffix_end(line)].clone()
     }
     line.clone()
 }
 
-fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_tag: Option<u64>, res: blood.drive_core.TestOutcome) -> bool {
+priv fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_sig: str, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
     if want_stop is .Failed {
         let .Fail { message, exit_code, .. } = res else { return false }
         let got_tag = extract_fail_tag(message)
         if want_tag is .Some(wt) { return got_tag == .Some(wt) }
-        if got_tag is .Some { return false }
-        let got_detail = if message == "" { "exit $exit_code" } else { message.clone() }
-        return native_prop_failure_sig(got_detail) == native_prop_failure_sig(want_detail)
+        if got_tag is .Some(_) { return false }
+        let got_detail = if message == "" { "exit $exit_code" } else { message }
+        return native_prop_failure_sig(stderr, got_detail) == want_sig
     }
     if want_stop is .Crash {
         let .Crash { signal, message, .. } = res else { return false }
@@ -1663,13 +1672,14 @@ fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_tag: 
     false
 }
 
-fn confirm_native_prop_token(
+priv fn confirm_native_prop_token(
     abs: str,
     dispatch: u32,
     seed: u64,
     tok: str,
     want_stop: TestStop,
     want_detail: str,
+    want_sig: str,
     want_tag: Option<u64>,
     tier: blood.query.TestTier,
     limit_ms: u64,
@@ -1690,12 +1700,7 @@ fn confirm_native_prop_token(
     let .Some(s) = slot else { return false }
     if !(s.kind is .Active) || s.trial != 0u64 { return false }
     let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, limit_ms)
-    native_prop_outcome_matches(want_stop, want_detail, want_tag, res)
-}
-
-priv fn is_zero_probe_rerun(name: str, rerun: str) -> bool {
-    let pfx = "blood test ${sim_shell_arg(name)} --trials 1"
-    rerun == pfx || rerun.starts_with("$pfx ")
+    native_prop_outcome_matches(want_stop, want_detail, want_sig, want_tag, res, row.stderr)
 }
 
 /// Shrink a failed native taped test's original witness on the VM, then confirm the
@@ -1709,7 +1714,7 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     let zero_probe = false
     if out.seed is .Some(s) {
         fail_seed = s
-    } else if t.prop is .Some && p.source is .Default && out.ran == 1u64 && is_zero_probe_rerun(t.name, out.rerun) {
+    } else if out.zero_probe && t.prop is .Some(_) && p.source is .Default && out.ran == 1u64 {
         fail_seed = 0u64
         zero_probe = true
     } else {
@@ -1796,16 +1801,21 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     }
     let slot_base = abs_against(slot_dir, cwd)
     let want_detail = out.detail.clone()
+    let want_sig = if out.stop is .Failed {
+        if out.failure_sig != "" { out.failure_sig.clone() } else { native_prop_failure_sig(out.stderr, want_detail) }
+    } else {
+        ""
+    }
     let want_tag = extract_fail_tag(want_detail)
     let confirmed_reduced = vm_obs.reduced != "" && confirm_native_prop_token(
         abs, validated.dispatch, fail_seed, vm_obs.reduced.clone(), out.stop,
-        want_detail, want_tag, tier, t.limit_ms,
+        want_detail, want_sig, want_tag, tier, t.limit_ms,
         guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 1u64,
     )
     if confirmed_reduced {
         if orig_vm_exact && (vm_obs.reduced == orig_tok || confirm_native_prop_token(
             abs, validated.dispatch, fail_seed, orig_tok, out.stop,
-            want_detail, want_tag, tier, t.limit_ms,
+            want_detail, want_sig, want_tag, tier, t.limit_ms,
             guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 2u64,
         )) {
             out.original = orig_tok.clone()
@@ -1820,7 +1830,7 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     }
     if orig_vm_exact && confirm_native_prop_token(
         abs, validated.dispatch, fail_seed, orig_tok, out.stop,
-        want_detail, want_tag, tier, t.limit_ms,
+        want_detail, want_sig, want_tag, tier, t.limit_ms,
         guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 2u64,
     ) {
         out.original = orig_tok.clone()
@@ -1912,6 +1922,7 @@ fn vm_timeout(mut out: TestObservation, t: SelectedTest, p: TestPolicy, seed: u6
     if zero_probe {
         // The all-zero trial-0 probe is not literal `@seed(0)` on trial 1: leave `out.seed`
         // unset instead of emitting `--seeds 0:1`. `--trials` cannot combine with `--trace`.
+        out.zero_probe = true
         out.seed = .None
         if p.trace {
             out.rerun = format_timeout_rerun_scoped("blood test ${sim_shell_arg(t.name)} --engine vm --trace", t.name, t.limit_ms)
@@ -1942,17 +1953,18 @@ fn vm_timeout(mut out: TestObservation, t: SelectedTest, p: TestPolicy, seed: u6
     }
 }
 
-/// Whether this policy may hand a VM case to the native lane: only a default Auto span, never a
-/// case with no native form, and never when trace asked for the VM — a native child cannot write
-/// that evidence, so a traced run must keep the VM and its full budget.
-fn vm_cutover_enabled(p: TestPolicy, vm_only: bool) -> bool {
-    p.engine is .Auto && p.source is .Default && !p.trace && !vm_only
+/// Whether `p` may cut a default `Auto` VM execution of `t` over to the native lane (also
+/// capping its VM step budget and wall-clock deadline). Taped, process-reading, non-cacheable,
+/// VM-only, and traced cases stay on the VM with full budgets.
+pub fn may_cutover_native(t: SelectedTest, p: TestPolicy) -> bool {
+    p.engine is .Auto && p.source is .Default && !p.trace &&
+        !t.abi.vm_only() && !t.abi.has_tape && !t.process && t.cone.tier.cacheable()
 }
 
 /// The VM step budget for one selected case. A lane that may cut over to native is capped so it
 /// stops early; every other lane (forced, traced, seeded, tape, VM-only) gets the full budget.
 fn vm_step_budget(t: SelectedTest, p: TestPolicy, cone_units: u64) -> u64 {
-    if vm_cutover_enabled(p, t.abi.vm_only() || t.abi.has_tape || t.process || !t.cone.tier.cacheable()) { vm_test_steps(cone_units, false) } else { VM_TEST_STEPS }
+    if may_cutover_native(t, p) { vm_test_steps(cone_units, false) } else { VM_TEST_STEPS }
 }
 
 /// One deadline per case, one exact input generator shared with the native lane.
@@ -1961,7 +1973,7 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
     let target_os = vm_target_os(t.target)
     // Auto hands a slow pure case to the native lane. Bound each case's interpreter wall clock
     // well below the native limit, and report expiry as a gap: a cutover is not a verdict.
-    let cutover = vm_cutover_enabled(p, t.abi.vm_only() || t.abi.has_tape || t.process || !t.cone.tier.cacheable())
+    let cutover = may_cutover_native(t, p)
     let case_ms = if cutover { vm_cutover_limit_ms(t.limit_ms) } else { t.limit_ms }
     let searching = p.source is .Search
     let is_prop = t.prop is .Some
@@ -2051,6 +2063,7 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
             out.rerun = "blood test ${sim_shell_arg(t.name)} --fuzz ${out.ran} --engine vm"
             return attach
         }
+        if prop_default && i == 0u64 { out.zero_probe = true }
         observe_failure(mut out, t, p, m, mut ix, budget, end, at, move spans)
         return attach
     }
