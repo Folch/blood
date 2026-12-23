@@ -14,6 +14,14 @@ pub enum Charset {
     DecSpecial,
 }
 
+/// Pending single-shift (`SS2` / `SS3`) charset override consumed by the next printable scalar.
+@derive(Copy, Eq, Hash, Show)
+pub enum SingleShift {
+    None,
+    G2,
+    G3,
+}
+
 /// Cached outcome of binding `Screen.active_link` onto `(cached_link_page_id, cached_link_epoch)`.
 @derive(Copy, Eq, Hash, Show)
 pub enum LinkCache {
@@ -54,7 +62,10 @@ pub struct SavedCursor {
     pub pending_wrap: bool,
     pub g0: Charset,
     pub g1: Charset,
+    pub g2: Charset,
+    pub g3: Charset,
     pub active_charset: CharsetSlot,
+    pub single_shift: SingleShift,
 }
 
 priv fn default_tab_stops(cols: u64) -> Vec<u64> {
@@ -106,7 +117,10 @@ pub struct Screen {
     pub cached_link_epoch: u64,
     pub g0: Charset,
     pub g1: Charset,
+    pub g2: Charset,
+    pub g3: Charset,
     pub active_charset: CharsetSlot,
+    pub single_shift: SingleShift,
     pub last_cp: u32,
     /// Cached location of the current cursor row (cleared on row move/scroll).
     pub cached_row: Option<RowLoc>,
@@ -163,7 +177,10 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         cached_link_epoch: 0u64,
         g0: .Ascii,
         g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
         active_charset: .G0,
+        single_shift: .None,
         last_cp: 0u32,
         cached_row: .None,
         kitty: KittyStack.new(),
@@ -259,10 +276,20 @@ pub fn Screen.invalidate_style_cache(mut s: Screen) {
 
 @inline(always)
 pub fn Screen.active_is_dec_graphics(s: Screen) -> bool {
-    match s.active_charset {
-        .G0 => s.g0 is .DecSpecial,
-        .G1 => s.g1 is .DecSpecial,
+    match s.single_shift {
+        .G2 => s.g2 is .DecSpecial,
+        .G3 => s.g3 is .DecSpecial,
+        .None => match s.active_charset {
+            .G0 => s.g0 is .DecSpecial,
+            .G1 => s.g1 is .DecSpecial,
+        },
     }
+}
+
+/// Reports whether a one-shot `SS2` or `SS3` charset override is pending.
+@inline(always)
+pub fn Screen.has_single_shift(s: Screen) -> bool {
+    !(s.single_shift is .None)
 }
 
 @inline(always)

@@ -1034,7 +1034,10 @@ test "round 2 regressions: remap, wide-wrap scrolling, leave-alt, BCE, DECRC, an
         pending_wrap: false,
         g0: .Ascii,
         g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
         active_charset: .G0,
+        single_shift: .None,
     }
     remap_saved_cursor(mut sv0, 0u64, 0u64, rmap0)
     assert sv0.row == 0u64 && sv0.col == 0u64

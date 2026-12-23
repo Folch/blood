@@ -2046,7 +2046,7 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     let n: u64 = data.len()
     let i: u64 = start
     while i < n {
-        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
+        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.has_single_shift() || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
             if (p.state is .DcsIgnore) || ((p.state is .SosPmApcString) && p.str_kind == 0u8) {
                 while i < n {
                     let sb: u8 = data[i]

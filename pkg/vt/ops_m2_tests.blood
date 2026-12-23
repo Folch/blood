@@ -201,11 +201,11 @@ test "DECLRMM and DECSLRM disambiguate CSI s and clamp cursor motion and DECOM" 
     t.feed_str("\x1b[2;2H\x08")
     assert t.cursor().col == 0u64
 
-    // HT/CHT stop at right margin; CBT stops at left margin.
+    // HT/CHT stop at right margin; CBT ignores DECSLRM outside DECOM and stops at col 0.
     t.feed_str("\x1b[2;3H\t")
     assert t.cursor().col == 5u64
     t.feed_str("\x1b[2;6H\x1b[2Z")
-    assert t.cursor().col == 2u64
+    assert t.cursor().col == 0u64
     t.feed_str("\x1b[2;4H\x1bH\x1b[2;3H\x1b[I")
     assert t.cursor().col == 3u64
     t.feed_str("\x1b[5I")
@@ -316,24 +316,26 @@ test "DECLRMM restricts wrap, wide wrap, scroll, IL/DL, ICH/DCH, DECIC/DECDC, BI
     t.feed_str("\x1b9")
     assert t.cursor().col == 5u64
 
-    // EL, ED, and ECH clamp to [left..=right].
+    // EL, ED, and ECH ignore DECSLRM margins (matching libghostty-vt).
     t.feed_str("\x1b[2;3Hpqrs\x1b[3;3Htuvw")
     t.feed_str("\x1b[2;5H\x1b[0K")
-    assert t.row_text(1u64) == "11pq  11"
+    assert t.row_text(1u64) == "11pq"
     t.feed_str("\x1b[2;4H\x1b[1K")
-    assert t.row_text(1u64) == "11    11"
+    assert t.row_text(1u64) == ""
     t.feed_str("\x1b[3;4H\x1b[2K")
-    assert t.row_text(2u64) == "22    22"
-    t.feed_str("\x1b[2;3Hpqrs\x1b[2;4H\x1b[10X")
-    assert t.row_text(1u64) == "11p   11"
+    assert t.row_text(2u64) == ""
+    t.feed_str("\x1b[2;1H11pqrs11\x1b[2;5H\x1b[10X")
+    assert t.row_text(1u64) == "11pq"
     t.feed_str("\x1b[2;1H\x1b[2X")
-    assert t.row_text(1u64) == "11p   11"
+    assert t.row_text(1u64) == "  pq"
     t.feed_str("\x1b[2J")
-    assert t.row_text(0u64) == "00    00"
-    assert t.row_text(1u64) == "11    11"
-    assert t.row_text(2u64) == "22    22"
-    assert t.row_text(3u64) == "33    33"
+    assert t.row_text(0u64) == ""
+    assert t.row_text(1u64) == ""
+    assert t.row_text(2u64) == ""
+    assert t.row_text(3u64) == ""
 
+    // Restore margin columns before checking wide-char wrap inside [left..=right].
+    t.feed_str("\x1b[?69l\x1b[2;1H11111111\x1b[3;1H22222222\x1b[?69h\x1b[3;6s")
     // Wide char at right margin wraps cleanly to left margin without touching outside.
     t.feed_str("\x1b[2;6H中")
     assert t.cell(1u64, 5u64).is_empty() && t.cell(1u64, 6u64).codepoint() == 0x31u32
@@ -1760,4 +1762,39 @@ test "ECMA-48 BDSM (CSI 8 h/l), resets, and ANSI/DEC DECRQM" {
     assert t.modes().bidi_implicit && !t.modes().insert_mode
     t.feed_str("\x1b[8l\x1bc")
     assert t.modes().bidi_implicit && !t.modes().newline_mode
+}
+
+test "VPR HPR CBT and SS2 SS3 match libghostty-vt" {
+    let tv: Terminal = Terminal.new(6u64, 10u64)
+    tv.feed_str("\x1b[2;4r\x1b[4;1H\x1b[2e")
+    assert tv.cursor().row == 5u64
+    tv.feed_str("\x1b[?6h\x1b[1;1H\x1b[5e")
+    assert tv.cursor().row == 3u64
+
+    let th: Terminal = Terminal.new(3u64, 10u64)
+    th.feed_str("\x1b[?69h\x1b[2;5s\x1b[1;4H\x1b[4a")
+    assert th.cursor().col == 7u64
+    th.feed_str("\x1b[?6h\x1b[1;1H\x1b[8a")
+    assert th.cursor().col == 4u64
+
+    let tc: Terminal = Terminal.new(3u64, 10u64)
+    tc.feed_str("\x1b[?69h\x1b[3;8s\x1b[1;5H\x1b[Z")
+    assert tc.cursor().col == 0u64
+    tc.feed_str("\x1b[?6h\x1b[1;3H\x1b[Z")
+    assert tc.cursor().col == 2u64
+
+    let ts: Terminal = Terminal.new(2u64, 8u64)
+    ts.feed_str("\x1b*0\x1bNqq")
+    assert ts.cell(0u64, 0u64).codepoint() == 0x2500u32
+    assert ts.cell(0u64, 1u64).codepoint() == 0x71u32
+    ts.feed_str("\x1b+0\x1bOqq")
+    assert ts.cell(0u64, 2u64).codepoint() == 0x2500u32
+    assert ts.cell(0u64, 3u64).codepoint() == 0x71u32
+    ts.feed_str("\r\n\x1bN\x1b[1Cq")
+    assert ts.cell(1u64, 1u64).codepoint() == 0x2500u32
+    ts.feed_str("\r\n\x1bN\x1b7\x1b(B\x1b8qq")
+    assert ts.cell(1u64, 0u64).codepoint() == 0x2500u32
+    assert ts.cell(1u64, 1u64).codepoint() == 0x71u32
+    ts.feed_str("\x1bN\x1b[!pq")
+    assert ts.cell(1u64, 2u64).codepoint() == 0x71u32
 }

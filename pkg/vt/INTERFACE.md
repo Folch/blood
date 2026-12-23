@@ -266,7 +266,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
 - Preserve zero-alloc steady feed (`vt_warm_feed_zero_alloc`) and chunk-boundary equivalence!
 - Implement:
   1. `DECLRMM` (`CSI ? 69 h/l`) and `DECSLRM` (`CSI Pl ; Pr s`, disambiguated from `SCOSC` when `modes.left_right_margin` is true),
-     plus horizontal margin clamping on cursor move, `CR`/`BS`/`HT`, `DECOM`, wrap, `IL`/`DL`/`SU`/`SD`, `ICH`/`DCH`, `DECIC`/`DECDC`, `BI`/`FI`, and `ED`/`EL`.
+     plus horizontal margin clamping on `CUF`/`CUB`, `CR`/`BS`/`HT`, `DECOM`, wrap, `IL`/`DL`/`SU`/`SD`, `ICH`/`DCH`, `DECIC`/`DECDC`, and `BI`/`FI`. `ED`/`EL`/`ECH` ignore horizontal margins and erase across `[0, s.cols)`, `VPR`/`HPR` clamp to screen bounds outside `DECOM`, and `CBT` stops at `0` outside `DECOM`, matching `libghostty-vt`.
      Reset `scroll_left = 0; scroll_right = s.cols - 1` on both primary and alternate screens when disabling `?69` or on
      `DECSTR` (`DECSTR` also resets `scroll_top..scroll_bottom` on both screens), and on the active screen for `DECALN`
      (`DECALN` also clears `s.style.attrs`, `underline`, and `underline_color` while keeping `fg`/`bg` and `active_link`,
