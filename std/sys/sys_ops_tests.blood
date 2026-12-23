@@ -65,16 +65,14 @@ test "fs stats a descriptor as it stats the path, inode and all" {
         let stable = try { std.sys.Fs.stat_fd(reopened)?.file_id() == by_path.file_id() } catch { std.sys.IoError { .. } => false }
         std.sys.Fs.close(move reopened)?
         assert stable
-        if std.os.target_os() != 2u8 {
-            let dir: std.os.Fd = std.sys.Fs.open(root, std.sys.OpenHow.Read)?
-            let dir_ok: bool = try {
-                let dst: std.sys.Stat = std.sys.Fs.stat_fd(dir)?
-                assert dst.kind.eq(std.sys.FileKind.Dir) && dst.file_id() is .Some && dst.file_id() == std.sys.Fs.stat(root)?.file_id()
-                true
-            } catch { std.sys.IoError { .. } => false }
-            std.sys.Fs.close(move dir)?
-            assert dir_ok
-        }
+        let dir: std.os.Fd = std.sys.Fs.open(root, std.sys.OpenHow.Read)?
+        let dir_ok: bool = try {
+            let dst: std.sys.Stat = std.sys.Fs.stat_fd(dir)?
+            assert dst.kind.eq(std.sys.FileKind.Dir) && dst.file_id() is .Some && dst.file_id() == std.sys.Fs.stat(root)?.file_id()
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move dir)?
+        assert dir_ok
         let bad: std.os.Fd = std.os.from_raw(-1)
         let refused: bool = try { let _ = std.sys.Fs.stat_fd(bad)?; false } catch { std.sys.IoError { .. } => true }
         let _ = std.os.into_raw(move bad)

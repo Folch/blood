@@ -6435,6 +6435,38 @@ test "OpenHow.ReadWriteCreateNew and ReadWriteCreateTrunc flags and SystemFs sem
     };
 }
 
+test "read-only opens accept a directory by path and by descriptor while data reads and writable opens fail IsDir" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("b2openhow_dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let sub = std.path.join(root, "sub")
+        std.sys.Fs.create_dir(sub)?
+        let hows: [std.sys.OpenHow; 3] = [.Read, .ReadNonBlock, .ReadNonBlockNoFollow]
+        let buf = std.bytes.Bytes.new()
+        for how in hows {
+            let fd = std.sys.Fs.open(sub, how)?
+            defer std.sys.close_quiet(move fd)
+            assert std.sys.Fs.stat_fd(fd)?.kind is .Dir
+            let read_err: Option<std.sys.IoKind> = try {
+                let _ = std.sys.Fs.read_some(fd, mut buf)?
+                .None
+            } catch {
+                e => .Some(e.kind),
+            }
+            assert read_err == .Some(std.sys.IoKind.IsDir)
+        }
+        assert openhow_err_kind(sub, std.sys.OpenHow.ReadWrite) == .Some(std.sys.IoKind.IsDir)
+
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let at = dir.open_file_at("sub")?
+        defer std.sys.close_quiet(move at)
+        assert std.sys.Fs.stat_fd(at)?.kind is .Dir
+    }
+}
+
 test "OpenHow.WriteOnlyNoFollow opens existing files write-only and refuses links, dirs, and missing paths" {
     assert std.sys.open_flags(std.sys.OpenHow.WriteOnlyNoFollow)
         == (std.os.O_WRONLY | std.os.o_nofollow());

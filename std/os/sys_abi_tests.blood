@@ -490,6 +490,7 @@ priv fn win_abi_probe_source() -> str {
     std.os.sys_abi_tests.row_u32(mut s, "CREATE_SUSPENDED", WINP_CREATE_SUSPENDED)
     std.os.sys_abi_tests.row_u32(mut s, "CREATE_UNICODE_ENVIRONMENT", WINP_CREATE_UNICODE_ENVIRONMENT)
     std.os.sys_abi_tests.row_u32(mut s, "EXTENDED_STARTUPINFO_PRESENT", WINP_EXTENDED_STARTUPINFO_PRESENT)
+    std.os.sys_abi_tests.row_u32(mut s, "CREATE_DEFAULT_ERROR_MODE", WINP_CREATE_DEFAULT_ERROR_MODE)
     std.os.sys_abi_tests.row_u32(mut s, "CREATE_NO_WINDOW", WINP_CREATE_NO_WINDOW)
     std.os.sys_abi_tests.row_u32(mut s, "PIPE_ACCESS_INBOUND", WINP_PIPE_ACCESS_INBOUND)
     std.os.sys_abi_tests.row_u32(mut s, "PIPE_ACCESS_OUTBOUND", WINP_PIPE_ACCESS_OUTBOUND)

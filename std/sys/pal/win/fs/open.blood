@@ -305,16 +305,23 @@ priv fn win_close_failed_open_handle(h: u64, delete_on_fail: bool) -> bool {
     }
 }
 
+/// Whether `flags` may open an existing directory, as in POSIX `open`: `O_RDONLY` without
+/// `O_CREAT` or `O_TRUNC`.
+priv fn win_open_accepts_dir(flags: i32) -> bool {
+    (flags & (3 | std.os.O_CREAT | std.os.O_TRUNC)) == std.os.O_RDONLY
+}
+
 /// Validates an opened Win32/NT handle against `O_NOFOLLOW` (fail-closed on query error or any
-/// name-surrogate reparse tag) and `O_DIRECTORY` / non-directory expectations, then registers it
-/// in `win_fd_table`. Closes `h` on any failure, unlinking via `ReOpenFile(WIN_DELETE)` +
-/// `FileDispositionInfo` when `delete_on_fail` is true.
+/// name-surrogate reparse tag), `O_DIRECTORY`, and [[win_open_accepts_dir]], then registers it
+/// in `win_fd_table` as `Dir` or `File` by its actual type. Closes `h` on any failure, unlinking
+/// via `ReOpenFile(WIN_DELETE)` + `FileDispositionInfo` when `delete_on_fail` is true.
 priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> WinRegisterResult {
     if std.os.target() is .Windows {
         let acc_bits: i32 = flags & 3
         let is_dir_req: bool = (flags & std.os.o_directory()) != 0
         let is_nofollow: bool = (flags & std.os.o_nofollow()) != 0
         let is_append: bool = (flags & std.os.O_APPEND) != 0
+        let kind: std.os.WinFdKind = .File
         let ftype: u32 = provide { std.rt.WinKernelSys } {
             std.rt.WinKernelSys.get_file_type(h)
         }
@@ -357,13 +364,15 @@ priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> 
                     },
                 }
             }
-            if is_dir_req && (info.attrs & WIN_ATTR_DIRECTORY) == 0u32 {
+            if (info.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+                if !win_open_accepts_dir(flags) {
+                    let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
+                    return WinRegisterResult.Fail { code: std.os.EISDIR, unlink_fallback }
+                }
+                kind = .Dir
+            } else if is_dir_req {
                 let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
                 return WinRegisterResult.Fail { code: std.os.ENOTDIR, unlink_fallback }
-            }
-            if !is_dir_req && (info.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
-                let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
-                return WinRegisterResult.Fail { code: std.os.EISDIR, unlink_fallback }
             }
         }
         let fd_flags: u32 = if acc_bits == std.os.O_RDWR {
@@ -375,7 +384,6 @@ priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> 
         }
         if is_append { fd_flags = fd_flags | std.os.WIN_FD_FLAG_APPEND }
         if (flags & std.os.O_NONBLOCK) != 0 { fd_flags = fd_flags | std.os.WIN_FD_FLAG_NONBLOCK }
-        let kind: std.os.WinFdKind = if is_dir_req { std.os.WinFdKind.Dir } else { std.os.WinFdKind.File }
         try {
             let fd: i32 = win_fd_alloc_flags(kind, h, fd_flags)?
             WinRegisterResult.Ok { fd }
@@ -402,6 +410,7 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         let is_creat: bool = (flags & std.os.O_CREAT) != 0
         let is_excl: bool = (flags & std.os.O_EXCL) != 0
         let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
+        let accepts_dir: bool = win_open_accepts_dir(flags)
         let access: u32 = if is_dir_req {
             WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
         } else if acc_bits == std.os.O_RDWR {
@@ -423,7 +432,7 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
             WIN_OPEN_EXISTING
         }
         let cf_flags: u32 = WIN_ATTR_NORMAL
-        if is_dir_req {
+        if accepts_dir {
             cf_flags = cf_flags | WIN_FLAG_BACKUP_SEMANTICS
         }
         if is_nofollow {
@@ -434,7 +443,7 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         }
         if h == std.os.WIN_INVALID_HANDLE {
             let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            if gle == WIN_ERR_ACCESS_DENIED && !is_dir_req {
+            if gle == WIN_ERR_ACCESS_DENIED && !accepts_dir {
                 let attr: std.sys.WinFileAttrData = win_zero_attr_data()
                 let aok: i32 = provide { WinFsSys } {
                     WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut attr)
@@ -539,7 +548,7 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         let opts: u32 = NT_OPT_SYNCHRONOUS_IO_NONALERT | NT_OPT_OPEN_FOR_BACKUP_INTENT
         if is_dir_req {
             opts = opts | NT_OPT_DIRECTORY_FILE
-        } else if !is_nofollow {
+        } else if !is_nofollow && !win_open_accepts_dir(flags) {
             opts = opts | NT_OPT_NON_DIRECTORY_FILE
         }
         if is_nofollow {

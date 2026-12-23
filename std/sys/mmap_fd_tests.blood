@@ -30,36 +30,24 @@ test "SystemFs.mmap_ro_fd maps an already-open descriptor read-only and rejects 
         assert emap.len() == 0u64
         std.ReadMap.close(move emap)?
 
-        if std.os.target_os() == 2u8 {
-            // Windows refuses opening a directory without OpenHow.Directory with EISDIR.
-            let refused: bool = try {
-                let d: std.os.Fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
-                std.sys.close_quiet(move d)
-                false
-            } catch {
-                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.IsDir,
-            }
-            assert refused
-        } else {
-            let dfd: std.os.Fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
-            defer std.sys.close_quiet(move dfd)
-            let bad_ro: Option<std.sys.IoKind> = try {
-                let m: std.ReadMap = std.sys.Fs.mmap_ro_fd(dfd)?
-                let _ = (try std.ReadMap.close(move m)).ok()
-                Option<std.sys.IoKind>.None
-            } catch {
-                e => Option<std.sys.IoKind>.Some(e.kind),
-            }
-            assert bad_ro is Option.Some(kind) && kind is std.sys.IoKind.Invalid
-            let bad_shm: Option<std.sys.IoKind> = try {
-                let m: std.SharedReadMap = std.sys.Fs.mmap_shm_ro_fd(dfd)?
-                let _ = (try std.SharedReadMap.close(move m)).ok()
-                Option<std.sys.IoKind>.None
-            } catch {
-                e => Option<std.sys.IoKind>.Some(e.kind),
-            }
-            assert bad_shm is Option.Some(kind) && kind is std.sys.IoKind.Invalid
+        let dfd: std.os.Fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        defer std.sys.close_quiet(move dfd)
+        let bad_ro: Option<std.sys.IoKind> = try {
+            let m: std.ReadMap = std.sys.Fs.mmap_ro_fd(dfd)?
+            let _ = (try std.ReadMap.close(move m)).ok()
+            Option<std.sys.IoKind>.None
+        } catch {
+            e => Option<std.sys.IoKind>.Some(e.kind),
         }
+        assert bad_ro is Option.Some(kind) && kind is std.sys.IoKind.Invalid
+        let bad_shm: Option<std.sys.IoKind> = try {
+            let m: std.SharedReadMap = std.sys.Fs.mmap_shm_ro_fd(dfd)?
+            let _ = (try std.SharedReadMap.close(move m)).ok()
+            Option<std.sys.IoKind>.None
+        } catch {
+            e => Option<std.sys.IoKind>.Some(e.kind),
+        }
+        assert bad_shm is Option.Some(kind) && kind is std.sys.IoKind.Invalid
     }
 }
 

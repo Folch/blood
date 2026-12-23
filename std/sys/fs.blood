@@ -1974,7 +1974,7 @@ pub fn std.sys.Fs.read_regular_bounded(path: str, max_bytes: u64) -> std.bytes.B
 /// [[std.sys.OpenHow.ReadNonBlockNoFollow]] so a symbolic link at the final path component is
 /// refused instead of followed (matching `O_NOFOLLOW`; symlinked parent directories are still
 /// traversed by the OS). Propagates the open error (for example `IoKind.Other { code: ELOOP }` on
-/// POSIX and Windows file symlinks, or `IoKind.Invalid` on `SimFs` and `MemFs`) without following
+/// POSIX and Windows, or `IoKind.Invalid` on `SimFs` and `MemFs`) without following
 /// the link, and rejects any non-regular descriptor returned by `Fs.stat_fd` (`IsDir` for a
 /// directory, `Invalid` otherwise, including `FileKind.Symlink`).
 pub fn std.sys.Fs.read_regular_bounded_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes

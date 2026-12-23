@@ -899,8 +899,8 @@ priv fn mmap_ro_range(path: str, limit: Option<u64>) -> std.ReadMap needs { std.
 /// reaches `fstat` instead of blocking in `open(2)`), sized with `fstat` and mapped
 /// `PROT_READ | MAP_PRIVATE`, so the view never writes it; only a regular file maps — once
 /// opened, the `st_mode` check is `S_IFMT` (61440) against `S_IFREG` (32768), so a non-regular
-/// file fails `EINVAL` (while earlier `open` failures such as `EISDIR` on Windows directories,
-/// `ENXIO`/`ENODEV`, or `ENOENT` propagate directly). The descriptor is closed before
+/// file fails `EINVAL` (while earlier `open` failures such as `ENXIO`/`ENODEV` or
+/// `ENOENT` propagate directly). The descriptor is closed before
 /// the view returns; the mapping outlives it. An empty file is an empty view, not a failure. Map a file
 /// nothing truncates: a truncation under a mapped view is a fault the host raises, not a failure
 /// this call can carry.

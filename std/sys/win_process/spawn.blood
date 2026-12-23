@@ -106,7 +106,8 @@ priv fn win_open_output_mode(append: bool) -> (u32, u32) {
 }
 
 priv fn win_creation_flags(kept_count: u64, is_detached: bool, console: WinConsoleMode) -> u32 {
-    let flags: u32 = WINP_CREATE_SUSPENDED | WINP_CREATE_UNICODE_ENVIRONMENT
+    // Every Blood program starts with `SetErrorMode(3)`, which a child would otherwise inherit.
+    let flags: u32 = WINP_CREATE_SUSPENDED | WINP_CREATE_UNICODE_ENVIRONMENT | WINP_CREATE_DEFAULT_ERROR_MODE
     if kept_count > 0u64 {
         flags |= WINP_EXTENDED_STARTUPINFO_PRESENT
     }

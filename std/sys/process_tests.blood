@@ -3351,6 +3351,7 @@ test "Stream.File append mode creates, preserves, shares stdout and stderr, and 
     assert (f_norm & WINP_CREATE_NO_WINDOW) != 0u32
     assert (f_norm & WINP_DETACHED_PROCESS) == 0u32
     assert (f_norm & WINP_CREATE_NEW_PROCESS_GROUP) == 0u32
+    assert (f_det_redir & f_det_inh & f_norm & WINP_CREATE_DEFAULT_ERROR_MODE) != 0
 
     if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
     let fds_before: u64 = if std.os.linux() {
