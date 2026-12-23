@@ -2,20 +2,6 @@
 /// exact `Bad` fields and cursors, zero-allocation `@budget` guards, and seeded random documents.
 namespace std.json_tests
 
-@derive(Copy) priv enum StrForm { Text, Bytes }
-
-@derive(Copy) priv enum CapSweep { Skip, Sweep }
-
-@derive(Copy) priv enum PullNum { U64, I64, F64 }
-
-@derive(Copy) priv enum OffCheck { Ignore, ExpectOne }
-
-@derive(Copy) priv enum TailMode { More, AtEnd }
-
-@derive(Copy) priv enum NumValid { Invalid, Valid }
-
-@derive(Copy) priv enum GetCheck { Skip, Check }
-
 priv const DEPTH_MSG: str = "at most 128 levels of nesting"
 
 priv const BUDGET_MSG: str = "formatted output within max_output bytes"
@@ -148,8 +134,6 @@ priv struct PrettyMeta { priv ok: bool, priv note: Option<str> }
 @derive(std.Json, std.Eq)
 priv struct PrettyDoc { priv id: u64, priv name: str, priv tags: Vec<str>, priv meta: PrettyMeta }
 
-priv fn min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
-
 priv fn stub_bad(name: str, found: std.json.Token) -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: name.clone(), found } }
 
 @derive(Copy)
@@ -182,7 +166,7 @@ impl std.Json for HostileToJson {
             },
             .RawNonAscii | .UnclosedNonAscii => {
                 let s = if x.mode is .RawNonAscii { "caf\u{00e9}" } else { "\"\u{00e9}" }
-                for i in 0..min_u(s.len(), out.len()) { out[i] = s.byte(i) }
+                for i in 0..std.num.min(s.len(), out.len()) { out[i] = s.byte(i) }
                 at = s.len()
             },
         }
@@ -203,7 +187,7 @@ impl std.Json for ValueWrap {
         let limit = 1 + x.pad
         if out.len() > 0 {
             out[0] = 0xff
-            for i in 1..min_u(limit, out.len()) { out[i] = 'a' }
+            for i in 1..std.num.min(limit, out.len()) { out[i] = 'a' }
         }
         at = limit
     }
@@ -283,16 +267,17 @@ priv fn nest_alt(n: u64, key: str, inner: str) -> str {
     out
 }
 
+priv fn push_escaped_byte_ref(mut out: std.bytes.Bytes, c: u8) {
+    if c == '"' { out.push_str("\\\"") } else if c == '\\' { out.push_str("\\\\") } else if c == 8 { out.push_str("\\b") } else if c == 12 { out.push_str("\\f") } else if c == '\n' { out.push_str("\\n") } else if c == '\r' { out.push_str("\\r") } else if c == '\t' { out.push_str("\\t") } else if c < 32 {
+        out.push_str("\\u00")
+        out.push_byte(HEX_LO[c.to_u64() >> 4])
+        out.push_byte(HEX_LO[c.to_u64() & 15])
+    } else { out.push_byte(c) }
+}
+
 priv fn push_quoted_ref(mut out: std.bytes.Bytes, s: [u8]) {
     out.push_byte('"')
-    for i in 0..s.len() {
-        let c = s[i]
-        if c == '"' { out.push_str("\\\"") } else if c == '\\' { out.push_str("\\\\") } else if c == 8 { out.push_str("\\b") } else if c == 12 { out.push_str("\\f") } else if c == '\n' { out.push_str("\\n") } else if c == '\r' { out.push_str("\\r") } else if c == '\t' { out.push_str("\\t") } else if c < 32 {
-            out.push_str("\\u00")
-            out.push_byte(HEX_LO[c.to_u64() >> 4])
-            out.push_byte(HEX_LO[c.to_u64() & 15])
-        } else { out.push_byte(c) }
-    }
+    for c in s { push_escaped_byte_ref(mut out, c) }
     out.push_byte('"')
 }
 
@@ -411,7 +396,7 @@ priv fn assert_fits_cap<T: std.Json>(v: T, want: str, cap: u64) needs { std.r#te
         let at: u64 = 0
         std.Json.to_json(v, mut out, mut at)
         let wb: [u8] = want
-        let w = min_u(cap, want.len())
+        let w = std.num.min(cap, want.len())
         assert at == want.len()
         assert std.bytes.eq(out[0..w], wb[0..w])
         assert (cap <= want.len() || out[want.len()] == 0x7e)
@@ -433,6 +418,9 @@ priv struct StrErrSig {
     priv expected: str,
     priv found: std.json.Token,
 }
+
+@derive(Copy)
+priv enum StrForm { Text, Bytes }
 
 priv fn str_sig(bytes: [u8], form: StrForm) -> Result<u64, StrErrSig> {
     let at: u64 = 0
@@ -498,14 +486,14 @@ priv fn rand_value(mut t: std.Tape, depth: u64) -> std.json.Value fails { std.Ma
         _ => {
             let o = std.json.object()
             let pool: [str; 3] = ["k", "a\"b", "é"]
-            for _ in 0..t.pick(4) { o.push(if t.bool() { pool[t.pick(3)].clone() } else { rand_str(mut t, 6)? }, rand_value(mut t, depth + 1)?) }
+            for _ in 0..t.pick(4) { o.push(if t.bool() { pool[t.pick(pool.len())].clone() } else { rand_str(mut t, 6)? }, rand_value(mut t, depth + 1)?) }
             o.finish()
         },
     }
 }
 
 priv fn ref_pretty(v: std.json.Value, indent: u64, level: u64, mut out: std.bytes.Bytes) {
-    let step = min_u(indent, std.json.MAX_PRETTY_INDENT)
+    let step = std.num.min(indent, std.json.MAX_PRETTY_INDENT)
     let pad = rep(" ", (level + 1) * step)
     let close = "\n${rep(" ", level * step)}"
     match v {
@@ -519,15 +507,18 @@ priv fn ref_pretty(v: std.json.Value, indent: u64, level: u64, mut out: std.byte
             }
             out.push_str("${close}]")
         },
-        .Object { keys, values } => if min_u(keys.len(), values.len()) == 0 { out.push_str("{}") } else {
-            out.push_str("{\n")
-            for i in 0..min_u(keys.len(), values.len()) {
-                out.push_str("${if i > 0 { ",\n" } else { "" }}${pad}")
-                push_quoted_ref(mut out, keys[i])
-                out.push_str(": ")
-                ref_pretty(values[i], step, level + 1, mut out)
+        .Object { keys, values } => {
+            let count = std.num.min(keys.len(), values.len())
+            if count == 0 { out.push_str("{}") } else {
+                out.push_str("{\n")
+                for i in 0..count {
+                    out.push_str("${if i > 0 { ",\n" } else { "" }}${pad}")
+                    push_quoted_ref(mut out, keys[i])
+                    out.push_str(": ")
+                    ref_pretty(values[i], step, level + 1, mut out)
+                }
+                out.push_str("${close}}")
             }
-            out.push_str("${close}}")
         },
     }
 }
@@ -555,6 +546,9 @@ priv fn assert_str_sig(s: [u8], form: StrForm, want_at: u64, want_cur: Option<u6
     std.r#test.assert_eq_str("str expected", r.expected, "str")
     if want_cur is .Some(c) { assert r.cursor == c }
 }
+
+@derive(Copy)
+priv enum CapSweep { Skip, Sweep }
 
 priv fn check_esc_offset(pos: u64, caps: CapSweep) needs { std.r#test.Asserts } fails { std.Malformed, std.json.Bad } {
     let pre = rep("a", pos)
@@ -655,14 +649,14 @@ test "scanners match bytewise references on random byte buffers and alignments" 
     for _ in 0..120 {
         let n = t.pick(96)
         let b = std.bytes.Bytes.with_capacity(n)
-        for _ in 0..n { b.push_byte(alpha[t.pick(16)]) }
+        for _ in 0..n { b.push_byte(alpha[t.pick(alpha.len())]) }
         let v = b.view_of()
         let from = t.pick(n + 5)
         let ws = from
         while ws < n && ref_ws(v[ws]) { ws += 1 }
-        let st = min_u(from, n)
+        let st = std.num.min(from, n)
         while st < n && !ref_stop(v[st]) { st += 1 }
-        let es = min_u(from, n)
+        let es = std.num.min(from, n)
         while es < n && !ref_esc(v[es]) { es += 1 }
         assert std.json.skip_ws(v, from) == ws
         assert std.json.stop_at(v, from) == st
@@ -721,8 +715,7 @@ test "RFC 8259 whitespace, control bytes, and literal boundaries hold across dec
 
 test "lex, bool fast path, skip_value, and OOB cursors reject malformed inputs with exact Bad" {
     for s in ["\"\\'\"", "\"\\a\"", "\"\\x20\"", "\"\\u00\"", "\"\\u000g\"", "\"\\", "\"\\\""] { assert_refuse_lex(s) }
-    let bu_list = bad_utf8_seqs()
-    for i in 0..bu_list.len() { assert_refuse_lex(wrap_bs("\"", bu_list[i].view_of(), "\"").view_of()) }
+    for bu in bad_utf8_seqs() { assert_refuse_lex(wrap_bs("\"", bu.view_of(), "\"").view_of()) }
     let ok_pair: [u8] = "\"a\\n\\u00e9\\uD83D\\uDE00é€😀\""
     assert lex_at(ok_pair, 0, ok_pair.len()) is .Str
     for s in BAD_CONTAINERS { bad_skip(s) }
@@ -777,8 +770,7 @@ test "strings decode, validate UTF-8 and hex escapes, and keep get_str/key_str o
         std.r#test.assert_eq_str(src, std.json.decode<str>(src)?, want)
         assert std.bytes.eq(ok_get_str_bytes(src)?.view_of(), want)
     }
-    let bu_list = bad_utf8_seqs()
-    for i in 0..bu_list.len() { assert str_sig(wrap_bs("\"\\n", bu_list[i].view_of(), "\"").view_of(), .Text) is .Err(_) }
+    for bu in bad_utf8_seqs() { assert str_sig(wrap_bs("\"\\n", bu.view_of(), "\"").view_of(), .Text) is .Err(_) }
     for raw in [wrap_b("\"", 0xff, "\\n\""), wrap_bs("\"", [0xed, 0xa0, 0x80], "\\n\""), wrap_b("\"\\", '\n', "\""), wrap_b("\"\\", 0xff, "\"")] { assert str_sig(raw.view_of(), .Text) is .Err(_) }
     for slot in 0u64..4 {
         for b in 0u64..256 {
@@ -845,9 +837,9 @@ test "strings decode, validate UTF-8 and hex escapes, and keep get_str/key_str o
         }
     }
     let r_cases: Vec<(Vec<u8>, Vec<u8>)> = [(['"', 0xff, 0xfe, '"'], [0xff, 0xfe]), (['"', 'a', 0xff, '\\', 'n', 0xfe, 'b', '"'], ['a', 0xff, '\n', 0xfe, 'b'])]
-    for i in 0..r_cases.len() {
-        assert std.bytes.eq(ok_get_str_bytes(r_cases[i].0.view_of())?.view_of(), r_cases[i].1.view_of())
-        assert_str_sig(r_cases[i].0.view_of(), .Text, 0, .None, .Str)
+    for (inp, want) in r_cases {
+        assert std.bytes.eq(ok_get_str_bytes(inp.view_of())?.view_of(), want.view_of())
+        assert_str_sig(inp.view_of(), .Text, 0, .None, .Str)
     }
     for form in [StrForm.Text, .Bytes] {
         assert_str_sig(['"', 0xff, '\\', 'q', '"'], form, 0, .None, .Str)
@@ -893,6 +885,16 @@ test "put_str, find_escape, push_str, and SpareWriter match RFC 8259 and saturat
     assert std.json.find_escape("abc", 3) == 3
     assert std.json.find_escape("abc", 99) == 3
     assert eb.to_str()? == "\\u0001\\n\\\"\\\\\x7f"
+    let eb_got = std.bytes.Bytes.new()
+    let eb_want = std.bytes.Bytes.new()
+    for b in 0u64..256 {
+        let ch = b.to_u8()
+        eb_got.clear()
+        eb_want.clear()
+        std.json.push_escape_byte(mut eb_got, ch)
+        push_escaped_byte_ref(mut eb_want, ch)
+        assert std.bytes.eq(eb_got.view_of(), eb_want.view_of())
+    }
     for n in [128u64, 129, 191, 256, 300] {
         for p in 0..=n {
             let raw = run_with(n, 'a', 26, p, '"')
@@ -957,11 +959,20 @@ priv fn pull_enter_num(src: [u8]) -> std.json.Pull needs { std.r#test.Asserts } 
     p
 }
 
+@derive(Copy)
+priv enum PullNum { U64, I64, F64 }
+
+@derive(Copy)
+priv enum OffCheck { Ignore, ExpectOne }
+
 priv fn check_pull_bad_num(src: [u8], kind: PullNum, off: OffCheck) needs { std.r#test.Asserts } fails { std.json.Bad } {
     let p = pull_enter_num(src)?
     match kind { .U64 => assert_bad(try p.read_u64()), .I64 => assert_bad(try p.read_i64()), .F64 => assert_bad(try p.read_f64()) }
     if off is .ExpectOne { assert p.offset() == 1 }
 }
+
+@derive(Copy)
+priv enum TailMode { More, AtEnd }
 
 priv fn check_pull_u64(src: str, want: u64, tail: TailMode) needs { std.r#test.Asserts } fails { std.json.Bad } {
     let p = pull_enter_num(src)?
@@ -1193,6 +1204,9 @@ test "random numbers and floats match std.num parsers and round-trip" (seed: u64
 
 /// Exhaustive match over `std.json.Value` (no wildcard) so a new variant triggers a re-audit.
 priv fn value_variant_tag(v: std.json.Value) -> u8 { match v { .Null => 0, .Bool { .. } => 1, .Number { .. } => 2, .Str { .. } => 3, .List { .. } => 4, .Object { .. } => 5 } }
+
+@derive(Copy)
+priv enum NumValid { Invalid, Valid }
 
 priv fn check_short_num(raw: str, valid: NumValid) needs { std.r#test.Asserts } fails { std.json.Bad } {
     let v = num_val(raw)
@@ -1574,7 +1588,7 @@ test "format_pretty matches the reference formatter, is idempotent, and round-tr
     let indents: [u64; 6] = [0, 1, 2, 4, 8, 65]
     for _ in 0..80 {
         let v = rand_value(mut t, 0)?
-        let ind = indents[t.pick(6)]
+        let ind = indents[t.pick(indents.len())]
         let opts = std.json.PrettyOptions { indent: ind }
         let got = std.json.format_pretty_with(std.json.encode(v), opts)?
         std.r#test.assert_eq_str("pretty", got, ref_pretty_str(v, ind)?)
@@ -1885,13 +1899,13 @@ test "Cursor covers zero-alloc navigation, Kinds, NDJSON, MAX_DEPTH, and hostile
     let bad_u = bad_utf8_seqs()
     bad_u.push([0x00])
     bad_u.push([0x1f])
-    for i in 0..bad_u.len() {
-        let q = wrap_bs("\"", bad_u[i].view_of(), "\"")
+    for bu in bad_u {
+        let q = wrap_bs("\"", bu.view_of(), "\"")
         assert_bad(try std.json.Cursor.new(q.view_of()).as_str_raw())
         bad_cur(q.view_of(), .SkipValue, .None)
-        let oq = wrap_bs("{\"", bad_u[i].view_of(), "\":1}")
+        let oq = wrap_bs("{\"", bu.view_of(), "\":1}")
         let co = std.json.Cursor.new(oq.view_of())
-        assert_bad(try co.field("x"))
+        assert_bad_is("field", try co.field("x"), .Some(1), .Some("str"), .Some(.Other))
         assert_bad(try co.next_field())
     }
     for h in BAD_NUMS { bad_cur(h, .SkipValue, .None) }
@@ -2051,7 +2065,10 @@ priv fn check_ascii_esc(bytes: [u8], at: u64, hi0: u64, end: u64, extra: u64, wa
     std.r#test.assert_eq_str("ascii escape", out.to_str()?, "keep:${want}")
 }
 
-priv fn check_unesc_triplet(body: [u8], want_k: u64, want_u: u64, base: u64, aok: u64, fesc: u64, tok: std.json.Token, get: std.json_tests.GetCheck) needs { std.r#test.Asserts } {
+@derive(Copy)
+priv enum GetCheck { Skip, Check }
+
+priv fn check_unesc_triplet(body: [u8], want_k: u64, want_u: u64, base: u64, aok: u64, fesc: u64, tok: std.json.Token, get: GetCheck) needs { std.r#test.Asserts } {
     std.json_tests.assert_bad_is("key_str", try std.json.key_str(body), .Some(want_k), .None, .Some(tok))
     std.json_tests.assert_bad_is("unescape_str_body", try unescape_str_body(body, base, aok, fesc), .Some(want_u), .None, .Some(tok))
     if get is .Check {
@@ -2123,9 +2140,8 @@ test "unescape cutoff stays zero-alloc for n <= 23 and preserves NUL and lone su
 }
 
 test "malformed UTF-8 and misplaced first_esc keep exact offsets and zero-alloc rejection" {
-    let prefix_bads = std.json_tests.bad_utf8_prefix_seqs()
-    for i in 0..prefix_bads.len() {
-        let bad = prefix_bads[i].view_of()
+    for item in std.json_tests.bad_utf8_prefix_seqs() {
+        let bad = item.view_of()
         for n in [24u64, 64] {
             let body = bad_prefix_body(0, bad, n)
             let doc = std.json_tests.wrap_bs("\"", body.view_of(), "\"")
@@ -2134,9 +2150,8 @@ test "malformed UTF-8 and misplaced first_esc keep exact offsets and zero-alloc 
             assert zero_alloc_unescape_bad(body.view_of(), 7, 0, n - 2, 7, .Str)
         }
     }
-    let all_bads = std.json_tests.bad_utf8_seqs()
-    for i in 0..all_bads.len() {
-        let bad = all_bads[i].view_of()
+    for item in std.json_tests.bad_utf8_seqs() {
+        let bad = item.view_of()
         let before = std.json_tests.wrap_bs("", bad, "${std.text.repeat("p", 24)}\\n")
         let bdoc = std.json_tests.wrap_bs("\"", before.view_of(), "\"")
         assert zero_alloc_get_str_bad(bdoc.view_of(), 0, .Str)
@@ -2161,7 +2176,7 @@ test "malformed UTF-8 and misplaced first_esc keep exact offsets and zero-alloc 
             std.json_tests.assert_bad_is("get_str_ws", try std.json.get_str(s3.view_of(), mut a3), .Some(3), .None, .Some(.Str))
         }
     }
-    for (mid_n, term, tail_n, want_k, check_get) in [(0u64, 0x01u8, 0u64, 3u64, std.json_tests.GetCheck.Check), (0, 0x0a, 0, 3, .Check), (18, 0x01, 0, 21, .Check), (0, 0x01, 20, 3, .Check), (22, 0x01, 0, 25, .Check), (0, '"', 0, 3, .Skip), (0, '"', 20, 3, .Skip)] {
+    for (mid_n, term, tail_n, want_k, check_get) in [(0u64, 0x01u8, 0u64, 3u64, GetCheck.Check), (0, 0x0a, 0, 3, .Check), (18, 0x01, 0, 21, .Check), (0, 0x01, 20, 3, .Check), (22, 0x01, 0, 25, .Check), (0, '"', 0, 3, .Skip), (0, '"', 20, 3, .Skip)] {
         let b = std.json_tests.wrap_bs("\\n${std.text.repeat("a", mid_n)}", [0xff, term], std.text.repeat("a", tail_n))
         check_unesc_triplet(b.view_of(), want_k, want_k + 5, 5, 0, 0, .Other, check_get)
     }
