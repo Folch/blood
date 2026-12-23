@@ -417,9 +417,9 @@ test "spawn validates inputs and reports missing executables or unsupported OS" 
             assert spawn_err("sh", ["a\0b"], SpawnOptions {}) is std.sys.IoKind.Invalid
             assert spawn_err("sh", [], SpawnOptions { cwd: "a\0b" }) is std.sys.IoKind.Invalid
             assert spawn_err("sh", [], SpawnOptions { raw_win_args: .Some("a\0b") }) is std.sys.IoKind.Invalid
-            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("", "v")]) }) is std.sys.IoKind.Invalid
-            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("A=B", "v")]) }) is std.sys.IoKind.Invalid
-            assert spawn_err("sh", [], SpawnOptions { env: .Overlay([("A", "a\0b")]) }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [("", "v")], unset: [] } }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [("A=B", "v")], unset: [] } }) is std.sys.IoKind.Invalid
+            assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [("A", "a\0b")], unset: [] } }) is std.sys.IoKind.Invalid
             assert spawn_err("sh", [], SpawnOptions { env: .Clear([("", "v")]) }) is std.sys.IoKind.Invalid
             if is_posix() {
                 assert spawn_err("/nonexistent-blood-pty-bin-xyz", [], SpawnOptions {}) is std.sys.IoKind.NotFound
@@ -569,7 +569,7 @@ test "resize updates terminal size and cwd and EnvPolicy.Overlay apply to child"
             ["-c", "pwd; printf 'v=%s\\n' \"$$PTY_TEST_VAR\"; read go; stty size"],
             SpawnOptions {
                 cwd: "/tmp",
-                env: .Overlay([("PTY_TEST_VAR", "first"), ("PTY_TEST_VAR", "second")]),
+                env: .Overlay { set: [("PTY_TEST_VAR", "first"), ("PTY_TEST_VAR", "second")], unset: [] },
                 size: WinSize.new(24u16, 80u16),
             },
         )?
@@ -684,7 +684,7 @@ test "spawn resolves PATH past short env entries and reports missing command" {
             "sh",
             ["-c", "printf 'a=%s b=%s\\n' \"$$A\" \"$$B\""],
             SpawnOptions {
-                env: .Overlay([("A", ""), ("B", "1"), ("PA", ""), ("PAT", ""), ("PATH", "/usr/bin:/bin")]),
+                env: .Overlay { set: [("A", ""), ("B", "1"), ("PA", ""), ("PAT", ""), ("PATH", "/usr/bin:/bin")], unset: [] },
             },
         )?
         errdefer abort_quiet(move p)
@@ -703,7 +703,7 @@ test "spawn resolves PATH past short env entries and reports missing command" {
         assert spawn_err(
             "nonexistent-blood-pty-bin-xyz",
             [],
-            SpawnOptions { env: .Overlay([("A", ""), ("PA", "1"), ("PATH", "/usr/bin:/bin")]) },
+            SpawnOptions { env: .Overlay { set: [("A", ""), ("PA", "1"), ("PATH", "/usr/bin:/bin")], unset: [] } },
         ) is std.sys.IoKind.NotFound
     }
 }
@@ -1113,4 +1113,51 @@ test "Pty.spawn(Clear) and Pty.kill_and_close run on PoolTasks workers via chann
         assert fd_is_closed(fd)
         assert pid_is_reaped(child_pid)
     }
+}
+
+test "EnvPolicy.Overlay unset drops inherited vars and set overrides unset" {
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [], unset: [""] } }) is std.sys.IoKind.Invalid
+        assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [], unset: ["A=B"] } }) is std.sys.IoKind.Invalid
+        assert spawn_err("sh", [], SpawnOptions { env: .Overlay { set: [], unset: ["a\0b"] } }) is std.sys.IoKind.Invalid
+    }
+    if !is_posix() { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys } {
+        let p: Pty = Pty.spawn(
+            "/bin/sh",
+            ["-c", "printf 'home=%s keep=%s\n' \"$${HOME:-gone}\" \"$${USER:-none}\""],
+            SpawnOptions {
+                env: .Overlay { set: [("USER", "readded")], unset: ["HOME", "USER"] },
+            },
+        )?
+        errdefer abort_quiet(move p)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _i in 0..80 {
+            buf.clear()
+            let n: u64 = p.read_within(mut buf, std.time.nanos(25_000_000u64))?
+            if n > 0u64 { out.push_bytes(buf.view_of()) }
+            if p.is_eof() { break }
+        }
+        let _ = p.close()
+        let s: str = std.text.from_utf8_lossy(out.view_of())
+        assert s.contains("home=gone")
+        assert s.contains("keep=readded")
+    }
+}
+
+test "win_filter_unset_env and win_merge_path_entries" {
+    let base: Vec<str> = ["=C:=C:\\work", "NO_COLOR=1", "Keep=ok", "path=C:\\Win\\"]
+    let filtered: Vec<str> = win_filter_unset_env(move base, ["no_color", "=C:"])
+    assert filtered.len() == 3u64
+    assert filtered[0] == "=C:=C:\\work"
+    assert filtered[1] == "Keep=ok"
+    assert filtered[2] == "path=C:\\Win\\"
+
+    let (m1, c1): (str, bool) = win_merge_path_entries("C:\\Win\\;C:\\Tools", "c:\\win;C:\\WinGet\\ff;C:\\TOOLS\\;C:\\WinGet\\ff\\")
+    assert c1
+    assert m1 == "C:\\Win\\;C:\\Tools;C:\\WinGet\\ff"
+    let (m2, c2): (str, bool) = win_merge_path_entries(m1, "c:\\winget\\FF")
+    assert !c2
+    assert m2 == m1
 }

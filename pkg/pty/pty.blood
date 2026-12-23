@@ -153,8 +153,9 @@ pub enum EchoState {
 pub enum EnvPolicy {
     /// Inherit the parent process environment unchanged.
     Inherit,
-    /// Inherit the parent environment and overlay `(key, value)` pairs (later duplicates win).
-    Overlay(Vec<(str, str)>),
+    /// Inherit the parent environment, remove any keys listed in `unset`, and apply `set`
+    /// `(key, value)` pairs (later duplicates win; when a key appears in both, `set` wins).
+    Overlay { set: Vec<(str, str)>, unset: Vec<str> },
     /// Start from an empty environment containing only the supplied `(key, value)` pairs.
     Clear(Vec<(str, str)>),
 }
@@ -170,6 +171,11 @@ pub struct SpawnOptions {
     /// Optional raw Windows `CreateProcessW` argument tail appended verbatim after the quoted
     /// `program` name without MSVCRT `\"` escaping (matching `std.sys.Command.raw_win_args`).
     pub raw_win_args: Option<str> = .None,
+    /// On Windows, when `true` under `EnvPolicy.Inherit` or `Overlay`, append any missing Machine
+    /// and User registry `Path` entries (auto-expanded via `RegGetValueW`) after the effective
+    /// `PATH` so tools installed after the parent started (e.g. via `winget`) resolve without
+    /// restarting the host. Ignored on non-Windows targets and under `EnvPolicy.Clear`.
+    pub refresh_windows_path: bool = false,
 }
 
 /// Creates `SpawnOptions` with inherited working directory and environment at `size`.
@@ -192,6 +198,7 @@ pub shareable extern service PtySys {
         argv: [u8],
         cwd: [u8],
         env: [u8],
+        unset: [u8],
         clear_env: i32,
         size_cells: u32,
         size_pixels: u32,
@@ -360,6 +367,16 @@ pub shareable extern service PtySys {
     @target(os = "windows")
     priv fn win_free_environment_strings_w(block: Option<WinPtr>) -> i32 = "FreeEnvironmentStringsW";
     @target(os = "windows")
+    priv fn win_reg_get_value_w(
+        hkey: u64,
+        @ptr sub_key: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        out_type: Option<WinPtr>,
+        @ptr mut data: Option<[u16]>,
+        mut cb_data: u32,
+    ) -> i32 = "RegGetValueW";
+    @target(os = "windows")
     priv fn win_lstrlen_w(s: Option<WinPtr>) -> i32 = "lstrlenW";
     @target(os = "windows")
     priv fn win_wide_to_utf8(
@@ -442,8 +459,15 @@ priv fn has_nul(s: str) -> bool {
     std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
 }
 
+priv fn validate_env_key(key: str, program: str) fails { std.sys.IoError } {
+    if key.len() == 0u64 || has_nul(key) || std.text.find_byte_in(key, 0u64, key.len(), 61u8) < key.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+}
+
 priv fn validate_env_entry(key: str, value: str, program: str) fails { std.sys.IoError } {
-    if key.len == 0u64 || has_nul(key) || std.text.find_byte_in(key, 0u64, key.len, 61u8) < key.len || has_nul(value) {
+    validate_env_key(key, program)?
+    if has_nul(value) {
         fail std.sys.io(std.sys.IoKind.Invalid, program)
     }
 }
@@ -451,7 +475,15 @@ priv fn validate_env_entry(key: str, value: str, program: str) fails { std.sys.I
 priv fn validate_env_policy(env: EnvPolicy, program: str) fails { std.sys.IoError } {
     match env {
         .Inherit => (),
-        .Overlay(entries) | .Clear(entries) => {
+        .Overlay { set, unset } => {
+            for i in 0..unset.len() {
+                validate_env_key(unset[i], program)?
+            }
+            for i in 0..set.len() {
+                validate_env_entry(set[i].0, set[i].1, program)?
+            }
+        },
+        .Clear(entries) => {
             for i: u64 in 0..entries.len() {
                 validate_env_entry(entries[i].0, entries[i].1, program)?
             }
@@ -468,10 +500,18 @@ priv fn push_env_entries(mut out: std.bytes.Bytes, entries: [(str, str)]) {
     }
 }
 
+priv fn push_env_keys(mut out: std.bytes.Bytes, keys: [str]) {
+    for i in 0..keys.len() {
+        out.push_str(keys[i])
+        out.push_byte(0u8)
+    }
+}
+
 priv fn sys_spawn(
     argv: [u8],
     cwd: [u8],
     env: [u8],
+    unset: [u8],
     clear_env: i32,
     size_cells: u32,
     size_pixels: u32,
@@ -486,9 +526,9 @@ priv fn sys_spawn(
         // concurrent `std.sys` or `pty` spawn inherits `err_pipe` before `FD_CLOEXEC` is set.
         let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
         defer { std.sys.WatchedSpawn.release(move held) }
-        return PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+        return PtySys.spawn(argv, cwd, env, unset, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
     }
-    PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+    PtySys.spawn(argv, cwd, env, unset, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
 }
 
 priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend needs { PtySys } fails { std.sys.IoError } {
@@ -505,10 +545,12 @@ priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend
         cwd_buf.push_byte(0u8)
     }
     let env_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unset_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let clear_env: i32 = match opts.env {
         .Inherit => 0i32,
-        .Overlay(entries) => {
-            push_env_entries(mut env_buf, entries.view_of())
+        .Overlay { set, unset } => {
+            push_env_entries(mut env_buf, set.view_of())
+            push_env_keys(mut unset_buf, unset.view_of())
             0i32
         },
         .Clear(entries) => {
@@ -522,6 +564,7 @@ priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend
         argv_buf.view_of(),
         cwd_buf.view_of(),
         env_buf.view_of(),
+        unset_buf.view_of(),
         clear_env,
         pack_pair(opts.size.rows, opts.size.cols),
         pack_pair(opts.size.xpixel, opts.size.ypixel),
