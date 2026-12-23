@@ -1,0 +1,12 @@
+/// `html.fs`: bounded filesystem loaders for `html.Templates.Builder` over `std.sys.Fs`.
+Package {
+    name: "html.fs"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "html" }]
+    batches: [
+        Batch { name: "html.fs", include: ["pkg/html/fs/*.blood"], exclude: ["pkg/html/fs/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/html/fs/*_tests.blood"] }
+    ]
+}

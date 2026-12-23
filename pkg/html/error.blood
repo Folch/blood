@@ -30,3 +30,151 @@ pub enum Error {
     InvalidName
     InvalidComment
 }
+
+/// Error produced while parsing, sealing, or rendering runtime HTML templates.
+///
+/// Never embeds runtime data values in `detail` or `TemplateError.format`.
+@derive(Eq, Show)
+pub enum TemplateError {
+    Syntax { template: str, line: u32, col: u32, detail: str }
+    UnknownTemplate { name: str, from: str, line: u32 }
+    DuplicateTemplate { name: str }
+    AmbiguousContext { template: str, line: u32, col: u32, detail: str }
+    DisallowedContext { template: str, line: u32, col: u32, detail: str }
+    Cycle { template: str }
+    TooDeep { template: str, cap: u64 }
+    TooManyIterations { cap: u64 }
+    OutputTooLarge { cap: u64 }
+    UndefinedVar { name: str, template: str, line: u32 }
+    UnknownFilter { name: str, template: str, line: u32 }
+    BadJson { detail: str }
+}
+
+priv const DIAG_MAX_FIELD_BYTES: u64 = 256
+
+priv fn push_sanitized_diag(mut out: str, s: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let limit: u64 = std.num.min(n, DIAG_MAX_FIELD_BYTES)
+    let i: u64 = 0u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit)
+    while i < limit {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            buf.push_bytes(b"\\x")
+            buf.push_hex(b.to_u64(), 2u64, .Lower)
+            i += 1u64
+        } else if b == 0xC2u8 && i + 1u64 < n && bs[i + 1u64] >= 0x80u8 && bs[i + 1u64] <= 0x9Fu8 {
+            buf.push_bytes(b"\\u00")
+            buf.push_hex(bs[i + 1u64].to_u64(), 2u64, .Lower)
+            i += 2u64
+        } else if b == 0xE2u8 && i + 2u64 < n && bs[i + 1u64] == 0x80u8 && (bs[i + 2u64] == 0xA8u8 || bs[i + 2u64] == 0xA9u8) {
+            if bs[i + 2u64] == 0xA8u8 { buf.push_bytes(b"\\u2028") } else { buf.push_bytes(b"\\u2029") }
+            i += 3u64
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let clean: str = std.bytes.Bytes.into_str_lossy(move buf)
+    out.push(clean)
+    if n > limit {
+        out.push("...")
+    }
+}
+
+/// Formats `e` as a concise single-line diagnostic without runtime data values.
+/// Control characters and Unicode line separators in template and identifier names are escaped.
+pub fn TemplateError.format(e: TemplateError) -> str {
+    let out: str = ""
+    match e {
+        .Syntax { template, line, col, detail } => {
+            push_sanitized_diag(mut out, template)
+            out.push(":")
+            std.text.push_u64(mut out, line.to_u64())
+            out.push(":")
+            std.text.push_u64(mut out, col.to_u64())
+            out.push(": template syntax error: ")
+            push_sanitized_diag(mut out, detail)
+        },
+        .UnknownTemplate { name, from, line } => {
+            if !from.is_empty() {
+                push_sanitized_diag(mut out, from)
+                out.push(":")
+                std.text.push_u64(mut out, line.to_u64())
+                out.push(": ")
+            }
+            out.push("unknown template '")
+            push_sanitized_diag(mut out, name)
+            out.push("'")
+        },
+        .DuplicateTemplate { name } => {
+            out.push("duplicate template '")
+            push_sanitized_diag(mut out, name)
+            out.push("'")
+        },
+        .AmbiguousContext { template, line, col, detail } => {
+            push_sanitized_diag(mut out, template)
+            out.push(":")
+            std.text.push_u64(mut out, line.to_u64())
+            out.push(":")
+            std.text.push_u64(mut out, col.to_u64())
+            out.push(": ambiguous template context: ")
+            push_sanitized_diag(mut out, detail)
+        },
+        .DisallowedContext { template, line, col, detail } => {
+            push_sanitized_diag(mut out, template)
+            out.push(":")
+            std.text.push_u64(mut out, line.to_u64())
+            out.push(":")
+            std.text.push_u64(mut out, col.to_u64())
+            out.push(": disallowed template context: ")
+            push_sanitized_diag(mut out, detail)
+        },
+        .Cycle { template } => {
+            out.push("template cycle involving '")
+            push_sanitized_diag(mut out, template)
+            out.push("'")
+        },
+        .TooDeep { template, cap } => {
+            push_sanitized_diag(mut out, template)
+            out.push(": template nesting limit exceeded (cap ")
+            std.text.push_u64(mut out, cap)
+            out.push(")")
+        },
+        .TooManyIterations { cap } => {
+            out.push("template loop iteration limit exceeded (cap ")
+            std.text.push_u64(mut out, cap)
+            out.push(")")
+        },
+        .OutputTooLarge { cap } => {
+            out.push("template output size limit exceeded (cap ")
+            std.text.push_u64(mut out, cap)
+            out.push(" bytes)")
+        },
+        .UndefinedVar { name, template, line } => {
+            push_sanitized_diag(mut out, template)
+            out.push(":")
+            std.text.push_u64(mut out, line.to_u64())
+            out.push(": undefined variable '")
+            push_sanitized_diag(mut out, name)
+            out.push("'")
+        },
+        .UnknownFilter { name, template, line } => {
+            push_sanitized_diag(mut out, template)
+            out.push(":")
+            std.text.push_u64(mut out, line.to_u64())
+            out.push(": unknown filter '")
+            push_sanitized_diag(mut out, name)
+            out.push("'")
+            if name == "safe" {
+                out.push(" (raw markup requires typed SafeHtml via Data.Builder.set_html)")
+            }
+        },
+        .BadJson { detail } => {
+            out.push("invalid template JSON: ")
+            push_sanitized_diag(mut out, detail)
+        },
+    }
+    out
+}

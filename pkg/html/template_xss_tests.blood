@@ -1,0 +1,1377 @@
+/// Security, context-escaping, and fail-closed rejection tests for `html.Templates`.
+namespace html
+
+priv fn with_x(move val: Data) -> Data {
+    let b: Data.Builder = Data.builder()
+    b.set("x", move val)
+    b.finish()
+}
+
+priv fn with_str(s: str) -> Data {
+    with_x(.Json { value: .Str { value: s.clone() } })
+}
+
+priv fn assert_disallowed(src: str) fails { TemplateError } {
+    let ok: bool = try {
+        let _ = Template.parse(src)?
+        false
+    } catch {
+        TemplateError.DisallowedContext { .. } => true,
+        e => fail e,
+    }
+    assert ok
+}
+
+priv fn assert_ambiguous(src: str) fails { TemplateError } {
+    let ok: bool = try {
+        let _ = Template.parse(src)?
+        false
+    } catch {
+        TemplateError.AmbiguousContext { .. } => true,
+        e => fail e,
+    }
+    assert ok
+}
+
+test "html text and rcdata escaping with SafeHtml isolation" {
+    let evil: str = "<script>alert(1)</script>"
+    assert Template.parse("<p>{{ x }}</p>")?.render(with_str(evil))?.as_str() == "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>"
+
+    // SafeHtml passes raw only in HtmlText.
+    let safe_h: Data = with_x(.Html { value: SafeHtml.raw_trusted("<b>ok</b></title></textarea>") })
+    assert Template.parse("<div>{{ x }}</div>")?.render(safe_h)?.as_str() == "<div><b>ok</b></title></textarea></div>"
+    // In RCDATA (<title>, <textarea>), even SafeHtml is escaped.
+    assert Template.parse("<title>{{ x }}</title>")?.render(safe_h)?.as_str() == "<title>&lt;b&gt;ok&lt;/b&gt;&lt;/title&gt;&lt;/textarea&gt;</title>"
+    assert Template.parse("<textarea>{{ x }}</textarea>")?.render(safe_h)?.as_str() == "<textarea>&lt;b&gt;ok&lt;/b&gt;&lt;/title&gt;&lt;/textarea&gt;</textarea>"
+
+    // Mismatched Safe* wrappers in HtmlText are escaped as plain text.
+    let safe_u: Data = with_x(.Url { value: SafeUrl.raw_trusted("<b>x</b>") })
+    assert Template.parse("<p>{{ x }}</p>")?.render(safe_u)?.as_str() == "<p>&lt;b&gt;x&lt;/b&gt;</p>"
+}
+
+test "quoted and unquoted attribute escaping" {
+    assert Template.parse("<div title=\"{{ x }}\">")?.render(with_str("\" onclick=alert(1)"))?.as_str() == "<div title=\"&quot; onclick=alert(1)\">"
+    assert Template.parse("<div title='{{ x }}'>")?.render(with_str("' onmouseover=x"))?.as_str() == "<div title='&#39; onmouseover=x'>"
+    assert Template.parse("<div title={{ x }} class=b>")?.render(with_str("x onclick=y"))?.as_str() == "<div title=x&#32;onclick&#61;y class=b>"
+    assert Template.parse("<div title={{ x }}>")?.render(with_str("a`b=c+d"))?.as_str() == "<div title=a&#96;b&#61;c&#43;d>"
+    // Empty standalone unquoted attr emits "" so following attr is not swallowed.
+    assert Template.parse("<div title={{ x }} class=b>")?.render(with_str(""))?.as_str() == "<div title=\"\" class=b>"
+    // Empty unquoted attr fragment before safe static suffix emits nothing (does not emit "").
+    assert Template.parse("<div id=pre{{ x }}>")?.render(with_str(""))?.as_str() == "<div id=pre>"
+    assert Template.parse("<div id={{ x }}suf>")?.render(with_str(""))?.as_str() == "<div id=suf>"
+    // Adjacent expressions in unquoted attr are rejected (require quotes).
+    assert_disallowed("<div id={{ x }}{{ y }}>")?
+}
+
+test "BeforeAttrName allows only SafeAttr and rejects following equals" {
+    assert Template.parse("<div {{ x }}>")?.render(with_str("onclick=alert(1)"))?.as_str() == "<div ZgotmplZ>"
+    assert Template.parse("<div {{ x }}>")?.render(with_x(.Html { value: SafeHtml.raw_trusted("onclick=1") }))?.as_str() == "<div ZgotmplZ>"
+    assert Template.parse("<div {{ x }}>")?.render(with_x(.Attr { value: SafeAttr.raw_trusted("data-ok=\"1\"") }))?.as_str() == "<div data-ok=\"1\">"
+    assert_disallowed("<div {{ x }}='1'>")?
+    assert_disallowed("<div {{ x }} = '1'>")?
+    assert_disallowed("<div on{{ x }}='1'>")?
+    assert_disallowed("<div data-{{ x }}='1'>")?
+}
+
+test "URL attribute scheme filtering, entity smuggling, and query encoding" {
+    let t: Template = Template.parse("<a href=\"{{ x }}\">")?.clone()
+    assert t.render(with_str("javascript:alert(1)"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str("JaVaScRiPt:alert(1)"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str(" \t\n javascript:alert(1)"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str("java\tscript:alert(1)"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str("vbscript:msgbox(1)"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str("data:text/html,<script>alert(1)</script>"))?.as_str() == "<a href=\"#ZgotmplZ\">"
+    assert t.render(with_str("https://example.com/a?b=1&c=2"))?.as_str() == "<a href=\"https://example.com/a?b=1&amp;c=2\">"
+    assert t.render(with_str("/rel/path"))?.as_str() == "<a href=\"/rel/path\">"
+    // Entity-smuggled colon gets & escaped by escape_attr.
+    assert t.render(with_str("javascript&colon;alert(1)"))?.as_str() == "<a href=\"javascript&amp;colon;alert%281%29\">"
+    // SafeUrl passes verbatim (still attr-escaped for enclosing quote).
+    let su: Data = with_x(.Url { value: SafeUrl.raw_trusted("https://example.com?a=1&b=\"2\"") })
+    assert t.render(su)?.as_str() == "<a href=\"https://example.com?a=1&amp;b=&quot;2&quot;\">"
+    // SafeHtml in URL position is still filtered as untrusted URL.
+    let sh: Data = with_x(.Html { value: SafeHtml.raw_trusted("javascript:alert(1)") })
+    assert t.render(sh)?.as_str() == "<a href=\"#ZgotmplZ\">"
+
+    // Query and fragment percent-encoding.
+    assert Template.parse("<a href=\"/s?q={{ x }}\">")?.render(with_str("a&b=c#d"))?.as_str() == "<a href=\"/s?q=a%26b%3Dc%23d\">"
+    // Scheme-splitting across prefix or adjacent expressions cannot inject `:`.
+    assert Template.parse("<a href=\"java{{ x }}\">")?.render(with_str("script:alert(1)"))?.as_str() == "<a href=\"javascript%3Aalert%281%29\">"
+    let b: Data.Builder = Data.builder()
+    b.set_json("a", "javascript")?
+    b.set_json("b", ":alert(1)")?
+    assert Template.parse("<a href=\"{{ a }}{{ b }}\">")?.render(b.finish())?.as_str() == "<a href=\"javascript%3Aalert%281%29\">"
+    // Static blocked scheme or unterminated entity before `{{ }}` is rejected.
+    assert_disallowed("<a href=\"javascript:{{ x }}\">")?
+    assert_disallowed("<a href=\"javascript&col{{ x }}\">")?
+}
+
+test "srcdoc, srcset, and meta refresh in both attribute orders" {
+    // srcdoc requires SafeHtml
+    assert Template.parse("<iframe srcdoc=\"{{ x }}\">")?.render(with_str("<script>1</script>"))?.as_str() == "<iframe srcdoc=\"ZgotmplZ\">"
+    assert Template.parse("<iframe srcdoc=\"{{ x }}\">")?.render(with_x(.Html { value: SafeHtml.raw_trusted("<b>hi</b>") }))?.as_str() == "<iframe srcdoc=\"&lt;b&gt;hi&lt;/b&gt;\">"
+    assert_disallowed("<iframe srcdoc={{ x }}>")?
+
+    // srcset
+    assert Template.parse("<img srcset=\"{{ x }}\">")?.render(with_str("https://a.com/1.png 1x, javascript:alert(1) 2x"))?.as_str() == "<img srcset=\"https://a.com/1.png 1x, #ZgotmplZ\">"
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_str("https://a.com/1.png,javascript:alert(1)"))?.as_str() == "<img srcset=\"https://a.com/1.png,javascript:alert%281%29 1x\">"
+    assert Template.parse("<img srcset=\"https://a.com/1.png {{ x }}\">")?.render(with_str("2x"))?.as_str() == "<img srcset=\"https://a.com/1.png 2x\">"
+    assert Template.parse("<img srcset=\"https://a.com/1.png {{ x }}\">")?.render(with_str("2x, javascript:alert(1)"))?.as_str() == "<img srcset=\"https://a.com/1.png ZgotmplZ\">"
+    assert_disallowed("<img srcset={{ x }}>")?
+
+    // meta refresh: http-equiv before content
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"0;url={{ x }}\">")?.render(with_str("javascript:alert(1)"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"0;url=#ZgotmplZ\">"
+    assert Template.parse("<meta http-equiv=\"REFRESH\" content=\"5; url={{ x }}\">")?.render(with_str("https://example.com"))?.as_str() == "<meta http-equiv=\"REFRESH\" content=\"5; url=https://example.com\">"
+    // meta refresh: content BEFORE http-equiv (retroactive upgrade)
+    assert Template.parse("<meta content=\"0;url={{ x }}\" http-equiv=\"refresh\">")?.render(with_str("javascript:alert(1)"))?.as_str() == "<meta content=\"0;url=#ZgotmplZ\" http-equiv=\"refresh\">"
+    // meta refresh: full content and delay-only
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"{{ x }}\">")?.render(with_str("0;url=javascript:alert(1)"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"ZgotmplZ\">"
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"{{ x }}\">")?.render(with_str("3; url=https://ok.test"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"3;url=https://ok.test\">"
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"{{ x }};url=/home\">")?.render(with_str("0;url=https://evil.test"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"ZgotmplZ;url=/home\">"
+    // Dynamic http-equiv rejected
+    assert_disallowed("<meta http-equiv=\"{{ x }}\" content=\"0\">")?
+}
+
+test "CSS style tag and style attribute escaping" {
+    assert Template.parse("<style>p { color: {{ x }}; }</style>")?.render(with_str("red"))?.as_str() == "<style>p { color: red; }</style>"
+    assert Template.parse("<style>p { color: {{ x }}; }</style>")?.render(with_str("#ff00aa"))?.as_str() == "<style>p { color: #ff00aa; }</style>"
+    assert Template.parse("<style>p { width: {{ x }}; }</style>")?.render(with_str("expression(alert(1))"))?.as_str() == "<style>p { width: ZgotmplZ; }</style>"
+    assert Template.parse("<style>p { color: {{ x }}; }</style>")?.render(with_str("</style><script>alert(1)</script>"))?.as_str() == "<style>p { color: ZgotmplZ; }</style>"
+    assert Template.parse("<style>p { color: {{ x }}; }</style>")?.render(with_str("red; background: url(javascript:1)"))?.as_str() == "<style>p { color: ZgotmplZ; }</style>"
+    // SafeCss raw in CSS value
+    assert Template.parse("<style>p { {{ x }} }</style>")?.render(with_x(.Css { value: SafeCss.raw_trusted("color: blue;") }))?.as_str() == "<style>p { color: blue; }</style>"
+    // CSS quoted string breakout
+    let cs_out: str = Template.parse("<style>p::after { content: \"{{ x }}\"; }</style>")?.render(with_str("\"; background:url(x)"))?.into_str()
+    assert !cs_out.contains("\"; background")
+    assert cs_out.contains("\\000022 ")
+    // CSS url() and @import
+    assert Template.parse("<style>p { background: url({{ x }}); }</style>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<style>p { background: url(#ZgotmplZ); }</style>"
+    assert Template.parse("<style>p { background: url(\"{{ x }}\"); }</style>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<style>p { background: url(\"#ZgotmplZ\"); }</style>"
+    assert Template.parse("<style>@import \"{{ x }}\";</style>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<style>@import \"#ZgotmplZ\";</style>"
+    // style attribute chains escape_attr; unquoted style rejected
+    let sa: str = Template.parse("<div style=\"content: '{{ x }}'\">")?.render(with_str("\" onclick=1"))?.into_str()
+    assert !sa.contains("\" onclick")
+    assert_disallowed("<div style={{ x }}>")?
+    assert_disallowed("<style>/* {{ x }} */</style>")?
+    // Static `</style` prefix right before `{{ x }}` in CSS string is rewritten.
+    let sp: str = Template.parse("<style>p { content: \"</style{{ x }}\"; }</style>")?.render(with_str(" <script>1</script>"))?.into_str()
+    assert !sp.contains("</style ")
+}
+
+test "JavaScript script tag, JSON script, template literals, and event handlers" {
+    // JsValue (expression position)
+    let jv: str = Template.parse("<script>const x = {{ x }};</script>")?.render(with_str("</script><!--\u{2028}\u{2029}"))?.into_str()
+    assert jv == "<script>const x = \"\\u003c\\u002fscript\\u003e\\u003c!--\\u2028\\u2029\";</script>"
+    // SafeHtml in JsValue is still JSON-escaped, never raw.
+    assert Template.parse("<script>const x = {{ x }};</script>")?.render(with_x(.Html { value: SafeHtml.raw_trusted("</script>") }))?.as_str() == "<script>const x = \"\\u003c\\u002fscript\\u003e\";</script>"
+    // SafeJs raw in JS, but JSON-escaped inside application/json.
+    let sj: Data = with_x(.Js { value: SafeJs.raw_trusted("1 + 2") })
+    assert Template.parse("<script>const x = {{ x }};</script>")?.render(sj)?.as_str() == "<script>const x = 1 + 2;</script>"
+    assert Template.parse("<script type=\"application/json\">{{ x }}</script>")?.render(sj)?.as_str() == "<script type=\"application/json\">\"1 \\u002b 2\"</script>"
+    assert Template.parse("<script type=\"application/json\">{\"a\": \"{{ x }}\"}</script>")?.render(with_str("\"</script>"))?.as_str() == "<script type=\"application/json\">{\"a\": \"\\u0022\\u003c\\u002fscript\\u003e\"}</script>"
+    // Unknown script type and dynamic script type rejected.
+    assert_disallowed("<script type=\"text/template\">{{ x }}</script>")?
+    assert_disallowed("<script type=\"{{ x }}\">1</script>")?
+
+    // JS strings & template literals
+    assert Template.parse("<script>const s = '{{ x }}';</script>")?.render(with_str("\\'; </script>"))?.as_str() == "<script>const s = '\\\\\\u0027; \\u003c\\u002fscript\\u003e';</script>"
+    assert Template.parse("<script>const s = `{{ x }}`;</script>")?.render(with_str("$${alert(1)}`"))?.as_str() == "<script>const s = `\\u0024\\u007balert(1)\\u007d\\u0060`;</script>"
+    // Static `<` before `!--` / `script` / `{{ }}` in JS string inside <script> is rewritten.
+    let static_s: str = Template.parse("<script>const s = `<!-- <script>`; const t = '<{{ x }}';</script>")?.render(with_str("!--"))?.into_str()
+    assert !static_s.contains("<!--")
+    assert !static_s.contains("<script>") || static_s.starts_with("<script>const s = `\\u003c!-- \\u003cscript>`;")
+    assert static_s.contains("\\u003c!--")
+    // Backslash right before `{{ }}` rejected.
+    assert_disallowed("<script>const s = '\\{{ x }}';</script>")?
+
+    // Event handler double-escapes: JS + HTML attr.
+    assert Template.parse("<button onclick=\"fn({{ x }})\">")?.render(with_str("a\"b'c"))?.as_str() == "<button onclick=\"fn(&quot;a\\u0022b\\u0027c&quot;)\">"
+    assert Template.parse("<button onclick=\"fn('{{ x }}')\">")?.render(with_str("') ; alert(1)//"))?.as_str() == "<button onclick=\"fn(&#39;\\u0027) ; alert(1)\\u002f\\u002f&#39;)\">" || Template.parse("<button onclick=\"fn('{{ x }}')\">")?.render(with_str("a'b"))?.as_str() == "<button onclick=\"fn('a\\u0027b')\">"
+    assert_disallowed("<button onclick={{ x }}>")?
+    assert_disallowed("<button onclick=\"fn(&{{ x }})\">")?
+
+    // Regex literal and comments rejected; division works.
+    assert_disallowed("<script>const r = /{{ x }}/;</script>")?
+    assert_disallowed("<script>/* {{ x }} */</script>")?
+    assert_disallowed("<script>// {{ x }}\n</script>")?
+    let nb: Data.Builder = Data.builder()
+    nb.set_json("x", 2i64)?
+    assert Template.parse("<script>const r = a / {{ x }};</script>")?.render(nb.finish())?.as_str() == "<script>const r = a / 2;</script>"
+    // Script data escaped (`<!--`) rejects interpolation on following lines.
+    assert_disallowed("<script><!--\nconst x = {{ x }};\n//--></script>")?
+}
+
+test "disallowed structural contexts and foreign SVG/MathML" {
+    assert_disallowed("<{{ x }}>")?
+    assert_disallowed("<div{{ x }}>")?
+    assert_disallowed("</{{ x }}>")?
+    assert_disallowed("<!-- {{ x }} -->")?
+    assert_disallowed("<!DOCTYPE {{ x }}>")?
+    assert_disallowed("<plaintext>{{ x }}")?
+    assert_disallowed("<iframe>{{ x }}</iframe>")?
+    assert_disallowed("<xmp>{{ x }}</xmp>")?
+    assert_disallowed("<svg><script>{{ x }}</script></svg>")?
+    assert_disallowed("<svg><style>{{ x }}</style></svg>")?
+    assert_disallowed("<math><script>{{ x }}</script></math>")?
+    assert_disallowed("<svg><set attributeName=\"href\" to=\"{{ x }}\"/></svg>")?
+    assert_disallowed("<svg><![CDATA[{{ x }}]]></svg>")?
+    // Safe SVG quoted attribute and xlink:href filtering still work.
+    assert Template.parse("<svg viewBox=\"0 0 {{ x }} 10\"></svg>")?.render(with_str("20"))?.as_str() == "<svg viewBox=\"0 0 20 10\"></svg>"
+    assert Template.parse("<svg><a xlink:href=\"{{ x }}\"></a></svg>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<svg><a xlink:href=\"#ZgotmplZ\"></a></svg>"
+}
+
+test "branch and loop confluence rejection" {
+    assert_ambiguous("{% if c %}<div a=\"{% endif %}{{ x }}")?
+    assert_ambiguous("{% if c %}<script>{% else %}<div>{% endif %}")?
+    assert_ambiguous("<a {% if c %}href{% else %}title{% endif %}={{ x }}>")?
+    assert_ambiguous("<div {% if c %}on{% else %}in{% endif %}click=\"{{ x }}\">")?
+    assert_ambiguous("<a href=\"/p{% if c %}?q=1{% endif %}{{ x }}\">")?
+    assert_ambiguous("{% for x in xs %}<div a=\"{% endfor %}")?
+    assert_ambiguous("{% for x in xs %}<p>{% else %}<div a=\"{% endfor %}")?
+    // Matching JS branches with regex/div ambiguity caught only when `/` follows.
+    assert_ambiguous("<script>{% if c %}foo(){% endif %} /x/</script>")?
+    // Matching branches succeed.
+    let ok_t: Template = Template.parse("<a href=\"{% if c %}/a{% else %}/b{% endif %}\">ok</a>")?
+    let _ = ok_t
+}
+
+test "safe filter is absent and rejected at parse time" {
+    let rejected: bool = try {
+        let _ = Template.parse("{% if false %}{{ x | safe }}{% endif %}")?
+        false
+    } catch {
+        TemplateError.UnknownFilter { name: "safe", .. } => true,
+        e => fail e,
+    }
+    assert rejected
+}
+
+test "regression: unquoted attr end-of-branch, root-relative slash, and invalid JSON number" {
+    // Report 2 P0-01: unquoted attr at end of `if` branch followed by `{{ b }}` rejected (never emits `""type`).
+    assert_disallowed("<script data-k={% if flag %}{{ a }}{% else %}{{ c }}{% endif %}{{ b }} src=\"{{ url }}\" type=\"text/plain\"></script>")?
+    assert_disallowed("<input type=\"checkbox\" value={% if flag %}{{ a }}{% else %}{{ c }}{% endif %}{{ b }}>")?
+    // Safe suffix after `if` branch emits nothing on empty (never `""`).
+    let ub: Data.Builder = Data.builder()
+    ub.set_json("flag", true)?
+    ub.set_json("a", "")?
+    ub.set_json("c", "x")?
+    assert Template.parse("<div id={% if flag %}{{ a }}{% else %}{{ c }}{% endif %}suf>")?.render(ub.finish())?.as_str() == "<div id=suf>"
+    // Include at end of unquoted attr rejected.
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("frag.html", "{{ a }}")?
+    tb.add("main.html", "<script data-k={% include 'frag.html' %}{{ b }} type=\"text/plain\"></script>")?
+    let inc_rejected: bool = try { let _ = tb.seal()?; false } catch { TemplateError.DisallowedContext { .. } => true, e => fail e }
+    assert inc_rejected
+
+    // Report 3 P0-5: root-relative `/{{ path }}` blocks protocol-relative `//evil.example`.
+    assert Template.parse("<script src=\"/{{ x }}\"></script>")?.render(with_str("/evil.example/p.js"))?.as_str() == "<script src=\"/%2Fevil.example/p.js\"></script>"
+    assert Template.parse("<script src=\"/{{ x }}\"></script>")?.render(with_str("app/main.js"))?.as_str() == "<script src=\"/app/main.js\"></script>"
+    // `{{ a }}/{{ b }}` with empty `a` also prevents `//evil.example`.
+    let ab: Data.Builder = Data.builder()
+    ab.set_json("a", "")?
+    ab.set_json("b", "/evil.example/p.js")?
+    assert Template.parse("<a href=\"{{ a }}/{{ b }}\">")?.render(ab.finish())?.as_str() == "<a href=\"/%2Fevil.example/p.js\">"
+
+    // Report 3 P0-4: malformed `std.json.Number.text` rejected with `BadJson` (never executed or leaked).
+    let bad_num: Data = with_x(.Json { value: .Number { value: std.json.Number { text: "(alert(1),0)" } } })
+    let bad_err: str = try {
+        let _ = Template.parse("<script>const n = {{ x }};</script>")?.render(bad_num)?
+        ""
+    } catch {
+        e => {
+            assert e is .BadJson { .. }
+            e.format()
+        },
+    }
+    assert !bad_err.is_empty() && !bad_err.contains("alert")
+
+    // Report 3 P1-1: `__proto__` uses computed property in JS, plain key in JSON script.
+    let pb: Data.Builder = Data.builder()
+    pb.set_value("x", std.json.Value.parse("{\"__proto__\":{\"admin\":true}}")?)
+    let pd: Data = pb.finish()
+    let js_out: str = Template.parse("<script>const c = {{ x }};</script>")?.render(pd)?.into_str()
+    assert js_out.contains("[\"__proto__\"]:")
+    let json_out: str = Template.parse("<script type=\"application/json\">{{ x }}</script>")?.render(pd)?.into_str()
+    assert json_out.contains("\"__proto__\":")
+    assert !json_out.contains("[\"__proto__\"]")
+}
+
+test "regression: WHATWG script-data, parser differentials, foreign HTML integration points" {
+    // AM2-1: `if (true) /'/.test("")` treats `/` as regex, NOT division!
+    let if_re: str = Template.parse("<script>if (true) /'/.test(\"\"); const v = {{ x }}; // '\n</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert if_re.contains("const v = \"alert(1)\";")
+    // Contextual `of` before `/` fails AmbiguousContext.
+    assert_ambiguous("<script>const n = of / \"a/\".length; const v = {{ x }};</script>")?
+    // `}` before `/` fails AmbiguousContext.
+    assert_ambiguous("<script>if (a) {} /x/</script>")?
+
+    // AM2-2: Hashbang comment and Annex B `<!--` in onclick.
+    let hb: str = Template.parse("<script>#! /*\nconst m = '*/';\nconst v = {{ x }}; // '\n</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert hb.contains("const v = \"alert(1)\";")
+    let oc: str = Template.parse("<button onclick=\"&lt;!-- /*\nconst m = '*/';\nconst v = {{ x }}; // '\n\">Click</button>")?.render(with_str("alert(1)"))?.into_str()
+    assert oc.contains("const v = &quot;alert(1)&quot;;")
+
+    // AM2-3: Long leading-zero numeric entity (>40 bytes) before `{{ x }}` rejected.
+    assert_disallowed("<button onclick=\"let s='&#000000000000000000000000000000000000000000000000{{ x }}'\">x</button>")?
+
+    // AM2-4: `<!-- <script> </script>` inside JS comment keeps script open.
+    assert_disallowed("<script>// <!--<script></script>\n{{ x }}\n// --><script>\n</script>")?
+
+    // AM2-5 / AM3-4: JSON script tracks script-data escaped state and rewrites `<` in strings.
+    let jsc: str = Template.parse("<script type=\"application/json\">\"<!--<script>\"</script><p>{{ x }}</p>")?.render(with_str("<b>1</b>"))?.into_str()
+    assert jsc.contains("\\u003c!--\\u003cscript>")
+    assert jsc.ends_with("<p>&lt;b&gt;1&lt;/b&gt;</p>")
+
+    // AM3-5: Overlapping `<!-->` immediately exits script-data escaped state.
+    let ov: str = Template.parse("<script>let s=\"<!--><script>\";0</script>/<img src=data:, onerror=\"/*</script>*/{{ x }}\">")?.render(with_str("alert(1)"))?.into_str()
+    assert ov.contains("/*</script>*/(&quot;alert(1)&quot;)")
+
+    // AM3-1: `<![CDATA[` in HTML namespace is a bogus comment ending at first `>`.
+    let cd: str = Template.parse("<![CDATA[><script>/*]]>*/{{ x }}</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert cd.contains("/*]]>*/(\"alert(1)\")")
+
+    // AM3-2: Quoted end-tag attributes do not prematurely close at `>` inside quotes.
+    let et: str = Template.parse("</div x=\"><textarea>\"><script>/*</textarea>*/{{ x }}</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert et.contains("/*</textarea>*/(\"alert(1)\")")
+
+    // AM3-3: Valueless first `type` on `<script>` stays classic JS.
+    let vt: str = Template.parse("<script type type=\"application/json\">/*\"*/{{ x }}/*\"*/</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert vt.contains("/*\"*/(\"alert(1)\")/*\"*/")
+
+    // AM3-6: Earlier CSS rewrite does not suppress `</sty{{ x }}` prefix check.
+    assert_disallowed("<style>p{content:\"</b>\";background:url(\"/img/</sty{{ x }}><script>\")}</style>")?
+
+    // AM2-6 & AM3-7: SVG `<foreignObject>` and markup inside SVG `<title>` are rejected fail-closed.
+    assert_disallowed("<svg><foreignObject><script/>{{ x }}</script></foreignObject></svg>")?
+    assert_disallowed("<svg><title><script>/*</title></svg>*/{{ x }}</script>")?
+
+    // AM2-7: SVG `<script>` with CDATA containing `</script>` does not exit foreign script.
+    assert_disallowed("<svg><script><![CDATA[// </script>\n{{ x }}\n// <script>]]></script></svg>")?
+
+    // Report 2 P1-01: partial raw end tag not cleared across `if`.
+    assert_disallowed("<textarea></textarea{% if flag %}{{ x }}{% endif %}></textarea>")?
+
+    // Report 2 P1-03: meta refresh reverse attribute order rejects blocked scheme identically.
+    assert_disallowed("<meta content=\"0;url=javascript:{{ x }}\" http-equiv=\"refresh\">")?
+
+    // Report 2 P1-04: `<svg></svg>` inside `if`/`for` preserves canonical context (no spurious AmbiguousContext).
+    let sb: Data.Builder = Data.builder()
+    sb.set_json("show", true)?
+    sb.set_json("x", "ok")?
+    assert Template.parse("{% if show %}<svg></svg>{% endif %}{{ x }}")?.render(sb.finish())?.as_str() == "<svg></svg>ok"
+}
+
+test "regression: srcset descriptors, SafeUrl commas, meta-refresh semicolons, exact decimals, composite eq" {
+    // Report 3 P1-3 & P1-4: 0w rejected, 1e2x accepted, parens-wrapped comma doesn't split candidate.
+    assert Template.parse("<img srcset=\"{{ x }}\">")?.render(with_str("a.png 0w, b.png 000w, c.png 1e2x"))?.as_str() == "<img srcset=\"#ZgotmplZ, #ZgotmplZ, c.png 1e2x\">"
+    assert Template.parse("<img srcset=\"{{ x }}\">")?.render(with_str("a.png (bad, https://evil.test/p.png 2x, end)"))?.as_str() == "<img srcset=\"#ZgotmplZ\">"
+    // Report 3 P1-5: SafeUrl data URI comma preserved in srcset; trailing comma encoded; `;` preserved in meta-refresh/CSS URL.
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_x(.Url { value: SafeUrl.raw_trusted("data:image/png;base64,AAAA") }))?.as_str() == "<img srcset=\"data:image/png;base64,AAAA 1x\">"
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_x(.Url { value: SafeUrl.raw_trusted("https://a.com/1.png,") }))?.as_str() == "<img srcset=\"https://a.com/1.png%2C 1x\">"
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_str("https://a.com/1.png,"))?.as_str() == "<img srcset=\"https://a.com/1.png%2C 1x\">"
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"0;url={{ x }}\">")?.render(with_x(.Url { value: SafeUrl.raw_trusted("https://a.com/x;y") }))?.as_str() == "<meta http-equiv=\"refresh\" content=\"0;url=https://a.com/x;y\">"
+    assert Template.parse("<style>p { background: url({{ x }}); }</style>")?.render(with_x(.Url { value: SafeUrl.raw_trusted("https://a.com/x;y") }))?.as_str() == "<style>p { background: url(https://a.com/x;y); }</style>"
+
+    // Report 3 P1-6: exact transitive decimal comparisons (no f64 precision loss).
+    let d: Data = Data.from_value(std.json.Value.parse("{\"a\":9007199254740992,\"b\":9007199254740992.0,\"c\":9007199254740993,\"u1\":9223372036854775808,\"u2\":9223372036854775809,\"l\":[1,2],\"ls\":[[1,2]],\"o\":{\"k\":1,\"m\":2}}")?)
+    assert Template.parse("{{ a == b }}/{{ b == c }}/{{ a == c }}/{{ u1 == u2 }}/{{ u1 < u2 }}")?.render(d)?.as_str() == "true/false/false/false/true"
+    // Report 3 P1-7: structural equality on lists and objects.
+    assert Template.parse("{{ l == l }}/{{ l != l }}/{{ l in ls }}/{{ o == o }}")?.render(d)?.as_str() == "true/false/true/true"
+    // Report 3 P2-1: len on SafeHtml counts scalars.
+    assert Template.parse("{{ x | len }}")?.render(with_x(.Html { value: SafeHtml.raw_trusted("abc") }))?.as_str() == "3"
+}
+
+test "regression: comment/block token coalescing, markup open prefix, JS comment split, long URL, SVG font breakout" {
+    // `{# #}` cannot split `</script>` or `</textarea>` past the analyzer.
+    let sc: str = Template.parse("<textarea></text{# #}area><script>{{ x }}</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert sc == "<textarea></textarea><script>(\"alert(1)\")</script>"
+    let sb: str = Template.parse("<script>const a = 1; // </scr{# #}ipt><p>{{ x }}</p>")?.render(with_str("<b>1</b>"))?.into_str()
+    assert sb == "<script>const a = 1; // </script><p>&lt;b&gt;1&lt;/b&gt;</p>"
+
+    // Partial `<!-` or `<!doc` before `if` is rejected so bogus comment cannot flip into real comment.
+    assert_disallowed("<!{% if c %}--x{% endif %}><script>{{ x }}</script>")?
+    assert_disallowed("<!-{% if c %}-x{% endif %}><script>{{ x }}</script>")?
+
+    // Branch ending with partial raw end tag is rejected.
+    assert_disallowed("<textarea>{% if c %}</text{% else %}</text{% endif %}area>{{ x }}</textarea>")?
+
+    // JS `/*` split across `if` is rejected as ambiguous context (not silently treated as division).
+    assert_ambiguous("<script>let a = 1 /{% if c %}* x {% endif %}*/{{ x }}</script>")?
+    assert_ambiguous("<script>/* {% if c %}*{% endif %}/{{ x }}</script>")?
+
+    // Long URL (> 4 KiB) with colon and space past byte 4096 is NOT corrupted by chunk boundary.
+    let long_url: str = "https://example.com/"
+    for _ in 0..420 { long_url.push("abcdefghij") }
+    long_url.push("/a:b c")
+    let lu_out: str = Template.parse("<a href=\"{{ x }}\">ok</a>")?.render(with_str(long_url))?.into_str()
+    assert !lu_out.contains("ZgotmplZ")
+    assert lu_out.ends_with("/a:b%20c\">ok</a>")
+
+    // `<svg><font color="red">` is rejected fail-closed inside foreign SVG content.
+    assert_disallowed("<svg><font color=\"red\"><script>{{ x }}</script></svg>")?
+}
+
+test "regression: Round-2 audit context & eval security fixes" {
+    // R2 P0-01 / R4 P0-01: include cannot exit mid tag-name or mid attr-name.
+    let b1: Templates.Builder = Templates.builder()
+    b1.add("head", "<script")?
+    b1.add("main", "{% include 'head' %}>{{ x }}</script>")?
+    assert try { let _ = b1.seal()?; false } catch { TemplateError.AmbiguousContext { .. } => true, e => fail e }
+
+    let b2: Templates.Builder = Templates.builder()
+    b2.add("pre", "on")?
+    b2.add("main", "<button {% include 'pre' %}click=\"{{ x }}\">ok</button>")?
+    assert try { let _ = b2.seal()?; false } catch { TemplateError.AmbiguousContext { .. } => true, e => fail e }
+
+    // R2 P0-02 / R4 P0-07: invalid `</ ` end-tag opener enters bogus comment, ends at first `>`.
+    let inv_et: str = Template.parse("</ x=\"><script>/*\">*/{{ x }}</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert inv_et.contains("\"alert(1)\"")
+
+    // R2 P0-03 / R4 P0-05: include cannot split HTML entity inside active attribute.
+    let b3: Templates.Builder = Templates.builder()
+    b3.add("ent", "quot;")?
+    b3.add("main", "<button onclick=\"&{% include 'ent' %}ok&quot;;{{ x }};\">ok</button>")?
+    assert try { let _ = b3.seal()?; false } catch { TemplateError.DisallowedContext { .. } => true, e => fail e }
+
+    // R2 P0-04 / R4 P0-03: literal `:` after dynamic URL prefix rejected even without trailing output.
+    assert_disallowed("<a href=\"java{{ x }}:alert(1)\">x</a>")?
+    assert_disallowed("<a href=\"{{ x }}:alert(1)\">x</a>")?
+
+    // R4 P0-04: literal `/` after possibly empty root-relative dynamic segment rejected.
+    assert_disallowed("<script src=\"/{{ dir }}/{{ file }}\"></script>")?
+    // Non-empty static prefix before dynamic segment still works.
+    assert Template.parse("<a href=\"/users/{{ x }}/profile\">x</a>")?.render(with_str("alice"))?.as_str() == "<a href=\"/users/alice/profile\">x</a>"
+
+    // R2 P1-08: tab after `/` preserves root-relative slash guard.
+    assert Template.parse("<a href=\"/&#9;{{ x }}\">x</a>")?.render(with_str("/evil.example/p"))?.as_str() == "<a href=\"/&#9;%2Fevil.example/p\">x</a>"
+
+    // R2 P0-05..P0-11: fail-closed foreign SVG/MathML checks.
+    assert_disallowed("<svg><desc><![CDATA[></desc>]]><script/>{{ x }}</script></desc></svg>")?
+    assert_disallowed("<svg></p><script/>{{ x }}</script></svg>")?
+    assert_disallowed("<svg></br><script/>{{ x }}</script></svg>")?
+    assert_disallowed("<svg><math><desc><script/>{{ x }}</script></desc></math></svg>")?
+    assert_disallowed("<svg><desc><desc></desc><script/>{{ x }}</script></desc></svg>")?
+    assert_disallowed("<math><mtext><mglyph><textarea><img src=\"data:,\" onerror=\"{{ x }}\"></textarea></mglyph></mtext></math>")?
+    assert_disallowed("<math><annotation-xml><title><p><script>//</title></annotation-xml></math>\n{{ x }}</script>")?
+    assert_disallowed("<svg><script><style></style>{{ x }}</script></svg>")?
+    assert_disallowed("<div><svg></div><script/>{{ x }}</script>")?
+    // Text-only SVG <title> still works cleanly and escapes interpolation.
+    assert Template.parse("<svg><title>{{ x }}</title><path d=\"M0 0\"/></svg>")?.render(with_str("<b>hi</b>"))?.as_str() == "<svg><title>&lt;b&gt;hi&lt;/b&gt;</title><path d=\"M0 0\"/></svg>"
+
+    // R2 P0-12 / R4 P0-02: `${{ a }}{ {{ x }} }` rewrites trailing `$` to `\u0024` in `<script>`.
+    let tb: Data.Builder = Data.builder()
+    tb.set_json("a", "")?
+    tb.set_json("x", "alert(1)")?
+    let tl_out: str = Template.parse("<script>const s=`$${{ a }}{ {{ x }} }`;</script>")?.render(tb.finish())?.into_str()
+    assert tl_out == "<script>const s=`\\u0024{ alert(1) }`;</script>"
+    assert !tl_out.contains("$${")
+
+    // R2 P0-13: `js_at_start` not collapsed across `if` (prevents `#!` differential).
+    assert_ambiguous("<script>{% if pad %}\n{% endif %}#!`\n{{ x }}//`</script>")?
+
+    // R2 P0-14: lone `/` across include rejected.
+    let b4: Templates.Builder = Templates.builder()
+    b4.add("tail", "/`\n")?
+    b4.add("main", "<script>/{% include 'tail' %}{{ x }}//`</script>")?
+    assert try { let _ = b4.seal()?; false } catch { TemplateError.AmbiguousContext { .. } => true, e => fail e }
+
+    // R2 P0-15: JS identifier split across `if` rejected.
+    assert_ambiguous("<script>i{% if flag %}f{% else %}f{% endif %}(true) /\"/;{{ x }}//\"</script>")?
+    assert_ambiguous("<script>{% if flag %}i{% else %}i{% endif %}f(true) /\"/;{{ x }}//\"</script>")?
+
+    // R2 P0-16: whitespace after `.` preserves property-access context.
+    let dot_out: str = Template.parse("<script>let o={if:()=>1};o. if()/1/*`*/;{{ x }}//`</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert dot_out.contains("\"alert(1)\"")
+
+    // R2 P0-17 / R4 P0-06: non-ASCII JS identifier and line-separator U+2028 before `/` fail AmbiguousContext (ASI monotonicity).
+    assert_ambiguous("<script>let π=1;π/1/*`*/;{{ x }}//`</script>")?
+    assert_ambiguous("<script>1\u{2028}/1/*`*/;{{ x }}//`</script>")?
+
+    // R2 P0-18: JS paren depth > 255 fails TooDeep instead of saturating.
+    let deep_p: str = "<script>if("
+    for _ in 0..260 { deep_p.push("(") }
+    deep_p.push("1")
+    for _ in 0..261 { deep_p.push(")") }
+    deep_p.push("</script>")
+    assert try { let _ = Template.parse(deep_p)?; false } catch { TemplateError.TooDeep { cap: 255u64, .. } => true, e => fail e }
+
+    // R2 P1-09: deferred meta-refresh across `if` rejected.
+    assert_disallowed("<meta content=\"{{ x }}\"{% if b %}><meta content=\"{{ y }}\"{% endif %} http-equiv=\"refresh\">")?
+
+    // R2 P1-10: oversized `<meta http-equiv>` descriptor (> 256 bytes) rejected instead of truncated.
+    let equiv: str = "<meta http-equiv=\"&#"
+    for _ in 0..260 { equiv.push("0") }
+    equiv.push("114;efresh\" content=\"0;url=javascript:{{ x }}\">")
+    assert_disallowed(equiv)?
+
+    // R2 P1-11: CSS escaped `u\72l(` and split `u{% include %}` recognize/reject URL context.
+    assert_disallowed("<style>a{background:u\\72l(\"javascript:{{ x }}\")}</style>")?
+    let b5: Templates.Builder = Templates.builder()
+    b5.add("tail", "rl(")?
+    b5.add("main", "<style>a{background:u{% include 'tail' %}\"javascript:{{ x }}\")}</style>")?
+    assert try { let _ = b5.seal()?; false } catch { TemplateError.AmbiguousContext { .. } => true, e => fail e }
+
+    // R2 P1-01: nested loops with `js_ctx` widening complete rapidly via memoization (no 2^n blowup).
+    let nl: str = "'<s';"
+    for i in 0..20 {
+        let nm: str = "v"
+        std.text.push_u64(mut nm, i)
+        let wrap: str = "{% for "
+        wrap.push(nm)
+        wrap.push(" in xs %};")
+        wrap.push(nl)
+        wrap.push(";''{% endfor %}")
+        nl = wrap
+    }
+    let nl_src: str = "<script>;"
+    nl_src.push(nl)
+    nl_src.push("</script>")
+    let _ = Template.parse(nl_src)?
+
+    // R2 P1-07: canonical `scheme` across `if` and after raw `<style>` close.
+    let _ = Template.parse("<a href=\"{% if secure %}https:{% else %}http:{% endif %}//example.test/\">ok</a>")?
+    let _ = Template.parse("{% if enabled %}<style>url(x</style>{% endif %}<p>{{ x }}</p>")?
+
+    // EVAL-02: meta-refresh closing quote stops at first matching quote and rejects trailing junk.
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"{{ x }}\">")?.render(with_str("0;url='https://good.test'@evil.test/"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"ZgotmplZ\">"
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"{{ x }}\">")?.render(with_str("0;url='https://good.test'"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"0;url=https://good.test\">"
+
+    // EVAL-03: dynamic string index in strict_vars emits `<index>`, never runtime secret.
+    let sb: Data.Builder = Data.builder()
+    sb.set_value("obj", std.json.Value.parse("{}")?)
+    sb.set_json("secret", "sk_live_NEVER_LEAK")?
+    let t_idx: Templates.Builder = Templates.builder()
+    t_idx.add("m", "{{ obj[secret] }}")?
+    let ts_idx: Templates = t_idx.seal()?
+    let err_str: str = try {
+        let _ = ts_idx.render_with("m", sb.finish(), RenderOptions { strict_vars: true })?
+        ""
+    } catch {
+        e => {
+            assert e is .UndefinedVar { name: "<index>", .. }
+            e.format()
+        },
+    }
+    assert !err_str.contains("NEVER_LEAK")
+
+    // EVAL-04: speculative non-ident base `(a or a)[...]` does not re-evaluate exponentially.
+    let exp_e: str = "k"
+    for _ in 0..24 {
+        let next_e: str = "(a or a)["
+        next_e.push(exp_e)
+        next_e.push("]")
+        exp_e = next_e
+    }
+    let exp_src: str = "{{ "
+    exp_src.push(exp_e)
+    exp_src.push(" }}")
+    let ed: Data = Data.from_value(std.json.Value.parse("{\"a\":{\"x\":\"x\"},\"k\":\"x\"}")?)
+    assert Template.parse(exp_src)?.render(ed)?.as_str() == "x"
+
+    // EVAL-06 & EVAL-07: asymmetric zero comparison and exact arbitrary-length exponents.
+    let nd: Data = Data.from_value(std.json.Value.parse("{\"z\":0,\"nz\":-0,\"s\":0.01,\"n\":-0.01,\"e1\":1e1000000000000,\"e2\":1e10000000000000,\"e3\":1e9999999999999}")?)
+    assert Template.parse("{{ z < s }}/{{ s > z }}/{{ z == nz }}/{{ n < z }}/{{ e1 == e2 }}/{{ e1 < e2 }}/{{ e3 < e2 }}")?.render(nd)?.as_str() == "true/true/true/true/false/true/true"
+
+    // EVAL-08: equality depth exhaustion fails `TooDeep` instead of returning `false`.
+    let dd: Data = Data.from_value(std.json.Value.parse("{\"a\":[[1]]}")?)
+    let t_eq: Templates.Builder = Templates.builder()
+    t_eq.add("m", "{{ a == a }}")?
+    let ts_eq: Templates = t_eq.seal()?
+    assert try {
+        let _ = ts_eq.render_with("m", dd, RenderOptions { max_data_depth: 1u64 })?
+        false
+    } catch { TemplateError.TooDeep { .. } => true, e => fail e }
+
+    // EVAL-12: huge object serialization rejected against scratch budget before allocating.
+    let big_entries: Vec<(str, Data)> = []
+    for _ in 0..2000 { big_entries.push(("k", .Json { value: .Null })) }
+    let ob: Data.Builder = Data.builder()
+    ob.set("obj", .Object { entries: big_entries })
+    let t_obj: Templates.Builder = Templates.builder()
+    t_obj.add("m", "<script>let x={{ obj }};</script>")?
+    let ts_obj: Templates = t_obj.seal()?
+    assert try {
+        let _ = ts_obj.render_with("m", ob.finish(), RenderOptions { max_output_bytes: 64u64 })?
+        false
+    } catch { TemplateError.OutputTooLarge { .. } => true, e => fail e }
+
+    // PARSE-02: left-trim does not cross comment or raw-block boundary.
+    let empty: Data = Data.builder().finish()
+    assert Template.parse("A {# c #}{{- 'B' }}")?.render(empty)?.as_str() == "A B"
+    assert Template.parse("{% raw %}A {% endraw %}{#- c #}B")?.render(empty)?.as_str() == "A B"
+
+    // NAME-01: overlong template/include/extends names rejected without cloning into error.
+    let huge_name: str = ""
+    for _ in 0..2000 { huge_name.push("N") }
+    let nb: Templates.Builder = Templates.builder()
+    let over_err: bool = try { nb.add(huge_name, "")?; false } catch { TemplateError.Syntax { template: "<overlong template name>", .. } => true, e => fail e }
+    assert over_err
+    let inc_over: str = "{% include '"
+    inc_over.push(huge_name)
+    inc_over.push("' %}")
+    assert try { nb.add("ok", inc_over)?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+    assert try { let _ = ts_eq.render(huge_name, empty)?; false } catch { TemplateError.UnknownTemplate { name: "<overlong template name>", .. } => true, e => fail e }
+}
+
+test "regression: Round-3 audit context & eval security fixes" {
+    // R3-P0-01 / XSS-03: non-ASCII identifier prefix, Unicode escapes, and private idents cannot reclassify ASCII suffix as keyword.
+    assert_ambiguous("<script>let πreturn=1;πreturn/\"/\";{{ x }}(1)//\"</script>")?
+    assert_ambiguous("<script>let x=\\u0061return/\"/\";{{ x }}(1)//\"</script>")?
+    assert_ambiguous("<script>let x=\\u{61}return/\"/\";{{ x }}(1)//\"</script>")?
+    assert_ambiguous("<script>class C{ #return=1;m(){return this.#return/\"/\";{{ x }}(1)//\"}}</script>")?
+
+    // R3-P0-02: numeric literal stops before second dot (`1..return` keeps member-access dot).
+    let num_dot: str = Template.parse("<script>1.. return/\"/\";const r={{ x }}//\"</script>")?.render(with_str("alert"))?.into_str()
+    assert num_dot.contains("const r=\"alert\"")
+    assert_disallowed("<script>1.. return/\"/\";{{ x }}(1)//\"</script>")?
+    assert_ambiguous("<script>1return/\"/\";{{ x }}(1)//\"</script>")?
+    assert_ambiguous("<script>1.return/\"/\";{{ x }}(1)//\"</script>")?
+
+    // R3-P0-03 / XSS-01: spread operator `...` clears member-access flag.
+    let spread_out: str = Template.parse("<script>[...typeof /'/];const r={{ x }}//'</script>")?.render(with_str("alert"))?.into_str()
+    assert spread_out.contains("const r=\"alert\"")
+    assert_disallowed("<script>[...typeof /'/];{{ x }}(1)//'</script>")?
+
+    // R3-P0-04 / XSS-02: ASI after `debugger`, labeled `break`/`continue`, `extends`, and unmatched `)` fail closed.
+    assert_ambiguous("<script>debugger\n/'/;{{ x }}(1)//'</script>")?
+    assert_ambiguous("<script>foo:while(1){break foo\n/'/;}{{ x }}(1)//'</script>")?
+    assert_ambiguous("<script>foo:for(let i=0;i<1;i++){continue foo\n/'/;}{{ x }}(1)//'</script>")?
+    assert_ambiguous("<script>if(false){class C extends /\"/{}}let s=\"{{ x }}\";</script>")?
+
+    // R3-P0-05: `for await (...)` preserves conditional parenthesis marker.
+    let fa_out: str = Template.parse("<script>async function f(){for await (const a of []) /'/;const r={{ x }}//'\n} f()</script>")?.render(with_str("alert"))?.into_str()
+    assert fa_out.contains("const r=\"alert\"")
+
+    // R3-P0-06 / XSS-04: multiline block comment preserves line-start for Annex B `-->`.
+    let ml_out: str = Template.parse("<script>;/*\n*/--> `\nconst r={{ x }}//`</script>")?.render(with_str("alert"))?.into_str()
+    assert ml_out.contains("const r=\"alert\"")
+
+    // Proactive: `<script type="module">` does NOT treat `<!--` as a JS line comment (ES Annex B).
+    let mod_out: str = Template.parse("<script type=\"module\">let a=0,b=1;a<!--b;let t=\"-->\";/*\nlet s=`*/;const r={{ x }};//`</script>")?.render(with_str("alert"))?.into_str()
+    assert mod_out.contains("const r=\"alert\"")
+
+    // R3-P0-07 / XSS-05: HTML entity at structural exit rejected after unfinished JS token.
+    assert_ambiguous("<button onclick=\"{% if b %}i{% else %}i{% endif %}&#102;(true) /'/;{{ x }}(1)//'\">Go</button>")?
+    assert_ambiguous("<button onclick=\"{% if b %}0;/{% else %}1;/{% endif %}&#47;`\n{{ x }} //`\">Click</button>")?
+
+    // XSS-06: `<frameset>`/`<frame>` and unsafe elements inside `<select>` rejected.
+    assert_disallowed("<frameset><title><frame src=\"about:blank\" onload=\"{{ x }}\"></title></frameset>")?
+    assert_disallowed("<select><title><input onfocus=\"{{ x }}\" autofocus></title></select>")?
+    assert Template.parse("<select><option value=\"{{ x }}\">{{ x }}</option></select>")?.render(with_str("a&b"))?.as_str() == "<select><option value=\"a&amp;b\">a&amp;b</option></select>"
+
+    // R3-P1-02 / CSS-02 & R3-P1-03: CSS escape after dynamic URL prefix and hex-escape newline terminator.
+    assert_disallowed("<style>@import \"{{ x }}\\3a text/css,body\";</style>")?
+    assert_disallowed("<style>@import \"\\64\n{{ x }}:text/css,body\";</style>")?
+    assert_disallowed("<style>a{background:url(\"/{{ x }}\\2f evil\")}</style>")?
+
+    // R3-P1-04 / CSS-01: dynamic CSS identifier/function completion rejected; unit suffix stays allowed.
+    assert_disallowed("<style>@im{{ suffix }} \"{{ url }}\";</style>")?
+    assert_disallowed("<style>a{background:u{{ suffix }}(\"{{ url }}\")}</style>")?
+    assert_disallowed("<style>a{background:{{ pre }}rl(\"{{ url }}\")}</style>")?
+    assert_disallowed("<style>a{background:{{ pre }}(\"{{ url }}\")}</style>")?
+    assert Template.parse("<style>p { width: {{ x }}px; }</style>")?.render(with_str("12"))?.as_str() == "<style>p { width: 12px; }</style>"
+
+    // URL-02: CSS `image-set()` string URLs are scheme-filtered.
+    assert Template.parse("<style>body { background-image: image-set(\"{{ x }}\" 1x); }</style>")?.render(with_str("data:image/gif;base64,R0lG"))?.as_str() == "<style>body { background-image: image-set(\"#ZgotmplZ\" 1x); }</style>"
+    assert Template.parse("<style>body { background-image: -webkit-image-set(\"{{ x }}\" 1x); }</style>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<style>body { background-image: -webkit-image-set(\"#ZgotmplZ\" 1x); }</style>"
+
+    // R3-P1-05 / URL-01: meta-refresh root-relative prefix guards.
+    assert_disallowed("<meta http-equiv=\"refresh\" content=\"0;url=/{{ x }}/evil.test/\">")?
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"0;url=/{{ x }}\">")?.render(with_str("/evil.test"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"0;url=/%2Fevil.test\">"
+    assert_disallowed("<meta content=\"0;url=/{{ x }}/evil.test/\" http-equiv=\"refresh\">")?
+
+    // R3-P1-06: non-refresh `<meta>` does not fail refresh-only URL validation.
+    assert Template.parse("<meta name=\"description\" content=\"2026 {{ x }}: news\">")?.render(with_str("Security"))?.as_str() == "<meta name=\"description\" content=\"2026 Security: news\">"
+
+    // R3-P1-07 / FOREIGN-02: branch-local pending foreign start tag rejected.
+    assert_disallowed("<svg>{% if b %}<g {% else %}<a {% endif %}></a></svg>")?
+
+    // R3-P1-08 / FOREIGN-01: foreign tag name > 48 bytes rejected instead of truncated.
+    let p48: str = ""
+    for _ in 0..48 { p48.push("a") }
+    let long_ft: str = "<svg><"
+    long_ft.push(p48)
+    long_ft.push("x></")
+    long_ft.push(p48)
+    long_ft.push("y></svg>")
+    assert_disallowed(long_ft)?
+
+    // R3-P1-09: foreign depth limit accumulates across includes.
+    let fm: str = "<svg>"
+    for _ in 0..32 { fm.push("<g>") }
+    fm.push("{% include 'c' %}")
+    for _ in 0..32 { fm.push("</g>") }
+    fm.push("</svg>")
+    let fb: Templates.Builder = Templates.builder()
+    fb.add("c", "<g></g>")?
+    fb.add("m", fm)?
+    assert try { let _ = fb.seal()?; false } catch { TemplateError.TooDeep { cap: 32u64, .. } => true, e => fail e }
+
+    // R3-P1-01: 4096 text overrides complete cleanly in O(1) per insert.
+    let many_rw: str = "<script>`"
+    for _ in 0..512 { many_rw.push("$${{ x }}") }
+    many_rw.push("`</script>")
+    let _ = Template.parse(many_rw)?
+
+    // R3-01: whitespace-padded URL trimming is charged against work budget.
+    let pad_url: str = ""
+    for _ in 0..10000 { pad_url.push("                                ") }
+    pad_url.push("/")
+    let rows: Vec<Data> = []
+    for _ in 0..4 { rows.push(.Json { value: .Null }) }
+    let ub: Data.Builder = Data.builder()
+    ub.set("rows", .List { items: rows })
+    ub.set_json("s", pad_url)?
+    let tu_b: Templates.Builder = Templates.builder()
+    tu_b.add("m", "{% for r in rows %}<a href=\"{{ s }}\"></a>{% endfor %}")?
+    let tu: Templates = tu_b.seal()?
+    assert try {
+        let _ = tu.render_with("m", ub.finish(), RenderOptions { max_loop_iterations: 4u64, max_output_bytes: 1024u64 })?
+        false
+    } catch { TemplateError.TooManyIterations { .. } => true, e => fail e }
+
+    // R3-02: repeated large equal-length string equality is charged against work budget.
+    let big_a: str = ""
+    let big_b: str = ""
+    for _ in 0..10000 {
+        big_a.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        big_b.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+    let eqb: Data.Builder = Data.builder()
+    eqb.set_json("a", big_a)?
+    eqb.set_json("b", big_b)?
+    let teq_b: Templates.Builder = Templates.builder()
+    teq_b.add("m", "{{ a == b }}")?
+    let teq: Templates = teq_b.seal()?
+    assert try {
+        let _ = teq.render_with("m", eqb.finish(), RenderOptions { max_loop_iterations: 1u64, max_output_bytes: 64u64 })?
+        false
+    } catch { TemplateError.TooManyIterations { .. } => true, e => fail e }
+
+    // R3-04: two simultaneously live 4096-digit decimals exceed 4096-byte scratch budget.
+    let d4096: str = ""
+    for _ in 0..512 { d4096.push("11111111") }
+    let db: Data.Builder = Data.builder()
+    db.set_value("a", .Number { value: std.json.Number { text: d4096.clone() } })
+    db.set_value("b", .Number { value: std.json.Number { text: d4096 } })
+    assert try {
+        let _ = teq.render_with("m", db.finish(), RenderOptions { max_loop_iterations: 1u64, max_output_bytes: 64u64 })?
+        false
+    } catch { TemplateError.OutputTooLarge { .. } => true, e => fail e }
+
+    // R3-05: nested 16-key objects are charged against scratch budget across recursive equality.
+    let nested: Data = .Json { value: .Null }
+    for _ in 0..17 {
+        let es: Vec<(str, Data)> = []
+        es.push(("a", nested))
+        es.push(("b", .Json { value: .Null }))
+        es.push(("c", .Json { value: .Null }))
+        es.push(("d", .Json { value: .Null }))
+        es.push(("e", .Json { value: .Null }))
+        es.push(("f", .Json { value: .Null }))
+        es.push(("g", .Json { value: .Null }))
+        es.push(("h", .Json { value: .Null }))
+        es.push(("i", .Json { value: .Null }))
+        es.push(("j", .Json { value: .Null }))
+        es.push(("k", .Json { value: .Null }))
+        es.push(("l", .Json { value: .Null }))
+        es.push(("m", .Json { value: .Null }))
+        es.push(("n", .Json { value: .Null }))
+        es.push(("o", .Json { value: .Null }))
+        es.push(("p", .Json { value: .Null }))
+        nested = .Object { entries: es }
+    }
+    let nb16: Data.Builder = Data.builder()
+    nb16.set("a", nested.clone())
+    nb16.set("b", nested)
+    assert try {
+        let _ = teq.render_with("m", nb16.finish(), RenderOptions { max_data_depth: 32u64, max_loop_iterations: 100u64, max_output_bytes: 64u64 })?
+        false
+    } catch { TemplateError.OutputTooLarge { .. } => true, e => fail e }
+}
+
+test "regression: Round-4 audit context & eval security fixes" {
+    // R4-P0-01 / R4-01: ASI after uninitialized declaration or import/export string fails closed on `/`.
+    assert_ambiguous("<script>var a\n/\"/;{{ x }}//\"</script>")?
+    assert_ambiguous("<script>let a\n/\"/.test(\"{{ x }}\");//\"</script>")?
+    assert_ambiguous("<script type=\"module\">import \"x\"\n/\"/;{{ x }}//\"</script>")?
+    assert_ambiguous("<script>var a /*\n*/ /\"/;{{ x }}//\"</script>")?
+    assert_ambiguous("<script>var a // c\n/\"/;{{ x }}//\"</script>")?
+    // Same-line comment preserves DivOp.
+    assert Template.parse("<script>const r = a /* c */ / {{ x }};</script>")?.render(with_x(.Json { value: .Number { value: std.json.Number { text: "2" } } }))?.as_str() == "<script>const r = a /* c */ / 2;</script>"
+
+    // R4-02: serialized empty object cannot act as a block statement before `/`.
+    assert_ambiguous("<script>{{ a }} / \"/;{{ x }};//\";</script>")?
+
+    // R4-03: trailing JS token separator prevents `true` + `in` -> `truein`.
+    let tb3: Data.Builder = Data.builder()
+    tb3.set_value("a", .Bool { value: true })
+    tb3.set_json("x", ";alert(1);")?
+    let sep_out: str = Template.parse("<script>typeof {{ a }}in /\"/;console.log(\"{{ x }}\");//\"</script>")?.render(tb3.finish())?.into_str()
+    assert sep_out.contains("typeof true in")
+
+    // R4-P0-02: legacy octal literal stops before member-access `.` (`01. return`).
+    let oct_out: str = Template.parse("<script>01. return / \"/\";{{ x }}//\"</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert oct_out.contains("\"alert(1)\"")
+    assert_ambiguous("<script>01e2 / 1</script>")?
+    assert_ambiguous("<script>0_1 / 1</script>")?
+
+    // R4-P0-03: structural boundary splitting braced Unicode escape `\u` + `{61}` rejected.
+    let ub_inc: str = "<script>var areturn;\n{% if c %}\\u{% else %}\\u{% endif %}{61}return / \"/\";{{ x }}//\"</script>"
+    assert_disallowed(ub_inc)?
+
+    // R4-P0-04 / R4-04: event-handler attribute on `<script type="module">` uses classic Annex B rules.
+    let mod_ev: str = Template.parse("<script type=\"module\" onclick=\"<!-- `\n{{ x }}//`\"></script>")?.render(with_str("alert(1)"))?.into_str()
+    assert mod_ev.contains("&quot;alert(1)&quot;")
+
+    // R4-05: CSS hash token `#url(...)` does not trigger `url()` URL mode.
+    let hash_css: str = Template.parse("<style>body{--a:#url(/*)'*/);background:url(\"/{{ x }}\")}</style>")?.render(with_str("/attacker.test/p"))?.into_str()
+    assert hash_css.contains("url(\"/%2Fattacker.test/p\")")
+
+    // R4-06: unquoted CSS `url()` rejects unescaped quotes/parens (prevents empty interpolation flipping to quoted URL).
+    assert_disallowed("<style>body{background:url({{ a }}\")'\");background:url(\"/{{ x }}\")}</style>")?
+    assert_disallowed("<style>body{background:url({{ a }}   \"')'\")}</style>")?
+
+    // R4-P1-01: CSS dangling hex escape in identifier cannot be split across `if` before space.
+    assert_disallowed("<style>*{background-image:{% if c %}\\75{% else %}\\75{% endif %} rl(\"{{ x }}\")}</style>")?
+
+    // R4-P1-02: `{`, `}`, `;` inside `image-set(...)` rejected instead of resetting depth.
+    assert_disallowed("<style>*{--i:url(one.png);background-image:image-set(var(--i,{}), \"{{ x }}\" 2x);}</style>")?
+
+    // R4-P1-03: bare quoted meta-refresh URL enforces root-slash guard.
+    assert_disallowed("<meta http-equiv=\"refresh\" content=\"0;'/{{ x }}/evil.example'\">")?
+    assert Template.parse("<meta http-equiv=\"refresh\" content=\"0;'/{{ x }}'\">")?.render(with_str("/evil.example"))?.as_str() == "<meta http-equiv=\"refresh\" content=\"0;'/%2Fevil.example'\">"
+
+    // R4-07: meta-refresh partial scheme uses UrlNoColon so `web+` + `https://...` cannot form `web+https:`.
+    let mr_out: str = Template.parse("<meta http-equiv=\"refresh\" content=\"0;url=web+{{ x }}\">")?.render(with_str("https://attacker.test/"))?.into_str()
+    assert mr_out == "<meta http-equiv=\"refresh\" content=\"0;url=web+https%3A%2F%2Fattacker.test%2F\">"
+
+    // R4-P1-04: character-reference synthesis blocked in ordinary attributes, RCDATA, and HTML text.
+    assert_disallowed("<div title=\"&#{{ x }};\"></div>")?
+    assert_disallowed("<textarea>&#{{ x }};</textarea>")?
+    assert_disallowed("<p>&#{{ x }};</p>")?
+    assert_disallowed("<svg><title>&#{{ x }};</title></svg>")?
+    // Completed entities and bare spaced `&` remain allowed.
+    assert Template.parse("<p>A &amp; {{ x }} / B & C</p>")?.render(with_str("D"))?.as_str() == "<p>A &amp; D / B & C</p>"
+
+    // R4-P1-05: JS interpolation cannot extend `\0` / `\1` / `\x` / `\u` numeric escapes.
+    assert_disallowed("<script>document.title=\"\\0{{ x }}\"</script>")?
+    assert_disallowed("<script>document.title=\"\\1{{ x }}\"</script>")?
+    assert_disallowed("<script>document.title=\"\\x4{{ x }}\"</script>")?
+    assert_disallowed("<script>document.title=\"\\u00{{ x }}\"</script>")?
+    assert_disallowed("<script type=\"application/json\">{\"a\":\"\\u00{{ x }}\"}</script>")?
+    assert Template.parse("<script>document.title=\"\\x41{{ x }}\"</script>")?.render(with_str("B"))?.as_str() == "<script>document.title=\"\\x41B\"</script>"
+
+    // R4-P1-06 / R4-09: harmless `<s>` in tagged template is preserved; dangerous sequence in tagged template fails closed.
+    assert Template.parse("<script>window.result = String.raw`<s>`;</script>")?.render(with_str(""))?.as_str() == "<script>window.result = String.raw`<s>`;</script>"
+    assert_disallowed("<script>window.result = String.raw`<!--`;</script>")?
+    assert_disallowed("<script>window.result = String.raw`$${{ a }}{ {{ x }} }`;</script>")?
+
+    // R4-01 / R4-08 (eval): small-object `len` releases its scratch reservation on every iteration.
+    let xs820: Vec<Data> = []
+    for _ in 0..820 { xs820.push(.Json { value: .Null }) }
+    let lb: Data.Builder = Data.builder()
+    lb.set("xs", .List { items: xs820 })
+    let tlen_b: Templates.Builder = Templates.builder()
+    tlen_b.add("m", "{% for i in xs %}{{ loop | len }}{% endfor %}")?
+    let tlen: Templates = tlen_b.seal()?
+    let len_out: str = tlen.render_with("m", lb.finish(), RenderOptions { max_output_bytes: 4096u64, max_loop_iterations: 1024u64 })?.into_str()
+    assert len_out.len() == 820u64
+
+    // R4-03 (eval): JSON-number serialization validation charges number length against max_work.
+    let big_num: str = "0."
+    for _ in 0..8200 { big_num.push("00000000000000000000000000000000") }
+    let bnb: Data.Builder = Data.builder()
+    bnb.set_value("x", .Number { value: std.json.Number { text: big_num } })
+    let tjn_b: Templates.Builder = Templates.builder()
+    tjn_b.add("m", "<script type=\"application/json\">{{ x }}</script>")?
+    let tjn: Templates = tjn_b.seal()?
+    assert try {
+        let _ = tjn.render_with("m", bnb.finish(), RenderOptions { max_loop_iterations: 1024u64, max_output_bytes: 1_048_576u64 })?
+        false
+    } catch { TemplateError.TooManyIterations { .. } => true, e => fail e }
+}
+
+test "regression: Round-5 audit context & eval security fixes" {
+    // R5-P0-01: JS `<<` / `<<=` consumed atomically before Annex B `<!--`.
+    let shl_out: str = Template.parse("<script>\nlet a=1;1<<!--a; `-->\n`;{{ x }};//`\n</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert shl_out.contains("\"alert(1)\"")
+    let shl_ev: str = Template.parse("<button onclick=\"let a=1;1&lt;&lt;!--a; `-->\n`;{{ x }};//`\">x</button>")?.render(with_str("alert(1)"))?.into_str()
+    assert shl_ev.contains("&quot;alert(1)&quot;")
+
+    // R5-P0-02: CSS CDO (`<!--`) and CDC (`-->`) tokens consumed atomically; partial CDO rejected.
+    let cdo_out: str = Template.parse("<style>p{--x:<!--url(/*);content:\"*/\";background:url(/{{ x }})}</style>")?.render(with_str("/evil.test/a"))?.into_str()
+    assert cdo_out.contains("url(/%2Fevil.test/a)")
+    assert Template.parse("<style>p{--x:-->url(/*);content:\"*/\";background:url(/{{ x }})}</style>")?.render(with_str("/evil.test/a"))?.as_str().contains("url(/%2Fevil.test/a)")
+    assert_disallowed("<style>p{--x:<!-{{ x }}}</style>")?
+    assert_disallowed("<style>p{--x:<!{% if b %}--{% endif %}url(/*)}</style>")?
+    // Closed style attribute ending with `<` or `<!` does not leak `raw_end_prefix`.
+    assert Template.parse("<div style=\"--a:<!\">{{ x }}</div>")?.render(with_str("ok"))?.as_str() == "<div style=\"--a:<!\">ok</div>"
+
+    // R5-P0-03 / R5-02: CSS & JS escape ending in terminal CR fails closed across template boundary.
+    assert_disallowed("<p style='--s:\"\\&#13;{% if b %}&#10;{% else %}&#10;{% endif %}\";background:url(/{{ x }})'>t</p>")?
+    assert_disallowed("<style>body{background:url(\"\\\r{{ a }}\n\");background:url('/{{ b }}')}</style>")?
+    assert_disallowed("<style>body{content:\"\\64\r{{ a }}\n\"}</style>")?
+    assert_disallowed("<script>let s=\"\\\r{{ a }}\n\";</script>")?
+
+    // R5-01: dynamic `<meta charset>` and `<meta http-equiv="content-type" content>` rejected in both orders.
+    assert_disallowed("<meta charset=\"{{ enc }}\">")?
+    assert_disallowed("<meta charset={{ enc }}>")?
+    assert_disallowed("<meta http-equiv=\"content-type\" content=\"{{ x }}\">")?
+    assert_disallowed("<meta content=\"{{ x }}\" http-equiv=\"Content-Type\">")?
+    assert_disallowed("<svg><meta charset=\"{{ enc }}\"></svg>")?
+    // Static unquoted `<meta charset=utf-8>` remains allowed.
+    assert Template.parse("<meta charset=utf-8><p>{{ x }}</p>")?.render(with_str("hi"))?.as_str() == "<meta charset=utf-8><p>hi</p>"
+
+    // R5-03: trailing comma in `srcset` before interpolation/branch fails closed (require whitespace after `,`).
+    assert_disallowed("<img srcset=\"data:image/svg+xml,{{ x }}\">")?
+    assert_disallowed("<img srcset=\"/a.png,{% if b %} /b.png{% endif %}\">")?
+    assert_disallowed("<img srcset=\"/a.png,{% if b %} /b.png{% else %} /c.png{% endif %}\">")?
+    assert Template.parse("<img srcset=\"/a.png, {{ x }}\">")?.render(with_str("data:image/svg+xml,1"))?.as_str() == "<img srcset=\"/a.png, #ZgotmplZ\">"
+    assert Template.parse("<img srcset=\"/a.png,\">")?.render(with_str(""))?.as_str() == "<img srcset=\"/a.png,\">"
+    assert_disallowed("<img srcset=\"/a.png (1, {{ x }})\">")?
+
+    // R5-P1-01: `ping` (space-separated URL list) resets URL state per member and rejects unquoted interpolation.
+    assert Template.parse("<a href=\"/next\" ping=\"/audit /{{ x }}\">next</a>")?.render(with_str("/evil.test/collect"))?.as_str() == "<a href=\"/next\" ping=\"/audit /%2Fevil.test/collect\">next</a>"
+    assert_disallowed("<a href=\"/next\" ping=\"/audit /{{ x }}/collect\">next</a>")?
+    assert_disallowed("<a href=\"/next\" ping=\"/audit javascript:{{ x }}\">next</a>")?
+    assert_disallowed("<a href=\"/next\" ping={{ x }}>next</a>")?
+
+    // R5-P1-02: dynamic interpolation inside tagged JS template literal text is rejected; `${...}` allowed.
+    assert_disallowed("<script>const v = String.raw`{{ x }}`;</script>")?
+    let tag_expr: str = Template.parse("<script>const v = String.raw`$${ {{ x }} }`;</script>")?.render(with_str("ok"))?.into_str()
+    assert tag_expr.contains("\"ok\"")
+
+    // R5-EVAL-01: empty normalized `srcset` URL (`\u0001 2x`) does not promote descriptor `2x` to URL.
+    assert Template.parse("<img srcset=\"{{ x }}\">")?.render(with_str("\u{1} 2x"))?.as_str() == "<img srcset=\"#ZgotmplZ\">"
+    assert Template.parse("<img srcset=\"{{ x }}\">")?.render(with_str("\u{1}\u{2}"))?.as_str() == "<img srcset=\"#ZgotmplZ\">"
+
+    // R5-EVAL-02: mismatched `std.json.Value.Object` key/value lengths consistently use `min(keys, values)`.
+    let bad_keys: buf<str> = std.buf.new<str>()
+    bad_keys.push("admin")
+    let bad_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let empty_keys: buf<str> = std.buf.new<str>()
+    let empty_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let mb: Data.Builder = Data.builder()
+    mb.set_value("x", .Object { keys: bad_keys, values: bad_vals })
+    mb.set_value("y", .Object { keys: empty_keys, values: empty_vals })
+    mb.set_json("k", "admin")?
+    assert Template.parse("{{ x | len }}|{{ k in x }}|{{ x == y }}|{{ k in y }}|{% if x %}T{% else %}F{% endif %}")?.render(mb.finish())?.as_str() == "0|false|true|false|F"
+}
+
+test "regression: Round-6 audit context & eval security fixes" {
+    // R6-P0-01: atomic `<<` must not swallow the `<` of `</script>` in script-data state.
+    let lt_end: str = Template.parse("<script>1<</script><br/><img src=data:, onerror='{{ x }}'></script>")?.render(with_str("alert(1)"))?.into_str()
+    assert lt_end.contains("onerror='(&quot;alert(1)&quot;)'")
+    let lt_end2: str = Template.parse("<script>1<</script>/;<img src=\"data:,\" onerror=\"{{ x }}\"></script>")?.render(with_str("alert(1)"))?.into_str()
+    assert lt_end2.contains("onerror=\"(&quot;alert(1)&quot;)\"")
+    // Original `1<<!--` still consumed as `<<` + `!` + `--`.
+    let shl_keep: str = Template.parse("<script>\nlet a=1;1<<!--a; `-->\n`;{{ x }};//`\n</script>")?.render(with_str("alert(1)"))?.into_str()
+    assert shl_keep.contains("\"alert(1)\"")
+
+    // R6-P0-02: HTML newline preprocessing normalizes literal CR to LF before entity decoding (`\r&#10;` -> `\n\n`).
+    let cr_ent: str = Template.parse("<div id=t style=\"color:&quot;\\\r&#10;;background-image:url('{{ u }}')\"></div>")?.render({ let _ub: Data.Builder = Data.builder(); _ub.set_json("u", "data:,x")?; _ub.finish() })?.into_str()
+    assert cr_ent.contains("url('#ZgotmplZ')")
+    let cr_js: str = "<div onclick=\"let s='\\\r&#10;;';\"></div>"
+    assert_disallowed(cr_js)?
+
+    // R6-P0-03: literal NUL bytes in static templates are rejected fail-closed.
+    assert_disallowed("<style>p{--a:\u{0}url(/*)\"*/);background-image:url('{{ u }}')}</style><p>x</p>")?
+    assert_disallowed("<p>a\u{0}b</p>")?
+
+    // R6-P0-02 (red-team): `srcset` interpolation followed by suffix uses single-URL emission (no descriptor split).
+    let ssb: Data.Builder = Data.builder()
+    ssb.set_json("a", "x 1x")?
+    ssb.set_json("b", "")?
+    let ss_out: str = Template.parse("<img srcset=\"{{ a }}/,/{{ b }}/attacker.test/pixel\">")?.render(ssb.finish())?.into_str()
+    assert ss_out == "<img srcset=\"x%201x/,//attacker.test/pixel\">"
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_str(""))?.as_str() == "<img srcset=\"#ZgotmplZ 1x\">"
+    assert Template.parse("<img srcset=\"{{ x }} 1x\">")?.render(with_x(.Url { value: SafeUrl.raw_trusted("") }))?.as_str() == "<img srcset=\"#ZgotmplZ 1x\">"
+
+    // R6-P0-03 (red-team): `importmap` and `speculationrules` reject interpolation fail-closed; static stays allowed.
+    assert_disallowed("<script type=\"importmap\">{\"imports\":{\"m\":\"{{ x }}\"}}</script>")?
+    assert_disallowed("<script type=\"speculationrules\">{\"prefetch\":[{\"urls\":[\"{{ x }}\"]}]}</script>")?
+    assert Template.parse("<script type=\"importmap\">{\"imports\":{}}</script>")?.render(Data.builder().finish())?.as_str() == "<script type=\"importmap\">{\"imports\":{}}</script>"
+
+    // R6-P0-04 (red-team): static ES module specifier strings reject interpolation fail-closed.
+    assert_disallowed("<script type=\"module\">import \"{{ x }}\";</script>")?
+    assert_disallowed("<script type=\"module\">import m from \"{{ x }}\";</script>")?
+    assert_disallowed("<script type=\"module\">export { a } from '{{ x }}';</script>")?
+    assert_disallowed("<script type=\"module\">import\n\"{{ x }}\";</script>")?
+    // Ordinary strings after a static import remain allowed.
+    let mod_ok: str = Template.parse("<script type=\"module\">import \"./m.js\"; const s = \"{{ x }}\";</script>")?.render(with_str("hi"))?.into_str()
+    assert mod_ok == "<script type=\"module\">import \"./m.js\"; const s = \"hi\";</script>"
+
+    // R6-EVAL-01 & R6-EVAL-02 / P1-01: top-level untrusted objects and negative numbers are parenthesized in JSValue (not JSON).
+    let nb: Data.Builder = Data.builder()
+    nb.set_value("n", .Number { value: std.json.Number { text: "-3" } })
+    assert Template.parse("<script>const r = {{ n }} ** 2;</script>")?.render(nb.finish())?.as_str() == "<script>const r = (-3) ** 2;</script>"
+    let nb2: Data.Builder = Data.builder()
+    nb2.set_value("n", .Number { value: std.json.Number { text: "-3" } })
+    assert Template.parse("<script>const r = {{ n }}.toString();</script>")?.render(nb2.finish())?.as_str() == "<script>const r = (-3).toString();</script>"
+    let nb3: Data.Builder = Data.builder()
+    nb3.set_value("n", .Number { value: std.json.Number { text: "-3" } })
+    assert Template.parse("<script type=\"application/json\">{{ n }}</script>")?.render(nb3.finish())?.as_str() == "<script type=\"application/json\">-3</script>"
+    let ob: Data.Builder = Data.builder()
+    ob.set_value("o", std.json.Value.parse("{}")?)
+    assert Template.parse("<script>const o = {{ o }};</script>")?.render(ob.finish())?.as_str() == "<script>const o = ({});</script>"
+    let ob2: Data.Builder = Data.builder()
+    ob2.set_value("o", std.json.Value.parse("{}")?)
+    assert Template.parse("<script type=\"application/json\">{{ o }}</script>")?.render(ob2.finish())?.as_str() == "<script type=\"application/json\">{}</script>"
+
+    // R6-P1-02 (red-team): non-computed dynamic JS object keys rejected; computed syntax allowed.
+    assert_disallowed("<script>const o = { {{ k }}: {{ v }} };</script>")?
+    assert_disallowed("<script>const o = { a: 1, {{ k }}: {{ v }} };</script>")?
+    assert_disallowed("<script>const o = { \"{{ k }}\": {{ v }} };</script>")?
+    assert_disallowed("<script>const o = { '{{ k }}': {{ v }} };</script>")?
+    assert_disallowed("<script>const o = { {{ k }} /* c */ : {{ v }} };</script>")?
+    let kb: Data.Builder = Data.builder()
+    kb.set_json("k", "__proto__")?
+    kb.set_value("v", std.json.Value.parse("{\"admin\":true}")?)
+    let comp_out: str = Template.parse("<script>const o = { [{{ k }}]: {{ v }} };</script>")?.render(kb.finish())?.into_str()
+    assert comp_out == "<script>const o = { [\"__proto__\"]: ({\"admin\":true}) };</script>"
+    // Ternaries and array/call elements remain allowed.
+    let ab: Data.Builder = Data.builder()
+    ab.set_json("x", "a")?
+    ab.set_json("y", "b")?
+    assert Template.parse("<script>const arr = [\"{{ x }}\", \"{{ y }}\"]; const t = c ? {{ x }} : {{ y }};</script>")?.render(ab.finish())?.as_str() == "<script>const arr = [\"a\", \"b\"]; const t = c ? \"a\" : \"b\";</script>"
+}
+
+test "regression: Round-7 audit context & eval security fixes" {
+    // R7-P0-01: unquoted static ES module specifiers rejected; dynamic `import(...)` preserved.
+    assert_disallowed("<script type=\"module\">import {{ spec }};</script>")?
+    assert_disallowed("<script type=\"module\">import {} from {{ spec }};</script>")?
+    assert_disallowed("<script type=\"module\">export {} from {{ spec }};</script>")?
+    assert_disallowed("<script type=\"module\">import /* c */ {{ spec }};</script>")?
+    let dyn_imp: str = Template.parse("<script type=\"module\">import({{ spec }});</script>")?.render({ let _b: Data.Builder = Data.builder(); _b.set_json("spec", "./m.js")?; _b.finish() })?.into_str()
+    assert dyn_imp == "<script type=\"module\">import(\".\\u002fm.js\");</script>"
+
+    // R7-P0-02: `<col>` rejected fail-closed so `<template><col><textarea>` cannot desync HTML5 insertion mode.
+    assert_disallowed("<!doctype html><body><template><col><textarea></template><script>{{ x }}</script></textarea>")?
+    assert_disallowed("<col>")?
+
+    // R7-P1-01: non-computed object keys rejected across Unicode whitespace (U+00A0) and entity-encoded quotes.
+    assert_disallowed("<script>const o = { \"{{ k }}\"\u{A0}: {p:1} };</script>")?
+    assert_disallowed("<script>const o = { {{ k }}\u{A0}: {p:1} };</script>")?
+    assert_disallowed("<script>const o = { \"{{ k }}\" /* c */ : {p:1} };</script>")?
+    assert_disallowed("<script>const o = { \"{{ k }}\" // c\n : {p:1} };</script>")?
+    assert_disallowed("<button onclick=\"let o={ '{{ k }}&#39;:{p:1}};alert('p' in o)\">Go</button>")?
+    assert_disallowed("<button onclick=\"let o={ '{{ k }}'&#58;{p:1}}\">Go</button>")?
+    // Computed keys, array/call elements, and switch cases remain allowed (including branch/loop inside call arg).
+    let ab: Data.Builder = Data.builder()
+    ab.set_json("x", "hi")?
+    ab.set_json("b", true)?
+    assert Template.parse("<script>f(0, \"{% if b %}{{ x }}{% else %}y{% endif %}\");</script>")?.render(ab.finish())?.as_str() == "<script>f(0, \"hi\");</script>"
+
+    // R7-P1-02: many adjacent interpolations in a JS argument string finish in strictly linear O(n + m) seal time.
+    let big_tpl: str = "<script>f(0,\""
+    for _ in 0..512 { big_tpl.push("{{x}}") }
+    for _ in 0..256 { big_tpl.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    big_tpl.push("\");</script>")
+    let _ = Template.parse(big_tpl)?
+
+    // R7-EVAL-01: untrusted JS strings in directive-prologue positions cannot inject `"use strict"`.
+    let dir_val: str = Template.parse("<script>{{ x }};window.f=1;</script>")?.render(with_str("use strict"))?.into_str()
+    assert dir_val == "<script>(\"use strict\");window.f=1;</script>"
+    let dir_fn: str = Template.parse("<script>function f(){ {{ x }}; return this; }</script>")?.render(with_str("use strict"))?.into_str()
+    assert dir_fn == "<script>function f(){ (\"use strict\"); return this; }</script>"
+    let dir_semi: str = Template.parse("<script>\"a\";{{ x }};</script>")?.render(with_str("use strict"))?.into_str()
+    assert dir_semi == "<script>\"a\";(\"use strict\");</script>"
+    let dir_cmt: str = Template.parse("<script>/* c */{{ x }};</script>")?.render(with_str("use strict"))?.into_str()
+    assert dir_cmt == "<script>/* c */(\"use strict\");</script>"
+    let dir_html: str = Template.parse("<script>{{ x }};</script>")?.render(with_x(.Html { value: SafeHtml.raw_trusted("use strict") }))?.into_str()
+    assert dir_html == "<script>(\"use strict\");</script>"
+    let dir_str: str = Template.parse("<script>\"{{ x }}\";</script>")?.render(with_str("use strict"))?.into_str()
+    assert dir_str == "<script>\"\\u0075se strict\";</script>"
+    let dir_str2: str = Template.parse("<script>\"use {{ x }}\";</script>")?.render(with_str("strict"))?.into_str()
+    assert dir_str2 == "<script>\"use \\u0073trict\";</script>"
+    // Assignment RHS is not a directive prologue, so strings stay unparenthesized and unescaped.
+    assert Template.parse("<script>const s = {{ x }};</script>")?.render(with_str("use strict"))?.as_str() == "<script>const s = \"use strict\";</script>"
+
+    // R7-04: static `</script>` (and `\</script>`) inside JS/JSON strings inside `<script>` is rewritten to `\u003c/script>`.
+    let rw_js: str = Template.parse("<script>window.s=\"</script>{{ x }}\";</script>")?.render(with_str("hello"))?.into_str()
+    assert rw_js == "<script>window.s=\"\\u003c/script>hello\";</script>"
+    let rw_esc: str = Template.parse("<script>window.s=\"\\</script>{{ x }}\";</script>")?.render(with_str("hello"))?.into_str()
+    assert rw_esc == "<script>window.s=\"\\u003c/script>hello\";</script>"
+    let rw_json: str = Template.parse("<script type=\"application/json\">{\"a\":\"</script>{{ x }}\"}</script>")?.render(with_str("hello"))?.into_str()
+    assert rw_json == "<script type=\"application/json\">{\"a\":\"\\u003c/script>hello\"}</script>"
+    assert_disallowed("<script>String.raw`</script>`;</script>")?
+    assert_disallowed("<script>String.raw`\\</script>`;</script>")?
+}
+
+test "regression: Round-8 audit context & eval security fixes" {
+    // R8-P0-01: reserved-word namespace export (`break`/`continue`/`for`/`get`/`async`) still blocks static module specifier.
+    assert_disallowed("<script type=\"module\">export * as break from \"{{ spec }}\";</script>")?
+    assert_disallowed("<script type=\"module\">export * as break from {{ spec }};</script>")?
+    assert_disallowed("<script type=\"module\">export * as continue from \"{{ spec }}\";</script>")?
+    assert_disallowed("<script type=\"module\">export * as continue from {{ spec }};</script>")?
+    assert_disallowed("<script type=\"module\">export * as for from \"{{ spec }}\";</script>")?
+    assert_disallowed("<script type=\"module\">export * as get from \"{{ spec }}\";</script>")?
+    assert_disallowed("<script type=\"module\">export * as /* c */ break /* c */ from /* c */ \"{{ spec }}\";</script>")?
+
+    // R8-P0-01 (red-team): ambiguous JS expression/ASI boundary rejected for `.JsValue`.
+    assert_disallowed("<script>\nconst target = this\n{{ a }}\n{{ b }};\n</script>")?
+    assert_disallowed("<script>const target = this {{ a }};</script>")?
+    assert_disallowed("<script>const o = {}\n{{ a }};</script>")?
+    assert_disallowed("<script>f() {{ a }};</script>")?
+    assert_disallowed("<script>obj.{{ a }};</script>")?
+    // Explicit `;` or `(...)` or operator remains allowed.
+    let ok_b: Data.Builder = Data.builder()
+    ok_b.set_json("a", "ok")?
+    assert Template.parse("<script>const x = 1;\n{{ a }};</script>")?.render(ok_b.finish())?.as_str() == "<script>const x = 1;\n(\"ok\");</script>"
+
+    // R8-P0-02 (red-team): non-whitespace C0 control characters and DEL rejected in `srcset` and `ping`.
+    assert_disallowed("<img srcset=\"&#1; /,d{{ suffix }}:image/svg+xml,x\">")?
+    assert_disallowed("<img srcset=\"&#11; /,d{{ suffix }}:image/svg+xml,x\">")?
+    assert_disallowed("<img srcset=\"&#127; /,d{{ suffix }}:image/svg+xml,x\">")?
+    assert_disallowed("<a ping=\"&#1; /{{ x }}\">x</a>")?
+    // Standard HTML ASCII whitespace (tab/LF/FF/CR/space) remains allowed.
+    assert Template.parse("<img srcset=\"&#9;/{{ x }}\">")?.render(with_str("/evil.test"))?.as_str() == "<img srcset=\"&#9;/%2Fevil.test\">"
+
+    // R8-EVAL-01 / P1-01: empty/null/aggregate/non-ASCII interpolation in directive-prologue JS string breaks directive.
+    let emp_b: Data.Builder = Data.builder()
+    emp_b.set_json("x", "")?
+    let emp_out: str = Template.parse("<script>\"use s{{ x }}trict\";</script>")?.render(emp_b.finish())?.into_str()
+    assert emp_out == "<script>\"use s\\\ntrict\";</script>"
+    let null_b: Data.Builder = Data.builder()
+    null_b.set_value("x", .Null)
+    assert Template.parse("<script>\"use s{{ x }}trict\";</script>")?.render(null_b.finish())?.as_str() == "<script>\"use s\\\ntrict\";</script>"
+    let list_b: Data.Builder = Data.builder()
+    list_b.set("x", .List { items: [] })
+    assert Template.parse("<script>\"use s{{ x }}trict\";</script>")?.render(list_b.finish())?.as_str() == "<script>\"use s\\\ntrict\";</script>"
+    let utf_b: Data.Builder = Data.builder()
+    utf_b.set_json("x", "é")?
+    assert Template.parse("<script>\"use {{ x }}\";</script>")?.render(utf_b.finish())?.as_str() == "<script>\"use \\\né\";</script>"
+
+    // R8-P1-01 / P1-02: non-computed dynamic JS method, accessor, generator, and class-field keys rejected.
+    assert_disallowed("<script>const o = { \"{{ k }}\"() { return 7; } };</script>")?
+    assert_disallowed("<script>const o = { get \"{{ k }}\"() { return 7; } };</script>")?
+    assert_disallowed("<script>const o = { set \"{{ k }}\"(v) {} };</script>")?
+    assert_disallowed("<script>const o = { async \"{{ k }}\"() {} };</script>")?
+    assert_disallowed("<script>const o = { *\"{{ k }}\"() {} };</script>")?
+    assert_disallowed("<script>const o = { async *\"{{ k }}\"() {} };</script>")?
+    assert_disallowed("<script>const o = { {{ k }}() { return 7; } };</script>")?
+    assert_disallowed("<script>class C { static async *\"{{ k }}\"() {} }</script>")?
+    assert_disallowed("<script>class C { a = 1; \"{{ k }}\"() {} }</script>")?
+    assert_disallowed("<script>class C { a = 1\n\"{{ k }}\"() {} }</script>")?
+    assert_disallowed("<script>class C { a = 1\n\"{{ k }}\" = 1 }</script>")?
+    assert_disallowed("<script>class C { static \"{{ k }}\" = 1 }</script>")?
+    assert_disallowed("<script>class C { accessor \"{{ k }}\" = 1 }</script>")?
+    // Computed methods, equality checks, and ternaries remain allowed.
+    let mb: Data.Builder = Data.builder()
+    mb.set_json("k", "toString")?
+    mb.set_json("x", "a")?
+    assert Template.parse("<script>const o = { get [{{ k }}]() { return 1; }, async *[{{ k }}]() {} }; const eq = (\"{{ x }}\" == \"a\"); const t = c ? \"{{ x }}\" : \"b\";</script>")?.render(mb.finish())?.as_str().contains("get [\"toString\"]()")
+}
+
+test "regression: Round-9 audit context security fixes" {
+    // R9-P1-01 / R9-01: uninitialized dynamic JS class fields (including static and ASI-terminated) rejected.
+    assert_disallowed("<script>class C { \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C { \"{{ k }}\" }</script>")?
+    assert_disallowed("<script>class C { \"{{ k }}\"\n other() {} }</script>")?
+    assert_disallowed("<script>class C { static \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C { static \"{{ k }}\" }</script>")?
+    assert_disallowed("<script>class C { {{ k }}; }</script>")?
+    assert_disallowed("<script>class C { a = 1; \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C { a = 1\n \"{{ k }}\" }</script>")?
+    assert_disallowed("<script>class C { a = foo(1)\n \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C { a = 1\n static \"{{ k }}\" }</script>")?
+    assert_disallowed("<script>const C = class extends foo({ a: 1 }) { \"{{ k }}\"; };</script>")?
+    assert_disallowed("<script>const C = class extends arr[{ a: 1 }] { \"{{ k }}\"; };</script>")?
+    assert_disallowed("<script>class C extends tag`$${ { a: 1 } }` { \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C extends (class D { \"{{ k }}\"; }) {}</script>")?
+
+    // R9-P1-02: generator / modifier method following another class method rejected.
+    assert_disallowed("<script>class C { m() { return 0; }\n *{{ k }}() { yield 7; } }</script>")?
+    assert_disallowed("<script>class C { m() {} *{{ k }}() {} }</script>")?
+    assert_disallowed("<script>class C { m() {} async *{{ k }}() {} }</script>")?
+    assert_disallowed("<script>class C { m() {} static *{{ k }}() {} }</script>")?
+    assert_disallowed("<script>class C { m() {} \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C { m() {} static \"{{ k }}\"; }</script>")?
+
+    // Computed class keys, field initializers, method bodies, static blocks, and `class` property names remain allowed.
+    let cb: Data.Builder = Data.builder()
+    cb.set_json("k", "m")?
+    cb.set_json("x", "ok")?
+    let c_out: str = Template.parse("<script>class C { [{{ k }}]; static [{{ k }}]; a = \"{{ x }}\"; b = [1, \"{{ x }}\"]; m() { return \"{{ x }}\"; } *[{{ k }}]() {} static { const s = \"{{ x }}\"; } } const o = { class: 1 };</script>")?.render(cb.finish())?.into_str()
+    assert c_out.contains("a = \"ok\"") && c_out.contains("*[\"m\"]()")
+    let cm_out: str = Template.parse("<script>const o = { class() { return \"{{ x }}\"; } };</script>")?.render(with_str("ok"))?.into_str()
+    assert cm_out.contains("return \"ok\"")
+
+    // R9-02: URL-bearing SVG presentation attributes rejected fail-closed (both on `<svg>` root and descendants).
+    assert_disallowed("<svg width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" cursor=\"url({{ x }}), auto\"/></svg>")?
+    assert_disallowed("<svg cursor=\"url({{ x }}), auto\"></svg>")?
+    assert_disallowed("<svg><rect fill=\"url({{ x }})\"/></svg>")?
+    assert_disallowed("<svg><rect stroke=\"{{ x }}\"/></svg>")?
+    assert_disallowed("<svg><rect filter=\"url({{ x }})\"/></svg>")?
+    assert_disallowed("<svg><rect clip-path=\"url({{ x }})\"/></svg>")?
+    assert_disallowed("<svg><rect mask=\"url({{ x }})\"/></svg>")?
+    assert_disallowed("<svg><path marker-end=\"url({{ x }})\"/></svg>")?
+    // Static SVG presentation attributes and `style` remain allowed (with CSS filtering on `style`).
+    assert Template.parse("<svg viewBox=\"0 0 {{ x }} 10\"><rect fill=\"red\" style=\"fill: {{ y }}\"/></svg>")?.render({ let _b: Data.Builder = Data.builder(); _b.set_json("x", "20")?; _b.set_json("y", "blue")?; _b.finish() })?.as_str() == "<svg viewBox=\"0 0 20 10\"><rect fill=\"red\" style=\"fill: blue\"/></svg>"
+    assert Template.parse("<svg><rect style=\"cursor: url({{ x }}), auto\"/></svg>")?.render(with_str("data:image/gif;base64,AA=="))?.as_str() == "<svg><rect style=\"cursor: url(#ZgotmplZ), auto\"/></svg>"
+}
+
+test "regression: Round-10 audit context security fixes" {
+    // R10-P1-01 / R10-01: reserved-word class fields do not grant expression-entry `.Regexp` across ASI newline.
+    assert_disallowed("<script>class C {\n  return\n  static \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  return\n  \"{{ k }}\";\n  run() { return 1; }\n}</script>")?
+    assert_disallowed("<script>class C {\n  delete\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  throw\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  typeof\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  new\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  void\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  in\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  instanceof\n  \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C {\n  class\n  \"p{{ k }}\";\n}</script>")?
+    // Reserved-word class fields with initializers and reserved-word method names remain allowed.
+    let rf_b: Data.Builder = Data.builder()
+    rf_b.set_json("x", "ok")?
+    assert Template.parse("<script>class C { return = \"{{ x }}\"; class = \"{{ x }}\"; from = \"{{ x }}\"; return_m() { return \"{{ x }}\"; } }</script>")?.render(rf_b.finish())?.as_str().contains("return = \"ok\"")
+
+    // R10-P1-02 / R10-02: ungrouped function/object heritage rejected fail-closed; grouped form tracks class body properly.
+    assert_disallowed("<script>class C extends function(){} {\n  static \"p{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C extends function(){} {\n  \"{{ k }}\";\n}</script>")?
+    assert_disallowed("<script>class C extends function*(){} {}</script>")?
+    assert_disallowed("<script>class C extends async function(){} {}</script>")?
+    assert_disallowed("<script>class C extends new function(){} {}</script>")?
+    assert_disallowed("<script>class C extends { a: Object }.a { static \"p{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C extends new { a: Object }.a { static \"p{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C extends (function(){}) { \"{{ k }}\"; }</script>")?
+    let grp_fn: str = Template.parse("<script>class C extends (function(){}) { value = {{ n }}; }</script>")?.render({ let _b: Data.Builder = Data.builder(); _b.set_value("n", .Number { value: std.json.Number { text: "42" } }); _b.finish() })?.into_str()
+    assert grp_fn == "<script>class C extends (function(){}) { value = 42; }</script>"
+
+    // R10-P1-03: legitimate `class:` / `class()` property names inside grouped heritage expressions remain allowed; genuine nested `class` rejected.
+    let nb1: Data.Builder = Data.builder()
+    nb1.set_value("n", .Number { value: std.json.Number { text: "42" } })
+    assert Template.parse("<script>class C extends ({class: Object}).class { value = {{ n }}; }</script>")?.render(nb1.finish())?.as_str() == "<script>class C extends ({class: Object}).class { value = 42; }</script>"
+    let nb2: Data.Builder = Data.builder()
+    nb2.set_value("n", .Number { value: std.json.Number { text: "42" } })
+    assert Template.parse("<script>class C extends ({class(){ return Object; }}).class() { value = {{ n }}; }</script>")?.render(nb2.finish())?.as_str() == "<script>class C extends ({class(){ return Object; }}).class() { value = 42; }</script>"
+    assert_disallowed("<script>class C extends ({class: Object}).class { \"{{ k }}\"; }</script>")?
+    assert_disallowed("<script>class C extends (class {}) {}</script>")?
+    assert_disallowed("<script>class C extends class D {} {}</script>")?
+
+    // R10-03: `attributionsrc` uses URL-list filtering (blocks `javascript:`, encodes spaces, enforces root-relative, rejects unquoted).
+    assert Template.parse("<a href=\"/continue\" attributionsrc=\"{{ x }}\">Continue</a>")?.render(with_str("javascript:alert(1)"))?.as_str() == "<a href=\"/continue\" attributionsrc=\"#ZgotmplZ\">Continue</a>"
+    assert Template.parse("<a attributionsrc=\"{{ x }}\">x</a>")?.render(with_str("https://a.example/r https://b.example/r"))?.as_str() == "<a attributionsrc=\"https://a.example/r%20https://b.example/r\">x</a>"
+    assert Template.parse("<a attributionsrc=\"/a /{{ x }}\">x</a>")?.render(with_str("/evil.test/r"))?.as_str() == "<a attributionsrc=\"/a /%2Fevil.test/r\">x</a>"
+    assert_disallowed("<a attributionsrc={{ x }}>x</a>")?
+    assert Template.parse("<a attributionsrc=\"\">x</a>")?.render(Data.builder().finish())?.as_str() == "<a attributionsrc=\"\">x</a>"
+}
+
+test "regression: Round-11 audit context security fixes" {
+    // R11-01 (rCtx): active nested class header suppresses outer `ctx_in_class_elem_pos` across newlines/comments.
+    assert_disallowed("<script>\nclass Outer {\n  C = class extends\n    function(){} { \"p{{ key }}\"; };\n}\n</script>")?
+    assert_disallowed("<script>\nclass Outer {\n  C = class extends /*\n*/ function(){} { \"p{{ key }}\"; };\n}\n</script>")?
+    assert_disallowed("<script>\nclass Outer {\n  C = class extends\n    class {} { \"p{{ key }}\"; };\n}\n</script>")?
+    assert_disallowed("<script>\nclass Outer {\n  C = class extends\n    { a: Object }.a { \"p{{ key }}\"; };\n}\n</script>")?
+
+    // R11-01 (rRed): grouping depth recorded per class body so `await\n class` inside `[...]`/`(...)`/`${...}` still tracks the inner class.
+    assert_disallowed("<script type=\"module\">\nlet C;\nclass Outer {\n  [C = await\n    class { \"{{ key }}\"; }\n  ]() {}\n}\n</script>")?
+    assert_disallowed("<script type=\"module\">\nclass Outer {\n  a = foo(await\n    class { \"{{ key }}\"; }\n  );\n}\n</script>")?
+    assert_disallowed("<script type=\"module\">\nclass Outer {\n  a = `$${await\n    class { \"{{ key }}\"; }\n  }`;\n}\n</script>")?
+    assert_disallowed("<script>class Outer { a = 1\n class = 2; }</script>")?
+    // Valid grouped class inside computed member name with safe static field still passes.
+    let ok_mod: str = Template.parse("<script type=\"module\">class Outer { [await\n class { x = {{ n }}; }]() {} }</script>")?.render({ let _b: Data.Builder = Data.builder(); _b.set_value("n", .Number { value: std.json.Number { text: "1" } }); _b.finish() })?.into_str()
+    assert ok_mod.contains("x = 1;")
+
+    // R11-02 (rCtx): branch join differing on `.Regexp` at active class-header depth fails AmbiguousContext.
+    assert_ambiguous("<script>\nconst C = class extends {% if flag %}new {% else %}Object {% endif %}{}.constructor().constructor\n{ \"p{{ key }}\"; }\n</script>")?
+    assert_ambiguous("<script>\nconst C = class extends {% if flag %}new {% else %}of {% endif %}{}.constructor().constructor\n{ \"p{{ key }}\"; }\n</script>")?
+    // Branches agreeing on non-`.Regexp` heritage still converge and track the class body.
+    assert_disallowed("<script>const C = class extends {% if flag %}A{% else %}B{% endif %} { \"p{{ key }}\"; }</script>")?
+}
+
+test "regression: Round-12 audit context security fixes" {
+    // R12-01 (P0): literal CR at an open attribute template boundary fails closed so `&#13;\r`
+    // cannot diverge from WHATWG HTML preprocessing (CR -> LF) before CSS/JS CRLF folding.
+    assert_disallowed("<div style=\"--a:'\\&#13;\r{{ x }}';background:url(/{{ p }})\"></div>")?
+    assert_disallowed("<div style=\"--a:'\\&#13;\r{% if f %}a{% endif %}';background:url(/{{ p }})\"></div>")?
+    assert_disallowed("<div onclick=\"let s='\\&#13;\r{{ x }}';\"></div>")?
+    assert_disallowed("<div onclick=\"let s='\\&#13;\r{% if f %}a{% endif %}';\"></div>")?
+    assert_disallowed("<a href=\"/a\r{{ x }}\"></a>")?
+    // When followed by LF (`&#13;\r\n`), `\r\n` normalizes cleanly to `\n` before entity decoding,
+    // matching browser CRLF line continuation so the second string stays intact and `{{ p }}` is still escaped as a URL path.
+    let crlf_b: Data.Builder = Data.builder()
+    crlf_b.set_json("x", "a")?
+    crlf_b.set_json("p", "/evil.test/p")?
+    let crlf_out: str = Template.parse("<div style=\"--a:'\\&#13;\r\n{{ x }}';background:url(/{{ p }})\"></div>")?.render(crlf_b.finish())?.into_str()
+    assert crlf_out.contains("background:url(/%2Fevil.test/p)")
+    // Plain closed `&#13;\r` before closing quote also normalizes CR -> LF before entity decoding.
+    assert Template.parse("<div style=\"--a:'\\&#13;\r'\"></div>")?.render(Data.builder().finish())?.as_str().contains("style=")
+
+    // R12-01 (P1): `*` multiplication / `**` / `*=` after newline or `}` in a class body must not
+    // mask a following `class` expression as a generator-method modifier.
+    assert_disallowed("<script>\nclass Outer {\n  x = 1\n  * class { static \"{{ k }}\"; };\n}\n</script>")?
+    assert_disallowed("<script>class Outer { x = {} * class { static \"{{ k }}\"; }; }</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  ** class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  *= class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  *{% if f %}{% endif %}* class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  * get * class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  * async\n  * class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  * new class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer {\n  x = 1\n  * new\n  class { static \"{{ k }}\"; };\n}</script>")?
+    assert_disallowed("<script>class Outer { static * \"p{{ k }}\"() {} }</script>")?
+    assert_disallowed("<script>class Outer {\n  m() {}\n  * \"p{{ k }}\"() {}\n}</script>")?
+    // Legitimate generator methods named `class` remain allowed.
+    let gen_b: Data.Builder = Data.builder()
+    gen_b.set_json("x", "ok")?
+    assert Template.parse("<script>class Outer { *class() { return \"{{ x }}\"; } }</script>")?.render(gen_b.finish())?.as_str().contains("return \"ok\"")
+    let gen_b2: Data.Builder = Data.builder()
+    gen_b2.set_json("x", "ok")?
+    assert Template.parse("<script>class Outer { m() {}\n  *class() { return \"{{ x }}\"; } }</script>")?.render(gen_b2.finish())?.as_str().contains("return \"ok\"")
+    let gen_b3: Data.Builder = Data.builder()
+    gen_b3.set_json("x", "ok")?
+    assert Template.parse("<script>class Outer { static *class() { return \"{{ x }}\"; } }</script>")?.render(gen_b3.finish())?.as_str().contains("return \"ok\"")
+
+    // R12-02 (P1): inside a class body, pending keyword (`JPK_NONE` vs `JPK_SEMI`) and `.Regexp`
+    // state must match strictly across branch joins.
+    assert_ambiguous("<script>\nclass Outer {\n  {% if f %}x = {% else %}; {% endif %}class {% if f %}{ static \"{{ k }}\"; };{% else %};{% endif %}\n}\n</script>")?
+    assert_ambiguous("<script>\nclass Outer {\n  {% if f %}x = {% else %}y = 1{% endif %}\n  class { static \"{{ k }}\"; };\n}\n</script>")?
+    assert_ambiguous("<script>\nclass Outer {\n  x = 1\n  {% if f %}* {% else %}+ {% endif %}class { static \"{{ k }}\"; };\n}\n</script>")?
+    // Branches agreeing on expression state inside a class body still converge.
+    let cb: Data.Builder = Data.builder()
+    cb.set_value("f", .Bool { value: true })
+    assert Template.parse("<script>class Outer { x = {% if f %}1{% else %}2{% endif %}; }</script>")?.render(cb.finish())?.as_str() == "<script>class Outer { x = 1; }</script>"
+}
+
+test "regression: Round-13 audit CSS substitution inside URL-bearing functions" {
+    // R13-01 (P1): CSS substitution functions (`var`, `env`, `attr`, `if`, `first-valid`, `--*`)
+    // inside tracked URL-bearing CSS functions or `@import` are rejected fail-closed.
+    assert_disallowed("<style>.box { --picture: \"{{ u }}\"; background-image: image-set(var(--picture) 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(v\\61 r(--picture) 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: -webkit-image-set(var(--u) 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image(var(--u)); }</style>")?
+    assert_disallowed("<style>.box { background-image: cross-fade(var(--a), var(--b)); }</style>")?
+    assert_disallowed("<style>.box { background-image: src(var(--u)); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(attr(data-u) 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(env(--u) 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(if(style(--x: 1): \"a\"; else: \"b\") 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(first-valid(\"a\") 1x); }</style>")?
+    assert_disallowed("<style>.box { background-image: image-set(--my-fn() 1x); }</style>")?
+    assert_disallowed("<style>@import var(--u);</style>")?
+    // Keep R4-P1-02 `{}` inside URL-bearing function coverage independent of `var()`.
+    assert_disallowed("<style>*{background-image:image-set(linear-gradient({}), \"{{ x }}\" 2x);}</style>")?
+    // `var()` outside tracked URL-bearing functions remains allowed, and `url()`/`image-set()` with strings stay filtered.
+    let vb: Data.Builder = Data.builder()
+    vb.set_json("c", "red")?
+    assert Template.parse("<style>:root { --fg: {{ c }}; } p { color: var(--fg); }</style>")?.render(vb.finish())?.as_str().contains("color: var(--fg)")
+    let ub: Data.Builder = Data.builder()
+    ub.set_json("u", "https://example.test/a.png")?
+    assert Template.parse("<style>.box { background-image: image-set(url(\"{{ u }}\") 1x); }</style>")?.render(ub.finish())?.as_str().contains("image-set(url(\"https://example.test/a.png\") 1x)")
+}
+
+test "regression: Round-14 audit CSS @import nested component-value tracking" {
+    // R14-01 (P1): nested `;`, `(`, `)`, `[`, `]` inside `@import` cannot prematurely clear `@import` context.
+    assert_disallowed("<style>@import \"a.css\" supports(--p:f(;) var(--q,\"{{ x }}\"));</style>")?
+    assert_disallowed("<style>@import \"a.css\" supports(--p:(;) var(--q,\"{{ x }}\"));</style>")?
+    assert_disallowed("<style>@import \"a.css\" supports(--p:[;] var(--q,\"{{ x }}\"));</style>")?
+    assert_disallowed("<style>@import \"a.css\" supports(--p:var(--q));</style>")?
+    assert_disallowed("<style>.box { background-image: image-set([;] \"{{ x }}\"); }</style>")?
+    // Top-level `;` (after balanced parens in `@import` clauses) restores ordinary CSS context.
+    assert Template.parse("<style>@import \"a.css\";\n.a { color: var(--color); }</style>")?.render(Data.builder().finish())?.as_str().contains("var(--color)")
+    assert Template.parse("<style>@import \"a.css\" layer(base) supports(display: grid) (min-width: 1px);\n.a { color: var(--color); }</style>")?.render(Data.builder().finish())?.as_str().contains("var(--color)")
+    assert Template.parse("<style>@import url(\"a.css\");\n.a { color: var(--color); }</style>")?.render(Data.builder().finish())?.as_str().contains("var(--color)")
+    assert Template.parse("<style>@import url(a.css);\n.a { color: var(--color); }</style>")?.render(Data.builder().finish())?.as_str().contains("var(--color)")
+    assert Template.parse("<style>@import url({{ u }});\n.a { color: var(--color); }</style>")?.render(with_str("a.css"))?.as_str().contains("var(--color)")
+}

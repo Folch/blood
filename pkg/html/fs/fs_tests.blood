@@ -1,0 +1,97 @@
+/// Deterministic tests for `pkg/html/fs` (`load_file`, `load_dir`, `LoadOptions`).
+namespace html.fs
+
+test "load_file and load_dir load nested html files deterministically in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmpls/partials")?
+        std.sys.write_text("/tmpls/base.html", "<main>{% block b %}{% endblock %}</main>")?
+        std.sys.write_text("/tmpls/page.html", "{% extends 'base.html' %}{% block b %}{% include 'partials/nav.html' %}{% endblock %}")?
+        std.sys.write_text("/tmpls/partials/nav.html", "<nav>{{ title }}</nav>")?
+        std.sys.write_text("/tmpls/ignore.txt", "{{ unclosed")?
+
+        let b: html.Templates.Builder = html.Templates.builder()
+        load_dir(mut b, "/tmpls", LoadOptions {})?
+        let ts: html.Templates = b.seal()?
+        assert ts.contains("base.html")
+        assert ts.contains("page.html")
+        assert ts.contains("partials/nav.html")
+        assert !ts.contains("ignore.txt")
+        let db: html.Data.Builder = html.Data.builder()
+        db.set_json("title", "Home & Away")?
+        assert ts.render("page.html", db.finish())?.as_str() == "<main><nav>Home &amp; Away</nav></main>"
+
+        let b2: html.Templates.Builder = html.Templates.builder()
+        load_file(mut b2, "single.html", "/tmpls/partials/nav.html", LoadOptions {})?
+        let ts2: html.Templates = b2.seal()?
+        assert ts2.contains("single.html")
+    }
+}
+
+test "load_file and load_dir reject traversal, NUL, symlinks, and invalid UTF-8" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.write_text("/secret.html", "SECRET")?
+        std.sys.write_text("/root/ok.html", "<p>ok</p>")?
+        std.sys.Fs.symlink("/secret.html", "/root/link.html")?
+
+        // Traversal segments rejected.
+        let b: html.Templates.Builder = html.Templates.builder()
+        assert try { load_dir(mut b, "/root/../root", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_file(mut b, "a.html", "/root/../secret.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_file(mut b, "../bad.html", "/root/ok.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        // NUL bytes rejected.
+        assert try { load_file(mut b, "a.html", "/root/ok\0.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        // File symlink rejected.
+        assert try { load_file(mut b, "link.html", "/root/link.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_dir(mut b, "/root", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        // Directory symlink rejected.
+        std.sys.Fs.remove("/root/link.html")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/root/escape")?
+        assert try { load_dir(mut b, "/root", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        // Invalid UTF-8 rejected with std.Malformed.
+        std.sys.Fs.remove("/root/escape")?
+        std.sys.Fs.write("/root/bad.html", [0xFFu8, 0xFEu8])?
+        assert try { load_file(mut b, "bad.html", "/root/bad.html", LoadOptions {})?; false } catch { std.Malformed { .. } => true, e => fail e }
+        assert try { load_dir(mut b, "/root", LoadOptions {})?; false } catch { std.Malformed { .. } => true, e => fail e }
+    }
+}
+
+test "load_dir enforces max_files, max_file_bytes, max_total_bytes, and max_depth" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lim/a/b")?
+        std.sys.write_text("/lim/1.html", "12345")?
+        std.sys.write_text("/lim/2.html", "67890")?
+        std.sys.write_text("/lim/a/3.html", "abcde")?
+
+        let b1: html.Templates.Builder = html.Templates.builder()
+        assert try { load_dir(mut b1, "/lim", LoadOptions { max_files: 2u64 })?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        let b2: html.Templates.Builder = html.Templates.builder()
+        assert try { load_dir(mut b2, "/lim", LoadOptions { max_file_bytes: 4u64 })?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        let b3: html.Templates.Builder = html.Templates.builder()
+        assert try { load_dir(mut b3, "/lim", LoadOptions { max_total_bytes: 12u64 })?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        let b4: html.Templates.Builder = html.Templates.builder()
+        assert try { load_dir(mut b4, "/lim", LoadOptions { max_depth: 1u64 })?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+
+        let b5: html.Templates.Builder = html.Templates.builder()
+        load_dir(mut b5, "/lim", LoadOptions { max_files: 3u64, max_file_bytes: 5u64, max_total_bytes: 15u64, max_depth: 2u64 })?
+        let ts: html.Templates = b5.seal()?
+        assert ts.contains("1.html") && ts.contains("2.html") && ts.contains("a/3.html")
+
+        // load_file respects max_files == 0, trailing slash, and control-char filenames.
+        let b6: html.Templates.Builder = html.Templates.builder()
+        assert try { load_file(mut b6, "1.html", "/lim/1.html", LoadOptions { max_files: 0u64 })?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_dir(mut b6, "/lim/", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_file(mut b6, "bad\n.html", "/lim/1.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        // FS-01: POSIX leading backslash cannot bypass relative-ancestor symlink checks.
+        assert try { load_file(mut b6, "ok.html", "\\alias/1.html", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+        assert try { load_dir(mut b6, "\\alias", LoadOptions {})?; false } catch { std.sys.IoError { kind: .Invalid, .. } => true, e => fail e }
+    }
+}

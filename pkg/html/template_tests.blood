@@ -1,0 +1,388 @@
+/// Functional, inheritance, include, filter, `Data`, budget, and diagnostic tests
+/// for runtime HTML templates (`template.blood`, `template/{parse,context,eval}.blood`).
+namespace html
+
+@derive(std.Json)
+priv struct UserJson {
+    pub name: str
+    pub age: i64
+    pub active: bool
+}
+
+@derive(std.Json)
+priv struct PageJson {
+    pub title: str
+    pub next_url: str
+    pub note: str
+    pub items: Vec<str>
+    pub user: UserJson
+}
+
+priv struct BadJsonValue {
+    pub raw: str
+}
+
+impl std.Json for BadJsonValue {
+    fn to_json(x: BadJsonValue, mut dst: [u8], mut need: u64) {
+        let sb: [u8] = x.raw
+        for i in 0..sb.len {
+            if need < dst.len { dst[need] = sb[i] }
+            need += 1u64
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BadJsonValue fails { std.json.Bad } {
+        let s: str = std.Json.from_json(bytes, mut at)?
+        BadJsonValue { raw: s }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BadJsonValue fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        BadJsonValue { raw: s }
+    }
+    fn absent() -> BadJsonValue fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "string", found: .Other }
+    }
+}
+
+priv fn render_one(src: str, data: Data) -> str fails { TemplateError } {
+    let t: Template = Template.parse(src)?
+    let out: SafeHtml = t.render(data)?
+    out.into_str()
+}
+
+test "literals, expressions, operators, and comments" {
+    let d: Data = Data.builder().finish()
+    assert render_one("{{ 'hi' }} {{ \"yo\" }} {{ 42 }} {{ -7 }} {{ 1.5 }} {{ true }} {{ false }} {{ null }}", d)? == "hi yo 42 -7 1.5 true false "
+    assert render_one("{{ 'a\\nb\\t\\\"c\\'d\\\\e\\u0041' }}", d)? == "a\nb\t&quot;c&#39;d\\eA"
+    assert render_one("{{ 1 == 1 }} {{ 1 != 2 }} {{ 2 < 3 }} {{ 3 <= 3 }} {{ 4 > 2 }} {{ 4 >= 4 }}", d)? == "true true true true true true"
+    assert render_one("{{ 2 < 1 }} {{ 1 == 2 }} {{ 'a' < 'b' }} {{ 'b' > 'a' }}", d)? == "false false true true"
+    assert render_one("{{ true and false }} {{ false or true }} {{ not false }} {{ (1 == 1) and not (2 == 3) }}", d)? == "false true true true"
+    assert render_one("{{ 'ell' in 'hello' }} {{ 'xyz' in 'hello' }} {{ 'xyz' not in 'hello' }}", d)? == "true false true"
+    assert render_one("a{# ignored {{ boom }} #}b", d)? == "ab"
+}
+
+test "data builder, last-wins, lookup, and std.Json integration" {
+    let b: Data.Builder = Data.builder()
+    b.set_json("k", "first")?
+    b.set_json("k", "second")?
+    let nums: Vec<i64> = [10, 20, 30]
+    b.set_json("nums", nums)?
+    b.set_value("raw_v", std.json.Value.parse("{\"nested\":{\"ok\":true}}")?)
+    b.set_html("bold", SafeHtml.raw_trusted("<b>ok</b>"))
+    let data: Data = b.finish()
+    assert render_one("{{ k }}|{{ nums[1] }}|{{ raw_v.nested.ok }}|{{ raw_v[\"nested\"][\"ok\"] }}|{{ bold }}", data)? == "second|20|true|true|<b>ok</b>"
+    assert render_one("{{ 20 in nums }}|{{ 99 in nums }}|{{ 'k' in raw_v }}|{{ 'nested' in raw_v }}", data)? == "true|false|false|true"
+
+    let page: PageJson = PageJson {
+        title: "A </title> B",
+        next_url: "javascript:alert(1)",
+        note: "\\'; </script>",
+        items: ["one", "two"],
+        user: UserJson { name: "Ada", age: 36, active: true },
+    }
+    let t: Template = Template.parse("{{ user.name }} ({{ user.age }}) {{ items[0] }} {{ items | len }}")?
+    assert t.render_json(page)?.as_str() == "Ada (36) one 2"
+}
+
+test "safe filters and unicode scalar len" {
+    let b: Data.Builder = Data.builder()
+    b.set_json("s", "  HeLLo  ")?
+    b.set_json("uni", "café")?
+    let xs: Vec<str> = ["a", "b", "c"]
+    b.set_json("xs", xs)?
+    b.set_json("empty", "")?
+    b.set_json("zero", 0i64)?
+    b.set_json("flag", false)?
+    b.set_html("h", SafeHtml.raw_trusted("<b>Hi</b>"))
+    let d: Data = b.finish()
+    assert render_one("{{ s | trim | lower }}|{{ s | trim | upper }}", d)? == "hello|HELLO"
+    assert render_one("{{ uni | len }}|{{ xs | len }}|{{ missing | len }}", d)? == "4|3|0"
+    assert render_one("{{ missing | default('anon') }}|{{ empty | default('x') }}|{{ zero | default(9) }}|{{ flag | default(true) }}", d)? == "anon||0|false"
+    // Transforming a SafeHtml through a text filter demotes it to plain escaped text.
+    assert render_one("{{ h | lower }}", d)? == "&lt;b&gt;hi&lt;/b&gt;"
+    assert render_one("{{ h | upper }}", d)? == "&lt;B&gt;HI&lt;/B&gt;"
+    assert render_one("{{ h | trim }}", d)? == "&lt;b&gt;Hi&lt;/b&gt;"
+    // Filter binds tighter than comparison.
+    assert render_one("{% if xs | len == 3 %}yes{% endif %}", d)? == "yes"
+}
+
+test "whitespace trimming and raw blocks" {
+    let b: Data.Builder = Data.builder()
+    b.set_json("x", "ok")?
+    let d: Data = b.finish()
+    assert render_one("  {{- x -}}  ", d)? == "ok"
+    assert render_one("a   {%- if true -%}   b   {%- endif -%}   c", d)? == "abc"
+    assert render_one("a  {#- comment -#}  b", d)? == "ab"
+    assert render_one("{% raw %}{{ x }} {% if y %}{% endraw %}", d)? == "{{ x }} {% if y %}"
+    assert render_one("a  {%- raw -%}  {{ x }}  {%- endraw -%}  b", d)? == "a{{ x }}b"
+    // Raw block is still scanned by the static HTML context analyzer.
+    let rb: Data.Builder = Data.builder()
+    rb.set_json("x", "a'b")?
+    assert render_one("{% raw %}<script>const s = '{% endraw %}{{ x }}{% raw %}';</script>{% endraw %}", rb.finish())? == "<script>const s = 'a\\u0027b';</script>"
+}
+
+test "if elif else and for else with loop metadata" {
+    let b: Data.Builder = Data.builder()
+    b.set_json("n", 2i64)?
+    let items: Vec<str> = ["a", "b", "c"]
+    let empty: Vec<str> = []
+    b.set_json("items", items)?
+    b.set_json("empty", empty)?
+    let d: Data = b.finish()
+    let tmpl_if: str = "{% if n == 1 %}one{% elif n == 2 %}two{% else %}other{% endif %}"
+    assert render_one(tmpl_if, d)? == "two"
+    let tmpl_for: str = "{% for x in items %}{{ loop.index }}:{{ loop.index1 }}/{{ loop.len }}:{% if loop.first %}F{% endif %}{% if loop.last %}L{% endif %}:{{ x }};{% else %}none{% endfor %}"
+    assert render_one(tmpl_for, d)? == "0:1/3:F:a;1:2/3::b;2:3/3:L:c;"
+    assert render_one("{% for x in empty %}{{ x }}{% else %}empty!{% endfor %}", d)? == "empty!"
+    assert render_one("{% for x in missing %}{{ x }}{% else %}missing!{% endfor %}", d)? == "missing!"
+}
+
+test "include multi-context specialization and with scope" {
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("val.html", "{{ v }}")?
+    tb.add("page.html", "<p>{% include 'val.html' %}</p><script>const s = \"{% include 'val.html' %}\";</script><a href=\"{% include 'val.html' with sub %}\">x</a>")?
+    let ts: Templates = tb.seal()?
+    assert ts.contains("page.html")
+    assert !ts.contains("nope.html")
+    let sub: Data.Builder = Data.builder()
+    sub.set_json("v", "javascript:alert(1)")?
+    let db: Data.Builder = Data.builder()
+    db.set_json("v", "<b>\"hi\"</b>")?
+    db.set("sub", sub.finish())
+    let out: str = ts.render("page.html", db.finish())?.into_str()
+    assert out == "<p>&lt;b&gt;&quot;hi&quot;&lt;/b&gt;</p><script>const s = \"\\u003cb\\u003e\\u0022hi\\u0022\\u003c\\u002fb\\u003e\";</script><a href=\"#ZgotmplZ\">x</a>"
+}
+
+test "include with isolates outer scope" {
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("part.html", "{{ outer }}{{ inner }}")?
+    tb.add("main.html", "{% include 'part.html' with box %}")?
+    let ts: Templates = tb.seal()?
+    let box_b: Data.Builder = Data.builder()
+    box_b.set_json("inner", "IN")?
+    let db: Data.Builder = Data.builder()
+    db.set_json("outer", "OUT")?
+    db.set("box", box_b.finish())
+    assert ts.render("main.html", db.finish())?.as_str() == "IN"
+}
+
+test "two-level and three-level extends inheritance" {
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("base.html", "<!doctype html><title>{% block title %}Base{% endblock title %}</title><main>{% block body %}def{% endblock %}</main>")?
+    tb.add("mid.html", "{% extends 'base.html' %}{% block body %}<section>{% block content %}mid{% endblock %}</section><aside>{% block side %}s{% endblock %}</aside>{% endblock %}")?
+    tb.add("leaf.html", "{% extends 'mid.html' %}{% block title %}{{ t }}{% endblock %}{% block content %}<p>{{ c }}</p>{% endblock %}")?
+    let ts: Templates = tb.seal()?
+    let db: Data.Builder = Data.builder()
+    db.set_json("t", "Leaf </title>")?
+    db.set_json("c", "<ok>")?
+    assert ts.render("leaf.html", db.finish())?.as_str() == "<!doctype html><title>Leaf &lt;/title&gt;</title><main><section><p>&lt;ok&gt;</p></section><aside>s</aside></main>"
+    // Base remains directly renderable with defaults.
+    assert ts.render("base.html", Data.builder().finish())?.as_str() == "<!doctype html><title>Base</title><main>def</main>"
+}
+
+test "extends validation rejects cycles, duplicate blocks, unknown blocks, and stray text" {
+    // Cycle
+    let b1: Templates.Builder = Templates.builder()
+    b1.add("a.html", "{% extends 'b.html' %}")?
+    b1.add("b.html", "{% extends 'a.html' %}")?
+    assert try { let _ = b1.seal()?; false } catch { TemplateError.Cycle { .. } => true, e => fail e }
+
+    // Duplicate block
+    let b2: Templates.Builder = Templates.builder()
+    assert try { b2.add("a.html", "{% block x %}1{% endblock %}{% block x %}2{% endblock %}")?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+
+    // Unknown block override
+    let b3: Templates.Builder = Templates.builder()
+    b3.add("base.html", "{% block ok %}{% endblock %}")?
+    b3.add("child.html", "{% extends 'base.html' %}{% block nope %}x{% endblock %}")?
+    assert try { let _ = b3.seal()?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+
+    // Non-whitespace outside block
+    let b4: Templates.Builder = Templates.builder()
+    assert try { b4.add("c.html", "{% extends 'base.html' %} stray")?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+
+    // Extends not first
+    let b5: Templates.Builder = Templates.builder()
+    assert try { b5.add("c.html", "hi{% extends 'base.html' %}")?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+}
+
+test "include cycle and duplicate template detection" {
+    let b1: Templates.Builder = Templates.builder()
+    b1.add("a.html", "{% include 'b.html' %}")?
+    b1.add("b.html", "{% include 'a.html' %}")?
+    assert try { let _ = b1.seal()?; false } catch { TemplateError.Cycle { .. } => true, e => fail e }
+
+    let b2: Templates.Builder = Templates.builder()
+    b2.add("a.html", "1")?
+    assert try { b2.add("a.html", "2")?; false } catch { TemplateError.DuplicateTemplate { .. } => true, e => fail e }
+
+    // Dynamic include rejected at parse time
+    let b3: Templates.Builder = Templates.builder()
+    assert try { b3.add("a.html", "{% include name %}")?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+}
+
+test "strict_vars, render budgets, truncation on error, and zero data leak" {
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("m.html", "hello {{ secret_key }} {{ missing }}")?
+    tb.add("loop.html", "{% for a in xs %}{% for b in xs %}.{% endfor %}{% endfor %}")?
+    tb.add("deep.html", "{{ a.b.c.d }}")?
+    tb.add("i0.html", "{% include 'i1.html' %}")?
+    tb.add("i1.html", "{% include 'i2.html' %}")?
+    tb.add("i2.html", "end")?
+    let ts: Templates = tb.seal()?
+
+    let db: Data.Builder = Data.builder()
+    db.set_json("secret_key", "TOP_SECRET_VALUE_98765")?
+    let xs: Vec<i64> = [1, 2, 3, 4]
+    db.set_json("xs", xs)?
+    let d: Data = db.finish()
+
+    // Non-strict missing renders empty.
+    assert ts.render("m.html", d)?.as_str() == "hello TOP_SECRET_VALUE_98765 "
+
+    // Strict missing fails UndefinedVar without leaking secret value.
+    let err_str: str = try {
+        let _ = ts.render_with("m.html", d, RenderOptions { strict_vars: true })?
+        ""
+    } catch {
+        e => {
+            assert e is .UndefinedVar { name: "missing", template: "m.html", line: 1u32 }
+            e.format()
+        },
+    }
+    assert !err_str.is_empty()
+    assert !err_str.contains("TOP_SECRET_VALUE_98765")
+
+    // max_output_bytes + render_into preserves prefix on failure.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("PREFIX:")
+    let hit_cap: bool = try {
+        ts.render_into("m.html", d, RenderOptions { max_output_bytes: 5u64 }, mut out)?
+        false
+    } catch {
+        TemplateError.OutputTooLarge { cap: 5u64 } => true,
+        e => fail e,
+    }
+    assert hit_cap
+    assert out.to_str()? == "PREFIX:"
+
+    // Cumulative max_loop_iterations across nested loops (4 + 4*4 = 20).
+    let hit_loop: bool = try {
+        let _ = ts.render_with("loop.html", d, RenderOptions { max_loop_iterations: 10u64 })?
+        false
+    } catch {
+        TemplateError.TooManyIterations { cap: 10u64 } => true,
+        e => fail e,
+    }
+    assert hit_loop
+
+    // max_include_depth.
+    let hit_inc: bool = try {
+        let _ = ts.render_with("i0.html", d, RenderOptions { max_include_depth: 1u64 })?
+        false
+    } catch {
+        TemplateError.TooDeep { cap: 1u64, .. } => true,
+        e => fail e,
+    }
+    assert hit_inc
+
+    // max_data_depth.
+    let hit_depth: bool = try {
+        let _ = ts.render_with("deep.html", d, RenderOptions { max_data_depth: 2u64 })?
+        false
+    } catch {
+        TemplateError.TooDeep { cap: 2u64, .. } => true,
+        e => fail e,
+    }
+    assert hit_depth
+
+    // BadJson never leaks raw payload.
+    let bad_err: str = try {
+        let _ = Data.encode(BadJsonValue { raw: "SUPER_SECRET_PAYLOAD_XYZ" })?
+        ""
+    } catch {
+        e => {
+            assert e is .BadJson { .. }
+            e.format()
+        },
+    }
+    assert !bad_err.is_empty()
+    assert !bad_err.contains("SUPER_SECRET_PAYLOAD_XYZ")
+}
+
+test "line and column tracking in syntax and unknown filter errors" {
+    let err: TemplateError = try {
+        let _ = Template.parse("line1\n  {{ x | safe }}")?
+        TemplateError.Cycle { template: "" }
+    } catch { e => e }
+    assert err is .UnknownFilter { name: "safe", line: 2u32, .. }
+    let formatted: str = err.format()
+    assert formatted.contains(":2:")
+    assert formatted.contains("SafeHtml")
+
+    let serr: TemplateError = try {
+        let _ = Template.parse("ok\n\n  {% bogus %}")?
+        TemplateError.Cycle { template: "" }
+    } catch { e => e }
+    assert serr is .Syntax { line: 3u32, col: 3u32, .. }
+}
+
+test "regression: expr height cap, diagnostic sanitization, and include depth on cache hit" {
+    // Report 1 P1-2: long `or` chain exceeds structural depth 128.
+    let chain: str = "x"
+    for _ in 0..140 { chain.push(" or x") }
+    let src: str = "{{ "
+    src.push(chain)
+    src.push(" }}")
+    let too_deep: bool = try { let _ = Template.parse(src)?; false } catch { TemplateError.TooDeep { cap: 128u64, .. } => true, e => fail e }
+    assert too_deep
+
+    // Report 1 P1-3: TemplateError.format escapes newlines and control chars.
+    let ts: Templates = Templates.builder().seal()?
+    let fmt: str = try {
+        let _ = ts.render("bad\nINFO forged\r\t\u{1b}[31m", Data.builder().finish())?
+        ""
+    } catch { e => e.format() }
+    assert !fmt.contains("\n") && !fmt.contains("\r") && !fmt.contains("\u{1b}")
+    assert fmt.contains("\\x0a")
+
+    // Report 2 P1-05: leaf-first registration still rejects include depth > 32.
+    let tb: Templates.Builder = Templates.builder()
+    tb.add("t0", "leaf")?
+    for i in 1..=35 {
+        let nm: str = "t"
+        std.text.push_u64(mut nm, i)
+        let prev: str = "t"
+        std.text.push_u64(mut prev, i - 1u64)
+        let body: str = "{% include '"
+        body.push(prev)
+        body.push("' %}")
+        tb.add(nm, body)?
+    }
+    let inc_deep: bool = try { let _ = tb.seal()?; false } catch { TemplateError.TooDeep { cap: 32u64, .. } => true, e => fail e }
+    assert inc_deep
+
+    // PARSE-01: exactly 1024 unique blocks are accepted (root/if frames not counted); 1025th rejected.
+    let blk: str = ""
+    for i in 0..1024 {
+        blk.push("{% block b")
+        std.text.push_u64(mut blk, i)
+        blk.push(" %}{% endblock %}")
+    }
+    let _ = Template.parse(blk)?
+    blk.push("{% block b1024 %}{% endblock %}")
+    assert try { let _ = Template.parse(blk)?; false } catch { TemplateError.Syntax { .. } => true, e => fail e }
+
+    // R2 P1-06: cached include still enforces combined AST depth regardless of registration order.
+    let half: str = ""
+    for _ in 0..64 { half.push("{% if ok %}") }
+    let child_s: str = half.clone()
+    child_s.push("x")
+    for _ in 0..64 { child_s.push("{% endif %}") }
+    let parent_s: str = half
+    parent_s.push("{% include 'c' %}")
+    for _ in 0..64 { parent_s.push("{% endif %}") }
+    let ob: Templates.Builder = Templates.builder()
+    ob.add("c", child_s)?
+    ob.add("p", parent_s)?
+    assert try { let _ = ob.seal()?; false } catch { TemplateError.TooDeep { cap: 128u64, .. } => true, e => fail e }
+}

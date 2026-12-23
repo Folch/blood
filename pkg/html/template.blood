@@ -1,0 +1,255 @@
+/// Runtime context-escaping HTML templates (`Templates`, `Template`, `Data`, `RenderOptions`).
+///
+/// Pure Blood (`caps: []`, zero `unsafe`, zero FFI). Templates compile in two phases:
+/// register raw sources with `Templates.Builder.add`, then call `seal()` to resolve
+/// `extends`/`block`, specialize `include` targets per context, and stamp every `{{ expr }}`
+/// with a static `EscapePlan`. Sealed `Templates` and `Template` values are plain immutable
+/// data safe to share across tasks without locks.
+///
+/// There is intentionally no `| safe` filter; insert trusted markup only via typed
+/// `SafeHtml`, `SafeCss`, `SafeJs`, `SafeUrl`, or `SafeAttr` values in `Data`.
+namespace html
+
+priv const SINGLE_TEMPLATE_NAME: str = "<template>"
+
+/// Dynamic value passed to a rendered template.
+///
+/// Combines `std.json.Value` with opaque `Safe*` wrappers so trusted markup and untrusted
+/// data remain distinct through rendering. `Object` uses linear scan with last-wins lookup
+/// (no unseeded hash map on untrusted keys).
+pub enum Data {
+    Json { value: std.json.Value }
+    Html { value: SafeHtml }
+    Css { value: SafeCss }
+    Js { value: SafeJs }
+    Url { value: SafeUrl }
+    Attr { value: SafeAttr }
+    List { items: Vec<Data> }
+    Object { entries: Vec<(str, Data)> }
+}
+
+/// Wraps an already-decoded `std.json.Value` as template `Data`.
+pub fn Data.from_value(move v: std.json.Value) -> Data {
+    .Json { value: v }
+}
+
+/// Encodes any `std.Json` value into template `Data`.
+///
+/// Never embeds runtime data in `TemplateError.BadJson`.
+pub fn Data.encode<T: std.Json>(v: T) -> Data fails { TemplateError } {
+    let raw: str = std.json.encode(v)
+    let val: std.json.Value = std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH) catch {
+        std.json.Bad { .. } => fail TemplateError.BadJson {
+            detail: "failed to decode encoded JSON value",
+        },
+    }
+    .Json { value: val }
+}
+
+/// Mutable builder for assembling a `Data.Object` mixing JSON and typed `Safe*` values.
+pub struct Data.Builder {
+    priv entries: Vec<(str, Data)>
+}
+
+/// Returns an empty `Data.Builder`.
+pub fn Data.builder() -> Data.Builder {
+    Data.Builder { entries: [] }
+}
+
+/// Appends `(key, value)` in O(1); lookup and serialization resolve duplicates last-wins.
+pub fn Data.Builder.set(mut b: Data.Builder, key: str, move value: Data) {
+    b.entries.push((key.clone(), value))
+}
+
+/// Inserts or replaces `key` with a `std.json.Value`.
+pub fn Data.Builder.set_value(mut b: Data.Builder, key: str, move value: std.json.Value) {
+    b.set(key, .Json { value })
+}
+
+/// Encodes `value` via `std.Json` and inserts or replaces `key`.
+pub fn Data.Builder.set_json<T: std.Json>(mut b: Data.Builder, key: str, value: T) fails { TemplateError } {
+    let encoded: Data = Data.encode(value)?
+    b.set(key, move encoded)
+}
+
+/// Inserts or replaces `key` with trusted `SafeHtml`.
+pub fn Data.Builder.set_html(mut b: Data.Builder, key: str, move value: SafeHtml) {
+    b.set(key, .Html { value })
+}
+
+/// Inserts or replaces `key` with trusted `SafeCss`.
+pub fn Data.Builder.set_css(mut b: Data.Builder, key: str, move value: SafeCss) {
+    b.set(key, .Css { value })
+}
+
+/// Inserts or replaces `key` with trusted `SafeJs`.
+pub fn Data.Builder.set_js(mut b: Data.Builder, key: str, move value: SafeJs) {
+    b.set(key, .Js { value })
+}
+
+/// Inserts or replaces `key` with trusted `SafeUrl`.
+pub fn Data.Builder.set_url(mut b: Data.Builder, key: str, move value: SafeUrl) {
+    b.set(key, .Url { value })
+}
+
+/// Inserts or replaces `key` with trusted `SafeAttr`.
+pub fn Data.Builder.set_attr(mut b: Data.Builder, key: str, move value: SafeAttr) {
+    b.set(key, .Attr { value })
+}
+
+/// Consumes `b` and returns the finished `Data.Object`.
+pub fn Data.Builder.finish(move b: Data.Builder) -> Data {
+    let Data.Builder { entries } = b
+    .Object { entries }
+}
+
+/// Resource budgets and variable-lookup mode for template rendering (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub max_output_bytes: u64 = 16_777_216
+    pub max_include_depth: u64 = 32
+    pub max_loop_iterations: u64 = 1_000_000
+    pub max_data_depth: u64 = 128
+    pub strict_vars: bool = false
+}
+
+/// Immutable, context-verified set of compiled HTML templates.
+pub struct Templates {
+    priv bundle: CompiledBundle
+}
+
+/// Builder collecting named templates before static context analysis in `seal()`.
+pub struct Templates.Builder {
+    priv raw: Vec<ParsedTemplate>
+    priv sorted_names: Vec<str>
+    priv parsed_nodes: u64
+    priv parsed_bytes: u64
+}
+
+/// Returns an empty `Templates.Builder`.
+pub fn Templates.builder() -> Templates.Builder {
+    Templates.Builder { raw: [], sorted_names: [], parsed_nodes: 0u64, parsed_bytes: 0u64 }
+}
+
+/// Parses and registers `source` under `name`.
+///
+/// Rejects overlong names (> 1,024 bytes), duplicate names, template counts above 1,024,
+/// templates above 4 MiB, aggregate pre-seal AST node/byte limits, and syntax or
+/// nesting-depth errors immediately without modifying `b`.
+pub fn Templates.Builder.add(mut b: Templates.Builder, name: str, source: str) fails { TemplateError } {
+    if name.len() > TMPL_MAX_NAME_BYTES {
+        fail TemplateError.Syntax {
+            template: TMPL_OVERLONG_NAME,
+            line: 1u32,
+            col: 1u32,
+            detail: "template name exceeds maximum length of 1024 bytes",
+        }
+    }
+    let (exists, insert_pos): (bool, u64) = bsearch_sorted_str(b.sorted_names.view_of(), name)
+    if exists {
+        fail TemplateError.DuplicateTemplate { name: name.clone() }
+    }
+    if b.raw.len() >= TMPL_MAX_TEMPLATES {
+        fail TemplateError.Syntax {
+            template: name.clone(),
+            line: 1u32,
+            col: 1u32,
+            detail: "template count exceeds maximum limit of 1024",
+        }
+    }
+    let origin: u32 = b.raw.len().to_u32()
+    let parsed: ParsedTemplate = parse_template(name, source, origin)?
+    let node_cost: u64 = parsed_template_nodes(parsed)
+    if node_cost > TMPL_MAX_TOTAL_RESOLVED_NODES - b.parsed_nodes {
+        fail TemplateError.Syntax {
+            template: name.clone(),
+            line: 1u32,
+            col: 1u32,
+            detail: "template bundle exceeds aggregate parsed AST node limit",
+        }
+    }
+    let byte_cost: u64 = parsed_template_bytes(parsed)
+    if byte_cost > TMPL_MAX_TOTAL_RESOLVED_BYTES - b.parsed_bytes {
+        fail TemplateError.Syntax {
+            template: name.clone(),
+            line: 1u32,
+            col: 1u32,
+            detail: "template bundle exceeds aggregate parsed byte limit",
+        }
+    }
+    b.parsed_nodes += node_cost
+    b.parsed_bytes += byte_cost
+    insert_sorted_str(mut b.sorted_names, insert_pos, name.clone())
+    b.raw.push(move parsed)
+}
+
+/// Resolves `extends`/`block`, specializes `include` calls per HTML context, and
+/// stamps every `{{ expr }}` with a static escape plan.
+pub fn Templates.Builder.seal(move b: Templates.Builder) -> Templates fails { TemplateError } {
+    let Templates.Builder { raw, .. } = b
+    let bundle: CompiledBundle = compile_bundle(raw)?
+    Templates { bundle }
+}
+
+/// Returns `true` if `t` contains a compiled template named `name`.
+pub fn Templates.contains(t: Templates, name: str) -> bool {
+    if name.len() > TMPL_MAX_NAME_BYTES { return false }
+    find_template_idx_sorted(t.bundle.names.view_of(), t.bundle.name_order.view_of(), name) is .Some(_)
+}
+
+/// Renders `name` with `data` using default `RenderOptions`.
+pub fn Templates.render(t: Templates, name: str, data: Data) -> SafeHtml fails { TemplateError } {
+    t.render_with(name, data, RenderOptions {})?
+}
+
+/// Encodes `value` via `std.Json` and renders `name` using default `RenderOptions`.
+pub fn Templates.render_json<T: std.Json>(t: Templates, name: str, value: T) -> SafeHtml fails { TemplateError } {
+    let data: Data = Data.encode(value)?
+    t.render_with(name, data, RenderOptions {})?
+}
+
+/// Renders `name` with `data` under explicit `options`.
+pub fn Templates.render_with(t: Templates, name: str, data: Data, options: RenderOptions) -> SafeHtml fails { TemplateError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    t.render_into(name, data, options, mut out)?
+    let text: str = std.bytes.Bytes.into_str_lossy(move out)
+    SafeHtml.raw_trusted(move text)
+}
+
+/// Appends the rendered output of `name` to `out` under explicit `options`.
+///
+/// On failure, `out` is truncated back to its length on entry so callers never observe
+/// partial markup.
+pub fn Templates.render_into(t: Templates, name: str, data: Data, options: RenderOptions, mut out: std.bytes.Bytes) fails { TemplateError } {
+    if name.len() > TMPL_MAX_NAME_BYTES {
+        fail TemplateError.UnknownTemplate { name: TMPL_OVERLONG_NAME, from: "", line: 0u32 }
+    }
+    let .Some(idx) = find_template_idx_sorted(t.bundle.names.view_of(), t.bundle.name_order.view_of(), name) else {
+        fail TemplateError.UnknownTemplate { name: name.clone(), from: "", line: 0u32 }
+    }
+    let spec_id: u32 = t.bundle.root_specs[idx.to_u64()]
+    render_spec_into(t.bundle, spec_id, data, options, mut out)?
+}
+
+/// Single standalone compiled template wrapping a one-entry `Templates` bundle.
+pub struct Template {
+    priv bundle: Templates
+}
+
+/// Parses and statically context-checks one standalone template `source`.
+pub fn Template.parse(source: str) -> Template fails { TemplateError } {
+    let b: Templates.Builder = Templates.builder()
+    b.add(SINGLE_TEMPLATE_NAME, source)?
+    let bundle: Templates = b.seal()?
+    Template { bundle }
+}
+
+/// Renders `t` with `data` using default `RenderOptions`.
+pub fn Template.render(t: Template, data: Data) -> SafeHtml fails { TemplateError } {
+    t.bundle.render(SINGLE_TEMPLATE_NAME, data)?
+}
+
+/// Encodes `value` via `std.Json` and renders `t` using default `RenderOptions`.
+pub fn Template.render_json<T: std.Json>(t: Template, value: T) -> SafeHtml fails { TemplateError } {
+    t.bundle.render_json(SINGLE_TEMPLATE_NAME, value)?
+}

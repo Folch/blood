@@ -1,0 +1,1454 @@
+/// Bounded Jinja-lite lexer and flat-arena parser for `html.Templates`.
+///
+/// Delimiters: `{{ expr }}`, `{% tag ... %}`, `{# comment #}`, with optional
+/// `-` whitespace-trimming markers (`{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}`).
+/// Statements and expressions live in flat `Vec` arenas indexed by `u32` so
+/// cloning and dropping are stackless. Statement parsing uses an explicit block
+/// stack bounded by `TMPL_MAX_AST_DEPTH`.
+namespace html
+
+priv const TMPL_MAX_BYTES: u64 = 4_194_304
+priv const TMPL_MAX_NAME_BYTES: u64 = 1_024
+priv const TMPL_MAX_TEMPLATES: u64 = 1_024
+priv const TMPL_MAX_BLOCKS: u64 = 1_024
+priv const TMPL_MAX_TOTAL_RESOLVED_NODES: u64 = 524_288
+priv const TMPL_MAX_TOTAL_RESOLVED_BYTES: u64 = 33_554_432
+priv const TMPL_MAX_AST_DEPTH: u64 = 128
+priv const TMPL_MAX_AST_NODES: u64 = 65_536
+priv const TMPL_MAX_INHERIT_DEPTH: u64 = 32
+priv const TMPL_MAX_INCLUDE_DEPTH: u64 = 32
+priv const TMPL_MAX_SPECS_PER_TEMPLATE: u64 = 8
+priv const TMPL_MAX_TOTAL_SPECS: u64 = 4_096
+
+priv const NO_EXPR: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq)
+priv struct SpanLoc {
+    pub origin: u32
+    pub line: u32
+    pub col: u32
+}
+
+@derive(Copy, Eq)
+priv struct StmtRange {
+    pub start: u32
+    pub len: u32
+}
+
+@derive(Copy, Eq)
+priv enum BinOp {
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    NotIn
+}
+
+@derive(Copy, Eq)
+priv enum FilterKind {
+    Len
+    Default
+    Lower
+    Upper
+    Trim
+}
+
+priv enum ExprKind {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { text: str }
+    Str { value: str }
+    Ident { name: str }
+    Field { base: u32, name: str }
+    Index { base: u32, key: u32 }
+    Not { inner: u32 }
+    Binary { op: BinOp, left: u32, right: u32 }
+    Filter { kind: FilterKind, input: u32, arg: u32 }
+}
+
+priv struct ExprNode {
+    pub loc: SpanLoc
+    pub height: u16
+    pub kind: ExprKind
+}
+
+@derive(Copy, Eq)
+priv struct IfBranch {
+    pub cond: u32
+    pub body: StmtRange
+    pub loc: SpanLoc
+}
+
+priv enum StmtKind {
+    Text { text: str, text_id: u32 }
+    Output { expr: u32, output_id: u32 }
+    If { branches: Vec<IfBranch>, else_body: StmtRange, has_else: bool }
+    For { var: str, iter: u32, body: StmtRange, else_body: StmtRange, has_else: bool }
+    Include { target: str, with_expr: u32, include_id: u32 }
+    Block { name: str, body: StmtRange }
+}
+
+priv struct StmtNode {
+    pub loc: SpanLoc
+    pub kind: StmtKind
+}
+
+priv struct BlockDef {
+    pub name: str
+    pub body: StmtRange
+    pub loc: SpanLoc
+}
+
+priv struct ParsedTemplate {
+    pub name: str
+    pub extends: Option<str>
+    pub extends_loc: SpanLoc
+    pub stmts: Vec<StmtNode>
+    pub stmt_list: Vec<u32>
+    pub exprs: Vec<ExprNode>
+    pub root: StmtRange
+    pub blocks: Vec<BlockDef>
+    pub text_count: u32
+    pub output_count: u32
+    pub include_count: u32
+}
+
+priv fn parsed_new(name: str, origin: u32) -> ParsedTemplate {
+    ParsedTemplate {
+        name: name.clone(),
+        extends: .None,
+        extends_loc: SpanLoc { origin, line: 1u32, col: 1u32 },
+        stmts: [],
+        stmt_list: [],
+        exprs: [],
+        root: StmtRange { start: 0u32, len: 0u32 },
+        blocks: [],
+        text_count: 0u32,
+        output_count: 0u32,
+        include_count: 0u32,
+    }
+}
+
+priv fn parsed_push_list(mut p: ParsedTemplate, items: Vec<u32>) -> StmtRange {
+    let start: u32 = p.stmt_list.len().to_u32()
+    let len: u32 = items.len().to_u32()
+    for i in 0..items.len() {
+        p.stmt_list.push(items[i])
+    }
+    StmtRange { start, len }
+}
+
+priv fn parsed_push_stmt(mut p: ParsedTemplate, loc: SpanLoc, move kind: StmtKind, tmpl_name: str) -> u32 fails { TemplateError } {
+    if p.stmts.len() >= TMPL_MAX_AST_NODES {
+        fail TemplateError.Syntax {
+            template: tmpl_name.clone(),
+            line: loc.line,
+            col: loc.col,
+            detail: "template exceeds maximum AST node limit",
+        }
+    }
+    let id: u32 = p.stmts.len().to_u32()
+    p.stmts.push(StmtNode { loc, kind })
+    id
+}
+
+priv fn expr_child_height(p: ParsedTemplate, id: u32) -> u16 {
+    if id == NO_EXPR { return 0u16 }
+    p.exprs[id.to_u64()].height
+}
+
+priv fn parsed_push_expr(mut p: ParsedTemplate, loc: SpanLoc, move kind: ExprKind, tmpl_name: str) -> u32 fails { TemplateError } {
+    if p.exprs.len() >= TMPL_MAX_AST_NODES {
+        fail TemplateError.Syntax {
+            template: tmpl_name.clone(),
+            line: loc.line,
+            col: loc.col,
+            detail: "template exceeds maximum expression node limit",
+        }
+    }
+    let child_h: u16 = match kind {
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Ident { .. } => 0u16,
+        .Field { base, .. } => expr_child_height(p, base),
+        .Not { inner } => expr_child_height(p, inner),
+        .Index { base, key } => std.num.max(expr_child_height(p, base), expr_child_height(p, key)),
+        .Binary { left, right, .. } => std.num.max(expr_child_height(p, left), expr_child_height(p, right)),
+        .Filter { input, arg, .. } => std.num.max(expr_child_height(p, input), expr_child_height(p, arg)),
+    }
+    if child_h.to_u64() >= TMPL_MAX_AST_DEPTH {
+        fail TemplateError.TooDeep { template: tmpl_name.clone(), cap: TMPL_MAX_AST_DEPTH }
+    }
+    let id: u32 = p.exprs.len().to_u32()
+    p.exprs.push(ExprNode { loc, height: child_h + 1u16, kind })
+    id
+}
+
+priv fn syntax_err(template: str, line: u32, col: u32, detail: str) -> TemplateError {
+    TemplateError.Syntax {
+        template: template.clone(),
+        line,
+        col,
+        detail: detail.clone(),
+    }
+}
+
+@inline(always)
+priv fn is_tmpl_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+@inline(always)
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn advance_loc(bs: [u8], from: u64, to: u64, mut line: u32, mut col: u32) {
+    let i: u64 = from
+    while i < to {
+        let b: u8 = bs[i]
+        if b == '\n' {
+            line = if line < 0xFFFF_FFFFu32 { line + 1u32 } else { line }
+            col = 1u32
+        } else if b == '\r' {
+            if i + 1u64 < to && bs[i + 1u64] == '\n' {
+                i += 1u64
+            }
+            line = if line < 0xFFFF_FFFFu32 { line + 1u32 } else { line }
+            col = 1u32
+        } else {
+            col = if col < 0xFFFF_FFFFu32 { col + 1u32 } else { col }
+        }
+        i += 1u64
+    }
+}
+
+priv fn trim_leading_ws_str(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    while start < bs.len && is_tmpl_ws(bs[start]) {
+        start += 1u64
+    }
+    if start == 0u64 { return s.clone() }
+    if start == bs.len { return "" }
+    s[start..bs.len].clone()
+}
+
+priv fn is_all_tmpl_ws(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if !is_tmpl_ws(bs[i]) { return false }
+    }
+    true
+}
+
+/// Scans forward from `from` inside `{{ ... }}` or `{% ... %}` for closing
+/// `close_ch` followed by `}`, skipping quoted string literals and their escapes.
+/// Returns `(content_end, after_close, trim_right)`.
+priv fn find_tag_close(bs: [u8], from: u64, close_ch: u8) -> Option<(u64, u64, bool)> {
+    let n: u64 = bs.len
+    let i: u64 = from
+    let quote: u8 = 0u8
+    while i < n {
+        let b: u8 = bs[i]
+        if quote != 0u8 {
+            if b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == '-' && i + 2u64 < n && bs[i + 1u64] == close_ch && bs[i + 2u64] == '}' {
+            return .Some((i, i + 3u64, true))
+        }
+        if b == close_ch && i + 1u64 < n && bs[i + 1u64] == '}' {
+            return .Some((i, i + 2u64, false))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scans forward from `from` for `#}` or `-#}` inside `{# ... #}`.
+priv fn find_comment_close(bs: [u8], from: u64) -> Option<(u64, bool)> {
+    let n: u64 = bs.len
+    let i: u64 = from
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '-' && i + 2u64 < n && bs[i + 1u64] == '#' && bs[i + 2u64] == '}' {
+            return .Some((i + 3u64, true))
+        }
+        if b == '#' && i + 1u64 < n && bs[i + 1u64] == '}' {
+            return .Some((i + 2u64, false))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scans forward from `from` for the matching `{%-? endraw -?%}`.
+/// Returns `(body_end, after_endraw, trim_left, trim_right)`.
+priv fn find_endraw(bs: [u8], from: u64) -> Option<(u64, u64, bool, bool)> {
+    let n: u64 = bs.len
+    let i: u64 = from
+    while i + 1u64 < n {
+        if bs[i] == '{' && bs[i + 1u64] == '%' {
+            let j: u64 = i + 2u64
+            let trim_left: bool = false
+            if j < n && bs[j] == '-' {
+                trim_left = true
+                j += 1u64
+            }
+            while j < n && is_tmpl_ws(bs[j]) { j += 1u64 }
+            if j + 6u64 <= n && std.bytes.eq(bs[j..(j + 6u64)], b"endraw") {
+                let k: u64 = j + 6u64
+                if k < n && is_ident_cont(bs[k]) {
+                    i += 1u64
+                    continue
+                }
+                while k < n && is_tmpl_ws(bs[k]) { k += 1u64 }
+                if k + 2u64 < n && bs[k] == '-' && bs[k + 1u64] == '%' && bs[k + 2u64] == '}' {
+                    return .Some((i, k + 3u64, trim_left, true))
+                }
+                if k + 1u64 < n && bs[k] == '%' && bs[k + 1u64] == '}' {
+                    return .Some((i, k + 2u64, trim_left, false))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Expression lexer & parser ---
+
+priv enum TokKind {
+    Ident { text: str }
+    Str { text: str }
+    Int { value: i64 }
+    Float { text: str }
+    Dot
+    Pipe
+    Comma
+    LParen
+    RParen
+    LBracket
+    RBracket
+    EqEq
+    BangEq
+    Lt
+    Le
+    Gt
+    Ge
+    Eof
+}
+
+priv struct Tok {
+    pub kind: TokKind
+    pub line: u32
+    pub col: u32
+}
+
+priv fn decode_hex_digit(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_u32() }
+    16u32
+}
+
+priv fn lex_string(
+    bs: [u8],
+    start: u64,
+    tmpl: str,
+    line: u32,
+    col: u32,
+) -> (str, u64) fails { TemplateError } {
+    let n: u64 = bs.len
+    let quote: u8 = bs[start]
+    let i: u64 = start + 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while i < n {
+        let b: u8 = bs[i]
+        if b == quote {
+            let s: str = out.to_str() catch {
+                std.Malformed { .. } => fail syntax_err(tmpl, line, col, "invalid UTF-8 in string literal"),
+            }
+            return (s, i + 1u64)
+        }
+        if b == '\\' {
+            i += 1u64
+            if i >= n {
+                fail syntax_err(tmpl, line, col, "unterminated escape in string literal")
+            }
+            let esc: u8 = bs[i]
+            match esc {
+                '"' => out.push_byte('"'),
+                '\'' => out.push_byte('\''),
+                '\\' => out.push_byte('\\'),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                '0' => out.push_byte(0u8),
+                'u' => {
+                    if i + 4u64 >= n {
+                        fail syntax_err(tmpl, line, col, "incomplete \\uXXXX escape")
+                    }
+                    let cp: u32 = 0u32
+                    for k in 1..=4 {
+                        let d: u32 = decode_hex_digit(bs[i + k])
+                        if d >= 16u32 {
+                            fail syntax_err(tmpl, line, col, "invalid hex digit in \\uXXXX escape")
+                        }
+                        cp = (cp << 4u32) | d
+                    }
+                    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                        fail syntax_err(tmpl, line, col, "surrogate code point in \\uXXXX escape")
+                    }
+                    let _ = out.push_scalar(cp)
+                    i += 4u64
+                },
+                _ => fail syntax_err(tmpl, line, col, "unknown escape sequence in string literal"),
+            }
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    fail syntax_err(tmpl, line, col, "unterminated string literal")
+}
+
+priv fn lex_expr(
+    src: str,
+    tmpl: str,
+    start_line: u32,
+    start_col: u32,
+) -> Vec<Tok> fails { TemplateError } {
+    let bs: [u8] = src
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    let line: u32 = start_line
+    let col: u32 = start_col
+    let toks: Vec<Tok> = []
+    while i < n {
+        let ws_start: u64 = i
+        while i < n && is_tmpl_ws(bs[i]) { i += 1u64 }
+        if i > ws_start {
+            advance_loc(bs, ws_start, i, mut line, mut col)
+        }
+        if i >= n { break }
+        if toks.len() >= TMPL_MAX_AST_NODES {
+            fail syntax_err(tmpl, line, col, "expression exceeds maximum token limit")
+        }
+        let tl: u32 = line
+        let tc: u32 = col
+        let b: u8 = bs[i]
+        if is_ident_start(b) {
+            let s: u64 = i
+            while i < n && is_ident_cont(bs[i]) { i += 1u64 }
+            advance_loc(bs, s, i, mut line, mut col)
+            toks.push(Tok { kind: .Ident { text: src[s..i].clone() }, line: tl, col: tc })
+        } else if b == '"' || b == '\'' {
+            let (val, next_i): (str, u64) = lex_string(bs, i, tmpl, tl, tc)?
+            advance_loc(bs, i, next_i, mut line, mut col)
+            i = next_i
+            toks.push(Tok { kind: .Str { text: val }, line: tl, col: tc })
+        } else if std.text.is_ascii_digit(b) || (b == '-' && i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64])) {
+            let s: u64 = i
+            if b == '-' { i += 1u64 }
+            while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+            let is_float: bool = false
+            if i < n && bs[i] == '.' && i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64]) {
+                is_float = true
+                i += 1u64
+                while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+            }
+            if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+                is_float = true
+                i += 1u64
+                if i < n && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+                if i >= n || !std.text.is_ascii_digit(bs[i]) {
+                    fail syntax_err(tmpl, tl, tc, "malformed numeric exponent")
+                }
+                while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+            }
+            if i < n && is_ident_start(bs[i]) {
+                fail syntax_err(tmpl, tl, tc, "unexpected character in number literal")
+            }
+            let slice: view str = src[s..i]
+            advance_loc(bs, s, i, mut line, mut col)
+            if is_float {
+                let parsed: f64 = std.num.parse_f64(slice) catch {
+                    std.Malformed { .. } => fail syntax_err(tmpl, tl, tc, "invalid float literal"),
+                }
+                if !std.f64.is_finite(parsed) {
+                    fail syntax_err(tmpl, tl, tc, "non-finite float literal")
+                }
+                toks.push(Tok { kind: .Float { text: slice.to_owned() }, line: tl, col: tc })
+            } else {
+                let parsed: i64 = std.num.parse_i64(slice) catch {
+                    std.Malformed { .. } => fail syntax_err(tmpl, tl, tc, "invalid integer literal"),
+                    std.Overflow { .. } => fail syntax_err(tmpl, tl, tc, "integer literal out of range"),
+                }
+                toks.push(Tok { kind: .Int { value: parsed }, line: tl, col: tc })
+            }
+        } else {
+            let kind: TokKind = match b {
+                '.' => { i += 1u64; .Dot },
+                '|' => { i += 1u64; .Pipe },
+                ',' => { i += 1u64; .Comma },
+                '(' => { i += 1u64; .LParen },
+                ')' => { i += 1u64; .RParen },
+                '[' => { i += 1u64; .LBracket },
+                ']' => { i += 1u64; .RBracket },
+                '=' => {
+                    if i + 1u64 < n && bs[i + 1u64] == '=' {
+                        i += 2u64
+                        .EqEq
+                    } else {
+                        fail syntax_err(tmpl, tl, tc, "unexpected '=' (use '==' for comparison)")
+                    }
+                },
+                '!' => {
+                    if i + 1u64 < n && bs[i + 1u64] == '=' {
+                        i += 2u64
+                        .BangEq
+                    } else {
+                        fail syntax_err(tmpl, tl, tc, "unexpected '!' (use 'not' or '!=')")
+                    }
+                },
+                '<' => {
+                    if i + 1u64 < n && bs[i + 1u64] == '=' {
+                        i += 2u64
+                        .Le
+                    } else {
+                        i += 1u64
+                        .Lt
+                    }
+                },
+                '>' => {
+                    if i + 1u64 < n && bs[i + 1u64] == '=' {
+                        i += 2u64
+                        .Ge
+                    } else {
+                        i += 1u64
+                        .Gt
+                    }
+                },
+                _ => fail syntax_err(tmpl, tl, tc, "unexpected character in expression"),
+            }
+            let step: u32 = if kind is .EqEq | .BangEq | .Le | .Ge { 2u32 } else { 1u32 }
+            col = tc + step
+            toks.push(Tok { kind, line: tl, col: tc })
+        }
+    }
+    toks.push(Tok { kind: .Eof, line, col })
+    toks
+}
+
+priv struct ExprParser {
+    pub toks: Vec<Tok>
+    pub pos: u64
+    pub origin: u32
+    pub depth: u64
+}
+
+priv fn ep_loc(ep: ExprParser) -> SpanLoc {
+    let t: Tok = ep.toks[ep.pos].clone()
+    SpanLoc { origin: ep.origin, line: t.line, col: t.col }
+}
+
+priv fn ep_is_kw(ep: ExprParser, kw: str) -> bool {
+    match ep.toks[ep.pos].kind {
+        .Ident { text } => text == kw,
+        _ => false,
+    }
+}
+
+priv fn ep_peek_kw(ep: ExprParser, offset: u64, kw: str) -> bool {
+    if ep.pos + offset >= ep.toks.len() { return false }
+    match ep.toks[ep.pos + offset].kind {
+        .Ident { text } => text == kw,
+        _ => false,
+    }
+}
+
+priv fn ep_is_eof(ep: ExprParser) -> bool {
+    ep.toks[ep.pos].kind is .Eof
+}
+
+priv fn ep_enter(mut ep: ExprParser, tmpl: str) fails { TemplateError } {
+    ep.depth += 1u64
+    if ep.depth > TMPL_MAX_AST_DEPTH {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: TMPL_MAX_AST_DEPTH }
+    }
+}
+
+priv fn parse_expr_or(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    ep_enter(mut ep, tmpl)?
+    let left: u32 = parse_expr_and(mut ep, tmpl, mut p)?
+    while ep_is_kw(ep, "or") {
+        let loc: SpanLoc = ep_loc(ep)
+        ep.pos += 1u64
+        let right: u32 = parse_expr_and(mut ep, tmpl, mut p)?
+        left = parsed_push_expr(mut p, loc, .Binary { op: .Or, left, right }, tmpl)?
+    }
+    ep.depth -= 1u64
+    left
+}
+
+priv fn parse_expr_and(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    let left: u32 = parse_expr_not(mut ep, tmpl, mut p)?
+    while ep_is_kw(ep, "and") {
+        let loc: SpanLoc = ep_loc(ep)
+        ep.pos += 1u64
+        let right: u32 = parse_expr_not(mut ep, tmpl, mut p)?
+        left = parsed_push_expr(mut p, loc, .Binary { op: .And, left, right }, tmpl)?
+    }
+    left
+}
+
+priv fn parse_expr_not(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    if ep_is_kw(ep, "not") {
+        let loc: SpanLoc = ep_loc(ep)
+        ep.pos += 1u64
+        ep_enter(mut ep, tmpl)?
+        let inner: u32 = parse_expr_not(mut ep, tmpl, mut p)?
+        ep.depth -= 1u64
+        return parsed_push_expr(mut p, loc, .Not { inner }, tmpl)?
+    }
+    parse_expr_cmp(mut ep, tmpl, mut p)?
+}
+
+priv fn parse_expr_cmp(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    let left: u32 = parse_expr_filter(mut ep, tmpl, mut p)?
+    let loc: SpanLoc = ep_loc(ep)
+    let op: Option<BinOp> = match ep.toks[ep.pos].kind {
+        .EqEq => { ep.pos += 1u64; .Some(.Eq) },
+        .BangEq => { ep.pos += 1u64; .Some(.Ne) },
+        .Lt => { ep.pos += 1u64; .Some(.Lt) },
+        .Le => { ep.pos += 1u64; .Some(.Le) },
+        .Gt => { ep.pos += 1u64; .Some(.Gt) },
+        .Ge => { ep.pos += 1u64; .Some(.Ge) },
+        .Ident { text } => {
+            if text == "in" {
+                ep.pos += 1u64
+                .Some(.In)
+            } else if text == "not" && ep_peek_kw(ep, 1u64, "in") {
+                ep.pos += 2u64
+                .Some(.NotIn)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    if op is .Some(bin) {
+        let right: u32 = parse_expr_filter(mut ep, tmpl, mut p)?
+        return parsed_push_expr(mut p, loc, .Binary { op: bin, left, right }, tmpl)?
+    }
+    left
+}
+
+priv fn parse_expr_filter(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    let cur: u32 = parse_expr_postfix(mut ep, tmpl, mut p)?
+    while ep.toks[ep.pos].kind is .Pipe {
+        ep.pos += 1u64
+        let loc: SpanLoc = ep_loc(ep)
+        let fname: str = match ep.toks[ep.pos].kind {
+            .Ident { text } => text.clone(),
+            _ => fail syntax_err(tmpl, loc.line, loc.col, "expected filter name after '|'"),
+        }
+        ep.pos += 1u64
+        let (kind, needs_arg): (FilterKind, bool) = if fname == "len" {
+            (.Len, false)
+        } else if fname == "default" {
+            (.Default, true)
+        } else if fname == "lower" {
+            (.Lower, false)
+        } else if fname == "upper" {
+            (.Upper, false)
+        } else if fname == "trim" {
+            (.Trim, false)
+        } else {
+            fail TemplateError.UnknownFilter {
+                name: fname,
+                template: tmpl.clone(),
+                line: loc.line,
+            }
+        }
+        let arg: u32 = NO_EXPR
+        if ep.toks[ep.pos].kind is .LParen {
+            if !needs_arg {
+                fail syntax_err(tmpl, loc.line, loc.col, "filter does not take arguments")
+            }
+            ep.pos += 1u64
+            arg = parse_expr_or(mut ep, tmpl, mut p)?
+            if !(ep.toks[ep.pos].kind is .RParen) {
+                let rloc: SpanLoc = ep_loc(ep)
+                fail syntax_err(tmpl, rloc.line, rloc.col, "expected ')' after filter argument")
+            }
+            ep.pos += 1u64
+        } else if needs_arg {
+            fail syntax_err(tmpl, loc.line, loc.col, "filter requires one argument")
+        }
+        cur = parsed_push_expr(mut p, loc, .Filter { kind, input: cur, arg }, tmpl)?
+    }
+    cur
+}
+
+priv fn parse_expr_postfix(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    let cur: u32 = parse_expr_primary(mut ep, tmpl, mut p)?
+    loop {
+        if ep.toks[ep.pos].kind is .Dot {
+            ep.pos += 1u64
+            let loc: SpanLoc = ep_loc(ep)
+            let field: str = match ep.toks[ep.pos].kind {
+                .Ident { text } => text.clone(),
+                _ => fail syntax_err(tmpl, loc.line, loc.col, "expected field name after '.'"),
+            }
+            ep.pos += 1u64
+            cur = parsed_push_expr(mut p, loc, .Field { base: cur, name: field }, tmpl)?
+        } else if ep.toks[ep.pos].kind is .LBracket {
+            let loc: SpanLoc = ep_loc(ep)
+            ep.pos += 1u64
+            let key: u32 = parse_expr_or(mut ep, tmpl, mut p)?
+            if !(ep.toks[ep.pos].kind is .RBracket) {
+                let rloc: SpanLoc = ep_loc(ep)
+                fail syntax_err(tmpl, rloc.line, rloc.col, "expected ']' after index expression")
+            }
+            ep.pos += 1u64
+            cur = parsed_push_expr(mut p, loc, .Index { base: cur, key }, tmpl)?
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn parse_expr_primary(mut ep: ExprParser, tmpl: str, mut p: ParsedTemplate) -> u32 fails { TemplateError } {
+    let loc: SpanLoc = ep_loc(ep)
+    let tok: Tok = ep.toks[ep.pos].clone()
+    match tok.kind {
+        .Ident { text } => {
+            ep.pos += 1u64
+            if text == "true" {
+                parsed_push_expr(mut p, loc, .Bool { value: true }, tmpl)?
+            } else if text == "false" {
+                parsed_push_expr(mut p, loc, .Bool { value: false }, tmpl)?
+            } else if text == "null" {
+                parsed_push_expr(mut p, loc, .Null, tmpl)?
+            } else if text == "and" || text == "or" || text == "in" || text == "not" {
+                fail syntax_err(tmpl, loc.line, loc.col, "unexpected keyword in expression")
+            } else {
+                parsed_push_expr(mut p, loc, .Ident { name: text }, tmpl)?
+            }
+        },
+        .Str { text } => {
+            ep.pos += 1u64
+            parsed_push_expr(mut p, loc, .Str { value: text }, tmpl)?
+        },
+        .Int { value } => {
+            ep.pos += 1u64
+            parsed_push_expr(mut p, loc, .Int { value }, tmpl)?
+        },
+        .Float { text } => {
+            ep.pos += 1u64
+            parsed_push_expr(mut p, loc, .Float { text }, tmpl)?
+        },
+        .LParen => {
+            ep.pos += 1u64
+            let inner: u32 = parse_expr_or(mut ep, tmpl, mut p)?
+            if !(ep.toks[ep.pos].kind is .RParen) {
+                let rloc: SpanLoc = ep_loc(ep)
+                fail syntax_err(tmpl, rloc.line, rloc.col, "expected ')' to close grouped expression")
+            }
+            ep.pos += 1u64
+            inner
+        },
+        _ => fail syntax_err(tmpl, loc.line, loc.col, "expected expression"),
+    }
+}
+
+priv fn parse_full_expr(
+    src: str,
+    tmpl: str,
+    origin: u32,
+    line: u32,
+    col: u32,
+    mut p: ParsedTemplate,
+) -> u32 fails { TemplateError } {
+    let toks: Vec<Tok> = lex_expr(src, tmpl, line, col)?
+    let ep: ExprParser = ExprParser { toks, pos: 0u64, origin, depth: 0u64 }
+    let id: u32 = parse_expr_or(mut ep, tmpl, mut p)?
+    if !ep_is_eof(ep) {
+        let loc: SpanLoc = ep_loc(ep)
+        fail syntax_err(tmpl, loc.line, loc.col, "unexpected trailing token in expression")
+    }
+    id
+}
+
+// --- Iterative statement parser ---
+
+priv enum FrameKind {
+    Root
+    If { branches: Vec<IfBranch>, cur_cond: u32, cur_loc: SpanLoc, in_else: bool, else_body: StmtRange, has_else: bool }
+    For { var: str, iter: u32, in_else: bool, body: StmtRange }
+    Block { name: str }
+}
+
+priv struct BlockFrame {
+    pub loc: SpanLoc
+    pub kind: FrameKind
+    pub items: Vec<u32>
+}
+
+priv fn push_frame_text(
+    mut p: ParsedTemplate,
+    mut stack: Vec<BlockFrame>,
+    loc: SpanLoc,
+    text: str,
+    trim_left: bool,
+    tmpl: str,
+) fails { TemplateError } {
+    let val: str = if trim_left { trim_leading_ws_str(text) } else { text.clone() }
+    if val.is_empty() { return }
+    let tid: u32 = p.text_count
+    p.text_count += 1u32
+    let sid: u32 = parsed_push_stmt(mut p, loc, .Text { text: val, text_id: tid }, tmpl)?
+    let top: u64 = stack.len() - 1u64
+    stack[top].items.push(sid)
+}
+
+priv fn has_non_ws_stmt(p: ParsedTemplate, items: Vec<u32>) -> bool {
+    for i in 0..items.len() {
+        let sid: u64 = items[i].to_u64()
+        match p.stmts[sid].kind {
+            .Text { text, .. } => {
+                if !is_all_tmpl_ws(text) { return true }
+            },
+            _ => return true,
+        }
+    }
+    false
+}
+
+priv const TMPL_OVERLONG_NAME: str = "<overlong template name>"
+
+/// Binary-searches a sorted `Vec<str>` for `target`, returning `(found, index)`.
+priv fn bsearch_sorted_str(sorted: [str], target: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match std.Ord.cmp(sorted[mid], target) {
+            .Equal => return (true, mid),
+            .Less => { lo = mid + 1u64 },
+            .Greater => { hi = mid },
+        }
+    }
+    (false, lo)
+}
+
+/// Inserts `item` into `sorted` at `pos` while keeping ascending order.
+priv fn insert_sorted_str(mut sorted: Vec<str>, pos: u64, move item: str) {
+    sorted.push(move item)
+    let i: u64 = sorted.len() - 1u64
+    while i > pos {
+        sorted.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+/// Computes total retained AST node count (statements + expressions) for a parsed template.
+priv fn parsed_template_nodes(p: ParsedTemplate) -> u64 {
+    p.stmts.len() + p.exprs.len()
+}
+
+/// Computes total retained owned payload bytes across a parsed template's AST arenas.
+priv fn parsed_template_bytes(p: ParsedTemplate) -> u64 {
+    let total: u64 = p.name.len()
+    if p.extends is .Some(ext) { total += ext.len() }
+    for i in 0..p.stmts.len() {
+        match p.stmts[i].kind {
+            .Text { text, .. } => { total += text.len() },
+            .For { var, .. } => { total += var.len() },
+            .Include { target, .. } => { total += target.len() },
+            .Block { name, .. } => { total += name.len() },
+            .Output { .. } | .If { .. } => {},
+        }
+    }
+    for i in 0..p.exprs.len() {
+        match p.exprs[i].kind {
+            .Float { text } => { total += text.len() },
+            .Str { value } => { total += value.len() },
+            .Ident { name } => { total += name.len() },
+            .Field { name, .. } => { total += name.len() },
+            .Null | .Bool { .. } | .Int { .. } | .Index { .. } | .Not { .. } | .Binary { .. } | .Filter { .. } => {},
+        }
+    }
+    for i in 0..p.blocks.len() {
+        total += p.blocks[i].name.len()
+    }
+    total
+}
+
+/// Parses one Jinja-lite template source string into a `ParsedTemplate`.
+priv fn parse_template(name: str, source: str, origin: u32) -> ParsedTemplate fails { TemplateError } {
+    if name.len() > TMPL_MAX_NAME_BYTES {
+        fail syntax_err(TMPL_OVERLONG_NAME, 1u32, 1u32, "template name exceeds maximum length of 1024 bytes")
+    }
+    if source.len() > TMPL_MAX_BYTES {
+        fail syntax_err(name, 1u32, 1u32, "template exceeds 4 MiB size limit")
+    }
+    let p: ParsedTemplate = parsed_new(name, origin)
+    let stack: Vec<BlockFrame> = []
+    stack.push(BlockFrame {
+        loc: SpanLoc { origin, line: 1u32, col: 1u32 },
+        kind: .Root,
+        items: [],
+    })
+    let bs: [u8] = source
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let text_start: u64 = 0u64
+    let text_line: u32 = 1u32
+    let text_col: u32 = 1u32
+    let trim_next: bool = false
+    let is_child: bool = false
+    let block_count: u64 = 0u64
+    let seen_blocks: Vec<str> = []
+
+    while i < n {
+        if bs[i] == '{' && i + 1u64 < n && (bs[i + 1u64] == '{' || bs[i + 1u64] == '%' || bs[i + 1u64] == '#') {
+            let delim: u8 = bs[i + 1u64]
+            let open_line: u32 = line
+            let open_col: u32 = col
+            let open_loc: SpanLoc = SpanLoc { origin, line: open_line, col: open_col }
+            let body_start: u64 = i + 2u64
+            let trim_left: bool = false
+            if body_start < n && bs[body_start] == '-' {
+                trim_left = true
+                body_start += 1u64
+            }
+            if i > text_start {
+                if is_child && stack.len() == 1u64 {
+                    let chk_i: u64 = text_start
+                    while chk_i < i && is_tmpl_ws(bs[chk_i]) { chk_i += 1u64 }
+                    if chk_i < i {
+                        let el: u32 = text_line
+                        let ec: u32 = text_col
+                        advance_loc(bs, text_start, chk_i, mut el, mut ec)
+                        fail syntax_err(name, el, ec, "non-whitespace text outside block in extending template")
+                    }
+                } else {
+                    let seg_end: u64 = i
+                    if trim_left {
+                        while seg_end > text_start && is_tmpl_ws(bs[seg_end - 1u64]) { seg_end -= 1u64 }
+                    }
+                    if seg_end > text_start {
+                        let raw_text: str = source[text_start..seg_end].clone()
+                        push_frame_text(mut p, mut stack, SpanLoc { origin, line: text_line, col: text_col }, raw_text, trim_next, name)?
+                    }
+                }
+            }
+            trim_next = false
+            let body_line: u32 = open_line
+            let body_col: u32 = open_col + (body_start - i).to_u32()
+
+            if delim == '#' {
+                let close: Option<(u64, bool)> = find_comment_close(bs, body_start)
+                let .Some((after, tr)) = close else {
+                    fail syntax_err(name, open_line, open_col, "unclosed comment tag")
+                }
+                advance_loc(bs, i, after, mut line, mut col)
+                i = after
+                text_start = i
+                text_line = line
+                text_col = col
+                trim_next = tr
+                continue
+            }
+
+            if delim == '{' {
+                let close: Option<(u64, u64, bool)> = find_tag_close(bs, body_start, '}')
+                let .Some((body_end, after, tr)) = close else {
+                    fail syntax_err(name, open_line, open_col, "unclosed output tag '{{'")
+                }
+                if is_child && stack.len() == 1u64 {
+                    fail syntax_err(name, open_line, open_col, "output tag outside block in extending template")
+                }
+                let inner: str = source[body_start..body_end].clone()
+                let expr_id: u32 = parse_full_expr(inner, name, origin, body_line, body_col, mut p)?
+                let oid: u32 = p.output_count
+                p.output_count += 1u32
+                let sid: u32 = parsed_push_stmt(mut p, open_loc, .Output { expr: expr_id, output_id: oid }, name)?
+                let top: u64 = stack.len() - 1u64
+                stack[top].items.push(sid)
+                advance_loc(bs, i, after, mut line, mut col)
+                i = after
+                text_start = i
+                text_line = line
+                text_col = col
+                trim_next = tr
+                continue
+            }
+
+            // delim == '%'
+            let close: Option<(u64, u64, bool)> = find_tag_close(bs, body_start, '%')
+            let .Some((body_end, after, tr)) = close else {
+                fail syntax_err(name, open_line, open_col, "unclosed statement tag '{%'")
+            }
+            let inner: str = source[body_start..body_end].clone()
+            let toks: Vec<Tok> = lex_expr(inner, name, body_line, body_col)?
+            let ep: ExprParser = ExprParser { toks, pos: 0u64, origin, depth: 0u64 }
+            let kw: str = match ep.toks[0].kind {
+                .Ident { text } => text.clone(),
+                _ => fail syntax_err(name, open_line, open_col, "expected tag keyword after '{%'"),
+            }
+            ep.pos = 1u64
+
+            if kw == "raw" {
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected token after 'raw'")
+                }
+                if is_child && stack.len() == 1u64 {
+                    fail syntax_err(name, open_line, open_col, "'raw' block outside block in extending template")
+                }
+                advance_loc(bs, i, after, mut line, mut col)
+                let raw_line: u32 = line
+                let raw_col: u32 = col
+                let end_raw: Option<(u64, u64, bool, bool)> = find_endraw(bs, after)
+                let .Some((raw_end, after_endraw, end_tl, end_tr)) = end_raw else {
+                    fail syntax_err(name, open_line, open_col, "unclosed 'raw' block")
+                }
+                let raw_slice: [u8] = bs[after..raw_end]
+                let raw_skip: u64 = 0u64
+                if tr {
+                    while raw_skip < raw_slice.len && is_tmpl_ws(raw_slice[raw_skip]) { raw_skip += 1u64 }
+                    if raw_skip > 0u64 {
+                        advance_loc(bs, after, after + raw_skip, mut raw_line, mut raw_col)
+                    }
+                }
+                let raw_trim_end: u64 = raw_slice.len
+                if end_tl {
+                    while raw_trim_end > raw_skip && is_tmpl_ws(raw_slice[raw_trim_end - 1u64]) { raw_trim_end -= 1u64 }
+                }
+                let raw_body: str = source[(after + raw_skip)..(after + raw_trim_end)].clone()
+                push_frame_text(mut p, mut stack, SpanLoc { origin, line: raw_line, col: raw_col }, raw_body, false, name)?
+                advance_loc(bs, after, after_endraw, mut line, mut col)
+                i = after_endraw
+                text_start = i
+                text_line = line
+                text_col = col
+                trim_next = end_tr
+                continue
+            }
+
+            if kw == "extends" {
+                if is_child {
+                    fail syntax_err(name, open_line, open_col, "duplicate 'extends' tag")
+                }
+                if stack.len() != 1u64 || has_non_ws_stmt(p, stack[0].items) {
+                    fail syntax_err(name, open_line, open_col, "'extends' must be the first tag in a template")
+                }
+                let parent_name: str = match ep.toks[ep.pos].kind {
+                    .Str { text } => {
+                        if text.len() > TMPL_MAX_NAME_BYTES {
+                            fail syntax_err(name, open_line, open_col, "'extends' template name exceeds maximum length of 1024 bytes")
+                        }
+                        text.clone()
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'extends' requires a string literal template name"),
+                }
+                ep.pos += 1u64
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'extends' tag")
+                }
+                p.extends = .Some(parent_name)
+                p.extends_loc = open_loc
+                is_child = true
+                // Drop unreachable leading whitespace statements and counters from root arena.
+                p.stmts = []
+                p.stmt_list = []
+                p.text_count = 0u32
+                stack[0].items = []
+            } else if kw == "if" {
+                if is_child && stack.len() == 1u64 {
+                    fail syntax_err(name, open_line, open_col, "'if' outside block in extending template")
+                }
+                if stack.len() >= TMPL_MAX_AST_DEPTH {
+                    fail TemplateError.TooDeep { template: name.clone(), cap: TMPL_MAX_AST_DEPTH }
+                }
+                let cond: u32 = parse_expr_or(mut ep, name, mut p)?
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'if' tag")
+                }
+                stack.push(BlockFrame {
+                    loc: open_loc,
+                    kind: .If {
+                        branches: [],
+                        cur_cond: cond,
+                        cur_loc: open_loc,
+                        in_else: false,
+                        else_body: StmtRange { start: 0u32, len: 0u32 },
+                        has_else: false,
+                    },
+                    items: [],
+                })
+            } else if kw == "elif" {
+                let cond: u32 = parse_expr_or(mut ep, name, mut p)?
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'elif' tag")
+                }
+                let frame: BlockFrame = stack.pop() catch {
+                    NotFound { .. } => fail syntax_err(name, open_line, open_col, "unexpected 'elif'"),
+                }
+                match frame.kind {
+                    .If { branches, cur_cond, cur_loc, in_else, else_body, has_else } => {
+                        if in_else {
+                            fail syntax_err(name, open_line, open_col, "'elif' after 'else'")
+                        }
+                        let body_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        let bs_list: Vec<IfBranch> = branches
+                        bs_list.push(IfBranch { cond: cur_cond, body: body_range, loc: cur_loc })
+                        stack.push(BlockFrame {
+                            loc: frame.loc,
+                            kind: .If {
+                                branches: bs_list,
+                                cur_cond: cond,
+                                cur_loc: open_loc,
+                                in_else: false,
+                                else_body,
+                                has_else,
+                            },
+                            items: [],
+                        })
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'elif' without matching 'if'"),
+                }
+            } else if kw == "else" {
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'else' tag")
+                }
+                let frame: BlockFrame = stack.pop() catch {
+                    NotFound { .. } => fail syntax_err(name, open_line, open_col, "unexpected 'else'"),
+                }
+                match frame.kind {
+                    .If { branches, cur_cond, cur_loc, in_else, .. } => {
+                        if in_else {
+                            fail syntax_err(name, open_line, open_col, "duplicate 'else' in 'if' block")
+                        }
+                        let body_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        let bs_list: Vec<IfBranch> = branches
+                        bs_list.push(IfBranch { cond: cur_cond, body: body_range, loc: cur_loc })
+                        stack.push(BlockFrame {
+                            loc: frame.loc,
+                            kind: .If {
+                                branches: bs_list,
+                                cur_cond: NO_EXPR,
+                                cur_loc: open_loc,
+                                in_else: true,
+                                else_body: StmtRange { start: 0u32, len: 0u32 },
+                                has_else: true,
+                            },
+                            items: [],
+                        })
+                    },
+                    .For { var, iter, in_else, .. } => {
+                        if in_else {
+                            fail syntax_err(name, open_line, open_col, "duplicate 'else' in 'for' block")
+                        }
+                        let body_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        stack.push(BlockFrame {
+                            loc: frame.loc,
+                            kind: .For { var, iter, in_else: true, body: body_range },
+                            items: [],
+                        })
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'else' without matching 'if' or 'for'"),
+                }
+            } else if kw == "endif" {
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'endif' tag")
+                }
+                let frame: BlockFrame = stack.pop() catch {
+                    NotFound { .. } => fail syntax_err(name, open_line, open_col, "unexpected 'endif'"),
+                }
+                match frame.kind {
+                    .If { branches, cur_cond, cur_loc, in_else, .. } => {
+                        let tail_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        let bs_list: Vec<IfBranch> = branches
+                        let else_body: StmtRange = if in_else {
+                            tail_range
+                        } else {
+                            bs_list.push(IfBranch { cond: cur_cond, body: tail_range, loc: cur_loc })
+                            StmtRange { start: 0u32, len: 0u32 }
+                        }
+                        let sid: u32 = parsed_push_stmt(
+                            mut p,
+                            frame.loc,
+                            .If { branches: bs_list, else_body, has_else: in_else },
+                            name,
+                        )?
+                        let top: u64 = stack.len() - 1u64
+                        stack[top].items.push(sid)
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'endif' without matching 'if'"),
+                }
+            } else if kw == "for" {
+                if is_child && stack.len() == 1u64 {
+                    fail syntax_err(name, open_line, open_col, "'for' outside block in extending template")
+                }
+                if stack.len() >= TMPL_MAX_AST_DEPTH {
+                    fail TemplateError.TooDeep { template: name.clone(), cap: TMPL_MAX_AST_DEPTH }
+                }
+                let vloc: SpanLoc = ep_loc(ep)
+                let var: str = match ep.toks[ep.pos].kind {
+                    .Ident { text } => text.clone(),
+                    _ => fail syntax_err(name, vloc.line, vloc.col, "expected loop variable name after 'for'"),
+                }
+                if var == "true" || var == "false" || var == "null" || var == "in" || var == "and" || var == "or" || var == "not" {
+                    fail syntax_err(name, vloc.line, vloc.col, "reserved keyword cannot be used as loop variable")
+                }
+                ep.pos += 1u64
+                if !ep_is_kw(ep, "in") {
+                    let iloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, iloc.line, iloc.col, "expected 'in' in 'for' tag")
+                }
+                ep.pos += 1u64
+                let iter: u32 = parse_expr_or(mut ep, name, mut p)?
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'for' tag")
+                }
+                stack.push(BlockFrame {
+                    loc: open_loc,
+                    kind: .For { var, iter, in_else: false, body: StmtRange { start: 0u32, len: 0u32 } },
+                    items: [],
+                })
+            } else if kw == "endfor" {
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'endfor' tag")
+                }
+                let frame: BlockFrame = stack.pop() catch {
+                    NotFound { .. } => fail syntax_err(name, open_line, open_col, "unexpected 'endfor'"),
+                }
+                match frame.kind {
+                    .For { var, iter, in_else, body } => {
+                        let tail_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        let (loop_body, else_body): (StmtRange, StmtRange) = if in_else {
+                            (body, tail_range)
+                        } else {
+                            (tail_range, StmtRange { start: 0u32, len: 0u32 })
+                        }
+                        let sid: u32 = parsed_push_stmt(
+                            mut p,
+                            frame.loc,
+                            .For { var, iter, body: loop_body, else_body, has_else: in_else },
+                            name,
+                        )?
+                        let top: u64 = stack.len() - 1u64
+                        stack[top].items.push(sid)
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'endfor' without matching 'for'"),
+                }
+            } else if kw == "block" {
+                if stack.len() >= TMPL_MAX_AST_DEPTH {
+                    fail TemplateError.TooDeep { template: name.clone(), cap: TMPL_MAX_AST_DEPTH }
+                }
+                let bloc: SpanLoc = ep_loc(ep)
+                let bname: str = match ep.toks[ep.pos].kind {
+                    .Ident { text } => {
+                        if text.len() > TMPL_MAX_NAME_BYTES {
+                            fail syntax_err(name, bloc.line, bloc.col, "block name exceeds maximum length of 1024 bytes")
+                        }
+                        text.clone()
+                    },
+                    _ => fail syntax_err(name, bloc.line, bloc.col, "expected block name after 'block'"),
+                }
+                ep.pos += 1u64
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'block' tag")
+                }
+                if block_count >= TMPL_MAX_BLOCKS {
+                    fail syntax_err(name, open_line, open_col, "template exceeds maximum block count")
+                }
+                let (dup_block, bpos): (bool, u64) = bsearch_sorted_str(seen_blocks.view_of(), bname)
+                if dup_block {
+                    fail syntax_err(name, open_line, open_col, "duplicate block name in template")
+                }
+                insert_sorted_str(mut seen_blocks, bpos, bname.clone())
+                block_count += 1u64
+                stack.push(BlockFrame {
+                    loc: open_loc,
+                    kind: .Block { name: bname },
+                    items: [],
+                })
+            } else if kw == "endblock" {
+                let opt_name: Option<str> = if !ep_is_eof(ep) {
+                    match ep.toks[ep.pos].kind {
+                        .Ident { text } => {
+                            ep.pos += 1u64
+                            .Some(text.clone())
+                        },
+                        _ => fail syntax_err(name, open_line, open_col, "unexpected token after 'endblock'"),
+                    }
+                } else {
+                    .None
+                }
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'endblock' tag")
+                }
+                let frame: BlockFrame = stack.pop() catch {
+                    NotFound { .. } => fail syntax_err(name, open_line, open_col, "unexpected 'endblock'"),
+                }
+                match frame.kind {
+                    .Block { name: bname } => {
+                        if opt_name is .Some(end_n) && end_n != bname {
+                            fail syntax_err(name, open_line, open_col, "mismatched block name on 'endblock'")
+                        }
+                        let body_range: StmtRange = parsed_push_list(mut p, frame.items)
+                        p.blocks.push(BlockDef { name: bname.clone(), body: body_range, loc: frame.loc })
+                        let sid: u32 = parsed_push_stmt(
+                            mut p,
+                            frame.loc,
+                            .Block { name: bname, body: body_range },
+                            name,
+                        )?
+                        let top: u64 = stack.len() - 1u64
+                        stack[top].items.push(sid)
+                    },
+                    _ => fail syntax_err(name, open_line, open_col, "'endblock' without matching 'block'"),
+                }
+            } else if kw == "include" {
+                if is_child && stack.len() == 1u64 {
+                    fail syntax_err(name, open_line, open_col, "'include' outside block in extending template")
+                }
+                let tloc: SpanLoc = ep_loc(ep)
+                let target: str = match ep.toks[ep.pos].kind {
+                    .Str { text } => {
+                        if text.len() > TMPL_MAX_NAME_BYTES {
+                            fail syntax_err(name, tloc.line, tloc.col, "'include' template name exceeds maximum length of 1024 bytes")
+                        }
+                        text.clone()
+                    },
+                    _ => fail syntax_err(name, tloc.line, tloc.col, "'include' requires a string literal template name"),
+                }
+                ep.pos += 1u64
+                let with_expr: u32 = NO_EXPR
+                if ep_is_kw(ep, "with") {
+                    ep.pos += 1u64
+                    with_expr = parse_expr_or(mut ep, name, mut p)?
+                }
+                if !ep_is_eof(ep) {
+                    let rloc: SpanLoc = ep_loc(ep)
+                    fail syntax_err(name, rloc.line, rloc.col, "unexpected trailing token in 'include' tag")
+                }
+                let iid: u32 = p.include_count
+                p.include_count += 1u32
+                let sid: u32 = parsed_push_stmt(
+                    mut p,
+                    open_loc,
+                    .Include { target, with_expr, include_id: iid },
+                    name,
+                )?
+                let top: u64 = stack.len() - 1u64
+                stack[top].items.push(sid)
+            } else if kw == "endraw" {
+                fail syntax_err(name, open_line, open_col, "'endraw' without matching 'raw'")
+            } else {
+                fail syntax_err(name, open_line, open_col, "unknown template tag")
+            }
+
+            advance_loc(bs, i, after, mut line, mut col)
+            i = after
+            text_start = i
+            text_line = line
+            text_col = col
+            trim_next = tr
+            continue
+        }
+
+        let b: u8 = bs[i]
+        if b == '\n' {
+            line = if line < 0xFFFF_FFFFu32 { line + 1u32 } else { line }
+            col = 1u32
+            i += 1u64
+        } else if b == '\r' {
+            if i + 1u64 < n && bs[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            line = if line < 0xFFFF_FFFFu32 { line + 1u32 } else { line }
+            col = 1u32
+        } else {
+            col = if col < 0xFFFF_FFFFu32 { col + 1u32 } else { col }
+            i += 1u64
+        }
+    }
+
+    if n > text_start {
+        let raw_text: str = source[text_start..n].clone()
+        if is_child && stack.len() == 1u64 {
+            let chk_i: u64 = text_start
+            while chk_i < n && is_tmpl_ws(bs[chk_i]) { chk_i += 1u64 }
+            if chk_i < n {
+                let el: u32 = text_line
+                let ec: u32 = text_col
+                advance_loc(bs, text_start, chk_i, mut el, mut ec)
+                fail syntax_err(name, el, ec, "non-whitespace text outside block in extending template")
+            }
+        } else {
+            push_frame_text(mut p, mut stack, SpanLoc { origin, line: text_line, col: text_col }, raw_text, trim_next, name)?
+        }
+    }
+
+    if stack.len() != 1u64 {
+        let top: u64 = stack.len() - 1u64
+        let fl: SpanLoc = stack[top].loc
+        let msg: str = match stack[top].kind {
+            .If { .. } => "unclosed 'if' block",
+            .For { .. } => "unclosed 'for' block",
+            .Block { .. } => "unclosed 'block' tag",
+            .Root => "unclosed block",
+        }
+        fail syntax_err(name, fl.line, fl.col, msg)
+    }
+
+    let root_frame: BlockFrame = stack.pop() catch {
+        NotFound { .. } => fail syntax_err(name, 1u32, 1u32, "internal parser state error"),
+    }
+    p.root = parsed_push_list(mut p, root_frame.items)
+    p
+}

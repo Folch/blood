@@ -1,0 +1,2709 @@
+/// Depth-, iteration-, expansion-, work-, scratch-, and output-bounded runtime evaluator
+/// for sealed `html.Templates`.
+///
+/// Every `{{ expr }}` uses the `EscapePlan` stamped statically during `seal()`.
+/// Escaping and JS/JSON serialization stream in bounded chunks (<= 4 KiB raw input per step)
+/// so `max_output_bytes` limits both committed output and peak staging allocation, while
+/// scratch allocations (dedup masks, sort indices, decimal digit buffers) are bounded by
+/// `max(4 KiB, max_output_bytes)` (capped at 16 MiB) and aggregate scan/lookup work is capped
+/// per render. Never embeds runtime data values in `TemplateError`.
+namespace html
+
+priv const TMPL_MAX_INCLUDE_EXPANSIONS: u64 = 65_536
+priv const TMPL_ESCAPE_CHUNK_BYTES: u64 = 4_096
+
+priv struct BoundedOut {
+    pub buf: std.bytes.Bytes
+    pub start_len: u64
+    pub max_bytes: u64
+}
+
+priv struct EvalState {
+    pub options: RenderOptions
+    pub include_depth: u64
+    pub include_expansions: u64
+    pub iterations: u64
+    pub ast_depth: u64
+    pub work_steps: u64
+    pub max_work: u64
+    pub scratch_bytes: u64
+    pub max_scratch: u64
+}
+
+priv fn eval_state_new(options: RenderOptions) -> EvalState {
+    let max_work: u64 = if options.max_loop_iterations > 1_048_576u64 {
+        16_777_216u64
+    } else {
+        std.num.max(262_144u64, options.max_loop_iterations * 16u64)
+    }
+    let max_scratch: u64 = std.num.min(16_777_216u64, std.num.max(4_096u64, options.max_output_bytes))
+    EvalState {
+        options,
+        include_depth: 0u64,
+        include_expansions: 0u64,
+        iterations: 0u64,
+        ast_depth: 0u64,
+        work_steps: 0u64,
+        max_work,
+        scratch_bytes: 0u64,
+        max_scratch,
+    }
+}
+
+priv fn es_charge_work(mut es: EvalState, cost: u64) fails { TemplateError } {
+    if cost > es.max_work - es.work_steps {
+        fail TemplateError.TooManyIterations { cap: es.max_work }
+    }
+    es.work_steps += cost
+}
+
+priv fn es_reserve_scratch(mut es: EvalState, bytes: u64) fails { TemplateError } {
+    if bytes > es.max_scratch - es.scratch_bytes {
+        fail TemplateError.OutputTooLarge { cap: es.max_scratch }
+    }
+    es.scratch_bytes += bytes
+}
+
+priv fn es_release_scratch(mut es: EvalState, bytes: u64) {
+    es.scratch_bytes = if bytes >= es.scratch_bytes { 0u64 } else { es.scratch_bytes - bytes }
+}
+
+priv fn bout_remaining(b: BoundedOut) -> u64 {
+    let written: u64 = b.buf.len() - b.start_len
+    if written >= b.max_bytes { 0u64 } else { b.max_bytes - written }
+}
+
+priv fn bout_push_bytes(mut b: BoundedOut, src: [u8]) fails { TemplateError } {
+    if src.len > bout_remaining(b) {
+        fail TemplateError.OutputTooLarge { cap: b.max_bytes }
+    }
+    if src.len > 0u64 {
+        b.buf.push_bytes(src)
+    }
+}
+
+priv fn bout_push_str(mut b: BoundedOut, s: str) fails { TemplateError } {
+    let sb: [u8] = s
+    bout_push_bytes(mut b, sb)?
+}
+
+/// Steps back from `end` (with `end < bs.len`) to the nearest UTF-8 character boundary.
+priv fn floor_utf8_bytes(bs: [u8], end: u64) -> u64 {
+    let cur: u64 = end
+    while cur > 0u64 && (bs[cur] & 0xC0u8) == 0x80u8 {
+        cur -= 1u64
+    }
+    cur
+}
+
+priv fn bout_push_quoted_bytes(mut b: BoundedOut, raw: [u8], quote: PlanQuote) fails { TemplateError } {
+    if raw.len == 0u64 { return }
+    match quote {
+        .None => bout_push_bytes(mut b, raw)?,
+        .Quoted | .UnquotedStandalone | .UnquotedFrag => {
+            if raw.len > bout_remaining(b) {
+                fail TemplateError.OutputTooLarge { cap: b.max_bytes }
+            }
+            let is_quoted: bool = quote is .Quoted
+            let stage: std.bytes.Bytes = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i < raw.len {
+                let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, raw.len)
+                if end < raw.len { end = floor_utf8_bytes(raw, end) }
+                if end <= i { end = std.num.min(i + 4u64, raw.len) }
+                let s: str = std.text.from_utf8_lossy(raw[i..end])
+                stage.clear()
+                if is_quoted {
+                    escape_attr_into(s, mut stage)
+                } else {
+                    escape_attr_unquoted_into(s, mut stage)
+                }
+                bout_push_bytes(mut b, stage.view_of())?
+                i = end
+            }
+        },
+    }
+}
+
+priv fn bout_push_quoted_byte(mut b: BoundedOut, byte: u8, quote: PlanQuote) fails { TemplateError } {
+    let arr: [u8; 1] = [byte]
+    bout_push_quoted_bytes(mut b, arr, quote)?
+}
+
+/// Escapes `s` in UTF-8-aligned `<= 4 KiB` chunks into `out` via `escape_text_into`.
+priv fn bout_push_escaped_text(mut b: BoundedOut, s: str) fails { TemplateError } {
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    if n > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let stage: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, n)
+        if end < n { end = s.floor_char_boundary(end) }
+        if end <= i { end = n }
+        stage.clear()
+        escape_text_into(s[i..end], mut stage)
+        bout_push_bytes(mut b, stage.view_of())?
+        i = end
+    }
+}
+
+priv fn bout_push_escaped_unquoted(mut b: BoundedOut, s: str) fails { TemplateError } {
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    if n > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let stage: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, n)
+        if end < n { end = s.floor_char_boundary(end) }
+        if end <= i { end = n }
+        stage.clear()
+        escape_attr_unquoted_into(s[i..end], mut stage)
+        bout_push_bytes(mut b, stage.view_of())?
+        i = end
+    }
+}
+
+priv fn bout_push_escaped_js_str_impl(mut b: BoundedOut, s: str, quote: PlanQuote, no_directive: bool) fails { TemplateError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        if no_directive {
+            let cont: [u8; 2] = ['\\', '\n']
+            bout_push_quoted_bytes(mut b, cont[0..2], quote)?
+        }
+        return
+    }
+    if n > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let i: u64 = 0u64
+    if no_directive {
+        let b0: u8 = s.byte(0u64)
+        if b0 >= 0x20u8 && b0 <= 0x7Eu8 {
+            let hex: [u8] = b"0123456789abcdef"
+            let esc: [u8; 6] = ['\\', 'u', '0', '0', hex[(b0 >> 4u8).to_u64()], hex[(b0 & 0x0Fu8).to_u64()]]
+            bout_push_quoted_bytes(mut b, esc[0..6], quote)?
+            i = 1u64
+        } else if b0 >= 0x80u8 {
+            let cont: [u8; 2] = ['\\', '\n']
+            bout_push_quoted_bytes(mut b, cont[0..2], quote)?
+        }
+    }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    while i < n {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, n)
+        if end < n { end = s.floor_char_boundary(end) }
+        if end <= i { end = n }
+        inner.clear()
+        escape_js_string_into(s[i..end], mut inner)
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn bout_push_escaped_js_str(mut b: BoundedOut, s: str, quote: PlanQuote) fails { TemplateError } {
+    bout_push_escaped_js_str_impl(mut b, s, quote, false)?
+}
+
+priv fn bout_push_escaped_css_str(mut b: BoundedOut, s: str, quote: PlanQuote) fails { TemplateError } {
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    if n > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, n)
+        if end < n { end = s.floor_char_boundary(end) }
+        if end <= i { end = n }
+        inner.clear()
+        escape_css_string_into(s[i..end], mut inner)
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+@inline(always)
+priv fn push_pct(b: u8, mut out: std.bytes.Bytes) {
+    out.push_byte('%')
+    out.push_hex(b.to_u64(), 2u64, .Upper)
+}
+
+@inline(always)
+priv fn is_url_unreserved(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn bout_push_url_query(mut b: BoundedOut, s: str, quote: PlanQuote) fails { TemplateError } {
+    let sb: [u8] = s
+    if sb.len > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < sb.len {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, sb.len)
+        inner.clear()
+        for k in i..end {
+            let byte: u8 = sb[k]
+            if is_url_unreserved(byte) {
+                inner.push_byte(byte)
+            } else {
+                push_pct(byte, mut inner)
+            }
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn bout_push_url_path(mut b: BoundedOut, s: str, no_leading_slash: bool, quote: PlanQuote) fails { TemplateError } {
+    let sb: [u8] = s
+    if sb.len > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at_leading: bool = no_leading_slash
+    let i: u64 = 0u64
+    while i < sb.len {
+        let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, sb.len)
+        inner.clear()
+        for k in i..end {
+            let byte: u8 = sb[k]
+            if at_leading && byte == '/' {
+                inner.push_bytes(b"%2F")
+            } else {
+                at_leading = false
+                if is_url_unreserved(byte) || byte == '/' {
+                    inner.push_byte(byte)
+                } else {
+                    push_pct(byte, mut inner)
+                }
+            }
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+/// Escapes one already-scheme-validated URL byte chunk via `escape.blood`'s
+/// `find_url_stop` / `escape_url_from` without re-running `is_safe_url` or
+/// stripping internal whitespace at chunk boundaries.
+priv fn escape_url_chunk_raw(chunk: [u8], mut out: std.bytes.Bytes) {
+    let first: u64 = find_url_stop(chunk, 0u64)
+    if first == chunk.len {
+        out.push_bytes(chunk)
+    } else {
+        escape_url_from(chunk, 0u64, first, mut out)
+    }
+}
+
+priv fn url_chunk_end(sb: [u8], i: u64, n: u64) -> u64 {
+    let end: u64 = std.num.min(i + TMPL_ESCAPE_CHUNK_BYTES, n)
+    if end < n {
+        if end >= i + 1u64 && sb[end - 1u64] == '%' { end -= 1u64 }
+        else if end >= i + 2u64 && sb[end - 2u64] == '%' { end -= 2u64 }
+        end = floor_utf8_bytes(sb, end)
+    }
+    if end <= i { n } else { end }
+}
+
+priv fn bout_push_url_start(mut b: BoundedOut, s: str, trusted: bool, quote: PlanQuote) fails { TemplateError } {
+    let sb: [u8] = s
+    let n: u64 = sb.len
+    if !trusted && !is_safe_url(s) {
+        bout_push_quoted_bytes(mut b, b"#ZgotmplZ", quote)?
+        return
+    }
+    let start: u64 = 0u64
+    if !trusted {
+        while start < n && sb[start] <= 0x20u8 { start += 1u64 }
+    }
+    if start == n { return }
+    if n - start > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < n {
+        let end: u64 = url_chunk_end(sb, i, n)
+        inner.clear()
+        if trusted {
+            inner.push_bytes(sb[i..end])
+        } else {
+            escape_url_chunk_raw(sb[i..end], mut inner)
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn bout_push_css_url_start(mut b: BoundedOut, s: str, trusted: bool, quote: PlanQuote) fails { TemplateError } {
+    let sb: [u8] = s
+    let n: u64 = sb.len
+    if !trusted && !is_safe_url(s) {
+        bout_push_quoted_bytes(mut b, b"#ZgotmplZ", quote)?
+        return
+    }
+    let start: u64 = 0u64
+    while start < n && sb[start] <= 0x20u8 { start += 1u64 }
+    if start == n { return }
+    if n - start > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < n {
+        let end: u64 = url_chunk_end(sb, i, n)
+        filtered.clear()
+        if trusted {
+            filtered.push_bytes(sb[i..end])
+        } else {
+            escape_url_chunk_raw(sb[i..end], mut filtered)
+        }
+        inner.clear()
+        let fb: [u8] = filtered.view_of()
+        for k in 0..fb.len {
+            let byte: u8 = fb[k]
+            if byte <= 0x20u8 || byte == 0x7Fu8 || byte >= 0x80u8
+                || byte == '\'' || byte == '"' || byte == '(' || byte == ')' || byte == '\\'
+                || byte == '<' || byte == '>' || byte == '`' || byte == '{' || byte == '}'
+            {
+                push_pct(byte, mut inner)
+            } else {
+                inner.push_byte(byte)
+            }
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn bout_push_srcset_url(mut b: BoundedOut, sb: [u8], trusted: bool, quote: PlanQuote) fails { TemplateError } {
+    let start: u64 = 0u64
+    while start < sb.len && sb[start] <= 0x20u8 { start += 1u64 }
+    let end_all: u64 = sb.len
+    while end_all > start && sb[end_all - 1u64] <= 0x20u8 { end_all -= 1u64 }
+    if start == end_all { return }
+    if end_all - start > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end_all {
+        let end: u64 = url_chunk_end(sb, i, end_all)
+        filtered.clear()
+        if trusted {
+            filtered.push_bytes(sb[i..end])
+        } else {
+            escape_url_chunk_raw(sb[i..end], mut filtered)
+        }
+        inner.clear()
+        let fb: [u8] = filtered.view_of()
+        let is_first_chunk: bool = i == start
+        let is_last_chunk: bool = end == end_all
+        for k in 0..fb.len {
+            let byte: u8 = fb[k]
+            let edge_comma: bool = byte == ',' && ((is_first_chunk && k == 0u64) || (is_last_chunk && k + 1u64 == fb.len))
+            if edge_comma || byte <= 0x20u8 || byte == 0x7Fu8 || byte >= 0x80u8 {
+                push_pct(byte, mut inner)
+            } else {
+                inner.push_byte(byte)
+            }
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn is_valid_srcset_descriptor(bs: [u8]) -> bool {
+    let s: u64 = 0u64
+    let e: u64 = bs.len
+    while s < e && is_html_space(bs[s]) { s += 1u64 }
+    while e > s && is_html_space(bs[e - 1u64]) { e -= 1u64 }
+    if s == e { return true }
+    let last: u8 = bs[e - 1u64]
+    let end: u64 = e - 1u64
+    if last == 'w' {
+        if end <= s { return false }
+        let nonzero: bool = false
+        for i in s..end {
+            let b: u8 = bs[i]
+            if !std.text.is_ascii_digit(b) { return false }
+            if b != '0' { nonzero = true }
+        }
+        return nonzero
+    }
+    if last == 'x' {
+        if end <= s { return false }
+        let i: u64 = s
+        let digits: u64 = 0u64
+        let nonzero: bool = false
+        while i < end && std.text.is_ascii_digit(bs[i]) {
+            if bs[i] != '0' { nonzero = true }
+            digits += 1u64
+            i += 1u64
+        }
+        if i < end && bs[i] == '.' {
+            i += 1u64
+            let frac: u64 = 0u64
+            while i < end && std.text.is_ascii_digit(bs[i]) {
+                if bs[i] != '0' { nonzero = true }
+                frac += 1u64
+                i += 1u64
+            }
+            if frac == 0u64 { return false }
+            digits += frac
+        }
+        if digits == 0u64 || !nonzero { return false }
+        if i < end && (bs[i] == 'e' || bs[i] == 'E') {
+            i += 1u64
+            if i < end && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+            let exp_digits: u64 = 0u64
+            while i < end && std.text.is_ascii_digit(bs[i]) {
+                exp_digits += 1u64
+                i += 1u64
+            }
+            if exp_digits == 0u64 { return false }
+        }
+        return i == end
+    }
+    false
+}
+
+priv fn srcset_url_nonempty(bs: [u8]) -> bool {
+    for i in 0..bs.len {
+        if bs[i] > 0x20u8 { return true }
+    }
+    false
+}
+
+/// Validates and streams a `srcset` candidate list without copying candidate URLs.
+/// Uses the WHATWG §4.8.4.2.1 `in parens` flag so commas inside `(...)` do not split
+/// candidates; rejects malformed candidates conservatively as `#ZgotmplZ`.
+priv fn bout_push_srcset_list(mut b: BoundedOut, s: str, quote: PlanQuote, mut es: EvalState) fails { TemplateError } {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    es_charge_work(mut es, n)?
+    let i: u64 = 0u64
+    let first_cand: bool = true
+    while i < n {
+        while i < n && (is_html_space(bs[i]) || bs[i] == ',') { i += 1u64 }
+        if i >= n { break }
+        if !first_cand { bout_push_quoted_bytes(mut b, b", ", quote)? }
+        first_cand = false
+        let url_start: u64 = i
+        while i < n && !is_html_space(bs[i]) { i += 1u64 }
+        let url_end: u64 = i
+        if url_end > url_start && bs[url_end - 1u64] == ',' {
+            while url_end > url_start && bs[url_end - 1u64] == ',' { url_end -= 1u64 }
+            let url_s: view str = s[url_start..url_end]
+            if srcset_url_nonempty(bs[url_start..url_end]) && is_safe_url(url_s) {
+                bout_push_srcset_url(mut b, bs[url_start..url_end], false, quote)?
+            } else {
+                bout_push_quoted_bytes(mut b, b"#ZgotmplZ", quote)?
+            }
+            continue
+        }
+        let desc_start: u64 = i
+        let in_parens: bool = false
+        while i < n {
+            let byte: u8 = bs[i]
+            if in_parens {
+                if byte == ')' { in_parens = false }
+                i += 1u64
+            } else if byte == '(' {
+                in_parens = true
+                i += 1u64
+            } else if byte == ',' {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        let desc_end: u64 = i
+        if i < n && bs[i] == ',' { i += 1u64 }
+        let url_s: view str = s[url_start..url_end]
+        let desc_slice: [u8] = bs[desc_start..desc_end]
+        if !in_parens && srcset_url_nonempty(bs[url_start..url_end]) && is_safe_url(url_s) && is_valid_srcset_descriptor(desc_slice) {
+            bout_push_srcset_url(mut b, bs[url_start..url_end], false, quote)?
+            let ds: u64 = desc_start
+            let de: u64 = desc_end
+            while ds < de && is_html_space(bs[ds]) { ds += 1u64 }
+            while de > ds && is_html_space(bs[de - 1u64]) { de -= 1u64 }
+            if de > ds {
+                bout_push_quoted_byte(mut b, ' ', quote)?
+                bout_push_quoted_bytes(mut b, bs[ds..de], quote)?
+            }
+        } else {
+            bout_push_quoted_bytes(mut b, b"#ZgotmplZ", quote)?
+        }
+    }
+}
+
+priv fn bout_push_meta_refresh_url(mut b: BoundedOut, s: str, trusted: bool, quote: PlanQuote) fails { TemplateError } {
+    if !trusted && !is_safe_url(s) {
+        bout_push_quoted_bytes(mut b, b"#ZgotmplZ", quote)?
+        return
+    }
+    let sb: [u8] = s
+    let n: u64 = sb.len
+    let start: u64 = 0u64
+    while start < n && sb[start] <= 0x20u8 { start += 1u64 }
+    if n - start > bout_remaining(b) { fail TemplateError.OutputTooLarge { cap: b.max_bytes } }
+    let filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < n {
+        let end: u64 = url_chunk_end(sb, i, n)
+        filtered.clear()
+        if trusted {
+            filtered.push_bytes(sb[i..end])
+        } else {
+            escape_url_chunk_raw(sb[i..end], mut filtered)
+        }
+        inner.clear()
+        let fb: [u8] = filtered.view_of()
+        for k in 0..fb.len {
+            let byte: u8 = fb[k]
+            if byte == '\'' || byte == '"' || byte <= 0x20u8 || byte == 0x7Fu8 || byte >= 0x80u8 {
+                push_pct(byte, mut inner)
+            } else {
+                inner.push_byte(byte)
+            }
+        }
+        bout_push_quoted_bytes(mut b, inner.view_of(), quote)?
+        i = end
+    }
+}
+
+priv fn is_ascii_digits_nonempty(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len {
+        if !std.text.is_ascii_digit(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn bout_push_meta_refresh_full(mut b: BoundedOut, s: str, quote: PlanQuote, mut es: EvalState) fails { TemplateError } {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    es_charge_work(mut es, n)?
+    let i: u64 = 0u64
+    while i < n && is_html_space(bs[i]) { i += 1u64 }
+    let d_start: u64 = i
+    while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+    if i == d_start {
+        bout_push_quoted_bytes(mut b, b"ZgotmplZ", quote)?
+        return
+    }
+    let d_end: u64 = i
+    while i < n && is_html_space(bs[i]) { i += 1u64 }
+    if i == n {
+        bout_push_quoted_bytes(mut b, bs[d_start..d_end], quote)?
+        return
+    }
+    if bs[i] != ';' && bs[i] != ',' {
+        bout_push_quoted_bytes(mut b, b"ZgotmplZ", quote)?
+        return
+    }
+    i += 1u64
+    while i < n && is_html_space(bs[i]) { i += 1u64 }
+    if i == n {
+        bout_push_quoted_bytes(mut b, bs[d_start..d_end], quote)?
+        return
+    }
+    if i + 3u64 <= n && std.bytes.eq_ignore_ascii_case(bs, i, i + 3u64, "url") {
+        let k: u64 = i + 3u64
+        while k < n && is_html_space(bs[k]) { k += 1u64 }
+        if k < n && bs[k] == '=' {
+            i = k + 1u64
+            while i < n && is_html_space(bs[i]) { i += 1u64 }
+        }
+    }
+    let u_end: u64 = n
+    while u_end > i && is_html_space(bs[u_end - 1u64]) { u_end -= 1u64 }
+    if i < u_end && (bs[i] == '\'' || bs[i] == '"') {
+        let q: u8 = bs[i]
+        i += 1u64
+        // Match the FIRST closing quote per WHATWG declarative refresh; reject any
+        // non-whitespace tail so `'https://good.test'@evil.test` cannot shift origins.
+        let close: u64 = i
+        while close < u_end && bs[close] != q { close += 1u64 }
+        if close < u_end {
+            let tail: u64 = close + 1u64
+            while tail < u_end && is_html_space(bs[tail]) { tail += 1u64 }
+            if tail != u_end {
+                bout_push_quoted_bytes(mut b, b"ZgotmplZ", quote)?
+                return
+            }
+            u_end = close
+        }
+    }
+    let url_s: view str = s[i..u_end]
+    if !is_safe_url(url_s) {
+        bout_push_quoted_bytes(mut b, b"ZgotmplZ", quote)?
+        return
+    }
+    bout_push_quoted_bytes(mut b, bs[d_start..d_end], quote)?
+    bout_push_quoted_bytes(mut b, b";url=", quote)?
+    bout_push_meta_refresh_url(mut b, url_s, false, quote)?
+}
+
+/// Validates RFC 8259 JSON number syntax: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+priv fn is_valid_json_number(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    if bs[i] == '-' {
+        i += 1u64
+        if i >= n { return false }
+    }
+    if bs[i] == '0' {
+        i += 1u64
+    } else if bs[i] >= '1' && bs[i] <= '9' {
+        i += 1u64
+        while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+    } else {
+        return false
+    }
+    if i < n && bs[i] == '.' {
+        i += 1u64
+        let frac: u64 = 0u64
+        while i < n && std.text.is_ascii_digit(bs[i]) { frac += 1u64; i += 1u64 }
+        if frac == 0u64 { return false }
+    }
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        i += 1u64
+        if i < n && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+        let exp: u64 = 0u64
+        while i < n && std.text.is_ascii_digit(bs[i]) { exp += 1u64; i += 1u64 }
+        if exp == 0u64 { return false }
+    }
+    i == n
+}
+
+// --- Scratch- and work-bounded O(n log n) deterministic last-wins deduplication ---
+
+priv fn eq_str_budgeted(a: str, b: str, mut es: EvalState) -> bool fails { TemplateError } {
+    if a.len() != b.len() { return false }
+    es_charge_work(mut es, a.len())?
+    a == b
+}
+
+priv fn ceil_log2_plus(n: u64) -> u64 {
+    let lg: u64 = 1u64
+    let t: u64 = n
+    while t > 1u64 {
+        lg += 1u64
+        t = t / 2u64
+    }
+    lg
+}
+
+priv fn charge_sort_keys(keys: buf<str>, n: u64, mut es: EvalState) fails { TemplateError } {
+    if n <= 1u64 { return }
+    let mult: u64 = ceil_log2_plus(n) * 2u64 + 2u64
+    let rem0: u64 = es.max_work - es.work_steps
+    if n > rem0 / mult { fail TemplateError.TooManyIterations { cap: es.max_work } }
+    es.work_steps += n * mult
+    let limit: u64 = (es.max_work - es.work_steps) / mult
+    let total: u64 = 0u64
+    for i in 0..n {
+        let kl: u64 = keys[i].len()
+        if kl > limit - total { fail TemplateError.TooManyIterations { cap: es.max_work } }
+        total += kl
+    }
+    es.work_steps += total * mult
+}
+
+priv fn charge_sort_entries(entries: [(str, Data)], n: u64, mut es: EvalState) fails { TemplateError } {
+    if n <= 1u64 { return }
+    let mult: u64 = ceil_log2_plus(n) * 2u64 + 2u64
+    let rem0: u64 = es.max_work - es.work_steps
+    if n > rem0 / mult { fail TemplateError.TooManyIterations { cap: es.max_work } }
+    es.work_steps += n * mult
+    let limit: u64 = (es.max_work - es.work_steps) / mult
+    let total: u64 = 0u64
+    for i in 0..n {
+        let kl: u64 = entries[i].0.len()
+        if kl > limit - total { fail TemplateError.TooManyIterations { cap: es.max_work } }
+        total += kl
+    }
+    es.work_steps += total * mult
+}
+
+priv fn charge_sort_keys_indexed(keys: buf<str>, ord: [u64], mut es: EvalState) fails { TemplateError } {
+    let n: u64 = ord.len
+    if n <= 1u64 { return }
+    let mult: u64 = ceil_log2_plus(n) * 2u64 + 2u64
+    let rem0: u64 = es.max_work - es.work_steps
+    if n > rem0 / mult { fail TemplateError.TooManyIterations { cap: es.max_work } }
+    es.work_steps += n * mult
+    let limit: u64 = (es.max_work - es.work_steps) / mult
+    let total: u64 = 0u64
+    for i in 0..n {
+        let kl: u64 = keys[ord[i]].len()
+        if kl > limit - total { fail TemplateError.TooManyIterations { cap: es.max_work } }
+        total += kl
+    }
+    es.work_steps += total * mult
+}
+
+priv fn charge_sort_entries_indexed(entries: [(str, Data)], ord: [u64], mut es: EvalState) fails { TemplateError } {
+    let n: u64 = ord.len
+    if n <= 1u64 { return }
+    let mult: u64 = ceil_log2_plus(n) * 2u64 + 2u64
+    let rem0: u64 = es.max_work - es.work_steps
+    if n > rem0 / mult { fail TemplateError.TooManyIterations { cap: es.max_work } }
+    es.work_steps += n * mult
+    let limit: u64 = (es.max_work - es.work_steps) / mult
+    let total: u64 = 0u64
+    for i in 0..n {
+        let kl: u64 = entries[ord[i]].0.len()
+        if kl > limit - total { fail TemplateError.TooManyIterations { cap: es.max_work } }
+        total += kl
+    }
+    es.work_steps += total * mult
+}
+
+priv fn has_later_str(keys: buf<str>, i: u64, n: u64, mut es: EvalState) -> bool fails { TemplateError } {
+    for j in (i + 1u64)..n {
+        if eq_str_budgeted(keys[j], keys[i], mut es)? { return true }
+    }
+    false
+}
+
+priv fn has_later_entry(entries: [(str, Data)], i: u64, n: u64, mut es: EvalState) -> bool fails { TemplateError } {
+    for j in (i + 1u64)..n {
+        if eq_str_budgeted(entries[j].0, entries[i].0, mut es)? { return true }
+    }
+    false
+}
+
+/// Returns a last-wins mask of length `n` with `n` bytes reserved in `es.scratch_bytes`
+/// for every `n > 0` (caller must call `es_release_scratch(mut es, n)` when done).
+priv fn last_win_mask_keys(keys: buf<str>, n: u64, mut es: EvalState) -> Vec<bool> fails { TemplateError } {
+    if n == 0u64 { return [] }
+    if n <= 16u64 {
+        es_charge_work(mut es, n * n)?
+        es_reserve_scratch(mut es, n)?
+        let keep: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n { keep.push(!has_later_str(keys, i, n, mut es)?) }
+        return keep
+    }
+    charge_sort_keys(keys, n, mut es)?
+    let scratch_need: u64 = if n > 1_000_000_000u64 { es.max_scratch + 1u64 } else { n * 9u64 }
+    es_reserve_scratch(mut es, scratch_need)?
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { keep.push(false) }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let c: Ordering = std.Ord.cmp(keys[a], keys[b])
+        if c is .Equal { std.Ord.cmp(a, b) } else { c }
+    })
+    for k in 0..n {
+        let idx: u64 = order[k]
+        if k + 1u64 == n || keys[idx] != keys[order[k + 1u64]] {
+            keep[idx] = true
+        }
+    }
+    // `order` is dropped on return; caller retains only `keep` (`n` bytes).
+    es_release_scratch(mut es, n * 8u64)
+    keep
+}
+
+/// Returns a last-wins mask of length `n` with `n` bytes reserved in `es.scratch_bytes`
+/// for every `n > 0` (caller must call `es_release_scratch(mut es, n)` when done).
+priv fn last_win_mask_entries(entries: [(str, Data)], n: u64, mut es: EvalState) -> Vec<bool> fails { TemplateError } {
+    if n == 0u64 { return [] }
+    if n <= 16u64 {
+        es_charge_work(mut es, n * n)?
+        es_reserve_scratch(mut es, n)?
+        let keep: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n { keep.push(!has_later_entry(entries, i, n, mut es)?) }
+        return keep
+    }
+    charge_sort_entries(entries, n, mut es)?
+    let scratch_need: u64 = if n > 1_000_000_000u64 { es.max_scratch + 1u64 } else { n * 9u64 }
+    es_reserve_scratch(mut es, scratch_need)?
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { keep.push(false) }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let c: Ordering = std.Ord.cmp(entries[a].0, entries[b].0)
+        if c is .Equal { std.Ord.cmp(a, b) } else { c }
+    })
+    for k in 0..n {
+        let idx: u64 = order[k]
+        if k + 1u64 == n || entries[idx].0 != entries[order[k + 1u64]].0 {
+            keep[idx] = true
+        }
+    }
+    es_release_scratch(mut es, n * 8u64)
+    keep
+}
+
+priv fn bout_push_js_json_str(mut b: BoundedOut, s: str, quote: PlanQuote) fails { TemplateError } {
+    if s.len() + 2u64 > bout_remaining(b) {
+        fail TemplateError.OutputTooLarge { cap: b.max_bytes }
+    }
+    bout_push_quoted_byte(mut b, '"', quote)?
+    bout_push_escaped_js_str(mut b, s, quote)?
+    bout_push_quoted_byte(mut b, '"', quote)?
+}
+
+priv fn bout_push_js_object_key(mut b: BoundedOut, key: str, in_js_code: bool, quote: PlanQuote) fails { TemplateError } {
+    if in_js_code && key == "__proto__" {
+        bout_push_quoted_bytes(mut b, b"[\"__proto__\"]", quote)?
+    } else {
+        bout_push_js_json_str(mut b, key, quote)?
+    }
+}
+
+priv fn write_json_value_as_js_into(
+    v: std.json.Value,
+    in_js_code: bool,
+    quote: PlanQuote,
+    depth: u64,
+    tmpl: str,
+    mut es: EvalState,
+    mut out: BoundedOut,
+) fails { TemplateError } {
+    if depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: es.options.max_data_depth }
+    }
+    es_charge_work(mut es, 1u64)?
+    match v {
+        .Null => bout_push_quoted_bytes(mut out, b"null", quote)?,
+        .Bool { value } => {
+            if value { bout_push_quoted_bytes(mut out, b"true", quote)? }
+            else { bout_push_quoted_bytes(mut out, b"false", quote)? }
+        },
+        .Number { value } => {
+            if value.text.len() > bout_remaining(out) {
+                fail TemplateError.OutputTooLarge { cap: out.max_bytes }
+            }
+            es_charge_work(mut es, value.text.len())?
+            if !is_valid_json_number(value.text) {
+                fail TemplateError.BadJson { detail: "invalid JSON number representation" }
+            }
+            bout_push_quoted_bytes(mut out, value.text, quote)?
+        },
+        .Str { value } => bout_push_js_json_str(mut out, value, quote)?,
+        .List { items } => {
+            bout_push_quoted_byte(mut out, '[', quote)?
+            for i in 0..items.len() {
+                if i > 0u64 { bout_push_quoted_byte(mut out, ',', quote)? }
+                write_json_value_as_js_into(items[i], in_js_code, quote, depth + 1u64, tmpl, mut es, mut out)?
+            }
+            bout_push_quoted_byte(mut out, ']', quote)?
+        },
+        .Object { keys, values } => {
+            bout_push_quoted_byte(mut out, '{', quote)?
+            let n: u64 = std.num.min(keys.len(), values.len())
+            if n > 0u64 {
+                // Smallest non-empty JSON object tail after `{` is `"":0}` (5 bytes).
+                if bout_remaining(out) < 5u64 {
+                    fail TemplateError.OutputTooLarge { cap: out.max_bytes }
+                }
+                let keep: Vec<bool> = last_win_mask_keys(keys, n, mut es)?
+                let held: u64 = n
+                let wrote: bool = false
+                for i in 0..n {
+                    if !keep[i] { continue }
+                    if wrote { bout_push_quoted_byte(mut out, ',', quote)? }
+                    wrote = true
+                    bout_push_js_object_key(mut out, keys[i], in_js_code, quote)?
+                    bout_push_quoted_byte(mut out, ':', quote)?
+                    write_json_value_as_js_into(values[i], in_js_code, quote, depth + 1u64, tmpl, mut es, mut out)?
+                }
+                es_release_scratch(mut es, held)
+            }
+            bout_push_quoted_byte(mut out, '}', quote)?
+        },
+    }
+}
+
+priv fn write_data_as_js_into(
+    d: Data,
+    allow_raw_js: bool,
+    in_js_code: bool,
+    quote: PlanQuote,
+    depth: u64,
+    tmpl: str,
+    mut es: EvalState,
+    mut out: BoundedOut,
+) fails { TemplateError } {
+    if depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: es.options.max_data_depth }
+    }
+    es_charge_work(mut es, 1u64)?
+    match d {
+        .Json { value } => write_json_value_as_js_into(value, in_js_code, quote, depth, tmpl, mut es, mut out)?,
+        .Js { value } => {
+            if allow_raw_js && depth == 0u64 {
+                bout_push_quoted_bytes(mut out, value.as_str(), quote)?
+            } else {
+                bout_push_js_json_str(mut out, value.as_str(), quote)?
+            }
+        },
+        .Html { value } => bout_push_js_json_str(mut out, value.as_str(), quote)?,
+        .Css { value } => bout_push_js_json_str(mut out, value.as_str(), quote)?,
+        .Url { value } => bout_push_js_json_str(mut out, value.as_str(), quote)?,
+        .Attr { value } => bout_push_js_json_str(mut out, value.as_str(), quote)?,
+        .List { items } => {
+            bout_push_quoted_byte(mut out, '[', quote)?
+            for i in 0..items.len() {
+                if i > 0u64 { bout_push_quoted_byte(mut out, ',', quote)? }
+                write_data_as_js_into(items[i], false, in_js_code, quote, depth + 1u64, tmpl, mut es, mut out)?
+            }
+            bout_push_quoted_byte(mut out, ']', quote)?
+        },
+        .Object { entries } => {
+            bout_push_quoted_byte(mut out, '{', quote)?
+            let n: u64 = entries.len()
+            if n > 0u64 {
+                if bout_remaining(out) < 5u64 {
+                    fail TemplateError.OutputTooLarge { cap: out.max_bytes }
+                }
+                let keep: Vec<bool> = last_win_mask_entries(entries, n, mut es)?
+                let held: u64 = n
+                let wrote: bool = false
+                for i in 0..n {
+                    if !keep[i] { continue }
+                    if wrote { bout_push_quoted_byte(mut out, ',', quote)? }
+                    wrote = true
+                    bout_push_js_object_key(mut out, entries[i].0, in_js_code, quote)?
+                    bout_push_quoted_byte(mut out, ':', quote)?
+                    write_data_as_js_into(entries[i].1, false, in_js_code, quote, depth + 1u64, tmpl, mut es, mut out)?
+                }
+                es_release_scratch(mut es, held)
+            }
+            bout_push_quoted_byte(mut out, '}', quote)?
+        },
+    }
+}
+
+/// Passes `d`'s plain string representation to `f` by borrow without cloning.
+priv fn with_plain_str(d: Data, f: (str) -> () fails E) fails E {
+    match d {
+        .Json { value } => match value {
+            .Null | .List { .. } | .Object { .. } => f("")?,
+            .Bool { value: b } => if b { f("true")? } else { f("false")? },
+            .Number { value: n } => f(n.text)?,
+            .Str { value: s } => f(s)?,
+        },
+        .Html { value } => f(value.text)?,
+        .Css { value } => f(value.text)?,
+        .Js { value } => f(value.text)?,
+        .Url { value } => f(value.text)?,
+        .Attr { value } => f(value.text)?,
+        .List { .. } | .Object { .. } => f("")?,
+    }
+}
+
+priv fn bout_push_css_value(mut b: BoundedOut, s: str, quote: PlanQuote) fails { TemplateError } {
+    if is_safe_css_value(s) {
+        bout_push_quoted_bytes(mut b, s, quote)?
+    } else {
+        bout_push_quoted_bytes(mut b, b"ZgotmplZ", quote)?
+    }
+}
+
+priv fn plan_is_standalone_unquoted(plan: EscapePlan) -> bool {
+    match plan {
+        .AttrUnquoted { standalone } => standalone,
+        .UrlStart { quote }
+        | .UrlNoColon { quote }
+        | .UrlPath { quote, .. }
+        | .UrlQuery { quote }
+        | .SrcsetStart { quote }
+        | .SrcsetMid { quote }
+        | .SrcsetDesc { quote }
+        | .MetaRefreshFull { quote }
+        | .MetaRefreshDelay { quote }
+        | .MetaRefreshUrl { quote }
+        | .Srcdoc { quote }
+        | .JsValue { quote, .. }
+        | .JsStr { quote }
+        | .CssValue { quote }
+        | .CssStr { quote }
+        | .CssUrlStart { quote }
+        | .CssUrlNoColon { quote }
+        | .CssUrlPath { quote, .. }
+        | .CssUrlQuery { quote } => quote is .UnquotedStandalone,
+        .HtmlText | .Rcdata | .AttrName | .AttrQuoted | .JsonValue | .JsonStr => false,
+    }
+}
+
+priv fn emit_planned(
+    d: Data,
+    plan: EscapePlan,
+    tmpl: str,
+    mut es: EvalState,
+    mut out: BoundedOut,
+) fails { TemplateError } {
+    let before: u64 = out.buf.len()
+    match plan {
+        .HtmlText => {
+            if d is .Html { value } {
+                bout_push_str(mut out, value.as_str())?
+            } else {
+                with_plain_str(d) { s => bout_push_escaped_text(mut out, s)? }?
+            }
+        },
+        .Rcdata | .AttrQuoted => {
+            with_plain_str(d) { s => bout_push_escaped_text(mut out, s)? }?
+        },
+        .AttrName => {
+            if d is .Attr { value } {
+                bout_push_str(mut out, value.as_str())?
+            } else {
+                bout_push_bytes(mut out, b"ZgotmplZ")?
+            }
+        },
+        .AttrUnquoted { .. } => {
+            with_plain_str(d) { s => bout_push_escaped_unquoted(mut out, s)? }?
+        },
+        .UrlStart { quote } => {
+            if d is .Url { value } {
+                es_charge_work(mut es, value.as_str().len())?
+                bout_push_url_start(mut out, value.as_str(), true, quote)?
+            } else {
+                with_plain_str(d) { s => es_charge_work(mut es, s.len())?; bout_push_url_start(mut out, s, false, quote)? }?
+            }
+        },
+        .UrlNoColon { quote } | .UrlQuery { quote } | .SrcsetMid { quote } | .CssUrlNoColon { quote } | .CssUrlQuery { quote } => {
+            with_plain_str(d) { s => bout_push_url_query(mut out, s, quote)? }?
+        },
+        .UrlPath { quote, no_leading_slash } | .CssUrlPath { quote, no_leading_slash } => {
+            with_plain_str(d) { s => bout_push_url_path(mut out, s, no_leading_slash, quote)? }?
+        },
+        .SrcsetStart { quote, allow_list } => {
+            if d is .Url { value } {
+                es_charge_work(mut es, value.as_str().len())?
+                if !allow_list && !srcset_url_nonempty(value.as_str()) {
+                    bout_push_quoted_bytes(mut out, b"#ZgotmplZ", quote)?
+                } else {
+                    bout_push_srcset_url(mut out, value.as_str(), true, quote)?
+                }
+            } else if allow_list {
+                with_plain_str(d) { s => bout_push_srcset_list(mut out, s, quote, mut es)? }?
+            } else {
+                with_plain_str(d) { s =>
+                    es_charge_work(mut es, s.len())?
+                    let sb: [u8] = s
+                    if srcset_url_nonempty(sb) && is_safe_url(s) {
+                        bout_push_srcset_url(mut out, sb, false, quote)?
+                    } else {
+                        bout_push_quoted_bytes(mut out, b"#ZgotmplZ", quote)?
+                    }
+                }?
+            }
+        },
+        .SrcsetDesc { quote } => {
+            with_plain_str(d) { raw =>
+                es_charge_work(mut es, raw.len())?
+                let s: view str = std.text.trim_view(raw)
+                let sb: [u8] = s
+                if !s.is_empty() && is_valid_srcset_descriptor(sb) {
+                    bout_push_quoted_bytes(mut out, sb, quote)?
+                } else {
+                    bout_push_quoted_bytes(mut out, b"ZgotmplZ", quote)?
+                }
+            }?
+        },
+        .MetaRefreshFull { quote } => {
+            if d is .Url { value } {
+                es_charge_work(mut es, value.as_str().len())?
+                bout_push_quoted_bytes(mut out, b"0;url=", quote)?
+                bout_push_meta_refresh_url(mut out, value.as_str(), true, quote)?
+            } else {
+                with_plain_str(d) { s => bout_push_meta_refresh_full(mut out, s, quote, mut es)? }?
+            }
+        },
+        .MetaRefreshDelay { quote } => {
+            with_plain_str(d) { raw =>
+                es_charge_work(mut es, raw.len())?
+                let s: view str = std.text.trim_view(raw)
+                let sb: [u8] = s
+                if is_ascii_digits_nonempty(sb) {
+                    bout_push_quoted_bytes(mut out, sb, quote)?
+                } else {
+                    bout_push_quoted_bytes(mut out, b"ZgotmplZ", quote)?
+                }
+            }?
+        },
+        .MetaRefreshUrl { quote } => {
+            if d is .Url { value } {
+                es_charge_work(mut es, value.as_str().len())?
+                bout_push_meta_refresh_url(mut out, value.as_str(), true, quote)?
+            } else {
+                with_plain_str(d) { s => es_charge_work(mut es, s.len())?; bout_push_meta_refresh_url(mut out, s, false, quote)? }?
+            }
+        },
+        .Srcdoc { quote } => {
+            if d is .Html { value } {
+                bout_push_quoted_bytes(mut out, value.as_str(), quote)?
+            } else {
+                bout_push_quoted_bytes(mut out, b"ZgotmplZ", quote)?
+            }
+        },
+        .JsValue { quote, space_before, space_after, wrap_str } => {
+            if space_before {
+                bout_push_quoted_byte(mut out, ' ', quote)?
+            }
+            let wrap: bool = match d {
+                .Object { .. } | .Json { value: .Object { .. } } => true,
+                .Json { value: .Number { value } } => !value.text.is_empty() && value.text.byte(0u64) == '-',
+                .Json { value: .Str { .. } } | .Html { .. } | .Css { .. } | .Url { .. } | .Attr { .. } => wrap_str,
+                _ => false,
+            }
+            let needs_sep: bool = space_after && !wrap && (d is .Js { .. } | .Json { value: .Null | .Bool { .. } | .Number { .. } })
+            if wrap {
+                bout_push_quoted_byte(mut out, '(', quote)?
+            }
+            write_data_as_js_into(d, true, true, quote, 0u64, tmpl, mut es, mut out)?
+            if wrap {
+                bout_push_quoted_byte(mut out, ')', quote)?
+            } else if needs_sep {
+                bout_push_quoted_byte(mut out, ' ', quote)?
+            }
+        },
+        .JsStr { quote, no_directive } => {
+            with_plain_str(d) { s => bout_push_escaped_js_str_impl(mut out, s, quote, no_directive)? }?
+        },
+        .JsonValue => {
+            write_data_as_js_into(d, false, false, .None, 0u64, tmpl, mut es, mut out)?
+        },
+        .JsonStr => {
+            with_plain_str(d) { s => bout_push_escaped_js_str(mut out, s, .None)? }?
+        },
+        .CssValue { quote } => {
+            if d is .Css { value } {
+                bout_push_quoted_bytes(mut out, value.as_str(), quote)?
+            } else {
+                with_plain_str(d) { s => es_charge_work(mut es, s.len())?; bout_push_css_value(mut out, s, quote)? }?
+            }
+        },
+        .CssStr { quote } => {
+            with_plain_str(d) { s => bout_push_escaped_css_str(mut out, s, quote)? }?
+        },
+        .CssUrlStart { quote } => {
+            if d is .Url { value } {
+                es_charge_work(mut es, value.as_str().len())?
+                bout_push_css_url_start(mut out, value.as_str(), true, quote)?
+            } else {
+                with_plain_str(d) { s => es_charge_work(mut es, s.len())?; bout_push_css_url_start(mut out, s, false, quote)? }?
+            }
+        },
+    }
+    // Enforce the whole-interpolation standalone-unquoted invariant across EVERY plan so
+    // an empty emission (e.g. `srcset=""`, `srcset=" , "`, empty `SafeUrl`) can never cause
+    // the HTML tokenizer to consume the following attribute as this attribute's value.
+    if plan_is_standalone_unquoted(plan) && out.buf.len() == before {
+        bout_push_bytes(mut out, b"\"\"")?
+    }
+}
+
+// --- Exact arbitrary-exponent decimal comparison & data helpers ---
+
+priv fn data_null() -> Data { .Json { value: .Null } }
+priv fn data_bool(b: bool) -> Data { .Json { value: .Bool { value: b } } }
+
+priv fn data_int(n: i64) -> Data {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    .Json { value: .Number { value: std.json.Number { text: s } } }
+}
+
+priv fn data_u64(n: u64) -> Data {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    .Json { value: .Number { value: std.json.Number { text: s } } }
+}
+
+priv fn data_str(move s: str) -> Data { .Json { value: .Str { value: s } } }
+priv fn data_is_null(d: Data) -> bool { d is .Json { value: .Null } }
+
+/// Canonical exact decimal `(-1)^neg * 0.<digits> * 10^((-1)^exp_neg * exp_digits)`.
+/// `digits` has no leading or trailing `'0'`; `exp_digits` has no leading `'0'` (empty = 0).
+/// `reserved` records the scratch bytes currently held in `EvalState.scratch_bytes`.
+priv struct NormDecimal {
+    pub neg: bool
+    pub is_zero: bool
+    pub digits: Vec<u8>
+    pub exp_neg: bool
+    pub exp_digits: Vec<u8>
+    pub reserved: u64
+}
+
+priv fn release_norm_decimal(mut es: EvalState, d: NormDecimal) {
+    if d.reserved > 0u64 { es_release_scratch(mut es, d.reserved) }
+}
+
+priv fn reverse_u8_in_place(mut v: Vec<u8>) {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo + 1u64 < hi {
+        hi -= 1u64
+        let t: u8 = v[lo]
+        v[lo] = v[hi]
+        v[hi] = t
+        lo += 1u64
+    }
+}
+
+/// Converts `v` to ASCII decimal digits using exact-capacity allocation.
+/// `scratch_bytes` tracks the retained buffer (caller must release returned `cap`).
+priv fn u64_to_digits(v: u64, mut es: EvalState) -> (Vec<u8>, u64) fails { TemplateError } {
+    if v == 0u64 { return ([], 0u64) }
+    es_reserve_scratch(mut es, 40u64)?
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(sb.len)
+    for i in 0..sb.len { out.push(sb[i]) }
+    let kept: u64 = sb.len
+    es_release_scratch(mut es, 40u64 - kept)
+    (out, kept)
+}
+
+priv fn i64_to_signed_digits(v: i64, mut es: EvalState) -> (bool, Vec<u8>, u64) fails { TemplateError } {
+    if v == 0 { return (false, [], 0u64) }
+    if v < 0 {
+        let mag: u64 = (-(v + 1)).to_u64() + 1u64
+        let (d, cap): (Vec<u8>, u64) = u64_to_digits(mag, mut es)?
+        (true, d, cap)
+    } else {
+        let (d, cap): (Vec<u8>, u64) = u64_to_digits(v.to_u64(), mut es)?
+        (false, d, cap)
+    }
+}
+
+priv fn cmp_mag_digits(a: [u8], b: [u8]) -> Ordering {
+    if a.len < b.len { return .Less }
+    if a.len > b.len { return .Greater }
+    for i in 0..a.len {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Computes `a + b` in a single pre-reserved buffer reversed in place.
+priv fn add_mag_digits(a: [u8], b: [u8], mut es: EvalState) -> (Vec<u8>, u64) fails { TemplateError } {
+    let cap: u64 = std.num.max(a.len, b.len) + 1u64
+    es_reserve_scratch(mut es, cap)?
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    let carry: u8 = 0u8
+    let ia: u64 = a.len
+    let ib: u64 = b.len
+    while ia > 0u64 || ib > 0u64 || carry > 0u8 {
+        let sum: u8 = carry
+        if ia > 0u64 { ia -= 1u64; sum += a[ia] - '0' }
+        if ib > 0u64 { ib -= 1u64; sum += b[ib] - '0' }
+        if sum >= 10u8 {
+            buf.push((sum - 10u8) + '0')
+            carry = 1u8
+        } else {
+            buf.push(sum + '0')
+            carry = 0u8
+        }
+    }
+    reverse_u8_in_place(mut buf)
+    (buf, cap)
+}
+
+/// Computes `hi - lo` where `hi >= lo` in a single pre-reserved buffer reversed in place.
+priv fn sub_mag_digits(hi: [u8], lo: [u8], mut es: EvalState) -> (Vec<u8>, u64) fails { TemplateError } {
+    let cap: u64 = hi.len
+    if cap == 0u64 { return ([], 0u64) }
+    es_reserve_scratch(mut es, cap)?
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    let borrow: u8 = 0u8
+    let ih: u64 = hi.len
+    let il: u64 = lo.len
+    while ih > 0u64 {
+        ih -= 1u64
+        let dh: u8 = hi[ih] - '0'
+        let dl: u8 = borrow + (if il > 0u64 { il -= 1u64; lo[il] - '0' } else { 0u8 })
+        if dh < dl {
+            buf.push((dh + 10u8 - dl) + '0')
+            borrow = 1u8
+        } else {
+            buf.push((dh - dl) + '0')
+            borrow = 0u8
+        }
+    }
+    while !buf.is_empty() && buf[buf.len() - 1u64] == '0' {
+        let _ = buf.pop() catch { NotFound { .. } => 0u8 }
+    }
+    reverse_u8_in_place(mut buf)
+    (buf, cap)
+}
+
+/// Computes `(-1)^raw_neg * raw_digits + delta` with exact arbitrary precision and scratch accounting.
+priv fn add_signed_exp(raw_neg: bool, raw_digits: [u8], delta: i64, mut es: EvalState) -> (bool, Vec<u8>, u64) fails { TemplateError } {
+    let s: u64 = 0u64
+    while s < raw_digits.len && raw_digits[s] == '0' { s += 1u64 }
+    let mag: [u8] = raw_digits[s..raw_digits.len]
+    if mag.len == 0u64 { return i64_to_signed_digits(delta, mut es)? }
+    if delta == 0 {
+        es_reserve_scratch(mut es, mag.len)?
+        let copy: Vec<u8> = Vec.with_capacity(mag.len)
+        for i in 0..mag.len { copy.push(mag[i]) }
+        return (raw_neg, copy, mag.len)
+    }
+    if mag.len <= 15u64 && delta > -1_000_000_000_000_000 && delta < 1_000_000_000_000_000 {
+        let m: i64 = 0
+        for i in 0..mag.len { m = m * 10 + (mag[i] - '0').to_i64() }
+        let signed: i64 = if raw_neg { -m } else { m }
+        return i64_to_signed_digits(signed + delta, mut es)?
+    }
+    let (dneg, ddig, dcap): (bool, Vec<u8>, u64) = i64_to_signed_digits(delta, mut es)?
+    let res: (bool, Vec<u8>, u64) = if raw_neg == dneg {
+        let (out, ocap): (Vec<u8>, u64) = add_mag_digits(mag, ddig.view_of(), mut es)?
+        (raw_neg, out, ocap)
+    } else {
+        match cmp_mag_digits(mag, ddig.view_of()) {
+            .Equal => (false, [], 0u64),
+            .Greater => {
+                let (out, ocap): (Vec<u8>, u64) = sub_mag_digits(mag, ddig.view_of(), mut es)?
+                (raw_neg, out, ocap)
+            },
+            .Less => {
+                let (out, ocap): (Vec<u8>, u64) = sub_mag_digits(ddig.view_of(), mag, mut es)?
+                (dneg, out, ocap)
+            },
+        }
+    }
+    es_release_scratch(mut es, dcap)
+    res
+}
+
+priv fn parse_norm_decimal(s: str, mut es: EvalState) -> Option<NormDecimal> fails { TemplateError } {
+    es_charge_work(mut es, std.num.max(1u64, s.len()))?
+    if !is_valid_json_number(s) { return .None }
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    es_reserve_scratch(mut es, n)?
+    let i: u64 = 0u64
+    let neg: bool = false
+    if bs[i] == '-' { neg = true; i += 1u64 }
+    let digits: Vec<u8> = Vec.with_capacity(n)
+    while i < n && std.text.is_ascii_digit(bs[i]) {
+        if !digits.is_empty() || bs[i] != '0' {
+            digits.push(bs[i])
+        }
+        i += 1u64
+    }
+    let exp_adj: i64 = if digits.is_empty() { 0 } else { digits.len().to_i64() }
+    let leading_frac_zeros: i64 = 0
+    if i < n && bs[i] == '.' {
+        i += 1u64
+        while i < n && std.text.is_ascii_digit(bs[i]) {
+            if digits.is_empty() && bs[i] == '0' {
+                leading_frac_zeros += 1
+            } else {
+                digits.push(bs[i])
+            }
+            i += 1u64
+        }
+    }
+    while !digits.is_empty() && digits[digits.len() - 1u64] == '0' {
+        let _ = digits.pop() catch { NotFound { .. } => 0u8 }
+    }
+    if digits.is_empty() {
+        es_release_scratch(mut es, n)
+        return .Some(NormDecimal { neg: false, is_zero: true, digits: [], exp_neg: false, exp_digits: [], reserved: 0u64 })
+    }
+    let eneg: bool = false
+    let exp_start: u64 = n
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        i += 1u64
+        if i < n && (bs[i] == '+' || bs[i] == '-') {
+            eneg = bs[i] == '-'
+            i += 1u64
+        }
+        exp_start = i
+    }
+    let base_exp: i64 = if exp_adj > 0 { exp_adj } else { -leading_frac_zeros }
+    let raw_exp_slice: [u8] = if exp_start < n { bs[exp_start..n] } else { b"" }
+    let (final_eneg, final_edig, exp_cap): (bool, Vec<u8>, u64) = add_signed_exp(eneg, raw_exp_slice, base_exp, mut es)?
+    .Some(NormDecimal { neg, is_zero: false, digits, exp_neg: final_eneg, exp_digits: final_edig, reserved: n + exp_cap })
+}
+
+priv fn cmp_norm_decimal(a: NormDecimal, b: NormDecimal) -> Ordering {
+    if a.is_zero && b.is_zero { return .Equal }
+    if a.is_zero { return if b.neg { .Greater } else { .Less } }
+    if b.is_zero { return if a.neg { .Less } else { .Greater } }
+    if a.neg != b.neg {
+        return if a.neg { .Less } else { .Greater }
+    }
+    let exp_cmp: Ordering = if a.exp_neg != b.exp_neg {
+        if a.exp_neg { .Less } else { .Greater }
+    } else {
+        let mc: Ordering = cmp_mag_digits(a.exp_digits.view_of(), b.exp_digits.view_of())
+        if a.exp_neg {
+            match mc { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+        } else {
+            mc
+        }
+    }
+    let mag_cmp: Ordering = if !(exp_cmp is .Equal) {
+        exp_cmp
+    } else {
+        let m: u64 = std.num.min(a.digits.len(), b.digits.len())
+        let c: Ordering = .Equal
+        for i in 0..m {
+            if a.digits[i] < b.digits[i] { c = .Less; break }
+            if a.digits[i] > b.digits[i] { c = .Greater; break }
+        }
+        if c is .Equal {
+            if a.digits.len() < b.digits.len() { .Less }
+            else if a.digits.len() > b.digits.len() { .Greater }
+            else { .Equal }
+        } else {
+            c
+        }
+    }
+    if a.neg {
+        match mag_cmp { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+    } else {
+        mag_cmp
+    }
+}
+
+priv fn cmp_json_number_str(a: str, b: str, mut es: EvalState) -> Option<Ordering> fails { TemplateError } {
+    let .Some(na) = parse_norm_decimal(a, mut es)? else { return .None }
+    let .Some(nb) = parse_norm_decimal(b, mut es)? else { release_norm_decimal(mut es, na); return .None }
+    let ord: Ordering = cmp_norm_decimal(na, nb)
+    release_norm_decimal(mut es, nb)
+    release_norm_decimal(mut es, na)
+    .Some(ord)
+}
+
+/// Allocation-free check whether a valid RFC 8259 JSON number is nonzero.
+priv fn json_num_is_nonzero(s: str) -> bool {
+    if !is_valid_json_number(s) { return false }
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        if b == 'e' || b == 'E' { return false }
+        if b >= '1' && b <= '9' { return true }
+    }
+    false
+}
+
+priv fn data_is_truthy(d: Data, mut es: EvalState) -> bool fails { TemplateError } {
+    match d {
+        .Json { value } => match value {
+            .Null => false,
+            .Bool { value: b } => b,
+            .Number { value: n } => {
+                es_charge_work(mut es, std.num.max(1u64, n.text.len()))?
+                json_num_is_nonzero(n.text)
+            },
+            .Str { value: s } => !s.is_empty(),
+            .List { items } => items.len() > 0u64,
+            .Object { keys, values } => std.num.min(keys.len(), values.len()) > 0u64,
+        },
+        .Html { value } => !value.as_str().is_empty(),
+        .Css { value } => !value.as_str().is_empty(),
+        .Js { value } => !value.as_str().is_empty(),
+        .Url { value } => !value.as_str().is_empty(),
+        .Attr { value } => !value.as_str().is_empty(),
+        .List { items } => !items.is_empty(),
+        .Object { entries } => !entries.is_empty(),
+    }
+}
+
+priv fn data_as_u64_index(d: Data) -> Option<u64> {
+    if d is .Json { value: .Number { value: n } } {
+        if n.text.is_empty() || n.text.len() > 20u64 { return .None }
+        try {
+            .Some(std.num.parse_u64(n.text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn count_scalars(s: str, mut es: EvalState) -> u64 fails { TemplateError } {
+    es_charge_work(mut es, s.len())?
+    let count: u64 = 0u64
+    for _ in s.chars() { count += 1u64 }
+    count
+}
+
+priv fn count_true(mask: Vec<bool>) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..mask.len() {
+        if mask[i] { count += 1u64 }
+    }
+    count
+}
+
+priv fn data_len(d: Data, mut es: EvalState) -> u64 fails { TemplateError } {
+    match d {
+        .Json { value } => match value {
+            .Str { value: s } => count_scalars(s, mut es)?,
+            .List { items } => items.len(),
+            .Object { keys, values } => {
+                let n: u64 = std.num.min(keys.len(), values.len())
+                let mask: Vec<bool> = last_win_mask_keys(keys, n, mut es)?
+                let c: u64 = count_true(mask)
+                if n > 0u64 { es_release_scratch(mut es, n) }
+                c
+            },
+            _ => 0u64,
+        },
+        .Html { value } => count_scalars(value.as_str(), mut es)?,
+        .Css { value } => count_scalars(value.as_str(), mut es)?,
+        .Js { value } => count_scalars(value.as_str(), mut es)?,
+        .Url { value } => count_scalars(value.as_str(), mut es)?,
+        .Attr { value } => count_scalars(value.as_str(), mut es)?,
+        .List { items } => items.len(),
+        .Object { entries } => {
+            let n: u64 = entries.len()
+            let mask: Vec<bool> = last_win_mask_entries(entries, n, mut es)?
+            let c: u64 = count_true(mask)
+            if n > 0u64 { es_release_scratch(mut es, n) }
+            c
+        },
+    }
+}
+
+priv fn data_list_len_opt(d: Data) -> Option<u64> {
+    match d {
+        .List { items } => .Some(items.len()),
+        .Json { value: .List { items } } => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+priv fn sorted_last_win_keys_json(keys: buf<str>, n: u64, mut es: EvalState) -> Vec<u64> fails { TemplateError } {
+    if n == 0u64 { return [] }
+    let mask: Vec<bool> = last_win_mask_keys(keys, n, mut es)?
+    let kept: u64 = count_true(mask)
+    if kept > 0u64 { es_reserve_scratch(mut es, kept * 8u64)? }
+    let out: Vec<u64> = Vec.with_capacity(kept)
+    for i in 0..n { if mask[i] { out.push(i) } }
+    mask = []
+    es_release_scratch(mut es, n)
+    if kept > 1u64 {
+        charge_sort_keys_indexed(keys, out.view_of(), mut es)?
+        out.sort_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(keys[a], keys[b]) })
+    }
+    out
+}
+
+priv fn sorted_last_win_keys_entries(entries: [(str, Data)], n: u64, mut es: EvalState) -> Vec<u64> fails { TemplateError } {
+    if n == 0u64 { return [] }
+    let mask: Vec<bool> = last_win_mask_entries(entries, n, mut es)?
+    let kept: u64 = count_true(mask)
+    if kept > 0u64 { es_reserve_scratch(mut es, kept * 8u64)? }
+    let out: Vec<u64> = Vec.with_capacity(kept)
+    for i in 0..n { if mask[i] { out.push(i) } }
+    mask = []
+    es_release_scratch(mut es, n)
+    if kept > 1u64 {
+        charge_sort_entries_indexed(entries, out.view_of(), mut es)?
+        out.sort_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(entries[a].0, entries[b].0) })
+    }
+    out
+}
+
+priv fn release_ord(mut es: EvalState, ord_len: u64) {
+    if ord_len > 0u64 { es_release_scratch(mut es, ord_len * 8u64) }
+}
+
+priv fn json_val_eq_data(jv: std.json.Value, d: Data, depth: u64, tmpl: str, mut es: EvalState) -> bool fails { TemplateError } {
+    if depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: es.options.max_data_depth }
+    }
+    es_charge_work(mut es, 1u64)?
+    match jv {
+        .Null => d is .Json { value: .Null },
+        .Bool { value: ab } => d is .Json { value: .Bool { value: bb } } && ab == bb,
+        .Number { value: an } => {
+            if d is .Json { value: .Number { value: bn } } {
+                cmp_json_number_str(an.text, bn.text, mut es)? is .Some(.Equal)
+            } else {
+                false
+            }
+        },
+        .Str { value: as_ } => {
+            if d is .Json { value: .Str { value: bs_ } } { eq_str_budgeted(as_, bs_, mut es)? } else { false }
+        },
+        .List { items: aitems } => {
+            match d {
+                .List { items: bitems } => {
+                    if aitems.len() != bitems.len() { return false }
+                    for i in 0..aitems.len() {
+                        if !json_val_eq_data(aitems[i], bitems[i], depth + 1u64, tmpl, mut es)? { return false }
+                    }
+                    true
+                },
+                .Json { value: .List { items: bitems } } => {
+                    if aitems.len() != bitems.len() { return false }
+                    for i in 0..aitems.len() {
+                        if !json_val_eq(aitems[i], bitems[i], depth + 1u64, tmpl, mut es)? { return false }
+                    }
+                    true
+                },
+                _ => false,
+            }
+        },
+        .Object { keys: ak, values: av } => {
+            let an: u64 = std.num.min(ak.len(), av.len())
+            // Check variant compatibility BEFORE sorting `ak`.
+            match d {
+                .Object { entries: be } => {
+                    let aord: Vec<u64> = sorted_last_win_keys_json(ak, an, mut es)?
+                    let bord: Vec<u64> = sorted_last_win_keys_entries(be, be.len(), mut es)?
+                    let eq: bool = aord.len() == bord.len()
+                    if eq {
+                        for i in 0..aord.len() {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ak[ai], be[bi].0, mut es)? || !json_val_eq_data(av[ai], be[bi].1, depth + 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    release_ord(mut es, aord.len())
+                    eq
+                },
+                .Json { value: .Object { keys: bk, values: bv } } => {
+                    let bn: u64 = std.num.min(bk.len(), bv.len())
+                    let aord: Vec<u64> = sorted_last_win_keys_json(ak, an, mut es)?
+                    let bord: Vec<u64> = sorted_last_win_keys_json(bk, bn, mut es)?
+                    let eq: bool = aord.len() == bord.len()
+                    if eq {
+                        for i in 0..aord.len() {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ak[ai], bk[bi], mut es)? || !json_val_eq(av[ai], bv[bi], depth + 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    release_ord(mut es, aord.len())
+                    eq
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn json_val_eq(a: std.json.Value, b: std.json.Value, depth: u64, tmpl: str, mut es: EvalState) -> bool fails { TemplateError } {
+    if depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: es.options.max_data_depth }
+    }
+    es_charge_work(mut es, 1u64)?
+    match a {
+        .Null => b is .Null,
+        .Bool { value: ab } => b is .Bool { value: bb } && ab == bb,
+        .Number { value: an } => b is .Number { value: bn } && cmp_json_number_str(an.text, bn.text, mut es)? is .Some(.Equal),
+        .Str { value: as_ } => if b is .Str { value: bs_ } { eq_str_budgeted(as_, bs_, mut es)? } else { false },
+        .List { items: aitems } => {
+            let .List { items: bitems } = b else { return false }
+            if aitems.len() != bitems.len() { return false }
+            for i in 0..aitems.len() {
+                if !json_val_eq(aitems[i], bitems[i], depth + 1u64, tmpl, mut es)? { return false }
+            }
+            true
+        },
+        .Object { keys: ak, values: av } => {
+            let .Object { keys: bk, values: bv } = b else { return false }
+            let aord: Vec<u64> = sorted_last_win_keys_json(ak, std.num.min(ak.len(), av.len()), mut es)?
+            let bord: Vec<u64> = sorted_last_win_keys_json(bk, std.num.min(bk.len(), bv.len()), mut es)?
+            let eq: bool = aord.len() == bord.len()
+            if eq {
+                for i in 0..aord.len() {
+                    let ai: u64 = aord[i]
+                    let bi: u64 = bord[i]
+                    if !eq_str_budgeted(ak[ai], bk[bi], mut es)? || !json_val_eq(av[ai], bv[bi], depth + 1u64, tmpl, mut es)? {
+                        eq = false
+                        break
+                    }
+                }
+            }
+            release_ord(mut es, bord.len())
+            release_ord(mut es, aord.len())
+            eq
+        },
+    }
+}
+
+/// Depth-, work-, and scratch-bounded structural equality (exact decimals, last-wins keys).
+priv fn data_eq(a: Data, b: Data, depth: u64, tmpl: str, mut es: EvalState) -> bool fails { TemplateError } {
+    if depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: tmpl.clone(), cap: es.options.max_data_depth }
+    }
+    es_charge_work(mut es, 1u64)?
+    match a {
+        .Json { value } => json_val_eq_data(value, b, depth, tmpl, mut es)?,
+        .Html { value: av } => if b is .Html { value: bv } { eq_str_budgeted(av.as_str(), bv.as_str(), mut es)? } else { false },
+        .Css { value: av } => if b is .Css { value: bv } { eq_str_budgeted(av.as_str(), bv.as_str(), mut es)? } else { false },
+        .Js { value: av } => if b is .Js { value: bv } { eq_str_budgeted(av.as_str(), bv.as_str(), mut es)? } else { false },
+        .Url { value: av } => if b is .Url { value: bv } { eq_str_budgeted(av.as_str(), bv.as_str(), mut es)? } else { false },
+        .Attr { value: av } => if b is .Attr { value: bv } { eq_str_budgeted(av.as_str(), bv.as_str(), mut es)? } else { false },
+        .List { items: aitems } => {
+            match b {
+                .List { items: bitems } => {
+                    if aitems.len() != bitems.len() { return false }
+                    for i in 0..aitems.len() {
+                        if !data_eq(aitems[i], bitems[i], depth + 1u64, tmpl, mut es)? { return false }
+                    }
+                    true
+                },
+                .Json { value: .List { items: bitems } } => {
+                    if aitems.len() != bitems.len() { return false }
+                    for i in 0..aitems.len() {
+                        if !json_val_eq_data(bitems[i], aitems[i], depth + 1u64, tmpl, mut es)? { return false }
+                    }
+                    true
+                },
+                _ => false,
+            }
+        },
+        .Object { entries: ae } => {
+            // Check variant compatibility BEFORE sorting `ae`.
+            match b {
+                .Object { entries: be } => {
+                    let aord: Vec<u64> = sorted_last_win_keys_entries(ae, ae.len(), mut es)?
+                    let bord: Vec<u64> = sorted_last_win_keys_entries(be, be.len(), mut es)?
+                    let eq: bool = aord.len() == bord.len()
+                    if eq {
+                        for i in 0..aord.len() {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ae[ai].0, be[bi].0, mut es)? || !data_eq(ae[ai].1, be[bi].1, depth + 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    release_ord(mut es, aord.len())
+                    eq
+                },
+                .Json { value: .Object { keys: bk, values: bv } } => {
+                    let aord: Vec<u64> = sorted_last_win_keys_entries(ae, ae.len(), mut es)?
+                    let bord: Vec<u64> = sorted_last_win_keys_json(bk, std.num.min(bk.len(), bv.len()), mut es)?
+                    let eq: bool = aord.len() == bord.len()
+                    if eq {
+                        for i in 0..aord.len() {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ae[ai].0, bk[bi], mut es)? || !json_val_eq_data(bv[bi], ae[ai].1, depth + 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    release_ord(mut es, aord.len())
+                    eq
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn data_cmp(a: Data, b: Data, mut es: EvalState) -> Option<Ordering> fails { TemplateError } {
+    if a is .Json { value: .Number { value: an } } {
+        if b is .Json { value: .Number { value: bn } } {
+            return cmp_json_number_str(an.text, bn.text, mut es)?
+        }
+    }
+    if a is .Json { value: .Str { value: as_ } } {
+        if b is .Json { value: .Str { value: bs_ } } {
+            es_charge_work(mut es, std.num.min(as_.len(), bs_.len()))?
+            return .Some(std.Ord.cmp(as_, bs_))
+        }
+    }
+    .None
+}
+
+priv fn data_contains_number(needle: NormDecimal, haystack: Data, mut es: EvalState) -> bool fails { TemplateError } {
+    match haystack {
+        .Json { value: .List { items } } => {
+            for i in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                if items[i] is .Number { value: bn } {
+                    if parse_norm_decimal(bn.text, mut es)? is .Some(nb) {
+                        let hit: bool = cmp_norm_decimal(needle, nb) is .Equal
+                        release_norm_decimal(mut es, nb)
+                        if hit { return true }
+                    }
+                }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                if items[i] is .Json { value: .Number { value: bn } } {
+                    if parse_norm_decimal(bn.text, mut es)? is .Some(nb) {
+                        let hit: bool = cmp_norm_decimal(needle, nb) is .Equal
+                        release_norm_decimal(mut es, nb)
+                        if hit { return true }
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn data_contains_obj_entries(
+    ae: [(str, Data)],
+    aord: [u64],
+    haystack: Data,
+    tmpl: str,
+    mut es: EvalState,
+) -> bool fails { TemplateError } {
+    match haystack {
+        .List { items } => {
+            for k in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                match items[k] {
+                    .Object { entries: be } => {
+                        if be.len() < aord.len { continue }
+                        let bord: Vec<u64> = sorted_last_win_keys_entries(be, be.len(), mut es)?
+                        let eq: bool = aord.len == bord.len()
+                        if eq {
+                            for i in 0..aord.len {
+                                let ai: u64 = aord[i]
+                                let bi: u64 = bord[i]
+                                if !eq_str_budgeted(ae[ai].0, be[bi].0, mut es)? || !data_eq(ae[ai].1, be[bi].1, 1u64, tmpl, mut es)? {
+                                    eq = false
+                                    break
+                                }
+                            }
+                        }
+                        release_ord(mut es, bord.len())
+                        if eq { return true }
+                    },
+                    .Json { value: .Object { keys: bk, values: bv } } => {
+                        let bn: u64 = std.num.min(bk.len(), bv.len())
+                        if bn < aord.len { continue }
+                        let bord: Vec<u64> = sorted_last_win_keys_json(bk, bn, mut es)?
+                        let eq: bool = aord.len == bord.len()
+                        if eq {
+                            for i in 0..aord.len {
+                                let ai: u64 = aord[i]
+                                let bi: u64 = bord[i]
+                                if !eq_str_budgeted(ae[ai].0, bk[bi], mut es)? || !json_val_eq_data(bv[bi], ae[ai].1, 1u64, tmpl, mut es)? {
+                                    eq = false
+                                    break
+                                }
+                            }
+                        }
+                        release_ord(mut es, bord.len())
+                        if eq { return true }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        .Json { value: .List { items } } => {
+            for k in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                if items[k] is .Object { keys: bk, values: bv } {
+                    let bn: u64 = std.num.min(bk.len(), bv.len())
+                    if bn < aord.len { continue }
+                    let bord: Vec<u64> = sorted_last_win_keys_json(bk, bn, mut es)?
+                    let eq: bool = aord.len == bord.len()
+                    if eq {
+                        for i in 0..aord.len {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ae[ai].0, bk[bi], mut es)? || !json_val_eq_data(bv[bi], ae[ai].1, 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    if eq { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn data_contains_obj_json(
+    ak: buf<str>,
+    av: buf<std.json.Value>,
+    aord: [u64],
+    haystack: Data,
+    tmpl: str,
+    mut es: EvalState,
+) -> bool fails { TemplateError } {
+    match haystack {
+        .List { items } => {
+            for k in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                match items[k] {
+                    .Object { entries: be } => {
+                        if be.len() < aord.len { continue }
+                        let bord: Vec<u64> = sorted_last_win_keys_entries(be, be.len(), mut es)?
+                        let eq: bool = aord.len == bord.len()
+                        if eq {
+                            for i in 0..aord.len {
+                                let ai: u64 = aord[i]
+                                let bi: u64 = bord[i]
+                                if !eq_str_budgeted(ak[ai], be[bi].0, mut es)? || !json_val_eq_data(av[ai], be[bi].1, 1u64, tmpl, mut es)? {
+                                    eq = false
+                                    break
+                                }
+                            }
+                        }
+                        release_ord(mut es, bord.len())
+                        if eq { return true }
+                    },
+                    .Json { value: .Object { keys: bk, values: bv } } => {
+                        let bn: u64 = std.num.min(bk.len(), bv.len())
+                        if bn < aord.len { continue }
+                        let bord: Vec<u64> = sorted_last_win_keys_json(bk, bn, mut es)?
+                        let eq: bool = aord.len == bord.len()
+                        if eq {
+                            for i in 0..aord.len {
+                                let ai: u64 = aord[i]
+                                let bi: u64 = bord[i]
+                                if !eq_str_budgeted(ak[ai], bk[bi], mut es)? || !json_val_eq(av[ai], bv[bi], 1u64, tmpl, mut es)? {
+                                    eq = false
+                                    break
+                                }
+                            }
+                        }
+                        release_ord(mut es, bord.len())
+                        if eq { return true }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        .Json { value: .List { items } } => {
+            for k in 0..items.len() {
+                es_charge_work(mut es, 1u64)?
+                if items[k] is .Object { keys: bk, values: bv } {
+                    let bn: u64 = std.num.min(bk.len(), bv.len())
+                    if bn < aord.len { continue }
+                    let bord: Vec<u64> = sorted_last_win_keys_json(bk, bn, mut es)?
+                    let eq: bool = aord.len == bord.len()
+                    if eq {
+                        for i in 0..aord.len {
+                            let ai: u64 = aord[i]
+                            let bi: u64 = bord[i]
+                            if !eq_str_budgeted(ak[ai], bk[bi], mut es)? || !json_val_eq(av[ai], bv[bi], 1u64, tmpl, mut es)? {
+                                eq = false
+                                break
+                            }
+                        }
+                    }
+                    release_ord(mut es, bord.len())
+                    if eq { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn data_contains(needle: Data, haystack: Data, tmpl: str, mut es: EvalState) -> bool fails { TemplateError } {
+    if haystack is .List { .. } | .Json { value: .List { .. } } {
+        match needle {
+            .Json { value: .Number { value: nn } } => {
+                let .Some(nd) = parse_norm_decimal(nn.text, mut es)? else { return false }
+                let found: bool = data_contains_number(nd, haystack, mut es)?
+                release_norm_decimal(mut es, nd)
+                return found
+            },
+            .Object { entries: ae } => {
+                let aord: Vec<u64> = sorted_last_win_keys_entries(ae, ae.len(), mut es)?
+                let found: bool = data_contains_obj_entries(ae, aord.view_of(), haystack, tmpl, mut es)?
+                release_ord(mut es, aord.len())
+                return found
+            },
+            .Json { value: .Object { keys: ak, values: av } } => {
+                let aord: Vec<u64> = sorted_last_win_keys_json(ak, std.num.min(ak.len(), av.len()), mut es)?
+                let found: bool = data_contains_obj_json(ak, av, aord.view_of(), haystack, tmpl, mut es)?
+                release_ord(mut es, aord.len())
+                return found
+            },
+            _ => {},
+        }
+    }
+    match haystack {
+        .Json { value } => match value {
+            .Str { value: hs } => {
+                if needle is .Json { value: .Str { value: ns } } {
+                    if ns.is_empty() { return true }
+                    if ns.len() > hs.len() { return false }
+                    es_charge_work(mut es, hs.len())?
+                    hs.contains(ns)
+                } else {
+                    false
+                }
+            },
+            .List { items } => {
+                for i in 0..items.len() {
+                    if json_val_eq_data(items[i], needle, 0u64, tmpl, mut es)? { return true }
+                }
+                false
+            },
+            .Object { keys, values } => {
+                let n: u64 = std.num.min(keys.len(), values.len())
+                es_charge_work(mut es, n)?
+                if needle is .Json { value: .Str { value: ns } } {
+                    for i in 0..n {
+                        if eq_str_budgeted(keys[i], ns, mut es)? { return true }
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if data_eq(needle, items[i], 0u64, tmpl, mut es)? { return true }
+            }
+            false
+        },
+        .Object { entries } => {
+            es_charge_work(mut es, entries.len())?
+            if needle is .Json { value: .Str { value: ns } } {
+                for i in 0..entries.len() {
+                    if eq_str_budgeted(entries[i].0, ns, mut es)? { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn data_get_field(d: Data, key: str, mut es: EvalState) -> Option<Data> fails { TemplateError } {
+    match d {
+        .Object { entries } => {
+            es_charge_work(mut es, std.num.max(1u64, entries.len()))?
+            let i: u64 = entries.len()
+            while i > 0u64 {
+                i -= 1u64
+                if eq_str_budgeted(entries[i].0, key, mut es)? {
+                    return .Some(entries[i].1.clone())
+                }
+            }
+            .None
+        },
+        .Json { value } => {
+            if value is .Object { keys, values } {
+                let n: u64 = std.num.min(keys.len(), values.len())
+                es_charge_work(mut es, std.num.max(1u64, n))?
+                let i: u64 = n
+                while i > 0u64 {
+                    i -= 1u64
+                    if eq_str_budgeted(keys[i], key, mut es)? {
+                        return .Some(.Json { value: values[i].clone() })
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn data_get_index(d: Data, idx: u64) -> Option<Data> {
+    match d {
+        .List { items } => if idx < items.len() { .Some(items[idx].clone()) } else { .None },
+        .Json { value } => match value.at_view(idx) {
+            .Some(v) => .Some(.Json { value: v.to_owned() }),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv enum RawStep {
+    Field { name: str, loc: SpanLoc }
+    IndexExpr { key_eid: u32, loc: SpanLoc }
+}
+
+/// Resolved path step. `DynamicField` preserves runtime-index provenance so strict-variable
+/// diagnostics emit `"<index>"` instead of leaking a runtime string key.
+priv enum PathStep {
+    Field { name: str, loc: SpanLoc }
+    DynamicField { name: str, loc: SpanLoc }
+    Index { idx: u64, loc: SpanLoc }
+    Missing { loc: SpanLoc }
+}
+
+priv fn step_err_info(step: PathStep) -> (str, SpanLoc) {
+    match step {
+        .Field { name, loc } => (name.clone(), loc),
+        .DynamicField { loc, .. } | .Index { loc, .. } | .Missing { loc } => ("<index>", loc),
+    }
+}
+
+priv fn walk_json_path(
+    v: std.json.Value,
+    steps: [PathStep],
+    pos: u64,
+    mut fail_pos: u64,
+    mut es: EvalState,
+) -> Option<Data> fails { TemplateError } {
+    if pos >= steps.len { return .Some(.Json { value: v.clone() }) }
+    match steps[pos] {
+        .Field { name, .. } | .DynamicField { name, .. } => {
+            if v is .Object { keys, values } {
+                let n: u64 = std.num.min(keys.len(), values.len())
+                es_charge_work(mut es, std.num.max(1u64, n))?
+                let i: u64 = n
+                while i > 0u64 {
+                    i -= 1u64
+                    if eq_str_budgeted(keys[i], name, mut es)? {
+                        return walk_json_path(values[i], steps, pos + 1u64, mut fail_pos, mut es)?
+                    }
+                }
+            } else {
+                es_charge_work(mut es, 1u64)?
+            }
+            fail_pos = pos
+            .None
+        },
+        .Index { idx, .. } => {
+            es_charge_work(mut es, 1u64)?
+            if v is .List { items } && idx < items.len() {
+                walk_json_path(items[idx], steps, pos + 1u64, mut fail_pos, mut es)?
+            } else {
+                fail_pos = pos
+                .None
+            }
+        },
+        .Missing { .. } => {
+            es_charge_work(mut es, 1u64)?
+            fail_pos = pos
+            .None
+        },
+    }
+}
+
+/// Walks a field/index path on a borrowed `Data` tree, cloning only the final resolved leaf.
+priv fn walk_data_path(
+    d: Data,
+    steps: [PathStep],
+    pos: u64,
+    strict: bool,
+    names: Vec<str>,
+    mut es: EvalState,
+) -> Data fails { TemplateError } {
+    if pos >= steps.len { return d.clone() }
+    match d {
+        .Json { value } => {
+            let fpos: u64 = pos
+            let found: Option<Data> = walk_json_path(value, steps, pos, mut fpos, mut es)?
+            match found {
+                .Some(v) => v,
+                .None => {
+                    if strict {
+                        let (label, loc): (str, SpanLoc) = step_err_info(steps[fpos])
+                        fail TemplateError.UndefinedVar {
+                            name: label,
+                            template: names[loc.origin.to_u64()].clone(),
+                            line: loc.line,
+                        }
+                    }
+                    data_null()
+                },
+            }
+        },
+        .Object { entries } => {
+            match steps[pos] {
+                .Field { name, .. } | .DynamicField { name, .. } => {
+                    es_charge_work(mut es, std.num.max(1u64, entries.len()))?
+                    let i: u64 = entries.len()
+                    while i > 0u64 {
+                        i -= 1u64
+                        if eq_str_budgeted(entries[i].0, name, mut es)? {
+                            return walk_data_path(entries[i].1, steps, pos + 1u64, strict, names, mut es)?
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if strict {
+                let (label, loc): (str, SpanLoc) = step_err_info(steps[pos])
+                fail TemplateError.UndefinedVar {
+                    name: label,
+                    template: names[loc.origin.to_u64()].clone(),
+                    line: loc.line,
+                }
+            }
+            data_null()
+        },
+        .List { items } => {
+            if steps[pos] is .Index { idx, .. } {
+                if idx < items.len() {
+                    return walk_data_path(items[idx], steps, pos + 1u64, strict, names, mut es)?
+                }
+            }
+            if strict {
+                let (label, loc): (str, SpanLoc) = step_err_info(steps[pos])
+                fail TemplateError.UndefinedVar {
+                    name: label,
+                    template: names[loc.origin.to_u64()].clone(),
+                    line: loc.line,
+                }
+            }
+            data_null()
+        },
+        _ => {
+            if strict {
+                let (label, loc): (str, SpanLoc) = step_err_info(steps[pos])
+                fail TemplateError.UndefinedVar {
+                    name: label,
+                    template: names[loc.origin.to_u64()].clone(),
+                    line: loc.line,
+                }
+            }
+            data_null()
+        },
+    }
+}
+
+priv struct ScopeFrame {
+    pub var: str
+    pub value: Data
+    pub loop_index: u64
+    pub loop_len: u64
+    pub is_loop: bool
+}
+
+priv fn make_loop_obj(index: u64, len: u64) -> Data {
+    let entries: Vec<(str, Data)> = []
+    entries.push(("index", data_u64(index)))
+    entries.push(("index1", data_u64(index + 1u64)))
+    entries.push(("first", data_bool(index == 0u64)))
+    entries.push(("last", data_bool(index + 1u64 == len)))
+    entries.push(("len", data_u64(len)))
+    .Object { entries }
+}
+
+priv fn eval_lookup_ident_with_steps(
+    name: str,
+    loc: SpanLoc,
+    steps: [PathStep],
+    root: Data,
+    scopes: Vec<ScopeFrame>,
+    scope_floor: u64,
+    strict: bool,
+    names: Vec<str>,
+    mut es: EvalState,
+) -> Data fails { TemplateError } {
+    let i: u64 = scopes.len()
+    while i > scope_floor {
+        es_charge_work(mut es, 1u64)?
+        i -= 1u64
+        if eq_str_budgeted(scopes[i].var, name, mut es)? {
+            return walk_data_path(scopes[i].value, steps, 0u64, strict, names, mut es)?
+        }
+        if scopes[i].is_loop && name == "loop" {
+            let lobj: Data = make_loop_obj(scopes[i].loop_index, scopes[i].loop_len)
+            return walk_data_path(lobj, steps, 0u64, strict, names, mut es)?
+        }
+    }
+    let full_steps: Vec<PathStep> = Vec.with_capacity(steps.len + 1u64)
+    full_steps.push(.Field { name: name.clone(), loc })
+    for k in 0..steps.len { full_steps.push(steps[k].clone()) }
+    walk_data_path(root, full_steps.view_of(), 0u64, strict, names, mut es)?
+}
+
+/// Two-phase, side-effect-free fast path for `ident.field[idx]...` chains:
+/// phase 1 walks the base spine without evaluating any index key (preventing speculative
+/// exponential re-evaluation when the base is not an identifier); phase 2 evaluates index
+/// keys strictly left-to-right and walks the borrowed `Data` tree without intermediate clones.
+priv fn try_eval_ident_chain(
+    bundle: CompiledBundle,
+    tidx: u32,
+    eid: u32,
+    root: Data,
+    scopes: Vec<ScopeFrame>,
+    scope_floor: u64,
+    mut es: EvalState,
+) -> Option<Data> fails { TemplateError } {
+    let rev_raw: Vec<RawStep> = []
+    let cur: u32 = eid
+    let root_ident: str = ""
+    let root_loc: SpanLoc = SpanLoc { origin: 0u32, line: 1u32, col: 1u32 }
+    loop {
+        es_charge_work(mut es, 1u64)?
+        if rev_raw.len() > es.options.max_data_depth {
+            let loc: SpanLoc = bundle.templates[tidx.to_u64()].exprs[cur.to_u64()].loc
+            fail TemplateError.TooDeep {
+                template: bundle.names[loc.origin.to_u64()].clone(),
+                cap: es.options.max_data_depth,
+            }
+        }
+        let loc: SpanLoc = bundle.templates[tidx.to_u64()].exprs[cur.to_u64()].loc
+        match bundle.templates[tidx.to_u64()].exprs[cur.to_u64()].kind {
+            .Ident { name } => {
+                if rev_raw.is_empty() { return .None }
+                root_ident = name.clone()
+                root_loc = loc
+                break
+            },
+            .Field { base, name } => {
+                rev_raw.push(.Field { name: name.clone(), loc })
+                cur = base
+            },
+            .Index { base, key } => {
+                rev_raw.push(.IndexExpr { key_eid: key, loc })
+                cur = base
+            },
+            _ => return .None,
+        }
+    }
+    let steps: Vec<PathStep> = Vec.with_capacity(rev_raw.len())
+    let k: u64 = rev_raw.len()
+    while k > 0u64 {
+        k -= 1u64
+        match rev_raw[k] {
+            .Field { name, loc } => steps.push(.Field { name: name.clone(), loc }),
+            .IndexExpr { key_eid, loc } => {
+                let kv: Data = eval_expr_depth(bundle, tidx, key_eid, root, scopes, scope_floor, 0u64, mut es)?
+                if kv is .Json { value: .Str { value: ks } } {
+                    steps.push(.DynamicField { name: ks.clone(), loc })
+                } else if data_as_u64_index(kv) is .Some(idx) {
+                    steps.push(.Index { idx, loc })
+                } else {
+                    steps.push(.Missing { loc })
+                }
+            },
+        }
+    }
+    let val: Data = eval_lookup_ident_with_steps(
+        root_ident,
+        root_loc,
+        steps.view_of(),
+        root,
+        scopes,
+        scope_floor,
+        es.options.strict_vars,
+        bundle.names,
+        mut es,
+    )?
+    .Some(val)
+}
+
+priv fn eval_expr_depth(
+    bundle: CompiledBundle,
+    tidx: u32,
+    eid: u32,
+    root: Data,
+    scopes: Vec<ScopeFrame>,
+    scope_floor: u64,
+    data_depth: u64,
+    mut es: EvalState,
+) -> Data fails { TemplateError } {
+    es_charge_work(mut es, 1u64)?
+    let node_loc: SpanLoc = bundle.templates[tidx.to_u64()].exprs[eid.to_u64()].loc
+    let origin_name: str = bundle.names[node_loc.origin.to_u64()].clone()
+    if data_depth > es.options.max_data_depth {
+        fail TemplateError.TooDeep { template: origin_name, cap: es.options.max_data_depth }
+    }
+    // Charge AST depth BEFORE entering `try_eval_ident_chain` so nested index keys
+    // (`a[a[a[k]]]`) participate in the common recursion bound.
+    es.ast_depth += 1u64
+    if es.ast_depth > TMPL_MAX_AST_DEPTH {
+        fail TemplateError.TooDeep { template: origin_name, cap: TMPL_MAX_AST_DEPTH }
+    }
+    if data_depth == 0u64 {
+        if try_eval_ident_chain(bundle, tidx, eid, root, scopes, scope_floor, mut es)? is .Some(v) {
+            es.ast_depth -= 1u64
+            return v
+        }
+    }
+    let p_node: ExprNode = bundle.templates[tidx.to_u64()].exprs[eid.to_u64()].clone()
+    let res: Data = match p_node.kind {
+        .Null => data_null(),
+        .Bool { value } => data_bool(value),
+        .Int { value } => data_int(value),
+        .Float { text } => .Json { value: .Number { value: std.json.Number { text } } },
+        .Str { value } => data_str(move value),
+        .Ident { name } => {
+            let empty_steps: Vec<PathStep> = []
+            eval_lookup_ident_with_steps(name, p_node.loc, empty_steps.view_of(), root, scopes, scope_floor, es.options.strict_vars, bundle.names, mut es)?
+        },
+        .Field { base, name } => {
+            if data_depth + 1u64 > es.options.max_data_depth {
+                fail TemplateError.TooDeep { template: origin_name, cap: es.options.max_data_depth }
+            }
+            let bv: Data = eval_expr_depth(bundle, tidx, base, root, scopes, scope_floor, data_depth + 1u64, mut es)?
+            match data_get_field(bv, name, mut es)? {
+                .Some(v) => v,
+                .None => {
+                    if es.options.strict_vars {
+                        fail TemplateError.UndefinedVar { name, template: origin_name, line: p_node.loc.line }
+                    }
+                    data_null()
+                },
+            }
+        },
+        .Index { base, key } => {
+            if data_depth + 1u64 > es.options.max_data_depth {
+                fail TemplateError.TooDeep { template: origin_name, cap: es.options.max_data_depth }
+            }
+            let bv: Data = eval_expr_depth(bundle, tidx, base, root, scopes, scope_floor, data_depth + 1u64, mut es)?
+            let kv: Data = eval_expr_depth(bundle, tidx, key, root, scopes, scope_floor, 0u64, mut es)?
+            let found: Option<Data> = if kv is .Json { value: .Str { value: ks } } {
+                data_get_field(bv, ks, mut es)?
+            } else if data_as_u64_index(kv) is .Some(idx) {
+                data_get_index(bv, idx)
+            } else {
+                .None
+            }
+            match found {
+                .Some(v) => v,
+                .None => {
+                    if es.options.strict_vars {
+                        fail TemplateError.UndefinedVar { name: "<index>", template: origin_name, line: p_node.loc.line }
+                    }
+                    data_null()
+                },
+            }
+        },
+        .Not { inner } => {
+            let iv: Data = eval_expr_depth(bundle, tidx, inner, root, scopes, scope_floor, 0u64, mut es)?
+            data_bool(!data_is_truthy(iv, mut es)?)
+        },
+        .Binary { op, left, right } => {
+            let lv: Data = eval_expr_depth(bundle, tidx, left, root, scopes, scope_floor, 0u64, mut es)?
+            match op {
+                .Or => if data_is_truthy(lv, mut es)? { lv } else { eval_expr_depth(bundle, tidx, right, root, scopes, scope_floor, 0u64, mut es)? },
+                .And => if !data_is_truthy(lv, mut es)? { lv } else { eval_expr_depth(bundle, tidx, right, root, scopes, scope_floor, 0u64, mut es)? },
+                _ => {
+                    let rv: Data = eval_expr_depth(bundle, tidx, right, root, scopes, scope_floor, 0u64, mut es)?
+                    let b: bool = match op {
+                        .Eq => data_eq(lv, rv, 0u64, origin_name, mut es)?,
+                        .Ne => !data_eq(lv, rv, 0u64, origin_name, mut es)?,
+                        .Lt => data_cmp(lv, rv, mut es)? is .Some(.Less),
+                        .Le => data_cmp(lv, rv, mut es)? is .Some(.Less | .Equal),
+                        .Gt => data_cmp(lv, rv, mut es)? is .Some(.Greater),
+                        .Ge => data_cmp(lv, rv, mut es)? is .Some(.Greater | .Equal),
+                        .In => data_contains(lv, rv, origin_name, mut es)?,
+                        .NotIn => !data_contains(lv, rv, origin_name, mut es)?,
+                        _ => false,
+                    }
+                    data_bool(b)
+                },
+            }
+        },
+        .Filter { kind, input, arg } => {
+            let iv: Data = eval_expr_depth(bundle, tidx, input, root, scopes, scope_floor, 0u64, mut es)?
+            match kind {
+                .Len => data_u64(data_len(iv, mut es)?),
+                .Default => if data_is_null(iv) {
+                    eval_expr_depth(bundle, tidx, arg, root, scopes, scope_floor, 0u64, mut es)?
+                } else {
+                    iv
+                },
+                .Lower => {
+                    let lowered: str = ""
+                    with_plain_str(iv) { s => es_charge_work(mut es, s.len())?; lowered = std.text.lower(s) }?
+                    data_str(move lowered)
+                },
+                .Upper => {
+                    let uppered: str = ""
+                    with_plain_str(iv) { s => es_charge_work(mut es, s.len())?; uppered = std.text.upper(s) }?
+                    data_str(move uppered)
+                },
+                .Trim => {
+                    let trimmed: str = ""
+                    with_plain_str(iv) { s => es_charge_work(mut es, s.len())?; trimmed = std.text.trim(s) }?
+                    data_str(move trimmed)
+                },
+            }
+        },
+    }
+    es.ast_depth -= 1u64
+    res
+}
+
+/// Binary search over `text_overrides` (sorted ascending by `text_id`, unique per `text_id`).
+priv fn find_text_override_idx(overrides: [(u32, str)], text_id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = overrides.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u32 = overrides[mid].0
+        if k == text_id { return .Some(mid) }
+        if k < text_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn data_iter_item(d: Data, idx: u64) -> Data {
+    match d {
+        .List { items } => items[idx].clone(),
+        .Json { value: .List { items } } => .Json { value: items[idx].clone() },
+        _ => data_null(),
+    }
+}
+
+priv fn eval_if_stmt(
+    bundle: CompiledBundle,
+    spec_id: u32,
+    tidx: u32,
+    branches: Vec<IfBranch>,
+    else_body: StmtRange,
+    has_else: bool,
+    root: Data,
+    mut scopes: Vec<ScopeFrame>,
+    scope_floor: u64,
+    mut es: EvalState,
+    mut out: BoundedOut,
+) fails { TemplateError } {
+    for k in 0..branches.len() {
+        let br: IfBranch = branches[k]
+        let cv: Data = eval_expr_depth(bundle, tidx, br.cond, root, scopes, scope_floor, 0u64, mut es)?
+        if data_is_truthy(cv, mut es)? {
+            eval_range(bundle, spec_id, br.body, root, mut scopes, scope_floor, mut es, mut out)?
+            return
+        }
+    }
+    if has_else {
+        eval_range(bundle, spec_id, else_body, root, mut scopes, scope_floor, mut es, mut out)?
+    }
+}
+
+priv fn eval_range(
+    bundle: CompiledBundle,
+    spec_id: u32,
+    range: StmtRange,
+    root: Data,
+    mut scopes: Vec<ScopeFrame>,
+    scope_floor: u64,
+    mut es: EvalState,
+    mut out: BoundedOut,
+) fails { TemplateError } {
+    let tidx: u32 = bundle.specs[spec_id.to_u64()].template_idx
+    es.ast_depth += 1u64
+    if es.ast_depth > TMPL_MAX_AST_DEPTH {
+        fail TemplateError.TooDeep { template: bundle.names[tidx.to_u64()].clone(), cap: TMPL_MAX_AST_DEPTH }
+    }
+    let start: u64 = range.start.to_u64()
+    let len: u64 = range.len.to_u64()
+    for i in 0..len {
+        es_charge_work(mut es, 1u64)?
+        let sid: u32 = bundle.templates[tidx.to_u64()].stmt_list[start + i]
+        let node: StmtNode = bundle.templates[tidx.to_u64()].stmts[sid.to_u64()].clone()
+        match node.kind {
+            .Text { text, text_id } => {
+                match find_text_override_idx(bundle.specs[spec_id.to_u64()].text_overrides.view_of(), text_id) {
+                    .Some(oi) => bout_push_str(mut out, bundle.specs[spec_id.to_u64()].text_overrides[oi].1)?,
+                    .None => bout_push_str(mut out, text)?,
+                }
+            },
+            .Output { expr, output_id } => {
+                let val: Data = eval_expr_depth(bundle, tidx, expr, root, scopes, scope_floor, 0u64, mut es)?
+                let plan: EscapePlan = bundle.specs[spec_id.to_u64()].plans[output_id.to_u64()]
+                let origin_name: str = bundle.names[node.loc.origin.to_u64()].clone()
+                emit_planned(val, plan, origin_name, mut es, mut out)?
+            },
+            .If { branches, else_body, has_else } => {
+                eval_if_stmt(bundle, spec_id, tidx, branches, else_body, has_else, root, mut scopes, scope_floor, mut es, mut out)?
+            },
+            .For { var, iter, body, else_body, has_else } => {
+                let seq: Data = eval_expr_depth(bundle, tidx, iter, root, scopes, scope_floor, 0u64, mut es)?
+                let count: u64 = data_list_len_opt(seq) ?? 0u64
+                if count == 0u64 {
+                    if has_else {
+                        eval_range(bundle, spec_id, else_body, root, mut scopes, scope_floor, mut es, mut out)?
+                    }
+                } else {
+                    for idx in 0..count {
+                        if es.iterations >= es.options.max_loop_iterations {
+                            fail TemplateError.TooManyIterations { cap: es.options.max_loop_iterations }
+                        }
+                        es.iterations += 1u64
+                        let item: Data = data_iter_item(seq, idx)
+                        scopes.push(ScopeFrame {
+                            var: var.clone(),
+                            value: item,
+                            loop_index: idx,
+                            loop_len: count,
+                            is_loop: true,
+                        })
+                        eval_range(bundle, spec_id, body, root, mut scopes, scope_floor, mut es, mut out)?
+                        let _ = scopes.pop() catch { NotFound { .. } => ScopeFrame { var: "", value: data_null(), loop_index: 0u64, loop_len: 0u64, is_loop: false } }
+                    }
+                }
+            },
+            .Include { target, with_expr, include_id } => {
+                if es.include_depth >= es.options.max_include_depth {
+                    fail TemplateError.TooDeep { template: target, cap: es.options.max_include_depth }
+                }
+                if es.include_expansions >= TMPL_MAX_INCLUDE_EXPANSIONS {
+                    fail TemplateError.TooManyIterations { cap: TMPL_MAX_INCLUDE_EXPANSIONS }
+                }
+                es.include_expansions += 1u64
+                let child_spec: u32 = bundle.specs[spec_id.to_u64()].include_targets[include_id.to_u64()]
+                let child_tidx: u32 = bundle.specs[child_spec.to_u64()].template_idx
+                let child_root_range: StmtRange = bundle.templates[child_tidx.to_u64()].root
+                es.include_depth += 1u64
+                if with_expr != NO_EXPR {
+                    let sub_data: Data = eval_expr_depth(bundle, tidx, with_expr, root, scopes, scope_floor, 0u64, mut es)?
+                    let new_floor: u64 = scopes.len()
+                    eval_range(bundle, child_spec, child_root_range, sub_data, mut scopes, new_floor, mut es, mut out)?
+                } else {
+                    eval_range(bundle, child_spec, child_root_range, root, mut scopes, scope_floor, mut es, mut out)?
+                }
+                es.include_depth -= 1u64
+            },
+            .Block { .. } => {},
+        }
+    }
+    es.ast_depth -= 1u64
+}
+
+priv fn render_spec_into(
+    bundle: CompiledBundle,
+    spec_id: u32,
+    data: Data,
+    options: RenderOptions,
+    mut out: std.bytes.Bytes,
+) fails { TemplateError } {
+    let start_len: u64 = out.len()
+    let bout: BoundedOut = BoundedOut { buf: out, start_len, max_bytes: options.max_output_bytes }
+    let es: EvalState = eval_state_new(options)
+    let scopes: Vec<ScopeFrame> = []
+    let tidx: u32 = bundle.specs[spec_id.to_u64()].template_idx
+    let root_range: StmtRange = bundle.templates[tidx.to_u64()].root
+    let err: Option<TemplateError> = try {
+        eval_range(bundle, spec_id, root_range, data, mut scopes, 0u64, mut es, mut bout)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    out = bout.buf
+    if err is .Some(e) {
+        out.truncate(start_len)
+        fail e
+    }
+}

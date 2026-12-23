@@ -1,0 +1,385 @@
+/// Bounded, symlink-refusing filesystem loaders for `html.Templates.Builder`.
+///
+/// Kept in the separate `html.fs` package (`caps: [.Fs]`) so consumers of `html`
+/// (`caps: []`) never inherit filesystem capability grants.
+///
+/// Because `std.sys.Fs` does not yet expose descriptor-relative (`openat`/`fdopendir`)
+/// directory enumeration or bounded directory-read cursors, `load_dir` rejects all
+/// symbolic links via `lstat`, verifies directory `file_id` stability before listing,
+/// verifies `Fs.resolve` containment under the resolved root, and reads every file
+/// via `Fs.read_regular_bounded_nofollow` (`O_NOFOLLOW` + non-blocking + `fstat`
+/// regular-file check).
+namespace html.fs
+
+/// Resource caps applied by `load_file` and `load_dir` per invocation (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LoadOptions {
+    pub max_files: u64 = 1_024
+    pub max_file_bytes: u64 = 4_194_304
+    pub max_total_bytes: u64 = 16_777_216
+    pub max_depth: u64 = 16
+}
+
+priv fn has_control_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn has_dot_or_dotdot_segment(p: str) -> bool {
+    let bs: [u8] = p
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bs[i] == '/' || bs[i] == '\\') { i += 1u64 }
+        let start: u64 = i
+        while i < n && bs[i] != '/' && bs[i] != '\\' { i += 1u64 }
+        let seg_len: u64 = i - start
+        if seg_len == 1u64 && bs[start] == '.' {
+            return true
+        }
+        if seg_len == 2u64 && bs[start] == '.' && bs[start + 1u64] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    let bs: [u8] = p
+    let end: u64 = bs.len
+    while end > 1u64 && (bs[end - 1u64] == '/' || bs[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    if end == bs.len { return p.clone() }
+    p[0..end].clone()
+}
+
+priv fn is_valid_template_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 1_024u64 || has_control_or_nul(name) || has_dot_or_dotdot_segment(name) {
+        return false
+    }
+    let bs: [u8] = name
+    if bs[0] == '/' || bs[0] == '\\' { return false }
+    for i in 0..bs.len {
+        if bs[i] == '\\' { return false }
+    }
+    true
+}
+
+priv fn is_valid_entry_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || has_control_or_nul(name) {
+        return false
+    }
+    let bs: [u8] = name
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        if b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn join_posix(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    let bs: [u8] = base
+    let out: str = base.clone()
+    if bs[bs.len - 1u64] != '/' {
+        out.push("/")
+    }
+    out.push(child)
+    out
+}
+
+/// Validates and normalizes a caller-supplied path. Rejects empty strings, embedded NUL,
+/// backslashes on POSIX (so a filename starting with `\` cannot spoof an absolute path),
+/// `.` / `..` segments, and trailing slashes (so POSIX `lstat` cannot dereference a
+/// trailing-slash symlink such as `"alias/"`).
+priv fn normalize_checked_path(path: str) -> str fails { std.sys.IoError } {
+    if path.is_empty() || has_control_or_nul(path) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let is_win: bool = std.path.host_flavor() is .Windows
+    let bs: [u8] = path
+    if !is_win {
+        for i in 0..bs.len {
+            if bs[i] == '\\' {
+                fail std.sys.io(.Invalid, path)
+            }
+        }
+    }
+    if bs.len > 1u64 && (bs[bs.len - 1u64] == '/' || (is_win && bs[bs.len - 1u64] == '\\')) {
+        fail std.sys.io(.Invalid, path)
+    }
+    if has_dot_or_dotdot_segment(path) {
+        fail std.sys.io(.Invalid, path)
+    }
+    strip_trailing_slashes(path)
+}
+
+/// Rejects symlinks on every prefix component of a relative path (avoiding false rejections
+/// of system-level macOS `/var -> /private/var` or `/tmp -> /private/tmp` symlinks on absolute
+/// temp paths, while blocking relative `"templates/alias/private"` traversal).
+priv fn check_relative_ancestors(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bs: [u8] = path
+    if bs.is_empty() { return }
+    let is_win: bool = std.path.host_flavor() is .Windows
+    if bs[0] == '/' { return }
+    if is_win && (bs[0] == '\\' || (bs.len >= 3u64 && std.text.is_ascii_alpha(bs[0]) && bs[1] == ':' && (bs[2] == '/' || bs[2] == '\\'))) {
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        while i < n && bs[i] != '/' && !(is_win && bs[i] == '\\') { i += 1u64 }
+        if i < n {
+            let prefix: str = path[0..i].clone()
+            let st: std.sys.Stat = std.sys.Fs.lstat(prefix)?
+            if st.kind is .Symlink {
+                fail std.sys.io(.Invalid, path)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn check_under_root(child_path: str, root_real: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved: str = std.sys.Fs.resolve(child_path)?
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if !std.path.is_under_in(flavor, resolved, root_real) && resolved != root_real {
+        fail std.sys.io(.Invalid, child_path)
+    }
+}
+
+/// Loads one UTF-8 regular file at `path` into `builder` under `name`.
+///
+/// Rejects `options.max_files == 0`, `.` / `..` segments, control characters, trailing slashes,
+/// symbolic links (including relative ancestor symlinks), non-regular files, files exceeding
+/// `min(options.max_file_bytes, options.max_total_bytes)`, and invalid UTF-8.
+pub fn load_file(
+    mut builder: html.Templates.Builder,
+    name: str,
+    path: str,
+    options: LoadOptions,
+) needs { std.sys.Fs } fails { html.TemplateError, std.sys.IoError, std.Malformed } {
+    if options.max_files == 0u64 {
+        fail std.sys.io(.Invalid, path)
+    }
+    if !is_valid_template_name(name) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let clean: str = normalize_checked_path(path)?
+    check_relative_ancestors(clean)?
+    let st: std.sys.Stat = std.sys.Fs.lstat(clean)?
+    if st.kind is .Symlink {
+        fail std.sys.io(.Invalid, path)
+    }
+    if !(st.kind is .File) {
+        let kind: std.sys.IoKind = if st.kind is .Dir { .IsDir } else { .Invalid }
+        fail std.sys.io(kind, path)
+    }
+    let cap: u64 = std.num.min(options.max_file_bytes, options.max_total_bytes)
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(clean, cap)?
+    let text: str = raw.to_str()?
+    builder.add(name, text)?
+}
+
+/// Explicit DFS cursor frame holding only leaf entry names so at most `max_depth + 1`
+/// ancestor prefixes are retained at once (avoiding quadratic pending-path duplication).
+priv struct DirCursor {
+    pub full_path: str
+    pub rel_prefix: str
+    pub depth: u64
+    pub file_id: Option<std.sys.FileId>
+    pub names: Vec<str>
+    pub next_idx: u64
+}
+
+priv fn compute_max_visited(max_files: u64) -> u64 {
+    // Strictly monotonic in `max_files`, capped at 67,108,864 entries.
+    if max_files >= 1_048_576u64 { return 67_108_864u64 }
+    let scaled: u64 = max_files * 64u64
+    if scaled < 65_536u64 { 65_536u64 } else { scaled }
+}
+
+priv fn open_dir_cursor(
+    full_path: str,
+    rel_prefix: str,
+    depth: u64,
+    expected_id: Option<std.sys.FileId>,
+    root_real: str,
+    max_visited: u64,
+    mut visited: u64,
+    mut retained_name_bytes: u64,
+    max_name_bytes: u64,
+) -> DirCursor needs { std.sys.Fs } fails { std.sys.IoError } {
+    if visited >= max_visited {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    let st: std.sys.Stat = std.sys.Fs.lstat(full_path)?
+    if st.kind is .Symlink {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    if !(st.kind is .Dir) {
+        fail std.sys.io(.NotDir, full_path)
+    }
+    let cur_id: Option<std.sys.FileId> = st.file_id()
+    if expected_id is .Some(want) && cur_id is .Some(got) && want != got {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    check_under_root(full_path, root_real)?
+
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(full_path)?
+    let rem_entries: u64 = max_visited - visited
+    if entries.len() > rem_entries {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    visited += entries.len()
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let ename: str = entries[i].name.clone()
+        if !is_valid_entry_name(ename) {
+            fail std.sys.io(.Invalid, full_path)
+        }
+        if ename.len() > max_name_bytes - retained_name_bytes {
+            fail std.sys.io(.Invalid, full_path)
+        }
+        retained_name_bytes += ename.len()
+        names.push(move ename)
+    }
+    names.sort_by(|a: str, b: str| -> Ordering { std.Ord.cmp(a, b) })
+    DirCursor {
+        full_path: full_path.clone(),
+        rel_prefix: rel_prefix.clone(),
+        depth,
+        file_id: cur_id,
+        names,
+        next_idx: 0u64,
+    }
+}
+
+/// Recursively loads UTF-8 `.html` files under `dir` into `builder` in globally sorted
+/// forward-slash relative-name order (such as `"partials/nav.html"`).
+///
+/// Ignores regular files without the `.html` suffix. Rejects `.` / `..` segments, control
+/// characters, trailing slashes, all symbolic links (files, directories, `dir` itself, and
+/// relative ancestor symlinks), non-regular `.html` entries, invalid UTF-8, and trees
+/// exceeding `options.max_depth`, `options.max_files`, `options.max_file_bytes`, or
+/// `options.max_total_bytes`.
+///
+/// All filesystem reads, symlink checks, budget checks, and UTF-8 validation finish before
+/// any template is registered on `builder` (so I/O, cap, and UTF-8 failures leave `builder`
+/// untouched). Syntax or duplicate-name failures during registration stop at the first
+/// failing template in sorted order; earlier templates remain registered.
+pub fn load_dir(
+    mut builder: html.Templates.Builder,
+    dir: str,
+    options: LoadOptions,
+) needs { std.sys.Fs } fails { html.TemplateError, std.sys.IoError, std.Malformed } {
+    let clean: str = normalize_checked_path(dir)?
+    check_relative_ancestors(clean)?
+    let root_st: std.sys.Stat = std.sys.Fs.lstat(clean)?
+    if root_st.kind is .Symlink {
+        fail std.sys.io(.Invalid, dir)
+    }
+    if !(root_st.kind is .Dir) {
+        fail std.sys.io(.NotDir, dir)
+    }
+    let root_real: str = std.sys.Fs.resolve(clean)?
+
+    let max_visited: u64 = compute_max_visited(options.max_files)
+    let visited: u64 = 0u64
+    let max_name_bytes: u64 = 4_194_304u64
+    let retained_name_bytes: u64 = 0u64
+    let files_loaded: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let staged: Vec<(str, str)> = []
+
+    let stack: Vec<DirCursor> = []
+    let root_cursor: DirCursor = open_dir_cursor(
+        clean,
+        "",
+        0u64,
+        root_st.file_id(),
+        root_real,
+        max_visited,
+        mut visited,
+        mut retained_name_bytes,
+        max_name_bytes,
+    )?
+    stack.push(move root_cursor)
+
+    while !stack.is_empty() {
+        let top: u64 = stack.len() - 1u64
+        if stack[top].next_idx >= stack[top].names.len() {
+            let done: DirCursor = stack.pop() catch {
+                NotFound { .. } => break,
+            }
+            for k in 0..done.names.len() {
+                retained_name_bytes -= done.names[k].len()
+            }
+            continue
+        }
+        let idx: u64 = stack[top].next_idx
+        stack[top].next_idx = idx + 1u64
+        let ename: str = stack[top].names[idx].clone()
+        let child_path: str = join_posix(stack[top].full_path, ename)
+        let rel_name: str = if stack[top].rel_prefix.is_empty() {
+            ename.clone()
+        } else {
+            join_posix(stack[top].rel_prefix, ename)
+        }
+        let depth: u64 = stack[top].depth
+
+        if rel_name.len() > 1_024u64 {
+            fail std.sys.io(.Invalid, child_path)
+        }
+        let st: std.sys.Stat = std.sys.Fs.lstat(child_path)?
+        match st.kind {
+            .Symlink => fail std.sys.io(.Invalid, child_path),
+            .Dir => {
+                if depth >= options.max_depth {
+                    fail std.sys.io(.Invalid, child_path)
+                }
+                let sub_cursor: DirCursor = open_dir_cursor(
+                    child_path,
+                    rel_name,
+                    depth + 1u64,
+                    st.file_id(),
+                    root_real,
+                    max_visited,
+                    mut visited,
+                    mut retained_name_bytes,
+                    max_name_bytes,
+                )?
+                stack.push(move sub_cursor)
+            },
+            .File => {
+                if !ename.ends_with(".html") { continue }
+                if files_loaded >= options.max_files {
+                    fail std.sys.io(.Invalid, child_path)
+                }
+                check_under_root(child_path, root_real)?
+                let remaining: u64 = options.max_total_bytes - total_bytes
+                let cap: u64 = std.num.min(options.max_file_bytes, remaining)
+                let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(child_path, cap)?
+                total_bytes += raw.len()
+                files_loaded += 1u64
+                let text: str = raw.to_str()?
+                staged.push((move rel_name, move text))
+            },
+            .Other => {
+                if ename.ends_with(".html") {
+                    fail std.sys.io(.Invalid, child_path)
+                }
+            },
+        }
+    }
+
+    staged.sort_by(|a: (str, str), b: (str, str)| -> Ordering { std.Ord.cmp(a.0, b.0) })
+    for i in 0..staged.len() {
+        builder.add(staged[i].0, staged[i].1)?
+    }
+}
