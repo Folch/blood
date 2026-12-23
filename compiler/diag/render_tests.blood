@@ -481,9 +481,11 @@ test "drive render: an ownership gap with a reason prints the exact reason and l
         blood.partial_gap_text(blood.PartialGap.ElementNotFull, "the place"),
         blood.partial_gap_text(blood.PartialGap.ElementMoved, "the place"),
         blood.partial_gap_text(blood.PartialGap.NestedPrefix, "the place"),
+        blood.partial_gap_text(blood.PartialGap.CopyOutlived, "the place"),
     ]
     assert reasons[0].contains("move-only") && reasons[1].contains("write-back window")
     assert reasons[2].contains("already moved out") && reasons[3].contains("every parent full")
+    assert reasons[4].contains("outlives the copy")
     let mute = blood.Unsupported { feature: blood.Feature.Ownership, site: blood.Site.Whole }
     assert blood.drive_core.unsupported_detail(mute, Option<blood.Presentation>.None) == ""
 }

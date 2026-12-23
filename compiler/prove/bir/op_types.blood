@@ -73,7 +73,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         }
         compiler.BirOp.Call { dst, callee, args } => {
             req_rule(callee.to_u64() < m.refs.len() && compiler.bir_ref_symbol(m.refs[callee.to_u64()]) is Option.Some, compiler.VerifyRule.Target)?
-            // A unit can reference a symbol before linking brings its signature in.
+            // Before linking, a unit may have only references. A linked call needs a header.
             if compiler.fn_row(abi.functions, callee) is Option.Some { value: row } {
                 // lower_failures puts the ResultOf enum itself in return_type.
                 let target = m.functions[row].function
@@ -85,6 +85,8 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                 let params = target.params
                 req_rule(params.len() == args.len(), compiler.VerifyRule.ParamType)?
                 for i: u64 in 0..args.len() { vb_req_call_arg(m, mut abi, f, args[i], params[i].ty, params[i].convention)? }
+            } else if concrete && m.functions.len() > 0 {
+                fail compiler.InvalidBir { rule: compiler.VerifyRule.Target }
             }
         }
         compiler.BirOp.TakeSlot { dst, slot } =>

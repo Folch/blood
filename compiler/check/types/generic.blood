@@ -274,7 +274,10 @@ pub fn infer_try_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotP
     if !inf.open() && !(inf.self_mode is MatchSelf.Open && inf.self_ty is Option.None) { return }
     let origin = ExpectOrigin.Branch { site: at }
     if hint is Option.Some(value) {
-        infer_bind_rel(env, mut s, mut inf, sig, path, ret, value, InferBindPolicy { rel: Rel.Read, origin })?
+        // The caller reads the result. The hint is the expected side of this relation.
+        let result = infer_param_cty(env, mut s, mut inf, sig, path, ret, origin)?
+        elab_unify_cty(env, mut s, value, result, Rel.Read, origin, blood.Code.TypeMismatch)?
+        infer_sync_vars(mut s, mut inf)?
     }
     let solved = inf.fixed()
     let _ = bound_solve(env, mut s, sig, path, mut solved, at, 0)?
@@ -591,9 +594,12 @@ priv fn match_sig_type_seen(env: Env, types: blood.Types, source: blood.Types, p
             match_binding_rel(env, types, ctx, mut st.self_ty, actual)?
         }
         blood.TyNode.View { elem } if ctx.rel is Rel.Read => {
-            // A view meets a view layer for layer: `view T` on a `view str` binds T = str.
-            let inner = if a is blood.TyNode.View { elem: ae } { below(actual, ae, ctx.at)? } else { actual }
-            match_sig_type_seen(env, types, source, prefix, ctx, below(pattern, elem, ctx.at)?, inner, mut st, mut seen)?
+            // Pair existing views. Adding one uses the entire conversion, even for a bound T.
+            let (inner, rel) = if a is blood.TyNode.View { elem: ae } {
+                (below(actual, ae, ctx.at)?, Rel.Read)
+            } else { (actual, Rel.Exact) }
+            let child = MatchContext { self_mode: ctx.self_mode, rel, at: ctx.at }
+            match_sig_type_seen(env, types, source, prefix, child, below(pattern, elem, ctx.at)?, inner, mut st, mut seen)?
         }
         _ => {
             if ctx.rel is Rel.Read && a is blood.TyNode.View { elem: inner } {

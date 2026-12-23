@@ -47,7 +47,7 @@ priv fn checkout_content_digest(backing: blood_core.ContentDigest, delta: blood.
         bind.Pack.pack(is_test, mut bytes.items)
     }
     bind.Pack.pack(digests, mut bytes.items)
-    .Some(blood_core.digest("b2.drive.checkout-content.v5", bytes))
+    .Some(blood_core.digest("b2.drive.checkout-content.v6", bytes))
 }
 
 priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.IngestDelta, digests: Vec<blood_core.ContentDigest>, files: [blood.drive_core.ManifestFile], names: Map<blood.PackageId, str>, request: blood.query.QueryRequest, cmd: Command, root: str) -> Option<CheckoutIndex> {
@@ -68,7 +68,7 @@ priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.In
     }
     for meta in delta.pkgs { bind.Pack.pack(names.get_cloned(meta.id), mut bytes.items) }
     bind.Pack.pack(delta.pkgs, mut bytes.items)
-    let policy = blood_core.digest("b2.drive.checkout-policy.v2", bytes)
+    let policy = blood_core.digest("b2.drive.checkout-policy.v3", bytes)
     let units: Vec<CheckoutUnit> = Vec.with_capacity<CheckoutUnit>(delta.ops.len())
     for i in 0..delta.ops.len() {
         let .Upsert { unit } = delta.ops[i] else { return .None }

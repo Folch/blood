@@ -25,10 +25,7 @@ pub fn v_coerce_temp(env: Env, mut s: State, temp: blood.cfg.TempId, want: blood
         }
         return emit_peel_view_temp(mut s.b, temp, depth, want)?
     }
-    if v_view_elem(s, want) is Option.Some(elem) && v_same_ty(env, s, got, elem) {
-        return s.b.spill_lend(temp, got, want)?
-    }
-    temp
+    emit_lend_temp(mut s.b, env.sigs, temp, got, want)?
 }
 
 /// Value `n` in a temp, read or emitted now (the old builder's node): None when it never arrives.

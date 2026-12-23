@@ -37,7 +37,7 @@ priv const PROBE_SLACK_NS: i64 = 20000000i64
 priv const PROBE_NANOS_PER_SEC: i64 = 1000000000i64
 
 /// The evidence payload's own version: an older or newer spelling is a miss, never a guess.
-priv const PROBE_VERSION: u8 = 19u8
+priv const PROBE_VERSION: u8 = 20u8
 
 /// Exact prefix length of `.blood/pkgs/<64-lower-hex>`.
 priv const PROBE_MOUNT_LEN: u64 = 76u64
@@ -746,7 +746,7 @@ priv fn probe_capture(mut disk: Disk, clean: str, program: PkgProgram, manifest:
 /// `saved` as evidence, or `None` when it is empty, truncated, another version, or shaped so that
 /// validation could silently skip a path discovery walked. A `None` here is a miss, never a hit.
 priv fn probe_decode(saved: [u8]) -> Option<ProbeEvidence> {
-    if saved.len() == 0u64 { return .None }
+    if saved.len() == 0u64 || saved[0] != PROBE_VERSION { return .None }
     let ev: ProbeEvidence = try { blood.codec.unpack_bytes<ProbeEvidence>(saved)? } catch { std.Malformed { .. } => return .None }
     if ev.version != PROBE_VERSION { return .None }
     if !probe_evidence_ok(ev) { return .None }

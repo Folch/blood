@@ -147,6 +147,9 @@ pub struct NameIndex {
     /// Operation names in declaration order for live `service` declarations keyed by lineage,
     /// used to expand `{op}` in `@deriver(..., outputs: [...])`. Not serialized in `FrozenNames`.
     service_ops: Map<Lineage, Vec<str>> = Map.new<Lineage, Vec<str>>()
+    /// Reserved member names (trait ops and enum variants) for live declarations keyed by lineage,
+    /// checked for qualified declaration collisions alongside `service_ops`. Not serialized in `FrozenNames`.
+    reserved_members: Map<Lineage, Vec<str>> = Map.new<Lineage, Vec<str>>()
     /// Lineages whose declaration is a `test` or `prop` item, excluded from `UnboundName`
     /// `did you mean` suggestions. Not serialized in `FrozenNames`.
     test_lineages: Set<Lineage> = Set.new<Lineage>()

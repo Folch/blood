@@ -7361,8 +7361,8 @@ test "failed std-only retry returns the original user refusal" {
             let StdFile { path, rows } = f
             let new_rows: Vec<StdRow> = []
             for row in move rows {
-                let StdRow { binding, key, projection, form, snippet, source_map, trait_outputs, service_ops } = row
-                new_rows.push(StdRow { binding: blood.ingest.Binding { targets: [], ..binding }, key, projection, form, snippet, source_map, trait_outputs, service_ops })
+                let StdRow { binding, key, projection, form, snippet, source_map, trait_outputs, service_ops, reserved_members } = row
+                new_rows.push(StdRow { binding: blood.ingest.Binding { targets: [], ..binding }, key, projection, form, snippet, source_map, trait_outputs, service_ops, reserved_members })
             }
             corrupted.push(StdFile { path, rows: new_rows })
         }

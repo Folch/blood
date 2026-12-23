@@ -1584,12 +1584,12 @@ test "K2 fast reach: exported const on empty bucket fails closed while plain con
             let eid = exp_id ?? fail NotFound {}
             let tid = plain_test_id ?? fail NotFound {}
 
-            // Confirm `@export` const actually carries zero semantic candidate buckets.
+            // Confirm `@export` const carries only its `PubMember` name-index bucket (no dispatch bucket).
             let cell = owner.fetch_input(owner.owner(), blood.store_v2.member(eid, .Form))?
             let raw = cell.bytes ?? fail NotFound {}
             let body = blood_core.unpacked<blood_core.DefContent>(raw) ?? fail NotFound {}
             let (_, buckets) = blood.store_v2.form_buckets(body.form.view_of())?
-            assert buckets.len() == 0u64
+            assert buckets == [blood.query.CandidateBucket.id(.PubMember { full: "app.EXP_VAL" })]
 
             let rq = k2_reach_request(q)
             let exp_seeds = Set.new<blood_core.DefId>()

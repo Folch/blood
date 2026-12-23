@@ -232,7 +232,7 @@ test "ty_same handles cyclic types, shared tuple diamonds, collapse view cycles,
         assert !ty_same_ids(bounds, 9, 10, rule)?
     }
 
-    // Nodes 1..20 are that many views of node 0, 21 is one more, 22..41 are views down to `oob`
+    // Nodes 1..20 are that many views of node 0, 21 is another view of 0, 22..41 lead to `oob`
     // (38 and 39 give odd/even >= 17-link tails hitting both fast steps), and 42 is a distinct View(oob).
     let chain: Vec<blood.TyNode> = [word.clone()]
     for i in 0..20u64 { chain.push(blood.TyNode.View { elem: blood.Ordinal.of(i) }) }
@@ -241,8 +241,12 @@ test "ty_same handles cyclic types, shared tuple diamonds, collapse view cycles,
     for i in 22..41u64 { chain.push(blood.TyNode.View { elem: blood.Ordinal.of(i) }) }
     chain.push(blood.TyNode.View { elem: oob })
     let views: blood.Types = fx_types(chain)
-    for i in 1..21u64 { assert ty_same_ids(views, i, 0, blood.ViewRule.Collapse)? }
-    assert ty_same_ids(views, 20, 21, blood.ViewRule.Collapse)?
+    for i in 1..21u64 {
+        assert ty_same_ids(views, 0, i, blood.ViewRule.Collapse)?
+        assert ty_same_ids(views, i, 0, blood.ViewRule.Collapse)? == (i == 1)
+    }
+    assert ty_same_ids(views, 20, 19, blood.ViewRule.Collapse)?
+    assert !ty_same_ids(views, 20, 21, blood.ViewRule.Collapse)?
     assert !ty_same_ids(views, 20, 21, blood.ViewRule.Exact)?
     assert !ty_same_ids(views, 20, 21, blood.ViewRule.Distinct)?
     for tail in [38u64, 39u64, 41u64] {

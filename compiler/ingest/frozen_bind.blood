@@ -40,6 +40,8 @@ pub struct M1DeclRow {
     /// Operation names in declaration order for `service` items (`None` for non-services;
     /// `Some([])` for an empty service), carried into `NameIndex.service_ops` for `{op}` expansion.
     service_ops: Option<Vec<str>> = .None
+    /// Member names reserved against sibling declarations in the same scope (trait ops and enum variants).
+    reserved_members: Vec<str> = []
 }
 
 /// Only pay for the metadata R1 will use: lazy lookups need namespace
@@ -432,6 +434,22 @@ priv fn cold_m1_from_surface_ex(unit: SourceUnit, s: blood.Surface, need: M1Need
                 }
                 _ => .None
             }
+            let reserved_members: Vec<str> = match it.kind {
+                blood.SurfaceItemKind.Trait { members, .. } => {
+                    let names: Vec<str> = Vec.with_capacity<str>(members.len())
+                    for m in members {
+                        if m.index() < s.members.len() {
+                            let mk = s.members[m.index()].kind
+                            if mk is blood.SurfaceItemKind.Sig || mk is blood.SurfaceItemKind.Fn {
+                                names.push(s.members[m.index()].name.clone())
+                            }
+                        }
+                    }
+                    names
+                }
+                blood.SurfaceItemKind.Enum { variants } => [v.name.clone() for v in variants]
+                _ => []
+            }
             let is_non_fn = !(it.kind is blood.SurfaceItemKind.Fn
                 || it.kind is blood.SurfaceItemKind.Sig
                 || it.kind is blood.SurfaceItemKind.Test
@@ -441,7 +459,7 @@ priv fn cold_m1_from_surface_ex(unit: SourceUnit, s: blood.Surface, need: M1Need
             decls.push(M1DeclRow {
                 projection, item_idx: k.to_u32(), key, store_name: sname, impl_slot, span: it.span,
                 claim: projected_claim_head(s, it), trait_lex, outputs, forward_derives, expand_derives,
-                type_owner, is_test, fold_companion, is_non_fn, service_ops,
+                type_owner, is_test, fold_companion, is_non_fn, service_ops, reserved_members,
             })
         }
     }
