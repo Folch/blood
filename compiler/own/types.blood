@@ -534,6 +534,10 @@ pub struct BodyDomains {
     /// Non-root, non-element closure-own concrete aggregate slots whose subtree completed uncut
     /// during `collect_view_paths_walk`. Empty in almost every body.
     uncut_cl_own_slots: Vec<OwnPathId> = []
+    /// Slots whose subtree was truncated during `collect_view_paths_walk` (or `extra_view_paths`
+    /// slots added strictly under an already-cut ancestor), so slotless descendants fold onto them
+    /// while remaining distinct from proven uncut prefixes and ordinary generic storage.
+    cut_slots: Vec<OwnPathId> = []
     body_has_str_param: bool
     blocks_count: u32
     ops_count: u32

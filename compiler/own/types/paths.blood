@@ -192,10 +192,15 @@ priv struct ViewWalkCtx { priv dh: view blood.Hash, priv types: view blood.Types
 @derive(Copy)
 priv struct ViewWalkPos { priv home: u32, priv ty: blood.TyId, priv seen_elem: bool, priv in_cl_own: bool, priv depth: u32 }
 
-priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: ViewWalkPos, cl_refused_in: bool, mut prefix: Vec<blood.PathStep>, mut stack: Vec<ViewVisit>, mut out: Vec<Vec<blood.PathStep>>, mut uncut_cl: Vec<Vec<blood.PathStep>>) -> bool {
+priv fn view_push_unique(mut dst: Vec<Vec<blood.PathStep>>, prefix: Vec<blood.PathStep>) {
+    if !dst.contains(prefix) { dst.push(prefix.clone()) }
+}
+
+priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: ViewWalkPos, cl_refused_in: bool, mut prefix: Vec<blood.PathStep>, mut stack: Vec<ViewVisit>, mut out: Vec<Vec<blood.PathStep>>, mut uncut_cl: Vec<Vec<blood.PathStep>>, mut cut_slots: Vec<Vec<blood.PathStep>>) -> bool {
     if out.len() >= MAX_VIEW_PATHS { return true }
     if pos.depth >= MAX_TYPE_DEPTH {
-        if !out.contains(prefix) { out.push(prefix.clone()) }
+        view_push_unique(mut out, prefix)
+        view_push_unique(mut cut_slots, prefix)
         return true
     }
     let a = try { tm_arg(ctx.dh, ctx.types, ctx.env, 0, m, pos.home, pos.ty)? } catch { blood.Unsupported { .. } => return true }
@@ -224,9 +229,14 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
         cl_own = co
         if rf { cl_refused = true }
     }
-    if cl_own && prefix.len() > 0 && is_agg && !out.contains(prefix) {
-        out.push(prefix.clone())
-        if out.len() >= MAX_VIEW_PATHS { return true }
+    let pushed_cl = false
+    if cl_own && prefix.len() > 0 && is_agg {
+        pushed_cl = true
+        view_push_unique(mut out, prefix)
+        if out.len() >= MAX_VIEW_PATHS {
+            view_push_unique(mut cut_slots, prefix)
+            return true
+        }
     }
     let next_cl = if is_agg || has_own { cl_own } else { pos.in_cl_own }
     let next_depth = pos.depth + 1
@@ -243,18 +253,18 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
         ViewNode.Deref { elem } => {
             out.push(prefix.clone())
             prefix.push(blood.PathStep.Deref)
-            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: pos.seen_elem, in_cl_own: false, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: pos.seen_elem, in_cl_own: false, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
             prefix.truncate(prefix.len() - 1)
         }
         ViewNode.Slice { elem } => {
             out.push(prefix.clone())
             if !pos.seen_elem { prefix.push(blood.PathStep.Element) }
-            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: true, in_cl_own: false, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: true, in_cl_own: false, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
             if !pos.seen_elem { prefix.truncate(prefix.len() - 1) }
         }
         ViewNode.Elem { elem } => {
             if !pos.seen_elem { prefix.push(blood.PathStep.Element) }
-            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: true, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+            if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: true, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
             if !pos.seen_elem { prefix.truncate(prefix.len() - 1) }
         }
         ViewNode.Tuple { len } => {
@@ -262,15 +272,15 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
             for i in 0..len {
                 let Option.Some(item) = tm_tuple_item(ctx.types, ctx.env, table, ti, i) else { cut = true; break }
                 prefix.push(blood.PathStep.Field { index: i.to_u32() })
-                if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: item, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+                if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: item, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
                 prefix.truncate(prefix.len() - 1)
             }
         }
         ViewNode.Nominal => {
-            let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return true }
-            if view_visited(stack, id, pos.seen_elem) { return true }
+            let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported { .. } => { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true } }
+            if view_visited(stack, id, pos.seen_elem) { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true }
             let ki = id.to_u64()
-            let row = match m.keys[ki].table { TypeTable.Sig { row } => row, TypeTable.Body => return true }
+            let row = match m.keys[ki].table { TypeTable.Sig { row } => row, TypeTable.Body => { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true } }
             let scope = m.keys[ki].scope
             let r = row.to_u64()
             let sig = ctx.env.sig_view(r)
@@ -280,7 +290,7 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
                     return false
                 }
             }
-            if m.keys[ki].args.len() != sig.generics.len() { return true }
+            if m.keys[ki].args.len() != sig.generics.len() { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true }
             stack.push(ViewVisit { id, seen_elem: pos.seen_elem })
             match sig.node {
                 blood.SigNode.Struct { fields, repr, .. } => {
@@ -288,7 +298,7 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
                     is_concrete_agg = !is_union
                     for i in 0..fields.len() {
                         prefix.push(if is_union { blood.PathStep.UnionField { index: i.to_u32() } } else { blood.PathStep.Field { index: i.to_u32() } })
-                        if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: fields[i].ty, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+                        if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: fields[i].ty, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
                         prefix.truncate(prefix.len() - 1)
                     }
                 }
@@ -298,50 +308,55 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
                         if scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi) {
                             for fi in 0..variants[vi].fields.len() {
                                 prefix.push(blood.PathStep.VariantField { variant: vi.to_u32(), index: fi.to_u32() })
-                                if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: variants[vi].fields[fi].ty, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+                                if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: variants[vi].fields[fi].ty, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
                                 prefix.truncate(prefix.len() - 1)
                             }
                         }
                     }
                 }
                 blood.SigNode.Refined { base } => {
-                    if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: base, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl) { cut = true }
+                    if collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: id, ty: base, seen_elem: pos.seen_elem, in_cl_own: next_cl, depth: next_depth }, cl_refused, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots) { cut = true }
                 }
                 _ => ()
             }
             stack.truncate(stack.len() - 1)
         }
     }
-    if is_concrete_agg && cl_own && !cl_refused && prefix.len() > 0 && !pos.seen_elem && !cut && out.len() < MAX_VIEW_PATHS && !uncut_cl.contains(prefix) {
-        uncut_cl.push(prefix.clone())
+    if is_concrete_agg && cl_own && !cl_refused && prefix.len() > 0 && !pos.seen_elem && !cut && out.len() < MAX_VIEW_PATHS {
+        view_push_unique(mut uncut_cl, prefix)
+    } else if pushed_cl && (cut || cl_refused || out.len() >= MAX_VIEW_PATHS) {
+        view_push_unique(mut cut_slots, prefix)
     }
     cut
 }
 
 priv fn collect_view_paths_walk(ctx: ViewWalkCtx, mut m: TypeMemo, pos: ViewWalkPos, mut prefix: Vec<blood.PathStep>, mut stack: Vec<ViewVisit>, mut out: Vec<Vec<blood.PathStep>>) -> bool {
     let unused: Vec<Vec<blood.PathStep>> = []
-    collect_view_paths_walk_with(ctx, mut m, pos, false, mut prefix, mut stack, mut out, mut unused)
+    let unused_cut: Vec<Vec<blood.PathStep>> = []
+    collect_view_paths_walk_with(ctx, mut m, pos, false, mut prefix, mut stack, mut out, mut unused, mut unused_cut)
 }
 
 /// Like `collect_view_paths`, also returning non-root, non-element closure-own concrete aggregate
-/// prefixes whose own subtree completed uncut (before any `MAX_VIEW_PATHS` cutoff or refusal).
-priv fn collect_view_paths_with(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId) -> (Vec<Vec<blood.PathStep>>, Vec<Vec<blood.PathStep>>, bool) {
+/// prefixes whose own subtree completed uncut (before any `MAX_VIEW_PATHS` cutoff or refusal), and
+/// the prefixes whose subtree was truncated or whose closure-own root refused/cut.
+priv fn collect_view_paths_with(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId) -> (Vec<Vec<blood.PathStep>>, Vec<Vec<blood.PathStep>>, Vec<Vec<blood.PathStep>>, bool) {
     let out: Vec<Vec<blood.PathStep>> = []
     let uncut_cl: Vec<Vec<blood.PathStep>> = []
+    let cut_slots: Vec<Vec<blood.PathStep>> = []
     let prefix: Vec<blood.PathStep> = []
     let stack: Vec<ViewVisit> = []
     let ctx = ViewWalkCtx { dh, types, env, type_own }
-    let cut = collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: 0, ty, seen_elem: false, in_cl_own: true, depth: 0 }, false, mut prefix, mut stack, mut out, mut uncut_cl)
+    let cut = collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: 0, ty, seen_elem: false, in_cl_own: true, depth: 0 }, false, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots)
     if out.len() >= MAX_VIEW_PATHS {
         if !out.contains(Vec.new<blood.PathStep>()) { out.push([]) }
         cut = true
     }
-    (out, uncut_cl, cut)
+    (out, uncut_cl, cut_slots, cut)
 }
 
 /// Returns the collected view paths for `ty` and whether the walk was cut (matching `!view_paths_uncut`).
 priv fn collect_view_paths(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId) -> (Vec<Vec<blood.PathStep>>, bool) {
-    let (out, _, cut) = collect_view_paths_with(dh, types, env, type_own, mut m, ty)
+    let (out, _, _, cut) = collect_view_paths_with(dh, types, env, type_own, mut m, ty)
     (out, cut)
 }
 

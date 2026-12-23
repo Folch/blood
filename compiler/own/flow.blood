@@ -379,7 +379,11 @@ priv fn flow_slot_address(g: blood.cfg.Cfg, loans: LoanTable, li: u64) -> bool {
 /// Whether an entry loan's lender path can carry a reference handle whose copies share an
 /// allocation identity (shared by `flow_opaque_loan` and `flow_seed_entry_loans`).
 priv fn flow_entry_opaque_path(d: BodyDomains, path: OwnPathId) -> bool {
-    (path_handle(d, path) is .Slice | .Mut) || flow_behind_handle(d, path) || flow_holds_own(d, path) || d.catch_all_roots.contains(path)
+    (path_handle(d, path) is .Slice | .Mut)
+        || flow_behind_handle(d, path)
+        || flow_holds_own(d, path)
+        || d.catch_all_roots.contains(path)
+        || d.cut_slots.contains(path)
 }
 /// Copies of a writable handle share a loan id. The lender of a Vec slice names the
 /// buffer, not the places reached through two different copies of its header. Compare

@@ -859,9 +859,7 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if bad_first_copy_esc != "view_escapes" { errs.push("bad_first_copy_esc=${bad_first_copy_esc}") }
     let bad_move_slice_t_alias = sp("fn alias_t<T: std.Copy>(move s: [T], g: fn(mut T, T) -> ()) { let x = s[0]; let y = s[0]; g(mut x, y) }\nfn probe<T: std.Copy>(move s: [T], g: fn(mut T, T) -> ()) { alias_t<T>(move s, g) }", ".alias_t")?
     if bad_move_slice_t_alias != "aliased_call_arguments" { errs.push("bad_move_slice_t_alias=${bad_move_slice_t_alias}") }
-    let cut_def = "struct CutH { c: () -> u64, v: std.Vec<u64>"
-    for i in 0..256 { cut_def.push(", f${i}: [u64]") }
-    cut_def.push(" }\n")
+    let cut_def = ps_wide_after("CutH", "c: () -> u64, v: std.Vec<u64>", 256)
     let ok_cut_read = sp("${cut_def}fn probe(move o: CutH) -> u64 { let o2 = o; o2.f255[0] }", ".probe")?
     if ok_cut_read != "accepted" { errs.push("ok_cut_read=${ok_cut_read}") }
     let bad_cut_alias = sp("${cut_def}fn probe(move o: CutH) { let o2 = o; let x = o2.f255; let y = o.f255; take_mv(mut x, y) }", ".probe")?
@@ -874,9 +872,7 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if ok_cut_slice_write != "accepted" { errs.push("ok_cut_slice_write=${ok_cut_slice_write}") }
     let bad_cut_slice_esc = sp("${cut_def}fn probe(move o: CutH) -> [u64] { let s = std.buf.slice<u64>(o.v.items, 0, 1); (o.f255, s).1 }", ".probe")?
     if bad_cut_slice_esc != "view_escapes" { errs.push("bad_cut_slice_esc=${bad_cut_slice_esc}") }
-    let cut_arr = "struct FnH { f: fn() -> u64, v: std.Vec<u64> }\nstruct CutArr { a: [FnH; 1]"
-    for i in 0..256 { cut_arr.push(", f${i}: [u64]") }
-    cut_arr.push(" }\n")
+    let cut_arr = "struct FnH { f: fn() -> u64, v: std.Vec<u64> }\n${ps_wide_after("CutArr", "a: [FnH; 1]", 256)}"
     let ok_cut_arr_read = sp("${cut_arr}fn probe(move o: CutArr) -> u64 { let o2 = o; let s = std.buf.slice<u64>(o2.a[0].v.items, 0, 1); s[0] }", ".probe")?
     if ok_cut_arr_read != "accepted" { errs.push("ok_cut_arr_read=${ok_cut_arr_read}") }
     let cut_get = "${sh}${cut_def}fn get_f255(mut h: CutH) -> [u64] { h.f255 }\n"
@@ -919,6 +915,26 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if bad_arr2_ro_write != "cannot_mutate_immutable_borrow" { errs.push("bad_arr2_ro_write=${bad_arr2_ro_write}") }
     let ok_arr2_view_ret = sp("fn get_v(move p: [[view [u64]; 1]; 1]) -> view [u64] { p[0][0] }\nfn probe(s: [u64]) -> u64 { let v: view [u64] = s; let r = get_v(move [[v]]); r[0] + s[0] }", ".probe")?
     if ok_arr2_view_ret != "accepted" { errs.push("ok_arr2_view_ret=${ok_arr2_view_ret}") }
+    let sub_c = "struct Sub { c: () -> u64, v: std.Vec<u64>, xs: [u64] }\n"
+    let wrap255 = p0_wide("struct Wrap", 255, "sub: Sub")
+    let bad_cut_sub_prefix = sp("${sub_c}${wrap255}fn probe(move p: Wrap) { let x = p.sub.xs; let y = p.sub.xs; take_mv(mut x, y) }", ".probe")?
+    if bad_cut_sub_prefix != "aliased_call_arguments" { errs.push("bad_cut_sub_prefix=${bad_cut_sub_prefix}") }
+    let ok_cut_sub_prefix_ro = sp("${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { let x = p.sub.xs; let y = p.sub.xs; x[0] + y[0] }", ".probe")?
+    if ok_cut_sub_prefix_ro != "accepted" { errs.push("ok_cut_sub_prefix_ro=${ok_cut_sub_prefix_ro}") }
+    let sub2_c = "struct Sub2 { c: () -> u64, v: std.Vec<u64>, a: [u64], b: [u64] }\n"
+    let wrap254 = p0_wide("struct Wrap", 254, "sub: Sub2")
+    let bad_cut_sub_mid = sp("${sub2_c}${wrap254}fn probe(move p: Wrap) { let x = p.sub.a; let y = p.sub.a; take_mv(mut x, y) }", ".probe")?
+    if bad_cut_sub_mid != "aliased_call_arguments" { errs.push("bad_cut_sub_mid=${bad_cut_sub_mid}") }
+    let d65 = "struct D65 { xs: [u64] }\n"
+    for i in 0..65 { d65.push("struct D${64 - i} { f: D${65 - i} }\n") }
+    let pf = "p"
+    for _ in 0..65 { pf.push(".f") }
+    let bad_depth_cut = sp("${d65}fn probe(move p: D0) { let x = ${pf}.xs; let y = ${pf}.xs; take_mv(mut x, y) }", ".probe")?
+    if bad_depth_cut != "aliased_call_arguments" { errs.push("bad_depth_cut=${bad_depth_cut}") }
+    let ok_depth_cut_ro = sp("${d65}fn probe(move p: D0) -> u64 { ${pf}.xs[0] }", ".probe")?
+    if ok_depth_cut_ro != "accepted" { errs.push("ok_depth_cut_ro=${ok_depth_cut_ro}") }
+    let ok_uncut_sub_ro = sp("${sub_c}struct Wrap { sub: Sub }\nfn probe(move p: Wrap) -> u64 { let x = p.sub; x.xs[0] }", ".probe")?
+    if ok_uncut_sub_ro != "accepted" { errs.push("ok_uncut_sub_ro=${ok_uncut_sub_ro}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
 
@@ -1031,4 +1047,39 @@ test "flow_push_parent_edge strips same-param Entry on Storage edges only" {
     flow_push_parent_edge(mut cur, loans, blood.Ordinal.of(7), all_mask, .Storage)
     assert cur.parent_edge_words == [0, kept_mask, all_mask[0], all_mask[0]]
     assert all_mask[0] == ((1u64 << 0) | (1u64 << 1) | kept_mask)
+}
+
+test "cut_slots marks truncated storage prefixes without marking uncut or generic storage" {
+    let sub_c = "struct Sub { c: () -> u64, v: std.Vec<u64>, xs: [u64] }\n"
+    let wrap255 = p0_wide("struct Wrap", 255, "sub: Sub")
+    let pb_cut = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let d_cut = build_body_domains_with(pb_cut.cfg, pb_cut.env, pb_cut.callees)?
+    let r_cut = flow_root(d_cut, .Local { local: blood.Ordinal.of(0) }) ?? fail NotFound {}
+    let s_cut = flow_child(d_cut, r_cut, .Field { index: 255 }) ?? fail NotFound {}
+    assert d_cut.cut_slots.contains(s_cut) && !d_cut.uncut_cl_own_slots.contains(s_cut)
+    let pb_ok = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}struct Wrap { sub: Sub }\nfn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let d_ok = build_body_domains_with(pb_ok.cfg, pb_ok.env, pb_ok.callees)?
+    let r_ok = flow_root(d_ok, .Local { local: blood.Ordinal.of(0) }) ?? fail NotFound {}
+    let s_ok = flow_child(d_ok, r_ok, .Field { index: 0 }) ?? fail NotFound {}
+    assert !d_ok.cut_slots.contains(s_ok) && d_ok.uncut_cl_own_slots.contains(s_ok)
+    let pb_gen = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nstruct S<T> { v: T }\nfn probe<T: std.Copy>(move p: S<T>) -> T { p.v }", ".probe")?
+    let d_gen = build_body_domains_with(pb_gen.cfg, pb_gen.env, pb_gen.callees)?
+    assert d_gen.cut_slots.len() == 0
+    let d65 = "struct D65 { xs: [u64] }\n"
+    for i in 0..65 { d65.push("struct D${64 - i} { f: D${65 - i} }\n") }
+    let pf = "p"
+    for _ in 0..65 { pf.push(".f") }
+    let pb_d = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${d65}fn probe(move p: D0) -> u64 { ${pf}.xs[0] }", ".probe")?
+    let d_d = build_body_domains_with(pb_d.cfg, pb_d.env, pb_d.callees)?
+    let r_d = flow_root(d_d, .Local { local: blood.Ordinal.of(0) }) ?? fail NotFound {}
+    let cur_d = r_d
+    let f3 = r_d
+    for step in 0..64 {
+        cur_d = flow_child(d_d, cur_d, .Field { index: 0 }) ?? fail NotFound {}
+        if step == 2 { f3 = cur_d }
+    }
+    assert d_d.cut_slots.contains(cur_d) && !d_d.cut_slots.contains(r_d) && !d_d.cut_slots.contains(f3)
+    for cs in d_d.cut_slots {
+        assert d_d.path_view_slot[blood.Ordinal.index(cs)] is .Some && !d_d.uncut_cl_own_slots.contains(cs)
+    }
 }

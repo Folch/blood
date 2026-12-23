@@ -348,7 +348,7 @@ priv fn flow_seed_entry_loans(ctx: FlowLoanCtx, zero: blood.cfg.OpId, mut loans:
         // A `mut` handle reached through a viewed parameter or a `view` lends nothing writable.
         let viewed = (binder == blood.Binder.View && has_steps) || flow_behind_view(ctx.d, path)
         // Every writable non-`view`, non-callable handle path inside a `move` parameter (including
-        // nested aggregate fields, paths behind handles, collapsed container slots, and catch-all cut roots) is the callee's to write:
+        // nested aggregate fields, paths behind handles, collapsed container slots, and cut slots/roots) is the callee's to write:
         // mint it `Mut` so `flow_opaque_loan` tracks copies of it like a top-level slice.
         let moved_opaque = binder == .Move && handle != .View && handle != .Callable && flow_entry_opaque_path(ctx.d, path)
         let kind = if !viewed && (handle == .Mut || moved_opaque || (handle != .View && binder == .Mut)) { blood.LoanKind.Mut } else { blood.LoanKind.View }
