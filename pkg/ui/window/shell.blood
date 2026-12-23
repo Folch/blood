@@ -1194,14 +1194,14 @@ priv fn clip_rect_eq(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
     ar[0u64] == br[0u64] && ar[1u64] == br[1u64] && ar[2u64] == br[2u64] && ar[3u64] == br[3u64]
 }
 
-priv fn stage_overlay_hits(mut sh: ui.Window, has_overlay: bool, hits: [ui.engine.Hit]) {
+priv fn stage_overlay_hits(mut sh: ui.Window, decl: ui.engine.Decl, hits: [ui.engine.Hit]) {
     if !sh.caps.has(ui.CAP_LAYER_OVERLAY) { return }
     let prev_len = sh.overlay_hits.len()
     let prev_blocking = sh.overlay_hits_blocking
     let next_len: u64 = 0u64
     let block_end: u64 = 0u64
     let changed = false
-    if has_overlay {
+    if decl.has_overlay {
         // Pass 1: record blocking overlay containers (`blocks_input: true`).
         for h in hits {
             if !h.overlay || !h.blocks || !overlay_rect_valid(h.at) { continue }
@@ -1220,9 +1220,13 @@ priv fn stage_overlay_hits(mut sh: ui.Window, has_overlay: bool, hits: [ui.engin
             next_len = next_len + 1u64
         }
         block_end = next_len
-        // Pass 2: record interactive overlay hits (`blocks_input: false`) not already covered by a backdrop.
+        // Pass 2: record primary interactive overlay hits (`blocks_input: false`) not already covered by a backdrop.
+        // Skip right-click-only nodes so native hosts do not intercept left clicks over hosted siblings.
+        let has_rc = decl.has_routes && ui.engine.has_any_right_click(decl)
         for h in hits {
             if !h.overlay || h.blocks || !overlay_rect_valid(h.at) { continue }
+            let ni = h.node.to_u64()
+            if has_rc && ni < decl.len() && ui.engine.is_secondary_only_node(decl, ni) { continue }
             if next_len >= ui.OVERLAY_HIT_CAP { break }
             if block_end > 0u64 && block_end <= 64u64 && overlay_rect_covered(sh.overlay_hits, block_end, h.at) {
                 continue
@@ -1354,7 +1358,7 @@ pub fn Window.flush_sync(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
 /// inspecting layout, running a second step pass, or patching `Shown` between stepping and encoding.
 pub fn Window.encode<Msg>(mut sh: ui.Window, w: ui.Scene<Msg>, kind: ui.engine.FrameKind) {
     sh.core.encode(w.slab.v.decl, w.slab.shown, kind)
-    stage_overlay_hits(mut sh, w.slab.v.decl.has_overlay, w.slab.out.hits.view_of())
+    stage_overlay_hits(mut sh, w.slab.v.decl, w.slab.out.hits.view_of())
 }
 
 /// Internal to `pkg/ui`: updates the encode-deferral latch and returns its prior value.
@@ -1395,7 +1399,7 @@ impl ui.engine.Backend for ui.Window {
     fn present(mut sh: ui.Window, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
         if !sh.defer_encode {
             sh.core.encode(decl, shown, kind)
-            stage_overlay_hits(mut sh, decl.has_overlay, out.hits.view_of())
+            stage_overlay_hits(mut sh, decl, out.hits.view_of())
         }
     }
     fn access(mut sh: ui.Window, a: ui.engine.Access) {

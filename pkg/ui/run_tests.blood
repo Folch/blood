@@ -860,12 +860,12 @@ test "ui.dispatch_with truncates cmd_pending and invalidates stale staged draft 
     }
     assert caught_focus
     assert !w.staged
-    assert w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    assert w.pending is .Rebuild { cause: .Msg }
     assert st.n == 42
     assert st.siblings == 0u64
     assert ui.pop_next_send(mut w, 0u64) is .None
     let kf = w.step_with(st, mut sh, text, draw_fail_state)
-    assert kf is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    assert kf is .Rebuild { cause: .Msg }
     assert w.slab.shown.find(ui.key("root").child("n42")) is .Some(_)
     assert w.slab.shown.find(ui.key("root").child("n7")) is .None
 

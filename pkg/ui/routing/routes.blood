@@ -945,20 +945,34 @@ fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64, mask:
 }
 
 @budget(max_heap_allocs: 0)
+priv fn Scene.right_click_block<Msg>(w: Scene<Msg>) -> Option<u64> {
+    if !w.members.has_right_click { return .None }
+    if w.routing.pointer_frozen { w.routing.pointer_frame.block } else { w.routing.displayed.block }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Scene.has_active_right_click<Msg>(w: Scene<Msg>, block: Option<u64>, owner: ui.authority.Owner) -> bool {
+    block is .Some(b)
+        && ui.engine.is_member_right_click(w.members, owner)
+        && ui.engine.block_has_right_click(w.bindings[b], owner.key)
+}
+
+@budget(max_heap_allocs: 0)
 fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.InputTarget, button: ui.Button, x: f32, y: f32) -> bool {
     let walk: RouteWalk = if button is .Right { .IncludeSecondary } else { .PrimaryOnly }
+    let rc_block: Option<u64> = if walk is .IncludeSecondary { w.right_click_block() } else { .None }
     let cursor = w.pointer_routes_len()
     loop {
         let .Some((picked, idx)) = w.next_admitted_control(x, y, cursor, walk) else { return false }
-        if picked.target.owner == target.owner
-            && picked.target.window == target.window
-            && picked.target.epoch == target.epoch {
+        let picked_tgt = ui.engine.InputTarget { owner: picked.target.owner, window: picked.target.window, epoch: picked.target.epoch }
+        if picked_tgt == target {
             return w.input_rect_for(target.owner.key) is .Some(_)
         }
-        if walk is .IncludeSecondary && picked.target.action == ui.engine.Action.Secondary.to_u32() {
+        if walk is .IncludeSecondary
+            && (picked.target.action == ui.engine.Action.Secondary.to_u32() || w.has_active_right_click(rc_block, picked.target.owner)) {
             return false
         }
-        if !w.input_down_passed.contains(picked.target.owner)
+        if !w.input_down_passed.contains(picked_tgt)
             && ui.engine.member_wants_input(w.members, picked.target.owner, ui.INPUT_DOWN)
             && w.input_rect_for(picked.target.owner.key) is .Some(_) {
             return false
@@ -969,19 +983,20 @@ fn Scene.input_target_reachable_for_down<Msg>(w: Scene<Msg>, target: ui.engine.I
 
 @budget(max_heap_allocs: 0)
 fn Scene.pick_right_button_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64) -> Option<ui.engine.SecondaryHit> {
-    let block: Option<u64> = if w.members.has_right_click {
-        if w.routing.pointer_frozen { w.routing.pointer_frame.block } else { w.routing.displayed.block }
-    } else { .None }
+    let block = w.right_click_block()
     let cursor = before
     loop {
         let (picked, idx) = w.next_admitted_control(x, y, cursor, .IncludeSecondary)?
-        let self_rc: Option<ui.authority.Pick> = if block is .Some(b)
-            && ui.engine.is_member_right_click(w.members, picked.target.owner)
-            && ui.engine.block_has_right_click(w.bindings[b], picked.target.owner.key) {
+        let self_rc: Option<ui.authority.Pick> = if w.has_active_right_click(block, picked.target.owner) {
             .Some(picked)
         } else { .None }
-        if picked.target.action != ui.engine.Action.Secondary.to_u32()
-            && ui.engine.member_wants_input(w.members, picked.target.owner, ui.INPUT_DOWN)
+        if picked.target.action == ui.engine.Action.Secondary.to_u32() {
+            return match self_rc {
+                .Some(rc_pick) => .Some(.Action { pick: rc_pick })
+                .None => .None
+            }
+        }
+        if ui.engine.member_wants_input(w.members, picked.target.owner, ui.INPUT_DOWN)
             && w.input_rect_for(picked.target.owner.key) is .Some(rect) {
             return .Some(.Input { pick: picked, rect, idx, self_right_click: self_rc })
         }

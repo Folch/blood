@@ -5425,6 +5425,261 @@ test "sync_pending_input_leave_uncaptured clears stale non-INPUT_LEAVE hover and
     assert wf.input_pending_leave is .None
 }
 
+priv enum RightReleaseMsg {
+    UnderEv { ev: ui.InputEvent }
+    Rc { tag: u8 }
+    Click
+}
+
+@derive(Copy, Eq)
+priv enum RightTopMode { Pass, Plain, Dual, PassWithRight }
+
+priv struct RightReleaseApp {
+    events: Vec<ui.InputEvent> = []
+    top_mode: RightTopMode = .Pass
+    separate_dual: bool = false
+    quit_on_down: bool = false
+}
+
+priv fn right_release_draw(s: RightReleaseApp, mut v: ui.View<RightReleaseMsg>) {
+    let under_mask = ui.InputMask.from_bits(ui.INPUT_DOWN).with(ui.InputMask.from_bits(ui.INPUT_LEAVE))
+    v.stack("root", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }) { mut v =>
+        v.rect("under", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) })
+        v.on_input_masked(under_mask) { move e => .Send(.UnderEv { ev: move e }) }
+        v.rect("top", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) })
+        match s.top_mode {
+            .Pass => { v.on_input { move _e => .Pass } }
+            .Plain => { v.on_click(.Click) }
+            .Dual => {
+                v.on_click(.Click)
+                v.on_right_click(.Rc { tag: 1u8 })
+            }
+            .PassWithRight => {
+                v.on_input { move _e => .Pass }
+                v.on_right_click(.Rc { tag: 2u8 })
+            }
+        }
+        if s.separate_dual {
+            v.rect("dual_sep", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) })
+            v.on_click(.Click)
+            v.on_right_click(.Rc { tag: 3u8 })
+        }
+    }
+}
+
+priv fn right_release_on(mut s: RightReleaseApp, move msg: RightReleaseMsg, move cmds: ui.Cmds<RightReleaseMsg>) -> ui.Cmds<RightReleaseMsg> {
+    match move msg {
+        .UnderEv { ev } => {
+            if s.quit_on_down && ev.kind is .Down { .. } { cmds.quit() }
+            s.events.push(move ev)
+        }
+        _ => ()
+    }
+    cmds
+}
+
+priv fn right_release_leaves(app: RightReleaseApp) -> u64 {
+    let n = 0u64
+    for i in 0..app.events.len() {
+        if app.events[i].kind is .Leave { n += 1u64 }
+    }
+    n
+}
+
+priv fn right_click_center(
+    mut w: ui.Scene<RightReleaseMsg>,
+    mut app: RightReleaseApp,
+    mut sh: ui.Window,
+    text: ui.OutlineText,
+    t_ns: u64,
+) -> (f32, f32) {
+    let top_id = ui.key("root").child("top")
+    let _ = w.step_with(app, mut sh, text, right_release_draw)
+    let .Some(tr) = w.rect_of(top_id) else { assert false; return (0.0, 0.0) }
+    let tx = tr.x + tr.w * 0.5
+    let ty = tr.y + tr.h * 0.5
+    drive_meta_input_with(
+        mut w, mut app, .Down { x: tx, y: ty }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: t_ns },
+        right_release_draw, right_release_on
+    )
+    (tx, ty)
+}
+
+test "right-click release emits Leave under dual-action, newly-right-clickable, and epoch-rotated siblings" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+
+    // Case (a): releasing over a dual-action sibling (on_click + on_right_click, no INPUT_DOWN).
+    let app_a = RightReleaseApp { top_mode: .Pass }
+    let w_a = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_a.prefer(.Instant)
+    let (tx_a, ty_a) = right_click_center(mut w_a, mut app_a, mut sh, text, 1u64)
+    assert w_a.eph.input_grip is .Some(_)
+    assert w_a.input_down_passed.len() == 1u64
+    app_a.top_mode = .Dual
+    w_a.invalidate()
+    let _ = w_a.step_with(app_a, mut sh, text, right_release_draw)
+    assert w_a.eph.input_grip is .Some(_)
+    app_a.events.clear()
+    drive_meta_input_with(
+        mut w_a, mut app_a, .Up { x: tx_a, y: ty_a }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: 1_100_000u64 },
+        right_release_draw, right_release_on
+    )
+    assert w_a.eph.input_grip is .None
+    assert right_release_leaves(app_a) == 1u64
+
+    // Case (a2): a separate dual-action sibling never in input_down_passed.
+    let app_a2 = RightReleaseApp { top_mode: .Plain }
+    let w_a2 = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_a2.prefer(.Instant)
+    let (tx_a2, ty_a2) = right_click_center(mut w_a2, mut app_a2, mut sh, text, 6u64)
+    assert w_a2.eph.input_grip is .Some(_)
+    assert w_a2.input_down_passed.len() == 0u64
+    app_a2.separate_dual = true
+    w_a2.invalidate()
+    let _ = w_a2.step_with(app_a2, mut sh, text, right_release_draw)
+    assert w_a2.eph.input_grip is .Some(_)
+    app_a2.events.clear()
+    drive_meta_input_with(
+        mut w_a2, mut app_a2, .Up { x: tx_a2, y: ty_a2 }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: 1_101_000u64 },
+        right_release_draw, right_release_on
+    )
+    assert w_a2.eph.input_grip is .None
+    assert right_release_leaves(app_a2) == 1u64
+
+    // Case (b): a passed-over on_input sibling dynamically gains on_right_click mid-capture.
+    let app_b = RightReleaseApp { top_mode: .Pass }
+    let w_b = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_b.prefer(.Instant)
+    let (tx_b, ty_b) = right_click_center(mut w_b, mut app_b, mut sh, text, 2u64)
+    assert w_b.input_down_passed.len() == 1u64
+    app_b.top_mode = .PassWithRight
+    w_b.invalidate()
+    let _ = w_b.step_with(app_b, mut sh, text, right_release_draw)
+    assert w_b.eph.input_grip is .Some(_)
+    app_b.events.clear()
+    drive_meta_input_with(
+        mut w_b, mut app_b, .Up { x: tx_b, y: ty_b }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: 1_102_000u64 },
+        right_release_draw, right_release_on
+    )
+    assert w_b.eph.input_grip is .None
+    assert right_release_leaves(app_b) == 1u64
+
+    // Case (c): a passed-over on_input sibling is revoked and re-enabled mid-capture.
+    let top_id = ui.key("root").child("top")
+    let app_c = RightReleaseApp { top_mode: .Pass }
+    let w_c = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_c.prefer(.Instant)
+    let (tx_c, ty_c) = right_click_center(mut w_c, mut app_c, mut sh, text, 3u64)
+    assert w_c.input_down_passed.len() == 1u64
+    let .Some(rc_old) = w_c.authority.right(top_id.bits) else { assert false; return }
+    let owner = rc_old.target.owner
+    let epoch_old = rc_old.target.epoch
+    assert w_c.authority.revoke(owner)
+    assert w_c.authority.set_enabled(owner, true)
+    let .Some(rc_new) = w_c.authority.right(top_id.bits) else { assert false; return }
+    assert rc_new.target.owner == owner
+    assert rc_new.target.epoch != epoch_old
+    w_c.invalidate()
+    let _ = w_c.step_with(app_c, mut sh, text, right_release_draw)
+    assert w_c.eph.input_grip is .Some(_)
+    app_c.events.clear()
+    drive_meta_input_with(
+        mut w_c, mut app_c, .Up { x: tx_c, y: ty_c }, 0u64,
+        ui.engine.InputMeta { button: .Right, time_ns: 1_104_000u64 },
+        right_release_draw, right_release_on
+    )
+    assert w_c.eph.input_grip is .None
+    assert right_release_leaves(app_c) == 1u64
+
+    // Case (d): input_down_passed survives capture and clears on resume_morph.
+    let app_d = RightReleaseApp { top_mode: .Pass }
+    let w_d = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_d.prefer(.Instant)
+    let (_tx_d, _ty_d) = right_click_center(mut w_d, mut app_d, mut sh, text, 4u64)
+    assert w_d.eph.input_grip is .Some(_)
+    assert w_d.input_down_passed.len() == 1u64
+    w_d.resume_morph([])
+    assert w_d.input_down_passed.len() == 0u64
+
+    // Case (e): quit from an on_down callback clears input_down_passed.
+    let app_e = RightReleaseApp { top_mode: .Pass, quit_on_down: true }
+    let w_e = ui.Scene.open<RightReleaseMsg>(64u64, 200.0, 120.0)
+    w_e.prefer(.Instant)
+    let (_tx_e, _ty_e) = right_click_center(mut w_e, mut app_e, mut sh, text, 5u64)
+    assert w_e.quit
+    assert w_e.input_down_passed.len() == 0u64
+}
+
+priv enum OverlayGateMsg {
+    Hit
+    Right
+}
+
+priv struct OverlayGateApp {
+    include_dual: bool = false
+}
+
+priv fn overlay_gate_draw(s: OverlayGateApp, mut v: ui.View<OverlayGateMsg>) {
+    v.row("root", ui.Box { w: .Fixed(400.0), h: .Fixed(100.0) }) { mut v =>
+        let modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.col("modal", ui.Box { style: modal_st, w: .Fixed(80.0), h: .Fixed(80.0) }) { mut v =>
+            v.text("modal_t", "M", ui.StyleId.none())
+        }
+        v.on_right_click(.Right)
+        let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("rc_only", ui.Box { style: pass_st, w: .Fixed(80.0), h: .Fixed(80.0) }) { mut v =>
+            v.text("rc_only_t", "R", ui.StyleId.none())
+        }
+        v.on_right_click(.Hit)
+        v.col("primary", ui.Box { style: pass_st, w: .Fixed(80.0), h: .Fixed(80.0) }) { mut v =>
+            v.text("primary_t", "P", ui.StyleId.none())
+        }
+        v.on_click(.Hit)
+        if s.include_dual {
+            v.col("dual", ui.Box { style: pass_st, w: .Fixed(80.0), h: .Fixed(80.0) }) { mut v =>
+                v.text("dual_t", "D", ui.StyleId.none())
+            }
+            v.on_click(.Hit)
+            v.on_right_click(.Right)
+        }
+    }
+}
+
+priv fn has_overlay_rect(hits: Vec<ui.engine.ClipRect>, want: ui.Rect) -> bool {
+    for h in hits {
+        let r = std.simd.f32x4.to_array(h.rect)
+        if near(r[0u64], want.x) && near(r[1u64], want.y) && near(r[2u64], want.w) && near(r[3u64], want.h) { return true }
+    }
+    false
+}
+
+test "secondary-only overlay is excluded from native overlay_hits while primary and blocking overlays stay" {
+    let app = OverlayGateApp {}
+    let w = ui.Scene.open<OverlayGateMsg>(64u64, 400.0, 100.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless_with(.Dark, .Standard {}, ui.Capabilities.from_bits(ui.CAP_LAYER_OVERLAY))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, overlay_gate_draw)
+    assert sh.overlay_hits_blocking == 1u64
+    assert sh.overlay_hits.len() == 2u64
+    let .Some(rc_rect) = w.rect_of(ui.key("root").child("rc_only")) else { assert false; return }
+    let .Some(pr_rect) = w.rect_of(ui.key("root").child("primary")) else { assert false; return }
+    assert !has_overlay_rect(sh.overlay_hits, rc_rect)
+    assert has_overlay_rect(sh.overlay_hits, pr_rect)
+
+    let app_dual = OverlayGateApp { include_dual: true }
+    w.invalidate()
+    let _ = w.step_with(app_dual, mut sh, ui.OutlineText {}, overlay_gate_draw)
+    assert sh.overlay_hits_blocking == 1u64
+    assert sh.overlay_hits.len() == 3u64
+    let .Some(dual_rect) = w.rect_of(ui.key("root").child("dual")) else { assert false; return }
+    assert has_overlay_rect(sh.overlay_hits, dual_rect)
+}
+
 namespace ui.engine
 priv fn disarm_synthetic_window(handle: u64) -> ui.Window {
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
@@ -5437,7 +5692,18 @@ priv fn disarm_clear_handle(mut sh: ui.Window) {
     sh.core.handle = 0u64
 }
 
-test "synthetic non-field Button with on_input vs secondary-only agrees across role_tag and projection" {
+priv fn single_node_shown(d: ui.engine.Decl, w: f32, h: f32) -> ui.engine.Shown {
+    let shown = ui.engine.Shown.new(1u64)
+    shown.id.push(d.id[0u64])
+    shown.kind.push(d.kind[0u64])
+    shown.presented.push(ui.Rect.new(0.0, 0.0, w, h))
+    shown.clip.push(ui.Rect.zero())
+    shown.alpha.push(1.0)
+    shown.style.push(ui.Style {})
+    shown
+}
+
+test "synthetic non-field Button with on_input vs secondary-only agrees across role_tag, projection, and a11y" {
     let v = ui.View.new<u64>(16u64, 200.0, 100.0)
     v.rect("btn", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0) })
     v.decl.kind[0u64] = .Button
@@ -5461,14 +5727,19 @@ test "synthetic non-field Button with on_input vs secondary-only agrees across r
     assert !is_clickable(vb.decl, 0u64, .Button)
     assert !is_focusable_node(vb.decl, 0u64)
 
-    let shown = ui.engine.Shown.new(1u64)
-    shown.id.push(vb.decl.id[0u64])
-    shown.kind.push(vb.decl.kind[0u64])
-    shown.presented.push(ui.Rect.new(0.0, 0.0, 40.0, 20.0))
-    shown.clip.push(ui.Rect.zero())
-    shown.alpha.push(1.0)
-    shown.style.push(ui.Style {})
+    let shown = single_node_shown(vb.decl, 40.0, 20.0)
     let out = ui.engine.Projected.new(4u64)
     project_frame(vb.decl, shown, .Accessibility, mut out)
     assert out.hits.len() == 0u64
+
+    let eph = ui.engine.Ephemera.new()
+    let shown_v = single_node_shown(v.decl, 40.0, 20.0)
+    let a_ok = ui.engine.Access.new(8u64)
+    a_ok.sync(v.decl, shown_v, eph, true)
+    assert a_ok.curr.nodes.len() == 1u64
+    assert a_ok.curr.nodes[0u64].id == v.decl.id[0u64]
+    assert a_ok.curr.nodes[0u64].role is .Button
+    let a_sec = ui.engine.Access.new(8u64)
+    a_sec.sync(vb.decl, shown, eph, true)
+    assert a_sec.curr.nodes.len() == 0u64
 }

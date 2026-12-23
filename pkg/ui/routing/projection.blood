@@ -652,7 +652,7 @@ fn is_container(k: ui.engine.Kind) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
-    !(k is .Scroll) && !(decl.has_routes && is_secondary_only_node(decl, i)) && (k is .Button
+    !(k is .Scroll) && ((k is .Button && !(decl.has_routes && is_secondary_only_node(decl, i)))
         || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i))))
 }
 
@@ -732,6 +732,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
     // Marks and declarations share preorder. A disabled subtree ends at
     // its root's exclusive end; nested marks must not shorten that span.
     let filter = !(mode is .Accessibility) && has_any_disabled(decl)
+    let any_right_click = decl.has_routes && has_any_right_click(decl)
     let disabled_until: u64 = 0
     let mark: u64 = 0
     for i in 0..shown.id.len() {
@@ -751,9 +752,10 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
         let quad = !(k is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
         let run = live && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button)
         if live && std.f32.is_finite(alpha) && alpha > 0.0 {
-            let clickable = is_clickable(decl, i, k)
-            let right_only = !(mode is .Accessibility) && decl.has_routes && is_secondary_only_node(decl, i)
-            let interactive = clickable || right_only || k is ui.engine.Kind.Scroll
+            let secondary_only = any_right_click && is_secondary_only_node(decl, i)
+            let clickable = !secondary_only && (k is .Button || is_clickable(decl, i, k))
+            let right_only = !(mode is .Accessibility) && secondary_only
+            let interactive = clickable || right_only || k is .Scroll
             let backdrop = any_overlay && is_modal_backdrop(decl, i)
             if interactive || backdrop {
                 let clipped = clip_to(clip, at)
@@ -765,7 +767,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
                     let hit_clip = if ui.has_clip_radii(cr) { clip } else { ui.Rect.zero() }
                     let hit_radii = if ui.has_clip_radii(cr) { ui.CornerRadii.from_array(cr) } else { ui.CornerRadii.zero() }
                     if interactive && !disabled {
-                        let hit_kind = if clickable || right_only { ui.engine.Kind.Button } else { k }
+                        let hit_kind: ui.engine.Kind = if clickable || right_only { .Button } else { k }
                         out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: hit_kind, overlay, blocks: backdrop, clip: hit_clip, clip_radii: hit_radii })
                     } else if backdrop {
                         out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: ui.engine.Kind.Col { align: ui.Align.Start }, overlay: true, blocks: true, clip: hit_clip, clip_radii: hit_radii })

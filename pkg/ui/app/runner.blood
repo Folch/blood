@@ -2649,8 +2649,9 @@ pub fn Runner.sync_slot_clock<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot
 /// Injects `msg` into window `id` from inside the caller's `while runner.next(...)` loop body,
 /// invoking `on` and synchronously draining any resulting `Cmds.send` chain (FIFO within each
 /// handler, depth-first for nested chains), then invalidates sibling windows reading shared `state`.
-/// Note: unlike `Runner.next`'s event routing, `send` does not run `draw` between chained messages,
-/// so `Cmds.focus` targeting a newly revealed control will not find it until the next turn's draw.
+/// Note: `Runner.next`'s event routing also coalesces consecutive `Cmds.send` hops without running `draw`,
+/// but stops at any non-`Send` effect (such as `Cmds.focus`, `after`, or `animate`) to refresh the draft first;
+/// `send` never runs `draw` between effects, so `Cmds.focus` targeting a newly revealed control will not find it until the next turn's draw.
 /// Returns `false` if `id` is not open.
 @inline
 pub fn Runner.send<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Storable>(

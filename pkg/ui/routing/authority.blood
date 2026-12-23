@@ -128,13 +128,13 @@ priv fn set_node_editor(mut m: Membership, i: u64, ed: EditorTarget) {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn is_secondary_only_node(d: Decl, i: u64) -> bool {
-    !(d.kind[i] is .Scroll)
-        && d.msg[i] is .None
+fn is_secondary_only_node(d: Decl, i: u64) -> bool {
+    d.msg[i] is .None
+        && is_right_click_node(d, i)
+        && !(d.kind[i] is .Scroll)
         && !(d.kind[i] is .Button && field_flags(d, i).1)
         && !is_draggable_node(d, i)
         && !is_input_handler_node(d, i)
-        && is_right_click_node(d, i)
 }
 
 @budget(max_heap_allocs: 0)

@@ -1589,11 +1589,11 @@ pub fn View.on_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
 /// running a scratch `draw` probe (unlike `View.on_input`). When a `View.on_input` or
 /// `View.on_input_masked` handler covering `INPUT_DOWN` lies at or above this node, it runs first
 /// and wins if it returns `.Send` or `.Take`; if it is absent, omits `INPUT_DOWN`, or returns
-/// `.Pass`, this handler fires (stopping at modal blockers and revoked controls).
+/// `.Pass`, this handler fires (stopping at modal blockers and revoked or stale-frozen controls).
 ///
 /// Native desktop shells currently emit only left-button `EV_DOWN`/`EV_UP` (macOS forwards right
 /// clicks to AppKit; X11, Wayland, and Win32 drop non-left buttons); right-button presses reach
-/// this handler whenever delivered on the wire (`InputMeta { button: ui.Button.Right }` or
+/// this handler whenever delivered on the wire (`ui.engine.InputMeta { button: ui.Button.Right }` or
 /// `EV_DOWN` with `mods: 1u32 << ui.engine.BUTTON_SHIFT`).
 pub fn View.on_right_click<Msg>(mut v: ui.View<Msg>, move msg: Msg) {
     let .Some(node) = last_scoped_node(v) else { return }
@@ -1876,8 +1876,11 @@ pub fn InputMask.for_kind(kind: ui.InputKind) -> ui.InputMask {
 /// Buttons and drag handles keep their own visual hover and left-button actions.
 /// A `Down` returning `.Send` or `.Take` captures the pointer until `Up` or `Cancel` and moves
 /// keyboard focus to the node. Non-left presses never click or drag a control and go to the
-/// nearest node with `on_input`. Key order is `on_key`, then `on_input`, then `key`, then the
-/// toolkit's own keys. If called more than once on the same node, the first handler wins.
+/// nearest node with `on_input` covering `INPUT_DOWN` (right-button presses continue past
+/// `.Pass` to same-node `on_right_click` or lower `INPUT_DOWN` / `on_right_click` handlers,
+/// stopping at modal blockers and revoked or stale-frozen controls). Key order is `on_key`, then
+/// `on_input`, then `key`, then the toolkit's own keys. If called more than once on the same node,
+/// the first handler wins.
 /// End matches on `e.kind` with `_ => .Pass` so future variants stay source-compatible.
 /// During scratch input probes, container `body` closures outside this target's ancestor path
 /// (or after the request is answered) are skipped, and the target container's own `body` is
