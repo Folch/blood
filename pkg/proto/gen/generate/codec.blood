@@ -86,7 +86,7 @@ priv fn emit_oneof_core(mut out: str, schema: Schema, index: TypeIndex, pkg: str
         let tag: u32 = f.number
         match f.typ {
             .Plain { typ } => {
-                if typ is .Message { name } && mode is .Write {
+                if typ is .Message(name) && mode is .Write {
                     let ename: str = field_enum_name(schema, index, pkg, typ)
                     append_line(mut out, "        .Some(.${variant}(v)) => {")
                     let vref: str = if boxed_set.contains_str(name) {
@@ -338,7 +338,7 @@ priv fn emit_plain_decode(mut out: str, schema: Schema, index: TypeIndex, pkg: s
                 },
                 .Optional => {
                     match typ {
-                        .Scalar { scalar } => append_line(mut out, "            ${pat} => out.${fname} = .Some(r.${scalar_method(scalar)}(data, f)?),")
+                        .Scalar(scalar) => append_line(mut out, "            ${pat} => out.${fname} = .Some(r.${scalar_method(scalar)}(data, f)?),")
                         .Enum { .. } => {
                             let ename: str = field_enum_name(schema, index, pkg, typ)
                             append_line(mut out, "            ${pat} => out.${fname} = .Some(${ename}.from_i32(r.enum_i32(data, f)?)),")
@@ -353,7 +353,7 @@ priv fn emit_plain_decode(mut out: str, schema: Schema, index: TypeIndex, pkg: s
                 },
                 .Singular => {
                     match typ {
-                        .Scalar { scalar } => append_line(mut out, "            ${pat} => out.${fname} = r.${scalar_method(scalar)}(data, f)?,")
+                        .Scalar(scalar) => append_line(mut out, "            ${pat} => out.${fname} = r.${scalar_method(scalar)}(data, f)?,")
                         .Enum { .. } => {
                             let ename: str = field_enum_name(schema, index, pkg, typ)
                             append_line(mut out, "            ${pat} => out.${fname} = ${ename}.from_i32(r.enum_i32(data, f)?),")
@@ -508,7 +508,7 @@ priv fn emit_message(mut out: str, schema: Schema, index: TypeIndex, file: FileM
                     .Plain(_) => emit_plain_core(mut out, schema, index, file.package, boxed_set, field, is_entry, .Size),
                 }
             },
-            Member.Oneof { oneof } => emit_oneof_core(mut out, schema, index, file.package, boxed_set, oneof, .Size),
+            .Oneof(oneof) => emit_oneof_core(mut out, schema, index, file.package, boxed_set, oneof, .Size),
         }
     }
     append_line(mut out, "    n + msg.unknown.len()")
@@ -524,7 +524,7 @@ priv fn emit_message(mut out: str, schema: Schema, index: TypeIndex, file: FileM
                     .Plain(_) => emit_plain_core(mut out, schema, index, file.package, boxed_set, field, is_entry, .Write),
                 }
             },
-            Member.Oneof { oneof } => emit_oneof_core(mut out, schema, index, file.package, boxed_set, oneof, .Write),
+            .Oneof(oneof) => emit_oneof_core(mut out, schema, index, file.package, boxed_set, oneof, .Write),
         }
     }
     append_line(mut out, "    w.unknown_fields(msg.unknown)")
