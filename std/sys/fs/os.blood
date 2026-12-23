@@ -494,8 +494,8 @@ pub fn std.os.exchange(from: str, to: str) needs { std.os.Libc } fails { std.os.
 }
 
 /// Gives `to` a second name for the file at `from`, one directory entry of the same bytes, and
-/// fails `EEXIST` when `to` already stands: the atomic publish of `FailIfExists`, where `rename`
-/// would replace.
+/// fails `EEXIST` when `to` already stands (also used as the `FailIfExists` publish fallback on
+/// hosts lacking atomic no-replace rename).
 pub fn std.os.link(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         std.rt.win_link(from, to)?;

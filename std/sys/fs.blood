@@ -1542,22 +1542,36 @@ priv fn fs_copy_bytes_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> u64 needs { st
 }
 
 /// Publishes the already-created temp file `tmp` at `to`: `rename` replaces `to`, while
-/// `FailIfExists` atomically links `tmp` to `to` (failing `Exists` if `to` appeared meanwhile)
-/// and unlinks `tmp`.
+/// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows — requiring no
+/// hard-link support on ReFS/FAT32/exFAT and never holding a transient `nlink == 2`), falling
+/// back to `link`+`unlink` only when the host lacks no-replace rename. Once `link(tmp, to)`
+/// publishes `to`, a subsequent `unlink(tmp)` failure never unlinks `to` (another writer may
+/// already have replaced it).
 priv fn fs_copy_publish_host(tmp: str, to: str, overwrite: std.sys.CopyOverwrite) needs { std.os.Libc } fails { std.sys.IoError } {
-    if overwrite is std.sys.CopyOverwrite.Replace {
+    if overwrite is .Replace {
         try {
             std.os.rename(tmp, to)?
         } catch {
             std.os.Errno { code } => fail fs_copy_errno(code, to),
         }
-    } else {
-        try {
-            std.os.link(tmp, to)?;
-            std.os.unlink(tmp)?;
-        } catch {
-            std.os.Errno { code } => fail fs_copy_errno(code, to),
+        return
+    }
+    try {
+        std.os.rename_noreplace(tmp, to)?
+        return
+    } catch {
+        std.os.Errno { code } => {
+            if !std.os.copy_range_unsupported(code) {
+                fail fs_copy_errno(code, to)
+            }
         }
+    }
+    try {
+        std.os.link(tmp, to)?
+        std.os.unlink(tmp)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, to),
     }
 }
 
@@ -1668,7 +1682,7 @@ priv fn fs_copy_attempt_host(
 /// Host implementation backing [[std.sys.SystemFs]]'s `copy_file_with`: kernel `O_NOFOLLOW` open,
 /// `(st_dev, st_ino)` + canonical self-copy rejection, SUID-safe macOS `fclonefileat` / Linux
 /// `copy_file_range` fast paths with 64 KiB `0o600` staged fallback, `fchmod` permission control,
-/// and atomic `rename` / `link`+`unlink` publishing.
+/// and atomic `rename` / `rename_noreplace` (with `link`+`unlink` fallback) publishing.
 priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     fs_copy_path(from)?;
     fs_copy_path(to)?;
@@ -1801,6 +1815,22 @@ pub fn std.sys.set_file_mode(fd: std.os.Fd, mode: u32) needs { std.sys.Fs } fail
         provide { std.os.Libc } { std.os.fchmod(raw, mode & FILE_MODE_MASK)? }
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Reports the OS link count (`st_nlink` / `nNumberOfLinks`) of the open file `fd` when the
+/// active [[std.sys.Fs]] layer vouches for it with [[std.sys.Fs.native_fd]], or `.None` for
+/// virtual layers (`MemFs`, `SimFs`). Native descriptor `fstat` failures propagate as
+/// `std.sys.IoError` instead of being indistinguishable from an unsupported virtual layer.
+pub fn std.sys.file_link_count(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(native) = std.sys.Fs.native_fd(fd) else { return .None }
+    if native.inner.raw_fd() < 0 { fail std.sys.io_of(std.os.EBADF, "") }
+    try {
+        provide { std.os.Libc } {
+            .Some(std.sys.stat_nlink(native.inner.fstat()?))
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "")
     }
 }
 

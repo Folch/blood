@@ -160,25 +160,22 @@ priv fn std_require_dir(path: str) needs { std.sys.Fs } fails { CacheFault } {
     if !(st.kind is .Dir) { fail CacheFault.Damaged }
 }
 
+priv fn map_store_pack_fault(fault: blood.store_v2.DiskFault) -> CacheFault {
+    match fault {
+        .Superseded => CacheFault.Stale
+        .Corrupt | .Interrupted | .Limit | .Unavailable => CacheFault.Storage
+    }
+}
+
 /// Flush an already-verified regular file at `path` with `SyncMode.Stable` without
 /// following symlinks, creating, or truncating it.
 priv fn std_sync_regular_stable(path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { CacheFault } {
-    let matched: bool = try {
-        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
-        let same = false
-        {
-            errdefer std.sys.close_quiet(move fd)
-            if blood.store_v2.same_stat_stamp(std.sys.Fs.stat_fd(fd)?, expected) {
-                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-                same = true
-            }
-        }
-        std.sys.Fs.close(move fd)?
-        same
+    try {
+        blood.store_v2.sync_regular_pack(path, expected, std.os.SyncMode.Stable)?
     } catch {
         std.sys.IoError { .. } => fail CacheFault.Storage
+        fault => fail map_store_pack_fault(fault)
     }
-    if !matched { fail CacheFault.Stale }
 }
 
 priv fn std_sync_parent_dir(path: str) needs { std.sys.Fs } fails { CacheFault } {
@@ -416,7 +413,7 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     }
     let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
     try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
-    // Rename, never write through a hard link held by an existing project.
+    // Rename atomically so concurrent readers of prior packs are never mutated in place.
     for name in staged.view_of() {
         std.sys.Fs.rename("$work/$name", "${s.dir}/$name") ?? fail QueryFault.Cache(.Storage)
     }
@@ -639,99 +636,114 @@ priv fn replay_std(mut cache: Cache, mut wave: Wave, product: blood_core.Product
     true
 }
 
-priv fn pin_pack_stage_temp(from: str, to: str, before: std.sys.Stat, size: u64) -> (str, bool) needs { std.sys.Fs } fails { CacheFault } {
-    let flavor = std.path.host_flavor()
-    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(to)
-    let dir = std.path.parent_in(flavor, to) ?? "."
-    let leaf = std.path.file_name_in(flavor, to) ?? to.clone()
-    if before.file_id() is .Some(_) {
-        let from_os = std.path.OsPath.from_str(from)
-        let link_collisions = 0u64
-        for attempt in 0..64u64 {
-            let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
-            let link_res: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(from_os, std.path.OsPath.from_str(tmp))
-            match link_res {
-                .Ok(()) => {
-                    let after = match (try std.sys.Fs.lstat(tmp)).ok() {
-                        .Some(st) => st
-                        .None => {
-                            let _ = try std.sys.Fs.remove(tmp)
-                            fail CacheFault.Stale
-                        }
-                    }
-                    if !(after.kind is .File) || !blood.store_v2.same_stat_stamp(after, before) {
-                        let _ = try std.sys.Fs.remove(tmp)
-                        fail CacheFault.Stale
-                    }
-                    return (tmp, true)
-                }
-                .Err(e) if e.kind is .Exists => { link_collisions += 1 }
-                .Err(_) => { break }
-            }
-        }
-        if link_collisions == 64u64 { fail CacheFault.Storage }
-    }
-    for attempt in 0..64u64 {
-        let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
-        let written: u64 = try {
-            std.sys.Fs.copy_file_with(from, tmp, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default })?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => continue
-            std.sys.IoError { .. } => fail CacheFault.Storage
-        }
-        let keep = false
-        errdefer if !keep { let _ = try std.sys.Fs.remove(tmp) }
-        if written != size { fail CacheFault.Storage }
-        let .Some(after) = (try std.sys.Fs.lstat(from)).ok() else { fail CacheFault.Stale }
-        if !blood.store_v2.same_stat_stamp(after, before) { fail CacheFault.Stale }
-        let copy = std.sys.Fs.lstat(tmp) ?? fail CacheFault.Storage
-        if !(copy.kind is .File) || copy.len != size { fail CacheFault.Storage }
-        std_sync_regular_stable(tmp, copy)?
-        keep = true
-        return (tmp, false)
-    }
-    fail CacheFault.Storage
-}
-
-/// Project tails always have their own inodes. Links are only ever
-/// installed under std/, never at paths a log writer opens for append.
+/// Project tails and pinned std packs always have their own private inodes so
+/// damage to one workspace's `.blood` cache never mutates the installed
+/// `std-store`, the shared user cache, or any other workspace.
 ///
-/// Pins `from` at `to`, setting `installed` only when this call renamed a freshly
-/// staged pack into place; a reused pre-existing pack leaves `installed` false so a
-/// caller's rollback never deletes it. Syncing `to`'s parent directory is left to
-/// the caller (`StdPrefix.pin`).
+/// Pins a private-inode copy (CoW clone/reflink where supported, never a hard
+/// link) of `from` at `to`, setting `installed` only when this call renamed a
+/// freshly staged pack into place; a reused pre-existing private copy leaves
+/// `installed` false so a caller's rollback never deletes it. Legacy hard-linked
+/// targets are never reused and are atomically replaced with a private copy.
+/// Syncing `to`'s parent directory is left to the caller (`StdPrefix.pin`).
 priv fn pin_pack(from: str, to: str, size: u64, mut installed: bool) needs { std.sys.Fs } fails { CacheFault } {
     let before = std_stat(from, size)?
-    let has_id = before.file_id() is .Some(_)
     match (try std.sys.Fs.lstat(to)) {
         .Ok(existing) => {
-            if has_id && existing.file_id() is .Some(_) && existing.kind is .File && blood.store_v2.same_stat_stamp(existing, before) {
+            if blood.store_v2.is_private_identical_copy(from, to, before, existing, size) {
                 return
             }
         }
         .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
         .Err(std.sys.IoError { .. }) => fail CacheFault.Storage
     }
-    let (tmp, via_link) = pin_pack_stage_temp(from, to, before, size)?
-    let committed = false
-    errdefer if !committed { let _ = try std.sys.Fs.remove(tmp) }
-    std.sys.Fs.rename(tmp, to) ?? fail CacheFault.Storage
-    committed = true
+    let tmp = try {
+        blood.store_v2.stage_private_pack_copy(from, to, before, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail CacheFault.Storage
+        fault => fail map_store_pack_fault(fault)
+    }
+    blood.store_v2.commit_staged_pack(tmp, to) ?? fail CacheFault.Storage
     installed = true
-    if via_link && has_id {
-        // POSIX rename of two hard links to the same inode is a no-op, leaving tmp behind.
-        match (try std.sys.Fs.lstat(tmp)) {
-            .Ok(leftover) => {
-                if blood.store_v2.same_stat_stamp(leftover, before) {
-                    match (try std.sys.Fs.remove(tmp)) {
-                        .Ok(_) => ()
-                        .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
-                        .Err(std.sys.IoError { .. }) => fail CacheFault.Storage
-                    }
-                }
+}
+
+/// Returns true if `source` and `dst` refer to the same directory (textually after
+/// normalization or physically by `FileId`), without falsely blocking zero-inode
+/// filesystems when normalized paths are distinct.
+priv fn std_pin_aliases_dir(source: str, dst: str) -> bool needs { std.sys.Fs } {
+    if source == dst || source.len() == 0 || dst.len() == 0 { return true }
+    let flavor = borrow_path_flavor(dst)
+    if borrow_same_path(flavor, std.path.normalize_in(flavor, source), std.path.normalize_in(flavor, dst)) { return true }
+    let st_src = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source))
+    let st_dst = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dst))
+    match (st_src, st_dst) {
+        (.Ok(ss), .Ok(sd)) => {
+            if !(ss.kind is .Dir) || !(sd.kind is .Dir) { return true }
+            match (ss.file_id(), sd.file_id()) {
+                (.Some(fs), .Some(fd)) => fs == fd
+                _ => false
             }
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
-            .Err(std.sys.IoError { .. }) => fail CacheFault.Storage
+        }
+        (.Err(e), _) if !(e.kind is .NotFound) => true
+        (_, .Err(e)) if !(e.kind is .NotFound) => true
+        _ => false
+    }
+}
+
+/// Returns true only when `dir` exists as a real directory (never following a
+/// symlink); absent entries return `false`, and symlinks/non-directories are
+/// skipped so single-link enforcement never traverses outside the workspace cache.
+priv fn is_real_dir_if_present(dir: str) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let trimmed = std.path.trim_dir_in(std.path.host_flavor(), dir)
+    match (try std.sys.Fs.lstat(trimmed)) {
+        .Ok(st) => st.kind is .Dir
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(std.sys.IoError { .. }) => fail CacheFault.Storage
+    }
+}
+
+/// Reports whether any `std/{intern,memo}.pack` in `Main` or `Spare` slots of
+/// `cache_dir` is multi-linked (`nlink > 1`). Fast O(1) `fstat` probe so warm
+/// `can_reseal` avoids unmapping resident packs when already single-link.
+priv fn has_shared_std_packs(cache_dir: str) -> bool needs { std.sys.Fs } {
+    for slot in [PackSlot.Main, PackSlot.Spare] {
+        let slot_dir = slot.dir(cache_dir)
+        if slot is .Spare {
+            if !(is_real_dir_if_present(slot_dir) ?? false) { continue }
+        }
+        let std_dir = "$slot_dir/std"
+        if !(is_real_dir_if_present(std_dir) ?? false) { continue }
+        for leaf in ["intern.pack", "memo.pack"] {
+            if blood.store_v2.is_shared_linked_pack("$std_dir/$leaf") ?? false {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Enforce single-link isolation on `std/{intern,memo}.pack` files in both
+/// `Main` and `Spare` slots of `cache_dir` under `cache.lock`, checking `spare`
+/// and `std` subdirectories with `lstat` so planted symlinks are never followed
+/// (while allowing `cache_dir` itself to be a symlinked root already locked by
+/// `cache.lock`). Transient I/O or concurrent-swap errors defer detachment to
+/// the next install; byte-mismatch `Corrupt` still fails closed.
+priv fn detach_shared_std_packs(cache_dir: str) needs { std.sys.Fs } fails { CacheFault } {
+    for slot in [PackSlot.Main, PackSlot.Spare] {
+        let slot_dir = slot.dir(cache_dir)
+        if slot is .Spare {
+            if !(is_real_dir_if_present(slot_dir) ?? false) { continue }
+        }
+        let std_dir = "$slot_dir/std"
+        if !(is_real_dir_if_present(std_dir) ?? false) { continue }
+        for leaf in ["intern.pack", "memo.pack"] {
+            let _ = try {
+                blood.store_v2.detach_shared_pack_if_linked("$std_dir/$leaf", std.os.SyncMode.Stable)?
+            } catch {
+                std.sys.IoError { .. } => false
+                blood.store_v2.DiskFault.Superseded | blood.store_v2.DiskFault.Unavailable | blood.store_v2.DiskFault.Limit => false
+                fault => fail map_store_pack_fault(fault)
+            }
         }
     }
 }
@@ -743,12 +755,13 @@ fn StdPrefix.pin(p: StdPrefix, source: str, dir: str) -> StdPrefix needs { std.s
     let dst = "$dir/std"
     std.sys.Fs.make_dir_all(dst) ?? fail CacheFault.Storage
     std_require_dir(dst)?
+    if std_pin_aliases_dir(source, dst) { fail CacheFault.Storage }
     std_sync_parent_dir(dst)?
     let installed_intern = false
     let installed_memo = false
     errdefer {
-        if installed_intern { let _ = try std.sys.Fs.remove("$dst/intern.pack") }
-        if installed_memo { let _ = try std.sys.Fs.remove("$dst/memo.pack") }
+        if installed_intern { std.sys.Fs.remove("$dst/intern.pack") ?? () }
+        if installed_memo { std.sys.Fs.remove("$dst/memo.pack") ?? () }
     }
     pin_pack("$source/intern.pack", "$dst/intern.pack", p.intern_size, mut installed_intern)?
     pin_pack("$source/memo.pack", "$dst/memo.pack", p.memo_size, mut installed_memo)?

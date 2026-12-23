@@ -67,10 +67,10 @@ priv fn rt_host_reach_only_boundary_label(label: str) -> bool {
 /// - `std.sys.Poller.waker`, `std.sys.Waker.wake`: `Poller` and `Waker` hold only `priv` fields;
 ///   kernel queues come solely from `Poll.Live.open`, while `Poll.Test`/`test_poller` use
 ///   `MOCK_QUEUE`/`WAKE_KIND_MOCK` with zero syscalls.
-/// - `std.sys.mmap_shm_rw_fd`, `std.sys.write_at_non_append_fd`, `std.sys.set_file_mode`: declare
-///   `needs { std.sys.Fs }` and gate every host call on the sealed `NativeFileFd` witness (only
-///   `priv inner`, constructed solely by `SystemFs.native_fd`); `MemFs`/`SimFs`/virtual layers
-///   return `None` and stay pure.
+/// - `std.sys.mmap_shm_rw_fd`, `std.sys.write_at_non_append_fd`, `std.sys.set_file_mode`,
+///   `std.sys.file_link_count`: declare `needs { std.sys.Fs }` and gate every host call on the
+///   sealed `NativeFileFd` witness (only `priv inner`, constructed solely by `SystemFs.native_fd`);
+///   `MemFs`/`SimFs`/virtual layers return `None` and stay pure.
 /// - `std.SharedReadMap.close`, `std.SharedReadWriteMap.close`: consume a `linear` handle with
 ///   only `priv` fields by move; `empty`/`from_bytes`/`from_vec` are no-ops, and live mappings
 ///   come solely from `SystemFs.mmap_shm_ro_fd`/`std.sys.mmap_shm_rw_fd`.
@@ -132,7 +132,7 @@ priv fn rt_host_reach_only_boundary_label(label: str) -> bool {
 priv fn std_cap_host_reach_boundary(full: str) -> bool {
     match full {
         "std.sys.Poller.waker" | "std.sys.Waker.wake"
-        | "std.sys.mmap_shm_rw_fd" | "std.sys.write_at_non_append_fd" | "std.sys.set_file_mode"
+        | "std.sys.mmap_shm_rw_fd" | "std.sys.write_at_non_append_fd" | "std.sys.set_file_mode" | "std.sys.file_link_count"
         | "std.SharedReadMap.close" | "std.SharedReadWriteMap.close"
         | "std.sys.spawn_io" | "std.sys.spawn_stdin" | "std.sys.spawn_stdin_raw"
         | "std.sys.spawn_stdout_raw" | "std.sys.run_bytes" | "std.sys.run_raw_inherit"

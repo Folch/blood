@@ -7173,3 +7173,65 @@ priv fn fs_test_join_lock_thread(handle: u64) -> bool {
         rc == 0i32
     }
 }
+
+test "std.os.rename_noreplace moves onto absent targets and refuses existing targets without hard links" {
+    if std.os.target_os() >= 3u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-noreplace")?
+        defer { std.os.remove_all(dir) ?? () }
+        let a = "$dir/a"
+        let c = "$dir/c"
+        std.sys.Fs.write_atomic(a, std.bytes.of_str("alpha").view_of())?
+        std.os.rename_noreplace(a, c)?
+        assert !(std.sys.Fs.exists(a)?)
+        assert std.sys.Fs.read_text(c)? == "alpha"
+        std.sys.Fs.write_atomic(a, std.bytes.of_str("beta").view_of())?
+        let existed: bool = try {
+            std.os.rename_noreplace(a, c)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EEXIST
+        }
+        assert existed
+        assert std.sys.Fs.read_text(a)? == "beta"
+        assert std.sys.Fs.read_text(c)? == "alpha"
+    }
+}
+
+test "std.sys.file_link_count returns None on SimFs and tracks host link counts" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.write_atomic("/sim-link-count", std.bytes.of_str("sim").view_of())?
+            let fd = std.sys.Fs.open("/sim-link-count", .Read)?
+            defer std.sys.close_quiet(move fd)
+            assert std.sys.file_link_count(fd)? is .None
+        }
+    }
+    if std.os.target_os() >= 3u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-link-count")?
+        defer { std.os.remove_all(dir) ?? () }
+        let a = "$dir/a"
+        let b = "$dir/b"
+        std.sys.Fs.write_atomic(a, std.bytes.of_str("alpha").view_of())?
+        {
+            let fd = std.sys.Fs.open(a, .Read)?
+            defer std.sys.close_quiet(move fd)
+            assert std.sys.file_link_count(fd)? == .Some(1u64)
+        }
+        // Only assert nlink == 2 when the host filesystem supports hard links.
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(a), std.path.OsPath.from_str(b))).ok() is .Some(_) {
+            {
+                let fd = std.sys.Fs.open(a, .Read)?
+                defer std.sys.close_quiet(move fd)
+                assert std.sys.file_link_count(fd)? == .Some(2u64)
+            }
+            std.sys.Fs.remove(b)?
+            {
+                let fd = std.sys.Fs.open(a, .Read)?
+                defer std.sys.close_quiet(move fd)
+                assert std.sys.file_link_count(fd)? == .Some(1u64)
+            }
+        }
+    }
+}

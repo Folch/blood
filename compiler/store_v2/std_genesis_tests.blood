@@ -179,7 +179,8 @@ priv enum SgStatSkew {
     DiffDev
     DiffInode
     DiffInodeHi
-    SymlinkPin
+    SymlinkSrc
+    AliasedCopy
 }
 
 @derive(Copy, Eq)
@@ -188,6 +189,8 @@ priv struct SgProbeCounts {
     pack_lstats: u64 = 0u64
     pin_opens: u64 = 0u64
     links: u64 = 0u64
+    copies: u64 = 0u64
+    fallback_creates: u64 = 0u64
     renames_to_pin: u64 = 0u64
 }
 
@@ -199,10 +202,13 @@ priv struct SgProbeState {
 
 priv shareable service SgProbe {
     fn reset(skew: SgStatSkew);
+    fn clear_skew();
     fn skew() -> SgStatSkew;
     fn note_open(path: str);
+    fn note_fallback_create();
     fn note_lstat(path: str);
     fn note_link();
+    fn note_copy();
     fn note_rename(to: str);
     fn snapshot() -> SgProbeCounts;
 }
@@ -211,6 +217,9 @@ priv layer SgProbeStore(): SgProbe {
     let state: std.sync.Shared<std.sync.Mutex<SgProbeState>> = std.sync.Shared.new_mutex<SgProbeState>(SgProbeState {})
     fn reset(skew: SgStatSkew) {
         std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| { s = SgProbeState { skew } })
+    }
+    fn clear_skew() {
+        std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| { s.skew = .None })
     }
     fn skew() -> SgStatSkew {
         std.sync.Shared.with_mutex<SgProbeState, SgStatSkew>(state, |mut s: SgProbeState| -> SgStatSkew { s.skew })
@@ -221,6 +230,9 @@ priv layer SgProbeStore(): SgProbe {
             if path.ends_with("/app/backing") { s.counts.pin_opens += 1u64 }
         })
     }
+    fn note_fallback_create() {
+        std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| { s.counts.fallback_creates += 1u64 })
+    }
     fn note_lstat(path: str) {
         std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| {
             if path.ends_with("/backing.pack") { s.counts.pack_lstats += 1u64 }
@@ -228,6 +240,9 @@ priv layer SgProbeStore(): SgProbe {
     }
     fn note_link() {
         std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| { s.counts.links += 1u64 })
+    }
+    fn note_copy() {
+        std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| { s.counts.copies += 1u64 })
     }
     fn note_rename(to: str) {
         std.sync.Shared.with_mutex<SgProbeState, ()>(state, |mut s: SgProbeState| {
@@ -241,26 +256,42 @@ priv layer SgProbeStore(): SgProbe {
 
 priv layer SgProbeFs: std.sys.Fs needs { std.sys.Fs, SgProbe } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { SgProbe.note_open(path.clone()); std.sys.Fs.read(path)? }
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { SgProbe.note_open(path.clone()); std.sys.Fs.read_into(path, mut into)? }
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { SgProbe.note_open(path.clone()); std.sys.Fs.read_text(path)? }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { SgProbe.note_open(path); std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { SgProbe.note_open(path); std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { SgProbe.note_open(path); std.sys.Fs.read_text(path)? }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        SgProbe.note_lstat(path.clone())
+        SgProbe.note_lstat(path)
         let st = std.sys.Fs.stat(path)?
-        if path == "/app/backing" {
+        if path == "/cache/backing.pack" {
             match SgProbe.skew() {
-                .None => ()
+                .None | .AliasedCopy => ()
                 .ZeroInode => { st.inode = 0u64; st.inode_hi = 0u64 }
                 .DiffDev => { st.dev += 1u64 }
                 .DiffInode => { st.inode += 1u64 }
                 .DiffInodeHi => { st.inode_hi += 1u64 }
-                .SymlinkPin => { st.kind = std.sys.FileKind.Symlink }
+                .SymlinkSrc => { st.kind = .Symlink }
             }
         }
         st
     }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { SgProbe.note_rename(to.clone()); std.sys.Fs.rename(from, to)? }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { SgProbe.note_open(path.clone()); std.sys.Fs.open(path, how)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { SgProbe.note_rename(to); std.sys.Fs.rename(from, to)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        SgProbe.note_open(path)
+        if how is .CreateNew {
+            let leaf = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+            if leaf.starts_with(".backing.blood-tmp-") { SgProbe.note_fallback_create() }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        SgProbe.note_copy()
+        if SgProbe.skew() is .AliasedCopy {
+            let st = std.sys.Fs.lstat(from)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+            return st.len
+        }
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { SgProbe.note_link(); std.sys.Fs.link_os(from, to)? }
     ..
 }
@@ -269,7 +300,7 @@ priv layer SgResetSkewOnRenameFs: std.sys.Fs needs { std.sys.Fs, SgProbe } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
         std.sys.Fs.rename(from, to)?
-        if to == "/app/backing" { SgProbe.reset(.None) }
+        if to == "/app/backing" { SgProbe.clear_skew() }
     }
     ..
 }
@@ -320,7 +351,7 @@ test "StdGenesis.open reads a multi-part pack in one open and one buffer and rej
     }
 }
 
-test "pin_genesis verifies identical_pack on a matching hardlink in Ordered and Stable modes" {
+test "pin_genesis stages a private copy and verifies identical_pack in Ordered and Stable modes" {
     provide { std.sim.SimDisk, SgProbeStore } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let (key, _) = genesis_fixture()?
@@ -328,17 +359,20 @@ test "pin_genesis verifies identical_pack on a matching hardlink in Ordered and 
             initialize("/app", 7, "main", mut cuts)?
             let s = recover_tip("/app")?
             let g = StdGenesis.open("/cache", key, 29)?
+            let src_id = g.index.stamp.file_id()
             let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
             SgProbe.reset(.None)
             provide { SgProbeFs } { s.publish(mut cuts)? }
             let ok_c = SgProbe.snapshot()
-            assert ok_c.links == 1u64 && ok_c.pack_opens == 0u64 && ok_c.pin_opens == 1u64 && ok_c.renames_to_pin == 0u64
+            assert ok_c.links == 0u64 && ok_c.copies == 1u64 && ok_c.pack_opens == 0u64 && ok_c.pin_opens == 1u64 && ok_c.renames_to_pin == 1u64
+            let pin_id = std.sys.Fs.lstat("/app/backing")?.file_id()
+            assert pin_id is .Some(_) && pin_id != src_id
             let back = recover_tip("/app")?
             back.audit()?
         }
     }
-    // Any inode/device/kind mismatch (including zero inode) discards the link and runs replace_durable + identical_pack.
-    for skew in [SgStatSkew.ZeroInode, SgStatSkew.DiffDev, SgStatSkew.DiffInode, SgStatSkew.DiffInodeHi, SgStatSkew.SymlinkPin] {
+    // Any source inode/device/kind drift or dishonest aliased copy falls back to `replace_durable` + `identical_pack`.
+    for skew in [SgStatSkew.ZeroInode, SgStatSkew.DiffDev, SgStatSkew.DiffInode, SgStatSkew.DiffInodeHi, SgStatSkew.SymlinkSrc, SgStatSkew.AliasedCopy] {
         provide { std.sim.SimDisk, SgProbeStore } {
             provide { std.sys.SimFs, std.sys.Process.Test } {
                 let (key, _) = genesis_fixture()?
@@ -346,20 +380,23 @@ test "pin_genesis verifies identical_pack on a matching hardlink in Ordered and 
                 initialize("/app", 7, "main", mut cuts)?
                 let s = recover_tip("/app")?
                 let g = StdGenesis.open("/cache", key, 29)?
+                let src_id = g.index.stamp.file_id()
                 let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
                 SgProbe.reset(skew)
                 provide { SgResetSkewOnRenameFs } {
                     provide { SgProbeFs } { s.publish(mut cuts)? }
                 }
                 let c = SgProbe.snapshot()
-                // After `SgResetSkewOnRenameFs` resets counters on rename, `identical_pack` still opens `/app/backing` once.
-                assert c.pin_opens == 1u64
+                // `SgResetSkewOnRenameFs` clears only the skew on rename; counters prove `replace_durable` ran its `.CreateNew` fallback.
+                assert c.links == 0u64 && c.fallback_creates == 1u64 && c.renames_to_pin == 1u64 && c.pin_opens == 1u64
+                let pin_id = std.sys.Fs.lstat("/app/backing")?.file_id()
+                assert pin_id is .Some(_) && pin_id != src_id
                 let back = recover_tip("/app")?
                 back.audit()?
             }
         }
     }
-    // Zero-inode source stamp skips `link_os` altogether and falls back to `replace_durable` + `identical_pack`.
+    // Zero-inode source stamp skips `stage_private_pack_copy` altogether and falls back to `replace_durable` + `identical_pack`.
     provide { std.sim.SimDisk, SgProbeStore } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let (key, _) = genesis_fixture()?
@@ -373,12 +410,12 @@ test "pin_genesis verifies identical_pack on a matching hardlink in Ordered and 
             SgProbe.reset(.None)
             provide { SgProbeFs } { s.publish(mut cuts)? }
             let c = SgProbe.snapshot()
-            assert c.links == 0u64 && c.renames_to_pin == 1u64 && c.pin_opens == 1u64
+            assert c.links == 0u64 && c.copies == 0u64 && c.renames_to_pin == 1u64 && c.pin_opens == 1u64
             let back_zero = recover_tip("/app")?
             back_zero.audit()?
         }
     }
-    // `SyncMode.Stable` still runs `identical_pack` on a matching hardlink.
+    // `SyncMode.Stable` still stages a private copy and runs `identical_pack`.
     provide { std.sim.SimDisk, SgProbeStore } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let (key, _) = genesis_fixture()?
@@ -386,25 +423,42 @@ test "pin_genesis verifies identical_pack on a matching hardlink in Ordered and 
             initialize("/app", 7, "main", mut cuts)?
             let s = recover_tip("/app")?
             let g = StdGenesis.open("/cache", key, 29)?
+            let src_id = g.index.stamp.file_id()
             let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
             SgProbe.reset(.None)
             provide { SgProbeFs } { s.publish(mut cuts)? }
             let c = SgProbe.snapshot()
-            assert c.links == 1u64 && c.pack_opens == 0u64 && c.renames_to_pin == 0u64 && c.pin_opens == 1u64
+            assert c.links == 0u64 && c.copies == 1u64 && c.pack_opens == 0u64 && c.renames_to_pin == 1u64 && c.pin_opens == 1u64
+            let pin_id = std.sys.Fs.lstat("/app/backing")?.file_id()
+            assert pin_id is .Some(_) && pin_id != src_id
             let back_stable = recover_tip("/app")?
             back_stable.audit()?
         }
     }
 }
 
-test "pin_genesis keeps hardlink across host ctime-only bump and still rejects corrupt bytes" {
-    if std.os.target_os() >= 2u8 { return }
+test "pin_genesis stages private copy across host ctime-only bump, isolates workspaces, works on read-only std-store, and rejects corrupt bytes" {
+    if std.os.target_os() >= 3u8 { return }
+    let is_posix = std.os.target_os() < 2u8
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
-        let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-ctime")?
-        defer { std.os.remove_all(dir) ?? () }
-        let seed = "${dir}/seed"
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-iso")?
         let cache = "${dir}/cache"
+        defer {
+            // Restore write bits on the read-only std-store fixture before cleanup.
+            if (try std.os.open(cache, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)).ok() is .Some(dfd) {
+                let _ = try std.os.fchmod(dfd.borrow().raw_fd(), 0o755u32)
+                std.os.close_quiet(move dfd)
+            }
+            if (try std.os.open(backing_pack_path(cache), std.os.O_RDONLY | std.os.o_nofollow(), 0u32)).ok() is .Some(ffd) {
+                let _ = try std.os.fchmod(ffd.borrow().raw_fd(), 0o644u32)
+                std.os.close_quiet(move ffd)
+            }
+            std.os.remove_all(dir) ?? ()
+        }
+        let seed = "${dir}/seed"
         let app = "${dir}/app"
+        let app_b = "${dir}/app-b"
+        let app_ro = "${dir}/app-ro"
         let cuts = Cuts {}
         initialize(seed, 11, "other", mut cuts)?
         let s_seed = recover_tip(seed)?
@@ -412,59 +466,177 @@ test "pin_genesis keeps hardlink across host ctime-only bump and still rejects c
         let _ = shared.insert(blood_core.DraftId { index: 0 })
         let .Ok(tree) = s_seed.prepare_layers([k2_create(0, "library", b"body", [])], shared, 29)? else { fail damaged() }
         let key = blood_core.digest("test.seal", b"ctime-v1")
-        std.sys.Fs.make_dir_all(cache.clone())?
-        s_seed.save_genesis(cache.clone(), key, 29, tree.id().root)?
+        std.sys.Fs.make_dir_all(cache)?
+        s_seed.save_genesis(cache, key, 29, tree.id().root)?
 
-        initialize(app.clone(), 7, "main", mut cuts)?
-        let s = recover_tip(app.clone())?
-        let g = StdGenesis.open(cache.clone(), key, 29)?
+        initialize(app, 7, "main", mut cuts)?
+        let s_a = recover_tip(app)?
+        let g = StdGenesis.open(cache, key, 29)?
         let src_path = g.index.path.clone()
-        let src_st = std.sys.Fs.lstat(src_path.clone())?
-        // Bump ctime via a real sibling hard link and also skew the recorded `changed`
-        // timestamp so the assertion stays deterministic on coarse filesystem clock ticks.
+        let src_bytes = std.sys.Fs.read(src_path)?
+        let src_st = std.sys.Fs.lstat(src_path)?
+        // Bump ctime via a real sibling hard link when the host filesystem supports links,
+        // and skew the recorded `changed` timestamp so the assertion stays deterministic.
         let bump = "${dir}/bump"
-        std.sys.Fs.link_os(std.path.OsPath.from_str(src_path.clone()), std.path.OsPath.from_str(bump.clone()))?
-        std.sys.Fs.remove(bump)?
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str(bump))).ok() is .Some(_) {
+            std.sys.Fs.remove(bump)?
+        }
         let older_changed = std.time.Timestamp { ns: if src_st.changed.ns > 1_000_000_000i64 { src_st.changed.ns - 1_000_000_000i64 } else { src_st.changed.ns + 1_000_000_000i64 } }
         g.index.stamp.changed = older_changed
         let older_stamp = g.index.stamp
-        let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        let .Ok(_) = s_a.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
 
         provide { SgProbeStore } {
             SgProbe.reset(.None)
-            provide { SgProbeFs } { s.publish(mut cuts)? }
+            provide { SgProbeFs } { s_a.publish(mut cuts)? }
             let c = SgProbe.snapshot()
-            assert c.links == 1u64 && c.pack_opens == 0u64 && c.renames_to_pin == 0u64 && c.pin_opens == 1u64
+            assert c.links == 0u64 && c.copies == 1u64 && c.pack_opens == 0u64 && c.renames_to_pin == 1u64 && c.pin_opens == 1u64
         }
-        let pin_st = std.sys.Fs.lstat("${app}/backing")?
-        assert pin_st.file_id() == src_st.file_id()
-        assert pin_st.changed != older_changed
-        assert pin_st != older_stamp
-        assert same_stat_stamp(pin_st, older_stamp)
-        assert std.sys.stat_nlink(std.os.lstat(src_path.clone())?) == 2u64
+        // Seed an independent second workspace B from the same `backing.pack`.
+        initialize(app_b, 7, "main", mut cuts)?
+        let s_b = recover_tip(app_b)?
+        let g_b = StdGenesis.open(cache, key, 29)?
+        let .Ok(_) = s_b.prepare_genesis(move g_b, [k2_create(0, "main", [2u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        s_b.publish(mut cuts)?
+
+        let pin_a_st = std.sys.Fs.lstat("${app}/backing")?
+        let pin_b_st = std.sys.Fs.lstat("${app_b}/backing")?
+        assert pin_a_st.file_id() != src_st.file_id()
+        assert pin_b_st.file_id() != src_st.file_id()
+        assert pin_a_st.file_id() != pin_b_st.file_id()
+        assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat("${app}/backing")?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat("${app_b}/backing")?) == 1u64
+        let src_after_bump = std.sys.Fs.lstat(src_path)?
+        assert src_after_bump.changed != older_changed
+        assert same_stat_stamp(src_after_bump, older_stamp)
         assert try_sync_existing_pack(src_path, older_stamp)
         let mod_stamp = older_stamp
         mod_stamp.modified = std.time.Timestamp { ns: mod_stamp.modified.ns + 1i64 }
-        assert !same_stat_stamp(pin_st, mod_stamp)
-        let back = recover_tip(app)?
-        back.audit()?
+        assert !same_stat_stamp(src_after_bump, mod_stamp)
+
+        // Exact #1842 isolation check: flipping a bit and truncating workspace A's
+        // `backing` must leave `backing.pack` and workspace B completely intact.
+        {
+            let fd = std.sys.Fs.open("${app}/backing", .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let b0 = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, 40, 1, mut b0)? == 1u64
+            let _ = std.sys.Fs.write_at(fd, 40, [b0.view_of()[0] ^ 0x20u8])?
+        }
+        assert std.sys.Fs.read(src_path)? == src_bytes
+        assert std.sys.Fs.read("${app_b}/backing")? == src_bytes
+        {
+            let fd = std.sys.Fs.open("${app}/backing", .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 0u64)?
+        }
+        assert std.sys.Fs.lstat("${app}/backing")?.len == 0u64
+        assert std.sys.Fs.read(src_path)? == src_bytes
+        let back_b = recover_tip(app_b)?
+        back_b.audit()?
+        let .Ok(b_next) = back_b.prepare(back_b.current(), [k2_create(0, "extra", b"extra", [])])? else { fail damaged() }
+        back_b.publish(mut cuts)?
+        let back_b2 = recover_tip(app_b)?
+        assert back_b2.current() == b_next
+        back_b2.audit()?
 
         // Corrupted expected bytes still fail closed via `identical_pack` even with a ctime-only skew.
         let bad_dir = "${dir}/bad"
-        std.sys.Fs.make_dir_all(bad_dir.clone())?
+        std.sys.Fs.make_dir_all(bad_dir)?
         let g_bad = StdGenesis.open(cache, key, 29)?
         g_bad.index.stamp.changed = older_changed
         let bad_raw: Vec<u8> = Vec.with_capacity(g_bad.raw.len())
         bad_raw.push_bytes(g_bad.raw.view_of())
         bad_raw[0] = bad_raw[0] ^ 0xffu8
         let corrupt: bool = try {
-            pin_genesis(bad_dir.clone(), g_bad.index, bad_raw.view_of(), std.os.SyncMode.Ordered)?
+            pin_genesis(bad_dir, g_bad.index, bad_raw.view_of(), std.os.SyncMode.Ordered)?
             false
         } catch {
             DiskFault.Corrupt => true,
             other => fail other,
         }
         assert corrupt && !(std.sys.Fs.exists("${bad_dir}/backing")?)
+
+        // Read-only std-store (`0444` pack inside a `0555` directory) pins cleanly
+        // to an owner-writable private copy in the workspace store.
+        {
+            let ffd = std.os.open(src_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move ffd)
+            std.os.fchmod(ffd.borrow().raw_fd(), 0o444u32)?
+        }
+        if is_posix {
+            let dfd = std.os.open(cache, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o555u32)?
+        }
+        initialize(app_ro, 7, "main", mut cuts)?
+        let s_ro = recover_tip(app_ro)?
+        let g_ro = StdGenesis.open(cache, key, 29)?
+        let .Ok(_) = s_ro.prepare_genesis(move g_ro, [k2_create(0, "main", [3u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        s_ro.publish(mut cuts)?
+        let ro_pin_st = std.sys.Fs.lstat("${app_ro}/backing")?
+        assert ro_pin_st.file_id() != src_st.file_id()
+        assert (ro_pin_st.mode & 0o200u16) != 0u16
+        assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 1u64
+        let back_ro = recover_tip(app_ro)?
+        back_ro.audit()?
+
+        // Upgrade regression: an existing published gen>=1 workspace whose `$dir/backing`
+        // was hard-linked by a pre-fix toolchain detaches onto a private inode on its
+        // next incremental publish, protecting `backing.pack` from subsequent corruption.
+        if is_posix {
+            let dfd = std.os.open(cache, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o755u32)?
+        }
+        {
+            let ffd = std.os.open(src_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+            defer std.os.close_quiet(move ffd)
+            std.os.fchmod(ffd.borrow().raw_fd(), 0o644u32)?
+        }
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str("${dir}/link-probe"))).ok() is .Some(_) {
+            std.sys.Fs.remove("${dir}/link-probe")?
+            std.sys.Fs.remove("${app_ro}/backing")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str("${app_ro}/backing"))?
+            assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 2
+            let upgrade_s = recover_tip(app_ro)?
+            let .Ok(up_tip) = upgrade_s.prepare(upgrade_s.current(), [k2_create(0, "upgraded", b"up", [])])? else { fail damaged() }
+            upgrade_s.publish(mut cuts)?
+            assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat("${app_ro}/backing")?) == 1
+            assert std.sys.Fs.lstat("${app_ro}/backing")?.file_id() != src_st.file_id()
+            {
+                let fd = std.sys.Fs.open("${app_ro}/backing", .ReadWriteNoFollow)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, 0)?
+            }
+            assert std.sys.Fs.read(src_path)? == src_bytes
+            assert recover_tip(app_ro)?.current() == up_tip
+
+            // Checkpoint/compaction detach regression: `swap_checkpoint` on a gen>=1
+            // store with a shared hard-linked `$dir/backing` detaches it cleanly.
+            let app_ckpt = "${dir}/app-ckpt"
+            initialize(app_ckpt, 7, "main", mut cuts)?
+            let s_ck = recover_tip(app_ckpt)?
+            let g_ck = StdGenesis.open(cache, key, 29)?
+            let .Ok(_) = s_ck.prepare_genesis(move g_ck, [k2_create(0, "main", [4u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+            s_ck.publish(mut cuts)?
+            std.sys.Fs.remove("${app_ckpt}/backing")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str("${app_ckpt}/backing"))?
+            assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 2
+            let ck_s = recover_tip(app_ckpt)?
+            swap_checkpoint(mut ck_s, false, mut cuts)?
+            assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat("${app_ckpt}/backing")?) == 1
+            assert std.sys.Fs.lstat("${app_ckpt}/backing")?.file_id() != src_st.file_id()
+            {
+                let fd = std.sys.Fs.open("${app_ckpt}/backing", .ReadWriteNoFollow)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, 0)?
+            }
+            assert std.sys.Fs.read(src_path)? == src_bytes
+        }
     }
 }
 

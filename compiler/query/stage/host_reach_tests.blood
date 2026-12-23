@@ -206,6 +206,9 @@ pub fn std.sys.write_at_non_append_fd(fd: u64) -> u64 needs { std.sys.Fs } {
 pub fn std.sys.set_file_mode(fd: u64) -> u64 needs { std.sys.Fs } {
     provide { std.os.Libc } { std.os.Libc.open_raw(fd) }
 }
+pub fn std.sys.file_link_count(fd: u64) -> u64 needs { std.sys.Fs } {
+    provide { std.os.Libc } { std.os.Libc.open_raw(fd) }
+}
 pub struct std.sys.ReadPipeChild { priv x: u64 }
 pub struct std.sys.PipeChild { priv x: u64 }
 pub struct std.sys.IoChild { priv x: u64 }
@@ -336,7 +339,7 @@ pub layer PureCapFsWrap: Dummy needs { Fs } {
     fn get() -> u64 {
         let _ = std.SharedReadMap.close(std.SharedReadMap { x: 0u64 })
         let _ = std.SharedReadWriteMap.close(std.SharedReadWriteMap { x: 0u64 })
-        std.sys.mmap_shm_rw_fd(0u64) + std.sys.write_at_non_append_fd(0u64) + std.sys.set_file_mode(0u64)
+        std.sys.mmap_shm_rw_fd(0u64) + std.sys.write_at_non_append_fd(0u64) + std.sys.set_file_mode(0u64) + std.sys.file_link_count(0u64)
     }
 }
 pub layer PureCapProcWrap: Dummy needs { Process } {
@@ -1056,6 +1059,7 @@ pub fn ok_noop() -> u64 { 0u64 }
                 "std.sys.mmap_shm_rw_fd",
                 "std.sys.write_at_non_append_fd",
                 "std.sys.set_file_mode",
+                "std.sys.file_link_count",
                 "std.SharedReadMap.close",
                 "std.SharedReadWriteMap.close",
                 "std.sys.spawn_io",

@@ -70,9 +70,9 @@ priv fn std_slots_has_vacancy(slots: [u8]) -> bool {
 }
 
 /// Whether `a` and `b` agree on the content- and identity-bearing `Stat` fields,
-/// ignoring `changed` (`ctime`) so POSIX `link(2)`/`unlink(2)` on a hard-linked
-/// pack does not look like a swap or corruption. Callers still verify bytes
-/// separately (for example through [[identical_pack]]).
+/// ignoring `changed` (`ctime`) so an external `link(2)`/`unlink(2)` or other
+/// ctime-only drift does not look like a swap or corruption. Callers still
+/// verify bytes separately (for example through [[identical_pack]]).
 pub fn same_stat_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.kind == b.kind && a.len == b.len && a.modified == b.modified &&
         a.inode == b.inode && a.inode_hi == b.inode_hi && a.mode == b.mode && a.dev == b.dev
@@ -542,32 +542,36 @@ pub fn Session.verify_backing_genesis_table(mut s: Session, key: blood_core.Cont
     true
 }
 
-/// Under the owner's exclusive lock, after the exact anchor recheck. A
-/// race with atomic cache replacement (a new inode) or an unsupported link
-/// falls back to persisting our already verified single buffer `raw`, never a
-/// second path read. The stamp only says which inode the link reached; the
-/// bytes decide what it holds. A pin that does not read back as the verified
-/// buffer (a dishonest link, the cache rewritten in place) is damage and
-/// fails closed in every `SyncMode`, and no failure leaves `$dir/backing`
-/// behind for a later audit to mount. The fallback writes the one verified
-/// buffer through [[replace_durable]].
+/// Under the owner's exclusive lock, after the exact anchor recheck. Stages a
+/// private-inode copy (CoW clone/reflink where supported, never a hard link to
+/// the shared `std-store` or cache pack) through [[stage_private_pack_copy]],
+/// falling back on concurrent replacement, missing path, zero-inode stamp, or
+/// copy failure to persisting our already verified single buffer `raw` through
+/// [[replace_durable]], never a second path read. The bytes decide what the
+/// landed pin holds: a pin that does not read back as the verified buffer is
+/// damage and fails closed in every `SyncMode`, and no failure leaves
+/// `$dir/backing` behind for a later audit to mount.
 fn pin_genesis(dir: str, g: StdIndex, raw: [u8], mode: std.os.SyncMode) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let pin = "$dir/backing"
     discard_backing(dir)?
-    errdefer { let _ = try discard_backing(dir) }
-    let pinned_by_link = false
-    if g.path != "" && g.stamp.kind is .File && g.stamp.file_id() is .Some(src_id) {
-        let linked: Option<()> = try std.sys.Fs.link_os(std.path.OsPath.from_str(g.path), std.path.OsPath.from_str(pin))
-        if linked is .Some(_) && (try std.sys.Fs.lstat(pin)).ok() is .Some(pin_st) &&
-            pin_st.kind is .File && pin_st.file_id() == .Some(src_id) && same_stat_stamp(pin_st, g.stamp) {
+    errdefer { discard_backing(dir) ?? () }
+    let pinned_by_copy = false
+    if g.path != "" && g.stamp.kind is .File && g.stamp.len == raw.len && g.stamp.file_id() is .Some(_) {
+        let staged_tmp: Option<str> = try {
+            .Some(stage_private_pack_copy(g.path, pin, g.stamp, mode)?)
+        } catch {
+            DiskFault.Superseded | DiskFault.Corrupt | DiskFault.Unavailable | DiskFault.Limit => .None
+            std.sys.IoError { .. } => .None
+            err => fail err
+        }
+        if staged_tmp is .Some(tmp) {
+            commit_staged_pack(tmp, pin)?
             if !identical_pack(pin, raw)? { fail DiskFault.Corrupt }
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-            pinned_by_link = true
-        } else {
-            discard_backing(dir)?
+            pinned_by_copy = true
         }
     }
-    if !pinned_by_link {
+    if !pinned_by_copy {
         let quiet = Cuts { mode: mode }
         replace_durable(pin, raw, mut quiet)?
         if !identical_pack(pin, raw)? { fail DiskFault.Corrupt }

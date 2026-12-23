@@ -2433,7 +2433,7 @@ priv fn proof_parent_rewrite(cache: Cache, request: QueryRequest) -> bool {
 /// blocks. A new base has no predecessor and relocates every live answer.
 fn plan_writer(cache: Cache, request: QueryRequest, borrow_layer: bool) -> Writer fails { CacheFault } {
     // A borrowed foreign image lives in another cache directory: fold above its
-    // pinned std prefix (hard-linking std packs) or mount its immutable base
+    // pinned std prefix (cloning/copying private std packs) or mount its immutable base
     // read-only via `base.ref` with a local delta tail (`borrow_layer`); fall back
     // to a standalone base only when neither is admissible.
     let rewrite = proof_parent_rewrite(cache, request)
@@ -3211,6 +3211,10 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     }
     if cache.image is .Some(old) && can_reseal(cache, request, wave, moved.view_of(), old, live_shared) {
         verify_ordinals(cache.pack_dir, old, cache.ordinals.flushed_len, cache.ordinals.digest)?
+        if has_shared_std_packs(request.cache_dir) {
+            cache_unmap_idle(mut cache)
+            detach_shared_std_packs(request.cache_dir)?
+        }
         let seal = publish_seal(cache, old, request, current, wave, .None)?
         cache.image = .Some(old)
         cache.opened = .Some(seal)
@@ -3283,6 +3287,7 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     w.close_frozen()
     memo_maps_close(mut cache.maps)
     cache.ordinals.close()
+    detach_shared_std_packs(request.cache_dir)?
     let (borrowed, next_borrow_dir): (Option<BorrowedBase>, str) = if w.kind is .Fold && cache.foreign && prefix is .None {
         let (target_dir, ref_dir) = borrow_plan ?? fail CacheFault.Invariant
         let old = cache.image ?? fail CacheFault.Invariant

@@ -335,8 +335,8 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
     let mounted = false
     let pinned_raw: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = .None
     if prior is .Some(old) && old.fence.generation.value == 0 {
-        // A declining host (no cache dir, cross-device pack root, no hard
-        // links, or a page over the shared page limit) answers `.None` and
+        // A declining host (no cache dir, read-only cache, concurrent cache
+        // swap, or a page over the shared page limit) answers `.None` and
         // keeps the full local WAL. A pack this store cannot verify is damage:
         // it fails the publish closed.
         if store.pages.std_prefix is .Some(g) {
@@ -352,6 +352,8 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
         // Nothing at genesis owns a pack: a failed or crashed pin must not
         // leave one for a later audit to mount.
         if !mounted && skip == 0 { discard_backing(dir)? }
+    } else if prior is .Some(old) && old.fence.generation.value > 0 {
+        detach_shared_backing(dir, cuts.mode)?
     }
     let excluded: Vec<blood_core.ContentDigest> = []
     let batch = if !mounted && skip == 0 { publication(store, prior, history_len, extent, journal)? }
@@ -368,6 +370,28 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
         .None => Option<PinnedBacking>.None
     }
     (anchor, frame, pinned)
+}
+
+/// Enforce the single-link workspace isolation invariant on `$dir/backing`
+/// under the exclusive owner lock, dropping stale `backing.idx` after detaching
+/// so the next open re-indexes against the new inode. Transient I/O or
+/// concurrent-swap failures defer detachment to the next publish so an
+/// otherwise valid incremental publish is not aborted; byte-mismatch corruption
+/// still fails closed.
+priv fn detach_shared_backing(dir: str, mode: std.os.SyncMode) needs { std.sys.Fs } fails { DiskFault } {
+    let detached: bool = try {
+        detach_shared_pack_if_linked("$dir/backing", mode)?
+    } catch {
+        DiskFault.Superseded | DiskFault.Unavailable | DiskFault.Limit => false
+        std.sys.IoError { .. } => false
+        err => fail err
+    }
+    if detached {
+        let idx = backing_index_path(dir)
+        if (try std.sys.Fs.lstat(idx)).ok() is .Some(_) {
+            std.sys.Fs.remove(idx) ?? ()
+        }
+    }
 }
 
 priv fn retire(dir: str, format: u64, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, DiskFault } {
@@ -396,12 +420,13 @@ priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: An
     stage_durable_part(wal_path, header, mut cuts)?
     // Keep `$dir/backing` pinned across `gen > 0` checkpoints (D8):
     // `live.audit` mounts it into `Forest.backing` so pinned `std-store`
-    // bytes stay out of `objects.<inc>` and are never duplicated per
-    // worktree. Only a checkpoint out of generation zero owns no pin:
-    // any `$dir/backing` at genesis is a crashed first publish's
-    // leftover, dropped here before HEAD moves past generation zero and
-    // it would look owned to the next mount.
-    if at_genesis { discard_backing(dir)? }
+    // bytes stay out of `objects.<inc>` across checkpoints. Only a
+    // checkpoint out of generation zero owns no pin: any `$dir/backing`
+    // at genesis is a crashed first publish's leftover, dropped here
+    // before HEAD moves past generation zero and it would look owned to
+    // the next mount. Past genesis, enforce single-link isolation on
+    // `$dir/backing` under the exclusive owner lock.
+    if at_genesis { discard_backing(dir)? } else { detach_shared_backing(dir, cuts.mode)? }
     // Persist the new names AND settle any preceding lost-ack rename
     // before collecting leftovers from an interrupted retirement.
     sync_directory(dir, mut cuts)?

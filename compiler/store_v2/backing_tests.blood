@@ -133,15 +133,18 @@ test "a pinned library publish reads through backing on reopen and refuses witho
 enum Tamper {
     /// Refuse every truncating open.
     Truncation,
-    /// Link a pin one byte short of the pack.
-    ShortLink,
+    /// Copy a pin one byte short of the pack.
+    ShortCopy,
+    /// Dishonestly hard-link instead of copying a private inode.
+    AliasedCopy,
+    /// Simulate concurrent replacement of `backing.pack` during staging (source stamp drift).
+    SourceDriftDuringCopy,
     /// Return one byte short from every sized read.
     ShortReads,
-    /// Report every `.../backing` entry as a symlink, as `linkat` makes of a
-    /// linked symlink, while its bytes still match.
+    /// Report every `.../backing` entry as a symlink while its bytes still match.
     LinkedSymlink,
-    /// Link honestly, then rewrite the shared inode in place: the same length
-    /// and stamp, one framing byte flipped.
+    /// Stage and rename honestly, then rewrite the landed pin in place: the
+    /// same length and stamp, one framing byte flipped.
     InPlaceRewrite,
     /// Refuse every directory flush while `/app/backing` stands.
     PinnedSync,
@@ -154,7 +157,11 @@ priv shareable service PinTamper { fn mode() -> Tamper; }
 
 priv layer ForbidTruncate: PinTamper { fn mode() -> Tamper { .Truncation } }
 
-priv layer DamagedPinLink: PinTamper { fn mode() -> Tamper { .ShortLink } }
+priv layer DamagedPinCopy: PinTamper { fn mode() -> Tamper { .ShortCopy } }
+
+priv layer AliasedPinCopy: PinTamper { fn mode() -> Tamper { .AliasedCopy } }
+
+priv layer SourceDriftPinCopy: PinTamper { fn mode() -> Tamper { .SourceDriftDuringCopy } }
 
 priv layer ShortRead: PinTamper { fn mode() -> Tamper { .ShortReads } }
 
@@ -189,7 +196,18 @@ priv layer TamperedPinFs: std.sys.Fs needs { std.sys.Fs, PinTamper } {
     }
     fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
     fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if PinTamper.mode() is .InPlaceRewrite && to.ends_with("/backing") {
+            // A writer rewrites the landed pin in place after rename: the
+            // length and stamp stay consistent, the first frame does not.
+            let fd = std.sys.Fs.open(to, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            let word = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, 40, 1, mut word)?
+            let _ = std.sys.Fs.write_at(fd, 40, [word.view_of()[0] ^ 0xffu8])?
+        }
+    }
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
     fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
     fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
@@ -219,7 +237,29 @@ priv layer TamperedPinFs: std.sys.Fs needs { std.sys.Fs, PinTamper } {
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
     fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
-    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if PinTamper.mode() is .ShortCopy {
+            // The staged copy is one byte short of the pack.
+            let bytes: Vec<u8> = std.sys.Fs.read(from)?
+            let short = bytes.view_of()[0..bytes.len() - 1].to_vec()
+            std.sys.Fs.write(to, short)?
+            return short.len()
+        }
+        if PinTamper.mode() is .AliasedCopy {
+            // A dishonest copy hard-links the shared inode instead of allocating a private one.
+            let st = std.sys.Fs.lstat(from)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+            return st.len
+        }
+        if PinTamper.mode() is .SourceDriftDuringCopy && from.ends_with("/backing.pack") {
+            let n = std.sys.Fs.copy_file_with(from, to, opts)?
+            // Replace the shared pack atomically with a new inode mid-stage to exercise Superseded decline.
+            let raw = std.sys.Fs.read(from)?
+            std.sys.Fs.write_atomic(from, raw.view_of())?
+            return n
+        }
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         if PinTamper.mode() is .Truncation && how is std.sys.OpenHow.Truncate {
@@ -234,24 +274,7 @@ priv layer TamperedPinFs: std.sys.Fs needs { std.sys.Fs, PinTamper } {
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
     fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
-        if PinTamper.mode() is .ShortLink {
-            // The pin names an inode that is not this pack: one byte short.
-            let bytes: Vec<u8> = std.sys.Fs.read_os(from)?
-            std.sys.Fs.write_os(to, bytes.view_of()[0..bytes.len() - 1].to_vec())?
-            return
-        }
-        std.sys.Fs.link_os(from, to)?
-        if PinTamper.mode() is .InPlaceRewrite {
-            // A writer rewrites the cache inode in place after the link: the
-            // stamp (inode, length, time) is unchanged, the first frame is not.
-            let fd = std.sys.Fs.open_os(to, .ReadWrite)?
-            defer std.sys.close_quiet(move fd)
-            let word = std.bytes.Bytes.new()
-            let _ = std.sys.Fs.read_at(fd, 40, 1, mut word)?
-            let _ = std.sys.Fs.write_at(fd, 40, [word.view_of()[0] ^ 0xffu8])?
-        }
-    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
     fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         if PinTamper.mode() is .PinnedSync && std.sys.Fs.exists("/app/backing")? { fail std.sys.io(std.sys.IoKind.Denied, "/app") }
@@ -342,9 +365,9 @@ test "a shared pack temp never truncates a sibling's file" {
 /// damage, not a host that offers no shared pack. Through the driver's own
 /// `install`, the publish must fail `DiskFault.Corrupt`, remove the pin, and
 /// leave the accepted cursor at genesis.
-test "a pin that fails its post-link check fails the publish closed" {
+test "a pin that fails its post-copy check fails the publish closed" {
     provide { std.sim.SimDisk } {
-        provide { std.sys.SimFs, std.sys.Process.Test, DamagedPinLink } {
+        provide { std.sys.SimFs, std.sys.Process.Test, DamagedPinCopy } {
             provide { TamperedPinFs } {
                 let cuts = Cuts {}
                 initialize("/k2", 7, "main", mut cuts)?
@@ -431,9 +454,10 @@ test "a short read on a cache pack returns false and a torn cache pack is repair
     }
 }
 
-/// A store directory this host cannot link into keeps the local WAL: the pin
-/// answers `false` with no `$dir/backing`, so nothing looks pinned that is not.
-test "a pack that cannot be linked falls back to the local WAL" {
+/// A store directory this host cannot stage a private copy into keeps the local
+/// WAL: the pin answers `false` with no `$dir/backing`, so nothing looks pinned
+/// that is not.
+test "a pack that cannot be staged falls back to the local WAL" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let seal = blood_core.digest("test.seal", b"unlinked")
@@ -444,9 +468,9 @@ test "a pack that cannot be linked falls back to the local WAL" {
     }
 }
 
-/// A pin that is a symlink (`linkat` links the link itself, never its target)
-/// is never taken for the pack, even when the bytes behind it match: the warm
-/// check judges the entry, and a pin that fails it fails the publish closed.
+/// A pin reported as a symlink is never taken for the pack, even when the bytes
+/// behind it match: the warm check judges the entry, and a pin that fails it
+/// fails the publish closed.
 test "a symlinked pin never passes for the pack and fails the pin closed" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test, SymlinkPin } {
@@ -501,10 +525,11 @@ fn mounted_genesis() -> Session needs { std.sys.Fs, std.sys.Process } fails { Di
     s
 }
 
-/// The link reaches the stamped inode, but its bytes are no longer the slabs
-/// this process verified: metadata alone would publish a pack `recover_tip`
-/// cannot read. The bytes decide, so the publish fails closed with no pin.
-test "a genesis pin rewritten in place after its link fails the publish closed" {
+/// The staged copy lands at `$dir/backing`, but its bytes are no longer the
+/// slabs this process verified: metadata alone would publish a pack
+/// `recover_tip` cannot read. The bytes decide, so the publish fails closed
+/// with no pin.
+test "a genesis pin rewritten in place after its staged copy lands fails the publish closed" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test, RewritePin } {
             let s = mounted_genesis()?
@@ -746,8 +771,9 @@ priv fn save_shared_genesis(seed_dir: str, bundle: str, key: blood_core.ContentD
 
 /// Both `pin_backing` and `StdGenesis` address the same `backing.pack` file
 /// under `k2-std/<seal>/` regardless of which writes first, so no duplicate
-/// `<pack-key>.k2` file is created and both pins hard-link the same inode.
-test "pin_backing and StdGenesis share one backing.pack inode under k2-std/<seal>" {
+/// `<pack-key>.k2` file is created, while each workspace's `$dir/backing` gets
+/// its own isolated private inode rather than a hard link.
+test "pin_backing and StdGenesis share one backing.pack under k2-std/<seal> with private workspace inodes" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             for genesis_first in [true, false] {
@@ -790,8 +816,10 @@ test "pin_backing and StdGenesis share one backing.pack inode under k2-std/<seal
                 let .Ok(_) = s.prepare_genesis(move g, [app])? else { fail DiskFault.Corrupt }
                 s.publish(mut cuts)?
                 assert std.sys.Fs.lstat(path)?.file_id() == first_id
-                assert std.sys.Fs.lstat("$pin_store/backing")?.file_id() == first_id
-                assert std.sys.Fs.lstat("$gen_store/backing")?.file_id() == first_id
+                let pin_id = std.sys.Fs.lstat("$pin_store/backing")?.file_id()
+                let gen_id = std.sys.Fs.lstat("$gen_store/backing")?.file_id()
+                assert pin_id is .Some(_) && gen_id is .Some(_)
+                assert pin_id != first_id && gen_id != first_id && pin_id != gen_id
                 assert std.sys.Fs.read("$pin_store/backing")? == raw
                 let back = recover_tip(gen_store)?
                 back.audit()?
@@ -1032,7 +1060,8 @@ test "pin_backing before save_genesis writes Stable and survives ordered_volatil
             assert std.sys.Fs.read(path)? == raw
             assert std.sys.Fs.read("/dur-pin/backing")? == raw
             assert std.sys.Fs.lstat(path)?.file_id() == first_id
-            assert std.sys.Fs.lstat("/dur-pin/backing")?.file_id() == first_id
+            let pin_after = std.sys.Fs.lstat("/dur-pin/backing")?.file_id()
+            assert pin_after is .Some(_) && pin_after != first_id
             let _ = StdGenesis.open(bundle, seal, 29)?
         }
     }
@@ -2894,5 +2923,149 @@ test "try_sync_existing_pack and identical_pack_stat use no-follow opens and rej
         let ps4 = BackingIoProbe.snapshot()
         assert !synced_fifo
         assert ps4.rw_nf_opens == 1u64 && ps4.rw_opens == 0u64 && ps4.syncs == 0u64
+    }
+}
+
+/// A dishonest `copy_file_with` that hard-links the shared inode instead of
+/// staging a private copy is rejected by `stage_private_pack_copy` and fails
+/// the publish closed with no `$dir/backing` or stray temp file left behind.
+test "pin_backing rejects an aliased-inode copy and fails the publish closed" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test, AliasedPinCopy } {
+            provide { TamperedPinFs } {
+                let cuts = Cuts {}
+                initialize("/k2-alias", 7, "main", mut cuts)?
+                let s = recover_tip("/k2-alias")?
+                let seal = blood_core.digest("test.seal", b"aliased")
+                let library = blood_core.DraftId { index: 1 }
+                let shared: Set<blood_core.DraftId> = []
+                let _ = shared.insert(library)
+                let batch: Vec<blood_core.EditOp> = [
+                    k2_create(0, "main", [1u8], [.Local(library)])
+                    k2_create(1, "library", b"body", [])
+                ]
+                let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
+                s.seal_backing_in(seal, .Some("/cache/blood"))
+                let fatal: bool = try {
+                    s.publish(mut cuts)?
+                    false
+                } catch {
+                    DiskFault.Corrupt => true
+                    _ => ?
+                }
+                assert fatal
+                assert !(std.sys.Fs.exists("/k2-alias/backing")?)
+                for entry in std.sys.Fs.list("/k2-alias")? {
+                    assert !entry.name.starts_with(".backing.blood-tmp-")
+                }
+                assert recover_tip("/k2-alias")?.current() == genesis()
+            }
+        }
+    }
+}
+
+/// Concurrent replacement of the shared `backing.pack` during staging returns
+/// `DiskFault.Superseded`, which `pin_backing_bytes` declines cleanly to the
+/// local WAL instead of aborting the publish.
+test "pin_backing declines cleanly to local WAL when shared pack drifts during copy" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test, SourceDriftPinCopy } {
+            provide { TamperedPinFs } {
+                let cuts = Cuts {}
+                initialize("/k2-drift", 7, "main", mut cuts)?
+                let s = recover_tip("/k2-drift")?
+                let seal = blood_core.digest("test.seal", b"drift-decline")
+                let library = blood_core.DraftId { index: 1 }
+                let shared: Set<blood_core.DraftId> = []
+                let _ = shared.insert(library)
+                let batch: Vec<blood_core.EditOp> = [
+                    k2_create(0, "main", [1u8], [.Local(library)])
+                    k2_create(1, "library", b"body", [])
+                ]
+                let .Ok(tip) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
+                s.seal_backing_in(seal, .Some("/cache/blood"))
+                s.publish(mut cuts)?
+                assert !(std.sys.Fs.exists("/k2-drift/backing")?)
+                for entry in std.sys.Fs.list("/k2-drift")? {
+                    assert !entry.name.starts_with(".backing.blood-tmp-")
+                }
+                let back = recover_tip("/k2-drift")?
+                assert back.current() == tip
+                back.audit()?
+            }
+        }
+    }
+}
+
+/// Real `SystemFs` isolation regression for #1842: two workspaces pinning the
+/// same shared `<cache>/k2-std/<seal>/backing.pack` get distinct private inodes
+/// (`stat_nlink == 1` on the shared pack), so corrupting or truncating
+/// workspace A's `backing` in place never changes the shared pack or breaks
+/// workspace B.
+test "real SystemFs pin_backing isolates workspace backing inodes from shared cache and sibling workspaces" {
+    if std.os.target_os() >= 3u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-iso")?
+        defer { std.os.remove_all(root) ?? () }
+        let share = "$root/cache"
+        let ws_a = "$root/ws-a"
+        let ws_b = "$root/ws-b"
+        let cuts = Cuts {}
+        let seal = blood_core.digest("test.seal", b"pin-iso-1842")
+        let shared_pack = backing_pack_path("$share/k2-std/${std.text.to_hex(blood_core.packed(seal))}")
+
+        for dir in [ws_a.clone(), ws_b.clone()] {
+            initialize(dir, 7, "main", mut cuts)?
+            let s = recover_tip(dir)?
+            let library = blood_core.DraftId { index: 1 }
+            let shared: Set<blood_core.DraftId> = []
+            let _ = shared.insert(library)
+            let batch: Vec<blood_core.EditOp> = [
+                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(1, "library", b"body", [])
+            ]
+            let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
+            s.seal_backing_in(seal, .Some(share.clone()))
+            s.publish(mut cuts)?
+        }
+
+        let orig = std.sys.Fs.read(shared_pack)?
+        let st_shared = std.sys.Fs.lstat(shared_pack)?
+        let st_a = std.sys.Fs.lstat("$ws_a/backing")?
+        let st_b = std.sys.Fs.lstat("$ws_b/backing")?
+        assert std.sys.stat_nlink(std.os.lstat(shared_pack)?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat("$ws_a/backing")?) == 1u64
+        assert std.sys.stat_nlink(std.os.lstat("$ws_b/backing")?) == 1u64
+        assert st_a.file_id() != st_shared.file_id()
+        assert st_b.file_id() != st_shared.file_id()
+        assert st_a.file_id() != st_b.file_id()
+
+        // Flip a bit in place and then truncate workspace A's backing file.
+        {
+            let fd = std.sys.Fs.open("$ws_a/backing", .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let byte = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, 40, 1, mut byte)? == 1u64
+            let _ = std.sys.Fs.write_at(fd, 40, [byte.view_of()[0] ^ 0x20u8])?
+        }
+        assert std.sys.Fs.read(shared_pack)? == orig
+        assert std.sys.Fs.read("$ws_b/backing")? == orig
+        {
+            let fd = std.sys.Fs.open("$ws_a/backing", .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 0u64)?
+        }
+        assert std.sys.Fs.lstat("$ws_a/backing")?.len == 0u64
+        assert std.sys.Fs.read(shared_pack)? == orig
+        assert std.sys.Fs.read("$ws_b/backing")? == orig
+
+        // Workspace B still audits and accepts new edits cleanly.
+        let b_sess = recover_tip(ws_b)?
+        b_sess.audit()?
+        let .Ok(next_tip) = b_sess.prepare(b_sess.current(), [k2_create(0, "extra", b"extra", [])])? else { fail damaged() }
+        b_sess.publish(mut cuts)?
+        let b_after = recover_tip(ws_b)?
+        assert b_after.current() == next_tip
+        b_after.audit()?
     }
 }
