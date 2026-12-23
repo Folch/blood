@@ -239,7 +239,7 @@ priv fn eval_if_owned_into(mut ast: Ast, start: NodeId, move input: Value, mut o
     let cur: NodeId = start
     loop {
         match ast.nodes[cur.raw] {
-            Node.If { cond, then, els } if !(ast.flow[cur.raw] is .Product) => {
+            .If { cond, then, els } if !(ast.flow[cur.raw] is .Product) => {
                 let conds: buf<Value> = std.buf.new<Value>()
                 defer { drain_buf_iter(mut conds) }
                 try { eval_into(mut ast, cond, input, mut conds)? } catch {
@@ -290,10 +290,11 @@ priv fn eval_bind_owned_into(
         eval_owned_into(mut ast, body, move input, mut out)?
         return
     }
-    if multiple(ast.flow, expr) || pattern_multiple(ast.flow, pattern) || pattern_count(pattern) > 1 {
+    if multiple(ast.flow, expr) || !(pattern is .Var) {
         eval_limited_drop_owned(mut ast, id, move input, mut out)?
         return
     }
+    let .Var { slot } = pattern else { return }
     let vals: buf<Value> = std.buf.new<Value>()
     defer { drain_buf_iter(mut vals) }
     try { eval_into(mut ast, expr, input, mut vals)? } catch {
@@ -303,19 +304,8 @@ priv fn eval_bind_owned_into(
         drop_value_iter(move input)
         return
     }
-    let held: Option<HeldFault> = .None
-    defer { drop_held_fault(mut held) }
-    let rows = try { pattern_rows(mut ast, pattern, vals.get(0), 0, mut held)? } catch {
-        err => { drop_value_iter(move input); fail err },
-    }
-    defer { drop_pattern_rows(mut rows) }
-    if rows.len() == 0 {
-        drop_value_iter(move input)
-        raise_held(mut ast, mut held)?
-        return
-    }
     let prev = ast.cur
-    let frame = push_frame(mut ast, prev, rows.items.pop(), [])
+    let frame = push_frame(mut ast, prev, single_var_frame_owned(slot, vals.pop()), [])
     defer { pop_frame(mut ast, frame, prev) }
     eval_owned_into(mut ast, body, move input, mut out)?
 }

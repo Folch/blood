@@ -305,6 +305,15 @@ test "computed pattern keys, nested try/label sub-operands and ?// retries prese
         "null",
         true,
     )? == "[20]"
+    assert run_filter(
+        "[path({a:\"x\",b:\"y\"} as {(\"a\",error(\"e\")):\u{24}k} ?// {b:\u{24}k} | .[\u{24}k])]",
+        "{\"x\":1,\"y\":2}",
+        true,
+    )? == "[[\"x\"],[\"y\"]]"
+    assert r2_msg(
+        "path(try ({a:\"x\",b:\"y\"} as {(\"a\",\"b\"):\u{24}k} | .[\u{24}k]) catch empty) | if . == [\"x\"] then error(\"downstream\") else . end",
+        "{\"x\":1,\"y\":2}",
+    ) == "downstream"
 }
 
 test "bad numeric and range key diagnostics match jq 1.8.2 previews and path_value continues past NaN" {

@@ -539,7 +539,7 @@ priv fn eval_if_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf<Val
         let cur: NodeId = stack[last];
         stack.truncate(last);
         match ast.nodes[cur.raw] {
-            Node.If { cond, then, els } if !(ast.flow[cur.raw] is .Product) => {
+            .If { cond, then, els } if !(ast.flow[cur.raw] is .Product) => {
                 let conds: buf<Value> = std.buf.new<Value>();
                 eval_into(mut ast, cond, input, mut conds)?;
                 let i: u64 = conds.len();

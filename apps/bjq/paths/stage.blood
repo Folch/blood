@@ -409,13 +409,6 @@ priv fn paths_call_param_into(
     path_stage_at(mut ast, closure.body, pconts, at, mut prefix, at_path, detached, t_idx)?
 }
 
-priv fn drop_pattern_rows(mut rows: Vec<Vec<Value>>) {
-    while rows.len() > 0 {
-        let r = rows.items.pop()
-        truncate_vec_values_iter(mut r, 0)
-    }
-}
-
 priv fn paths_bind_one(
     mut ast: Ast,
     bind_id: NodeId,
@@ -431,46 +424,58 @@ priv fn paths_bind_one(
         drop_value_iter(move item)
         fail runtime("internal: a bind continuation is not a binding")
     }
-    if pattern is .Var {
-        let vars: Vec<Value> = [move item]
+    if pattern is .Var { slot } {
         let prev = ast.cur
-        let frame = push_frame(mut ast, prev, move vars, [])
+        let frame = push_frame(mut ast, prev, single_var_frame_owned(slot, move item), [])
         defer { pop_frame(mut ast, frame, prev) }
         path_stage_at(mut ast, body, pconts, at, mut prefix, at_path, detached, t_idx)?
         return
     }
     let holder = std.buf.one(move item)
     defer { drain_buf_iter(mut holder) }
-    let parent_env = ast.cur
-    let base = prefix.len()
-    let count = pattern_count(pattern)
-    for i in 0..count {
-        let saved_escaped = ast.path_targets[t_idx].escaped
-        let saved_try_esc = ast.try_escape
-        let failed: Option<Fault> = try {
-            let held: Option<HeldFault> = .None
-            defer { drop_held_fault(mut held) }
-            let rows = pattern_rows(mut ast, pattern, holder.get(0), i, mut held)?
-            defer { drop_pattern_rows(mut rows) }
-            while rows.len() != 0 && !path_target_done(ast, t_idx) {
-                let prev = ast.cur
-                let frame = push_frame(mut ast, parent_env, rows.items.pop(), [])
-                defer { pop_frame(mut ast, frame, prev) }
-                path_stage_at(mut ast, body, pconts, at, mut prefix, at_path, detached, t_idx)?
+    let base_prefix = prefix.len()
+    let taken_prefix = move prefix
+    prefix = []
+    let det_holder = std.buf.new<Value>()
+    if detached.len != 0 { det_holder.push(clone_value(detached[0])) }
+    let op_slot = ast.path_ops.len()
+    ast.path_ops.push(PathOpFrame {
+        id: bind_id,
+        kind: .BindVal,
+        t_idx,
+        pconts: pconts.clone(),
+        at,
+        base_prefix,
+        base_rev: 0,
+        prefix: std.buf.one(move taken_prefix),
+        rev: std.buf.one([]),
+        at_holder: std.buf.one(clone_value(at_path)),
+        det_holder: move det_holder,
+    })
+    let sub_sink = sink_one_stop()
+    let err_opt: Option<Fault> = try {
+        run_pattern_arms(
+            mut ast, bind_id, ast.cur, .PathBind { op_slot, body },
+            no_conts(), 0, .Null, holder.get(0), .Some(1), mut sub_sink,
+        )?
+        .None
+    } catch { err => .Some(err) }
+    let finished = ast.path_ops.items.pop()
+    drain_buf_iter(mut finished.at_holder)
+    drain_buf_iter(mut finished.det_holder)
+    let restored_prefix = std.buf.pop(mut finished.prefix)
+    restored_prefix.truncate(base_prefix)
+    prefix = move restored_prefix
+    if err_opt is .Some(err) {
+        if finished.escaped_try is .Some(esc) {
+            match ast.try_escape {
+                .Some(cur_e) => if esc < cur_e { ast.try_escape = .Some(esc) },
+                .None => ast.try_escape = .Some(esc),
             }
-            if !path_target_done(ast, t_idx) { raise_held(mut ast, mut held)? }
-            .None
-        } catch {
-            err => .Some(err),
         }
-        let .Some(err) = failed else { return }
-        prefix.truncate(base)
-        retry_pattern(mut ast, err, i, count)?
-        ast.path_targets[t_idx].escaped = saved_escaped
-        ast.try_escape = saved_try_esc
+        fail err
     }
 }
-
 /// `EXPR as PATTERN | BODY` as a path: the body is the path (the binding passes its input
 /// through), and every value EXPR makes opens the frame the body is walked in, so a dynamic key
 /// in the body sees the variable. `(.a as $x | .b) = "b"` is jq's own example.

@@ -629,10 +629,14 @@ test "map_values takes the first output of its filter and never evaluates past i
     ])?
     provide { std.sys.MemFs, std.sys.Stdio.Capture, StdioTestHost } {
         let (rc, out, err) = cli_stdio_text("7\n8\n9\n", ["-cn", "[[1,2]|map_values(repeat(.,input)),[inputs]]"])?
-        assert rc == 0u8 && out == "[[1,2],[7,8,9]]\n" && err == ""
+        assert rc == 0 && out == "[[1,2],[7,8,9]]\n" && err == ""
         let (prc, pout, perr) = cli_stdio_text("\"a\"\n\"b\"\n", ["-cn", "[first({a:1,b:2} as {(\"a\",\"b\"):$$x,(input):$$y} | [$$x,$$y]),[inputs]]"])?
-        assert prc == 0u8 && pout == "[[1,1],[\"b\"]]\n" && perr == ""
+        assert prc == 0 && pout == "[[1,1],[\"b\"]]\n" && perr == ""
         let (krc, kout, kerr) = cli_stdio_text("\"a\"\n\"b\"\n", ["-cn", "[first({a:1,b:2} as {(input,input):$$x} | $$x),[inputs]]"])?
-        assert krc == 0u8 && kout == "[1,[\"b\"]]\n" && kerr == ""
+        assert krc == 0 && kout == "[1,[\"b\"]]\n" && kerr == ""
+        let (frc, fout, ferr) = cli_stdio_text("\"a\"\n\"b\"\n", ["-cn", "[first(foreach {a:1,b:2} as {(\"a\",\"b\"):$$x,(input):$$y} (null; [$$x,$$y])),[inputs]]"])?
+        assert frc == 0 && fout == "[[1,1],[\"b\"]]\n" && ferr == ""
+        let (path_rc, path_out, path_err) = cli_stdio_text("\"a\"\n\"b\"\n", ["-cn", "[first(path(. as {(\"a\",\"b\"):$$x,(input):$$y} | .) | 1),[inputs]]"])?
+        assert path_rc == 0 && path_out == "[1,[\"b\"]]\n" && path_err == ""
     }
 }

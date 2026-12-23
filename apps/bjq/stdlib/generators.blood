@@ -439,11 +439,11 @@ priv fn repeat_limited(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    let count: u64 = 0u64
+    let count: u64 = 0
     loop {
         if sink_reached(sink, stop) { return }
         if count >= MAX_LOOP_STEPS { fail runtime("repeat ran too long") }
-        count = count + 1u64
+        count += 1
         eval_stage_limited(mut ast, expr, conts, at, v, stop, mut sink)?
     }
 }

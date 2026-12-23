@@ -567,7 +567,13 @@ priv fn path_del(move v: Value, steps: [PathStep], at: u64) -> Value fails { Fau
 }
 
 @derive(Copy)
-priv enum StepOrder { Less, Equal, Greater, NaNTie }
+priv enum StepOrder {
+    Less,
+    Equal,
+    Greater,
+    /// NaN ties stop comparison immediately; `sorted_paths`'s stable sort keeps deterministic input order.
+    NaNTie,
+}
 
 /// jq's order on two path steps: the order of the values they are written as. Two NaNs stop
 /// comparison immediately (matching jq's `jv_cmp`) so later steps do not reorder NaN paths.
@@ -587,10 +593,10 @@ priv fn step_order(a: PathStep, b: PathStep) -> StepOrder {
     if a is .NaN && b is .NaN { return .NaNTie }
     let va = path_step_value(a)
     let vb = path_step_value(b)
-    let ord = match value_cmp_at(va, vb, 0, .Relation) {
-        .Equal => StepOrder.Equal,
-        .Greater => StepOrder.Greater,
-        .Less => if value_cmp_at(vb, va, 0, .Relation) is .Less { StepOrder.NaNTie } else { StepOrder.Less },
+    let ord: StepOrder = match value_cmp_at(va, vb, 0, .Relation) {
+        .Equal => .Equal,
+        .Greater => .Greater,
+        .Less => if value_cmp_at(vb, va, 0, .Relation) is .Less { .NaNTie } else { .Less },
     }
     drop_value_iter(move va)
     drop_value_iter(move vb)
@@ -605,7 +611,12 @@ priv fn step_eq(a: PathStep, b: PathStep) -> bool {
         if at != other { return false }
         if spelling is .None && other_spelling is .None { return true }
     }
-    value_eq(path_step_value(a), path_step_value(b))
+    let va = path_step_value(a)
+    let vb = path_step_value(b)
+    let eq = value_eq(va, vb)
+    drop_value_iter(move va)
+    drop_value_iter(move vb)
+    eq
 }
 
 /// How many leading steps two paths share.

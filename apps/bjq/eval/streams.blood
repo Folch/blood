@@ -130,211 +130,11 @@ priv fn run_bind_limited(
     if failed is .Some(err) { fail err }
 }
 
-priv enum PatternTask {
-    Match { pat: Pattern, val: Value },
-    ArrayRest { next: u64, parts: Vec<Pattern>, parent: Value },
-    ObjRest { next: u64, fields: Vec<PatField>, parent: Value },
-}
-
-priv struct PatKeyFrame {
-    priv parent: Value,
-    priv pat: Pattern,
-    priv tasks: Vec<PatternTask>,
-    priv row: Vec<Option<Value>>,
-    priv width: u64,
-    priv overwrite: bool,
-    priv bind_cont: Cont,
-    priv body: NodeId,
-    priv input: Value,
-}
-
-priv fn clone_pattern_tasks(tasks: Vec<PatternTask>) -> Vec<PatternTask> {
-    let out: Vec<PatternTask> = Vec.with_capacity(tasks.len())
-    for i in 0..tasks.len() {
-        out.push(match tasks[i] {
-            .Match { pat, val } => .Match { pat: pat.clone(), val: clone_value(val) },
-            .ArrayRest { next, parts, parent } => .ArrayRest { next, parts: parts.clone(), parent: clone_value(parent) },
-            .ObjRest { next, fields, parent } => .ObjRest { next, fields: fields.clone(), parent: clone_value(parent) },
-        })
-    }
-    move out
-}
-
-priv fn drop_pattern_tasks(mut tasks: Vec<PatternTask>) {
-    while tasks.len() > 0 {
-        match tasks.items.pop() {
-            .Match { val, .. } => drop_value_iter(move val),
-            .ArrayRest { parent, .. } => drop_value_iter(move parent),
-            .ObjRest { parent, .. } => drop_value_iter(move parent),
-        }
-    }
-}
-
-priv fn pop_pat_key_frame(mut ast: Ast, slot: u64) {
-    while ast.pat_keys.len() > slot {
-        let frame = ast.pat_keys.items.pop()
-        drop_value_iter(move frame.parent)
-        drop_pattern_tasks(mut frame.tasks)
-        drop_opt_row(mut frame.row)
-        drop_value_iter(move frame.input)
-    }
-}
-
-priv fn run_pat_key_limited(
-    mut ast: Ast,
-    slot: u64,
-    move key: Value,
-    conts: Vec<Cont>,
-    at: u64,
-    stop: Option<u64>,
-    mut sink: EvalSink,
-) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    let got = std.buf.new<Value>()
-    defer { drain_buf_iter(mut got) }
-    try { dyn_index_into(ast.pat_keys[slot].parent, key, false, mut got)? } catch {
-        err => { drop_value_iter(move key); fail err },
-    }
-    drop_value_iter(move key)
-    let next_tasks = clone_pattern_tasks(ast.pat_keys[slot].tasks)
-    next_tasks.push(.Match { pat: ast.pat_keys[slot].pat.clone(), val: got.pop() })
-    let next_row = clone_opt_row(ast.pat_keys[slot].row)
-    let width = ast.pat_keys[slot].width
-    let overwrite = ast.pat_keys[slot].overwrite
-    let bind_cont = ast.pat_keys[slot].bind_cont
-    let body = ast.pat_keys[slot].body
-    let input = clone_value(ast.pat_keys[slot].input)
-    try {
-        stream_pattern_tasks(
-            mut ast, move next_tasks, move next_row, width, overwrite,
-            bind_cont, body, conts, at, input, stop, mut sink,
-        )?
-    } catch {
-        err => { drop_value_iter(move input); fail err },
-    }
-    drop_value_iter(move input)
-}
-
-/// Streams a destructuring pattern depth-first into `body`: array elements run right-to-left,
-/// object fields run left-to-right, and each computed key streams through `ContKind.PatternKey`
-/// into the remaining tasks and `body`, so a cutoff stops before later keys or inputs run.
-priv fn stream_pattern_tasks(
-    mut ast: Ast,
-    move tasks: Vec<PatternTask>,
-    move row: Vec<Option<Value>>,
-    width: u64,
-    overwrite: bool,
-    cont: Cont,
-    body: NodeId,
-    conts: Vec<Cont>,
-    at: u64,
-    input: Value,
-    stop: Option<u64>,
-    mut sink: EvalSink,
-) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    defer {
-        drop_pattern_tasks(mut tasks)
-        drop_opt_row(mut row)
-    }
-    loop {
-        if sink_reached(sink, stop) { return }
-        if tasks.len() == 0 {
-            let vars = finish_opt_row(std.mem.replace(mut row, []), width)
-            let prev = ast.cur
-            let frame = push_frame(mut ast, cont.env, move vars, [])
-            defer { pop_frame(mut ast, frame, prev) }
-            eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
-            return
-        }
-        let task = tasks.items.pop()
-        match move task {
-            .Match { pat, val } => match pat {
-                .Var { slot } => {
-                    bind_cell(mut row, slot, val, overwrite)
-                    drop_value_iter(move val)
-                },
-                .Array { parts } => if parts.len() == 0 {
-                    drop_value_iter(move val)
-                } else {
-                    tasks.push(.ArrayRest { next: parts.len(), parts: move parts, parent: move val })
-                },
-                .Object { fields } => if fields.len() == 0 {
-                    drop_value_iter(move val)
-                } else {
-                    tasks.push(.ObjRest { next: 0, fields: move fields, parent: move val })
-                },
-                .Choice { .. } => {
-                    drop_value_iter(move val)
-                    fail runtime("a pattern alternative must be outermost")
-                },
-            },
-            .ArrayRest { next, parts, parent } => {
-                let idx = next - 1
-                let got = std.buf.new<Value>()
-                defer { drain_buf_iter(mut got) }
-                try { index_into(parent, idx.to_i64(), false, mut got)? } catch {
-                    err => { drop_value_iter(move parent); fail err },
-                }
-                let child_pat = parts[idx].clone()
-                if idx > 0 {
-                    tasks.push(.ArrayRest { next: idx, parts: move parts, parent: move parent })
-                } else {
-                    drop_value_iter(move parent)
-                }
-                tasks.push(.Match { pat: move child_pat, val: got.pop() })
-            },
-            .ObjRest { next, fields, parent } => match fields[next].key {
-                .Name { text } => {
-                    let got = std.buf.new<Value>()
-                    defer { drain_buf_iter(mut got) }
-                    try { field_into(parent, text, false, mut got)? } catch {
-                        err => { drop_value_iter(move parent); fail err },
-                    }
-                    let child_pat = fields[next].pat.clone()
-                    if next + 1 < fields.len() {
-                        tasks.push(.ObjRest { next: next + 1, fields: move fields, parent: move parent })
-                    } else {
-                        drop_value_iter(move parent)
-                    }
-                    tasks.push(.Match { pat: move child_pat, val: got.pop() })
-                },
-                .Expr { node } => {
-                    let child_pat = fields[next].pat.clone()
-                    let key_parent = clone_value(parent)
-                    if next + 1 < fields.len() {
-                        tasks.push(.ObjRest { next: next + 1, fields: move fields, parent: clone_value(parent) })
-                    }
-                    let slot = ast.pat_keys.len()
-                    ast.pat_keys.push(PatKeyFrame {
-                        parent: move parent,
-                        pat: move child_pat,
-                        tasks: std.mem.replace(mut tasks, []),
-                        row: std.mem.replace(mut row, []),
-                        width,
-                        overwrite,
-                        bind_cont: cont,
-                        body,
-                        input: clone_value(input),
-                    })
-                    defer { pop_pat_key_frame(mut ast, slot) }
-                    let key_conts = conts_prefix(Cont { id: node, env: cont.env, kind: .PatternKey { slot } }, conts, at)
-                    try {
-                        eval_stage_limited(mut ast, node, key_conts, 0, key_parent, stop, mut sink)?
-                    } catch {
-                        err => { drop_value_iter(move key_parent); fail err },
-                    }
-                    drop_value_iter(move key_parent)
-                    return
-                },
-            },
-        }
-    }
-}
-
 priv fn run_bind_body_limited(
     mut ast: Ast, cont: Cont, pattern: Pattern, body: NodeId, conts: Vec<Cont>, at: u64,
     input: Value, item: Value, stop: Option<u64>, mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    if pattern is Pattern.Var { slot } {
+    if pattern is .Var { slot } {
         if sink_reached(sink, stop) { return }
         let prev = ast.cur
         let frame = push_frame(mut ast, cont.env, single_var_frame(slot, item), [])
@@ -342,33 +142,11 @@ priv fn run_bind_body_limited(
         eval_stage_limited(mut ast, body, conts, at, input, stop, mut sink)?
         return
     }
-    let count = pattern_count(pattern)
-    let (width, overwrite) = match pattern {
-        .Choice { width, .. } => (width, true),
-        _ => (0u64, false),
-    }
-    for i in 0..count {
-        // `?//` retries even if the *body* raised the fault. Values it
-        // already emitted remain in the sink. An empty result is success.
-        let arm = match pattern {
-            .Choice { arms, .. } => arms[i].clone(),
-            _ => pattern.clone(),
-        }
-        let saved_try_esc = ast.try_escape
-        let failed: Option<Fault> = try {
-            let tasks: Vec<PatternTask> = [.Match { pat: move arm, val: clone_value(item) }]
-            stream_pattern_tasks(
-                mut ast, move tasks, [], width, overwrite,
-                cont, body, conts, at, input, stop, mut sink,
-            )?
-            .None
-        } catch { err => .Some(err) }
-        let .Some(err) = failed else { return }
-        retry_pattern(mut ast, err, i, count)?
-        ast.try_escape = saved_try_esc
-    }
+    run_pattern_arms(
+        mut ast, cont.id, cont.env, .Bind { body },
+        conts, at, input, item, stop, mut sink,
+    )?
 }
-
 /// `foreach EXPR as PATTERN (INIT; UPDATE; EXTRACT)` streamed: each init value starts one pass,
 /// the source runs through a `Foreach` continuation, and every extracted value goes on to this
 /// stage's tail. A fault keeps every value the earlier items already made.
@@ -439,32 +217,24 @@ priv fn run_foreach_limited(
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
     match ast.nodes[cont.id.raw] {
-        Node.Foreach { pattern, update, extract, .. } => {
-            let vars: Vec<Value> = if pattern is .Var { slot } && slot == 0 {
-                [move item]
-            } else {
-                let bound: Vec<Value> = Vec.new()
-                try { bind_pattern(mut ast, pattern, item, mut bound)? } catch {
-                    err => { drop_value_iter(move item); fail err },
-                }
-                drop_value_iter(move item)
-                move bound
-            }
-            let prev: u64 = ast.cur
-            let frame: u64 = push_frame(mut ast, cont.env, vars, Vec.new())
-            let failed: Option<Fault> = try {
+        .Foreach { pattern, update, extract, .. } => {
+            if pattern is .Var { slot } {
+                let prev = ast.cur
+                let frame = push_frame(mut ast, cont.env, single_var_frame_owned(slot, move item), [])
+                defer { pop_frame(mut ast, frame, prev) }
                 run_fold_value(mut ast, fold, update, extract, conts, at, stop, mut sink)?
-                Option.None
-            } catch {
-                Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+                return
             }
-            pop_frame(mut ast, frame, prev)
-            if failed is Option.Some(err) { fail err }
+            let holder = std.buf.one(move item)
+            defer { drain_buf_iter(mut holder) }
+            run_pattern_arms(
+                mut ast, cont.id, cont.env, .Foreach { fold, update, extract },
+                conts, at, .Null, holder.get(0), stop, mut sink,
+            )?
         },
         _ => fail runtime("internal: a foreach continuation is not a foreach"),
     }
 }
-
 /// Measures `updates` when a step reached `MAX_TREE_DEPTH` so `ast.max_depth_ub` stays a tight
 /// sound bound over both `updates` and every live external value (`ext_ub`).
 priv fn measure_fold_updates_ub(mut ast: Ast, ext_ub: u64, mut updates: buf<Value>) -> u64 fails { Fault } {
@@ -500,7 +270,12 @@ priv fn fold_updates(
     let updates: buf<Value> = Fold.take_scratch(mut ast.folds[fold])
     let held = eval_owned_held(mut ast, update, move value, mut updates)
     defer { drop_held_fault(mut held) }
-    let updates_ub: u64 = measure_fold_updates_ub(mut ast, ext_ub, mut updates)?
+    let updates_ub: u64 = try { measure_fold_updates_ub(mut ast, ext_ub, mut updates)? } catch {
+        err => {
+            Fold.put_value(mut ast.folds[fold], .Null)
+            fail err
+        },
+    }
     (move updates, ext_ub, updates_ub, std.mem.replace(mut held, .None))
 }
 
@@ -517,8 +292,11 @@ priv fn run_fold_value(
     let sink_before: u64 = if sink.mode is .Collect { sink.items.len() } else { 0 }
     let (updates, ext_ub, updates_ub, held) = fold_updates(mut ast, fold, update)?
     defer { drop_held_fault(mut held) }
+    let extract_err: Option<Fault> = .None
+    let last_u: Option<u64> = .None
     for u in 0..updates.len() {
         if sink_reached(sink, stop) { break }
+        last_u = .Some(u)
         try {
             match extract {
                 Option.Some(node) => if !ast.effects && !multiple(ast.flow, node) && at >= conts.len() && stop is .None && sink.mode is .Collect {
@@ -529,37 +307,45 @@ priv fn run_fold_value(
                 Option.None => eval_pipe_limited(mut ast, conts, at, updates.get(u), stop, mut sink)?,
             }
         } catch {
-            err => { drain_buf_iter(mut updates); fail err },
+            err => { extract_err = .Some(err); break },
         }
-    }
-    if held is .Some(_) && !sink_reached(sink, stop) {
-        drain_buf_iter(mut updates)
-        raise_held(mut ast, mut held)?
     }
     let post_ub: u64 = ast.max_depth_ub
     let next_ext_ub: u64 = if at < conts.len() {
         post_ub
     } else if sink.mode is .Collect && post_ub > ext_ub {
-        let saw_deep = false
-        for k in sink_before..sink.items.len() {
-            if has_depth_at_least(sink.items.get(k), FAST_WALK_DEPTH) {
-                saw_deep = true
-                break
-            }
+        let saw_deep = for k in sink_before..sink.items.len() {
+            if has_depth_at_least(sink.items.get(k), FAST_WALK_DEPTH) { break true }
+        } else {
+            false
         }
         if saw_deep { post_ub } else { ext_ub }
     } else {
         ext_ub
     }
-    // The carried state is the update's last value, null when it made none.
-    let next = if updates.len() > 0u64 { updates.pop() } else { Value.Null }
-    while updates.len() > 0u64 { drop_value_iter(updates.pop()) }
+    // The carried state is the update's last value (or the value whose extract faulted, so `?//`
+    // retries see the updated accumulator), null when the update made none.
+    let next: Value = if extract_err is .Some(_) {
+        match last_u {
+            .Some(idx) => {
+                while updates.len() > idx + 1 { drop_value_iter(updates.pop()) }
+                updates.pop()
+            },
+            .None => .Null,
+        }
+    } else if updates.len() > 0 {
+        updates.pop()
+    } else {
+        .Null
+    }
+    while updates.len() > 0 { drop_value_iter(updates.pop()) }
     ast.folds[fold].acc_ub = updates_ub
     Fold.put_scratch(mut ast.folds[fold], move updates)
     Fold.put_value(mut ast.folds[fold], move next)
     ast.max_depth_ub = next_ext_ub
+    if extract_err is .Some(err) { fail err }
+    if held is .Some(_) && !sink_reached(sink, stop) { raise_held(mut ast, mut held)? }
 }
-
 /// Runs one continuation slot in its own lexical frame, restoring the caller's frame on every
 /// path — a callee's frame must never leak into the tail that runs after it.
 priv fn run_cont_limited(

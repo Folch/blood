@@ -688,7 +688,7 @@ priv fn eval_pipe_owned_limited(
             },
             ContKind.PatternKey { slot } => {
                 defer { ast.cur = prev }
-                run_pat_key_limited(mut ast, slot, move cur, conts, cur_at + 1u64, stop, mut sink)?
+                run_pat_key_limited(mut ast, slot, move cur, conts, cur_at + 1, stop, mut sink)?
                 return
             },
             ContKind.Step => {
