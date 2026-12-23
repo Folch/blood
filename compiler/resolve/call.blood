@@ -265,7 +265,7 @@ priv fn expr_call_path(mut c: Ctx, scope: Scope, id: std.meta.Expr, span: blood.
     // `dbg(x)` (pain #3): a binder named `dbg` is a closure call above, and a name the file binds
     // to a definition of its own (`fn dbg`, an import) wins below; only the bare, unbound name
     // desugars to `std.dbg(x, std.dbg_site())`, which shows and returns `x` without a clone.
-    if cname == "dbg" && tw.len() == 0 && call_args_len(args) == 1 && !dbg_shadowed(mut c, scope, span) {
+    if cname == "dbg" && tw.len() == 0 && !dbg_shadowed(mut c, scope, span) {
         return dbg_node(mut c, scope, ExprSite { id, at: span }, args)?
     }
     let m = lookup_one_mut(mut c, Scope {}, cname, span, LookupSite.Item, LookupHint.Suggest)?
@@ -308,6 +308,18 @@ priv fn call_meaning(mut c: Ctx, scope: Scope, site: ExprSite, ref_at: blood.Tex
 /// `std.dbg`'s `move x` instead of silently dropping the `mut`.
 /// A name that binds `dbg` itself shadows the desugar: see [[dbg_shadowed]].
 priv fn dbg_node(mut c: Ctx, scope: Scope, site: ExprSite, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let argc = call_args_len(args)
+    if argc != 1 {
+        fail blood.Rejected { diags: [blood.Diag {
+            code: .ArgumentArityMismatch,
+            site: span_site(site.at),
+            args: [
+                .Num { n: 1 },
+                .Num { n: argc },
+                .Word { text: "`dbg(expr)` takes one expression" },
+            ],
+        }] }
+    }
     let passed = expr_args(mut c, scope, args)?
     if passed.len() != 1 { fail gap(site.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
     let dbg_h = std_binding(c, "dbg") ?? fail unbound(site.at, "std.dbg")
@@ -328,12 +340,12 @@ priv fn dbg_node(mut c: Ctx, scope: Scope, site: ExprSite, args: CallArgs) -> st
 
 /// Whether a name binds `dbg` itself, so the `dbg(..)` desugar must not fire: a parameter or
 /// local of that name, or any definition the call would otherwise resolve to (a file's own
-/// `fn dbg`, an import, or a `std.rt.*` binding hidden from an untrusted file). The desugar is
+/// `fn dbg`, an import, or a `std.rt.*` or `std.dbg` binding hidden from an untrusted file). The desugar is
 /// a fallback, never a hijack: whatever binds `dbg` wins, and a call to it resolves — or is
 /// refused — exactly as it would without the built-in.
 ///
 /// Probes `lookup_one_mut` directly instead of `lookup_member` so a `std.rt` realm refusal
-/// (`UnboundName` naming `std.rt.dbg`, not `dbg`) counts as shadowed rather than absent;
+/// (`UnboundName` naming `std.rt.dbg`, or `std.dbg` under a spoofed `namespace std;`, not `dbg`) counts as shadowed rather than absent;
 /// `Scope {}` skips the local lookup above, and `LookupHint.Quiet` returns a single-word
 /// `UnboundName("dbg")` only when nothing binds `dbg`.
 priv fn dbg_shadowed(mut c: Ctx, scope: Scope, at: blood.TextSpan) -> bool {
@@ -356,7 +368,7 @@ priv fn expr_call_node(mut c: Ctx, scope: Scope, site: ExprSite, callee: blood.S
     }
     let h = require_expression_head(c.s, c.s.exprs[callee.index()], site.at)?
     if written.len() != 0 && h.written.len() != 0 { fail gap(site.at, blood.Feature.Generics) }
-    if written.len() == 0 && h.written.len() == 0 && h.pin is Option.None && h.parts.len() == 1 && h.parts[0] == "dbg" && call_args_len(args) == 1
+    if written.len() == 0 && h.written.len() == 0 && h.pin is .None && h.parts.len() == 1 && h.parts[0] == "dbg"
         && !dbg_shadowed(mut c, scope, site.at) {
         return dbg_node(mut c, scope, site, args)?
     }

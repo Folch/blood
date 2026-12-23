@@ -605,6 +605,84 @@ test "resolve dbg keeps a mut argument Inout so the checker refuses it instead o
     assert match f.c.d.exprs[0] { std.meta.ExprNode.Call { args, .. } => args.len() == 2 && args[0].convention is std.meta.Convention.Inout, _ => false }
 }
 
+priv fn dbg_rejects_arity(src: str, names: blood.Names, want_got: u64) -> bool fails { blood.Rejected } {
+    let parsed = blood.parse(src)?
+    try {
+        let _ = resolve_at(parsed, 0, names, "app/main.blood")?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() == 1
+            && diags[0].code is .ArgumentArityMismatch
+            && diags[0].args.len() == 3
+            && diags[0].args[0] is .Num { n: 1 }
+            && diags[0].args[1] is .Num { n: got } && got == want_got
+            && diags[0].args[2] is .Word { text } && text == "`dbg(expr)` takes one expression"
+        blood.Unsupported { .. } => false
+    }
+}
+
+priv fn dbg_rejects_unbound_plain(src: str, names: blood.Names, want_name: str, path: str) -> bool fails { blood.Rejected } {
+    let parsed = blood.parse(src)?
+    try {
+        let _ = resolve_at(parsed, 0, names, path)?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() == 1
+            && diags[0].code is .UnboundName
+            && diags[0].args.len() == 1
+            && diags[0].args[0] is .Word { text } && text == want_name
+        blood.Unsupported { .. } => false
+    }
+}
+
+test "resolve dbg refuses wrong arity and hides std.dbg and std.dbg_site from user code" {
+    let std_names = spec_names(["std.dbg", "std.dbg_site"])
+    assert dbg_rejects_arity("namespace t; fn f() { dbg() }", std_names, 0)?
+    assert dbg_rejects_arity("namespace t; fn f() { dbg(7, 42) }", std_names, 2)?
+    assert dbg_rejects_arity("namespace t; fn f() { (dbg)() }", std_names, 0)?
+    assert dbg_rejects_arity("namespace t; fn f() { (dbg)(7, 42) }", std_names, 2)?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() -> u64 { std.dbg(7, 42) }", std_names, "std.dbg", "app/main.blood")?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() -> u64 { std.dbg_site() }", std_names, "std.dbg_site", "app/main.blood")?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() { let x = std.dbg; let _ = x }", std_names, "std.dbg", "app/main.blood")?
+    assert dbg_rejects_unbound_plain("namespace std; fn f() -> u64 { std.dbg(7, 42) }", std_names, "std.dbg", "app/fake.blood")?
+    assert dbg_rejects_unbound_plain("namespace std; fn f() -> u64 { dbg(7, 42) }", std_names, "std.dbg", "app/fake.blood")?
+    assert dbg_rejects_unbound_plain("namespace std; fn f() { dbg() }", std_names, "std.dbg", "app/fake.blood")?
+    assert dbg_rejects_unbound_plain("namespace std; fn f() -> u64 { dbg_site() }", std_names, "std.dbg_site", "app/fake.blood")?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() -> u64 { dbg<u64>(7) }", std_names, "dbg", "app/main.blood")?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() { let x = dbg; let _ = x }", std_names, "dbg", "app/main.blood")?
+    assert dbg_rejects_unbound_plain("namespace t; fn f() -> u64 { dbg_site() }", std_names, "dbg_site", "app/main.blood")?
+
+    // Unqualified std.dbg pointing to the same hash or without a public std.dbg stays refused;
+    // a distinct unqualified private binding resolves while qualified std.dbg stays refused.
+    let same_unq = std_names.clone()
+    same_unq.bindings.insert(unqual_key("std", "dbg"), spec_hash(1))
+    assert dbg_rejects_unbound_plain("namespace std; fn f() { dbg() }", same_unq, "std.dbg", "app/fake.blood")?
+    assert dbg_rejects_unbound_plain("namespace std; fn f() { dbg() }", spec_names([unqual_key("std", "dbg")]), "std.dbg", "app/fake.blood")?
+    let priv_names = spec_names(["std.dbg", "std.dbg_site", unqual_key("std", "dbg")])
+    let priv_def = resolve_at(blood.parse("namespace std; fn f() -> u64 { dbg() }")?, 0, priv_names, "app/own.blood")?.def
+    let pb = spec_body(priv_def)
+    assert priv_def.exprs[pb.id] is .Call { callee, args, .. } && args.len() == 0
+        && priv_def.refs[callee.id] is .External { slot } && priv_def.slots[slot.to_u64()].target == spec_hash(3)
+    assert dbg_rejects_unbound_plain("namespace std; fn f() -> u64 { std.dbg(7, 42) }", priv_names, "std.dbg", "app/own.blood")?
+
+    // Trusted std realm may still call std.dbg and std.dbg_site directly.
+    let _ = resolve_at(blood.parse("namespace std; fn f() -> u64 { std.dbg(7, std.dbg_site()) }")?, 0, std_names, "std/ok.blood")?
+
+    // A user-defined fn dbg or local dbg of any arity still shadows the built-in desugar.
+    let own_names = spec_names(["t.dbg", "std.dbg", "std.dbg_site"])
+    let cases: Vec<(str, u64)> = [("namespace t; fn f() -> u64 { dbg() }", 0), ("namespace t; fn f() -> u64 { dbg(7, 42) }", 2)]
+    for (src, want_args) in cases {
+        let own = resolve_at(blood.parse(src)?, 0, own_names, "app/main.blood")?.def
+        let ob = spec_body(own)
+        assert own.exprs[ob.id] is .Call { callee, args, .. } && args.len() == want_args
+            && own.refs[callee.id] is .External { slot } && own.slots[slot.to_u64()].target == spec_hash(1)
+    }
+    let local = expr_fixture("namespace t; fn f(x: u64) -> u64 { let dbg = x; dbg(7, 42) }", ["std.dbg", "std.dbg_site"])?
+    assert local.c.d.exprs[0] is .Let { name, body, .. }
+        && local.c.d.exprs[body.id] is .CallClosure { closure, args }
+        && closure == name && args.len() == 2
+}
+
 test "resolve dbg refuses a hidden std.rt.dbg binding instead of desugaring to std.dbg" {
     let rt_names = spec_names(["std.rt.dbg", "std.dbg", "std.dbg_site"])
     let rt_src = blood.parse("namespace std.rt; fn f() -> u64 { dbg(1u64) }")?

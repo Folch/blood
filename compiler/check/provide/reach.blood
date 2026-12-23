@@ -90,8 +90,8 @@ pub fn main_callee_is_root(env: Env, path: blood.SlotPath) -> bool {
 /// callback or a `par_map` / `par_for` worker thread. Such a frame may call neither `main` nor a
 /// same-package `@export` root, however much authority its enclosing entry holds. It also refuses
 /// `std.dbg` calls from an external dependency (`Code.DbgInExternal`): a package's own `fn dbg`
-/// resolves to its own row and stays allowed, while the built-in `dbg` desugar and qualified
-/// `std.dbg` are not.
+/// resolves to its own row and stays allowed, while the built-in `dbg` desugar is not (direct
+/// user references to `std.dbg` are already refused by `std_rt_refused_realm`).
 pub fn main_callee_guard(env: Env, barred: bool, path: blood.SlotPath, at: blood.Site) fails { blood.Rejected } {
     let main_blocked = if barred {
         provide_callee_is_main_root(env, path)
@@ -119,7 +119,7 @@ pub fn main_callee_guard(env: Env, barred: bool, path: blood.SlotPath, at: blood
             if is_std_dbg {
                 fail reject(at, blood.Code.DbgInExternal, [
                     blood.DiagArg.Def { slot: path.clone() },
-                    blood.DiagArg.Word { text: "external dependencies may not call `std.dbg`: remove it, or accept `needs { std.Log }` and log through `std.Log`" },
+                    blood.DiagArg.Word { text: "external dependencies may not call `dbg`: remove it, or accept `needs { std.Log }` and log through `std.Log`" },
                 ])
             }
         }

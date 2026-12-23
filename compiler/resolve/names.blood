@@ -173,8 +173,18 @@ priv fn lookup_quiet(c: Ctx, scope: Scope, segments: Vec<str>, at: blood.TextSpa
     lookup_at(c, scope, segments, at, LookupSite.Item, LookupHint.Quiet)?
 }
 
-/// A probe can hold `std.rt` in one key or split it across the first dot. Inspect
-/// the two namespace segments in place; only a refusal needs the full spelling.
+/// Whether the segment after `std.` names an internal binding (`std.rt.*`, `std.dbg`, or
+/// `std.dbg_site`). `std.dbg` and `std.dbg_site` stay under `std` while the pinned `v0.0.19`
+/// bootstrap seed resolves `dbg(x)` directly to `std.dbg` across the bootstrap workspace's test
+/// files; gating them here keeps them internal to the std and compiler realms (and out of
+/// `did you mean` hints via `near_bound_offer`) until a seed bump can relocate them to `std.rt`.
+@inline
+priv fn is_std_internal_tail(tail: str) -> bool {
+    is_ns_or_child(tail, "rt") || is_ns_or_child(tail, "dbg") || is_ns_or_child(tail, "dbg_site")
+}
+
+/// A probe can hold `std.rt`, `std.dbg`, or `std.dbg_site` in one key or split it across the
+/// first dot. Inspect the two namespace segments in place; only a refusal needs the full spelling.
 @inline
 fn std_rt_refused(c: Ctx, first: str, second: str) -> bool {
     std_rt_refused_realm(c.ns, c.self_key.bind_ns, c.path, c.trust, first, second)
@@ -184,8 +194,12 @@ fn std_rt_refused(c: Ctx, first: str, second: str) -> bool {
 priv fn std_rt_refused_realm(ns: str, bind_ns: str, path: str, trust: Option<blood.PackageTrust>, first: str, second: str) -> bool {
     let root = "std"
     if first.len() < root.len() || first.byte(0) != 's' || !is_ns_or_child(first, root) { return false }
-    let is_rt = if first.len() == root.len() { is_ns_or_child(second, "rt") } else { is_ns_or_child(first[root.len() + 1..first.len()], "rt") }
-    is_rt && !in_std_realm_trusted(ns, bind_ns, path, trust)
+    let is_internal = if first.len() == root.len() {
+        is_std_internal_tail(second)
+    } else {
+        is_std_internal_tail(first[root.len() + 1..first.len()])
+    }
+    is_internal && !in_std_realm_trusted(ns, bind_ns, path, trust)
 }
 
 @inline
@@ -401,7 +415,16 @@ priv fn probe_head_one(c: Ctx, mut qbuf: std.bytes.Bytes, site: LookupSite, tota
     if !abs_std {
         ensure_ns0(c, mut qbuf, seg, mut cache)
         if cache.uk0 is .Some(value) {
-            check_std_rt_pair(c, c.ns, seg, at)?
+            if std_rt_refused(c, c.ns, seg) {
+                // Keep `std.rt` unqualified bindings refused, while allowing a file's own
+                // `priv fn dbg` / `priv fn dbg_site` under `namespace std;` when its target is
+                // distinct from the live qualified public `std.dbg` / `std.dbg_site` binding.
+                let shadows_dbg = c.ns == "std"
+                    && (seg == "dbg" || seg == "dbg_site")
+                    && probe_join2(c.names.bindings, mut qbuf, c.ns, '.', seg) is .Some(pub_h)
+                    && !hash_eq(value, pub_h)
+                if !shadows_dbg { fail unbound(at, "${c.ns}.${seg}") }
+            }
             return .Some(.Def { target: value })
         }
         if cache.q0 is .Some(value) {

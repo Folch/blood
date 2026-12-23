@@ -343,7 +343,7 @@ pub fn diag_fix(d: Diag) -> str {
             (.Some(field), .Some(owner)) => "`$field` is private on `$owner`: read it through a public method"
             _ => fix_unless_site(d, "that field is `priv`: read it through a `pub` method in the type's own namespace (`pub fn T.f(t: T) -> U`), and call that method")
         }
-        Code.DbgInExternal => fix_unless_site(d, "external dependencies may not call `dbg` or `std.dbg`: remove the debug call, or declare `needs { std.Log }` and log through `std.Log` instead")
+        Code.DbgInExternal => fix_unless_site(d, "external dependencies may not call `dbg`: remove the debug call, or declare `needs { std.Log }` and log through `std.Log` instead")
     }
 }
 

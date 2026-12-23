@@ -13,3 +13,11 @@ test "a local fn dbg shadows the built-in desugar instead of being hijacked" {
     assert shadowed_call(5u64) == 105u64
     assert shadowed_call(0u64) == 100u64
 }
+
+namespace blood.check.shadow2;
+
+priv fn dbg(a: u64, b: u64) -> u64 { a + b }
+
+test "a two-argument fn dbg shadows the built-in desugar without arity rejection" {
+    assert dbg(7, 42) == 49
+}

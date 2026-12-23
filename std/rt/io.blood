@@ -7,9 +7,11 @@
 /// test binary writes the value alone. Release builds skip `std.Show.show(x)` and the write (still
 /// evaluating and returning `x` unchanged), and `blood build` / `--emit-ir` emit
 /// `warning[dbg_in_release]`.
-/// The user-facing names sit in `std`; external dependencies may not call or coerce `std.dbg`
-/// (`dbg_in_external`; accept `needs { std.Log }` instead). The raw write sits in `std.rt`,
-/// which only std and the compiler may name.
+/// `std.dbg` and `std.dbg_site` remain in `namespace std` while the pinned `v0.0.19` bootstrap
+/// seed desugars `dbg(x)` to `std.dbg` during stage-1 load, and are restricted to the std and
+/// compiler realms by `std_rt_refused_realm` alongside `std.rt.*`. User code invokes them only
+/// via `dbg(expr)`; external dependencies may not call `dbg` (`dbg_in_external`; accept
+/// `needs { std.Log }` instead).
 namespace std.rt;
 
 /// The C `write` call the runtime's diagnostics make on POSIX. `shareable`: `write(2)` is
@@ -187,8 +189,8 @@ pub fn std.dbg_site() -> u64 = @intrinsic("site_here");
 /// `--dev` or `--symbols` build bakes the located site; a default test binary writes `<x>\n`.
 /// Release builds skip `std.Show.show(x)` and the write (preserving evaluation and return value),
 /// and `blood build` / `--emit-ir` warn via `warning[dbg_in_release]`.
-/// External dependencies may not call or coerce `std.dbg` (`dbg_in_external`; accept
-/// `needs { std.Log }` instead).
+/// Restricted to the std and compiler realms; user code calls `dbg(expr)` instead. External
+/// dependencies may not call `dbg` (`dbg_in_external`; accept `needs { std.Log }` instead).
 pub fn std.dbg<T: std.Show + ?Discard>(move x: T, site: u64) -> T {
     let text: str = std.text.show(x)
     std.rt.diag_write(site, text)

@@ -98,7 +98,7 @@ test "dbg_in_external: main_callee_guard rejects std.dbg for an external package
             && blood.code_name(diags[0].code) == "dbg_in_external"
             && diags[0].args.len() == 2
             && diags[0].args[0] is blood.DiagArg.Def { .. }
-            && diags[0].args[1] is blood.DiagArg.Word { text } && text == "external dependencies may not call `std.dbg`: remove it, or accept `needs { std.Log }` and log through `std.Log`"
+            && diags[0].args[1] is .Word { text } && text == "external dependencies may not call `dbg`: remove it, or accept `needs { std.Log }` and log through `std.Log`"
     }
     assert rejected
     let trunc_env = dt_guard_env("other", ext_pkg, false)
@@ -115,27 +115,45 @@ test "dbg_in_external: main_callee_guard rejects std.dbg for an external package
     main_callee_guard(app_env, false, path, blood.Site.Whole)?
 }
 
-test "dbg_in_external: external packages cannot call dbg, std.dbg, or coerce std.dbg; own dbg and non-external packages pass" {
+test "dbg_in_external: external packages cannot call dbg; user code cannot name std.dbg or std.dbg_site directly" {
     let w = cs_world("std", DT_STD_SRC, "std/dbg.blood")?
     let std_id = blood.PackageId.of_root("std")
     let ext_pkg = dt_ext_pkg()
     let ext_rows: Vec<blood.PackageId> = [std_id, std_id]
     let ext_path = "${DT_EXT_ROOT}/t.blood"
-    let raw = cs_status_pkg(w, "namespace ext;\nfn t() -> u64 { dbg(1u64) }", ext_path, "ext.t", ext_pkg, ext_rows)
+    let raw = cs_status_pkg(w, "namespace ext;\nfn t() -> u64 { dbg(1) }", ext_path, "ext.t", ext_pkg, ext_rows)
     assert raw.starts_with("rej:dbg_in_external:")
-    assert raw.contains("external dependencies may not call `std.dbg`")
-    let qualified = cs_status_pkg(w, "namespace ext;\nfn t() -> u64 { std.dbg(1u64, 0u64) }", ext_path, "ext.t", ext_pkg, ext_rows)
-    assert qualified.starts_with("rej:dbg_in_external:")
-    let coerced = cs_status_pkg(w, "namespace ext;\nfn t() -> u64 { let f: fn(move u64, u64) -> u64 = std.dbg; f(1u64, 0u64) }", ext_path, "ext.t", ext_pkg, ext_rows)
-    assert coerced.starts_with("rej:dbg_in_external:")
+    assert raw.contains("external dependencies may not call `dbg`")
+    for body in [
+        "std.dbg(1, 0)",
+        "std.dbg_site()",
+        "let f: fn(move u64, u64) -> u64 = std.dbg; f(1, 0)",
+    ] {
+        let got_ext = cs_status_pkg(w, "namespace ext;\nfn t() -> u64 { ${body} }", ext_path, "ext.t", ext_pkg, ext_rows)
+        assert got_ext.starts_with("rej:unbound_name:") && !got_ext.contains("did you mean")
+    }
 
     let app_pkg = dt_app_pkg()
     let app_rows: Vec<blood.PackageId> = [std_id, std_id]
-    assert cs_status_pkg(w, "namespace app;\nfn t() -> u64 { dbg(1u64) }", "apps/demo/t.blood", "app.t", app_pkg, app_rows) == "ok"
-    assert cs_status_pkg(w, "namespace app;\nfn t() -> u64 { std.dbg(1u64, 0u64) }", "apps/demo/t.blood", "app.t", app_pkg, app_rows) == "ok"
+    assert cs_status_pkg(w, "namespace app;\nfn t() -> u64 { dbg(1) }", "apps/demo/t.blood", "app.t", app_pkg, app_rows) == "ok"
+    for body in ["std.dbg(7, 42)", "std.dbg_site()", "dbg<u64>(7)"] {
+        let got = cs_status_pkg(w, "namespace app;\nfn t() -> u64 { ${body} }", "apps/demo/t.blood", "app.t", app_pkg, app_rows)
+        assert got.starts_with("rej:unbound_name:") && !got.contains("did you mean")
+    }
+    let bare = cs_status_pkg(w, "namespace app;\nfn t() { let f = dbg; let _ = f }", "apps/demo/t.blood", "app.t", app_pkg, app_rows)
+    assert bare.starts_with("rej:unbound_name:") && !bare.contains("did you mean")
+    for bad in ["dbg()", "dbg(7, 42)"] {
+        let got = cs_status_pkg(w, "namespace app;\nfn t() { let _ = ${bad} }", "apps/demo/t.blood", "app.t", app_pkg, app_rows)
+        assert got.starts_with("rej:argument_arity_mismatch:") && !got.contains("std.dbg")
+    }
 
     let wd = cs_world("std", DT_STD_SRC, "std/dbg.blood")?
     cs_world_add(mut wd, "dep", "namespace dep;\nfn dbg(x: u64) -> u64 { x }\n", "${DT_EXT_ROOT}/lib.blood")?
     let dep_rows: Vec<blood.PackageId> = [std_id, std_id, ext_pkg.id]
-    assert cs_status_pkg(wd, "namespace dep;\nfn t() -> u64 { dbg(1u64) }", ext_path, "dep.t", ext_pkg, dep_rows) == "ok"
+    assert cs_status_pkg(wd, "namespace dep;\nfn t() -> u64 { dbg(1) }", ext_path, "dep.t", ext_pkg, dep_rows) == "ok"
+
+    let wd2 = cs_world("std", DT_STD_SRC, "std/dbg.blood")?
+    cs_world_add(mut wd2, "app", "namespace app;\nfn dbg(a: u64, b: u64) -> u64 { a + b }\n", "apps/demo/lib.blood")?
+    let app2_rows: Vec<blood.PackageId> = [std_id, std_id, app_pkg.id]
+    assert cs_status_pkg(wd2, "namespace app;\nfn t() -> u64 { dbg(7, 42) }", "apps/demo/t.blood", "app.t", app_pkg, app2_rows) == "ok"
 }

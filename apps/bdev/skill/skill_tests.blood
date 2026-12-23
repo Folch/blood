@@ -165,6 +165,13 @@ test "service and trait ops are qualified by owner, private ops and std.rt are h
     assert sig_owner("shareable extern service Foo<T: X>") == "Foo"
     assert sig_owner("trait Bar") == "Bar"
     assert sig_one("namespace std.x;\npub fn std.rt.f() -> u8 { 0 }\nimpl Foo for std.rt.Bar { () }\npub fn g() { () }\n") == "fn std.x.g()\n"
+    assert sig_one("namespace std;\npub fn std.dbg<T>(move x: T, site: u64) -> T { x }\npub fn std.dbg_site() -> u64 = @intrinsic(\"site_here\");\npub fn dbg_other() -> u8 { 0 }\npub fn dbg_site_extra() -> u8 { 1 }\n") == "fn std.dbg_other() -> u8\nfn std.dbg_site_extra() -> u8\n"
+    assert sig_is_rt("std", "fn std.dbg (x: u64) -> u64", .Fn)
+    assert sig_is_rt("std", "fn std.dbg\t(x: u64) -> u64", .Fn)
+    assert sig_is_rt("std", "fn std.dbg", .Fn)
+    assert sig_is_rt("std", "fn std.dbg_site", .Fn)
+    assert !sig_is_rt("std", "fn std.dbg_other() -> u8", .Fn)
+    assert !sig_is_rt("std", "fn std.dbg2() -> u8", .Fn)
     assert sig_qual_name("std.sys", "Fs.read") == "std.sys.Fs.read"
     assert sig_qual_name("std.sys", "std.text.x") == "std.text.x"
     assert sig_qual_name("", "x") == "x"

@@ -1253,7 +1253,7 @@ FNR == 1 {
         if (kind == "") { warn("unmatched line: " trim(raw)); next }
 
         s = qualify_decl(s, kind)
-        if (s ~ /^(extern[ \t]+)?(fn|struct|enum|const|type|trait|layer|bundle|service)[ \t]+std\.rt\./ || (kind == "impl" && (ns == "std.rt" || ns ~ /^std\.rt\./ || s ~ /[ \t]for[ \t]+std\.rt\./))) {
+        if (s ~ /^(extern[ \t]+)?(fn|struct|enum|const|type|trait|layer|bundle|service)[ \t]+(std\.rt\.|std\.(dbg|dbg_site)([ \t<(]|$))/ || (kind == "impl" && (ns == "std.rt" || ns ~ /^std\.rt\./ || s ~ /[ \t]for[ \t]+std\.rt\./))) {
             emit = 0
         }
         buf = mod s

@@ -113,4 +113,4 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `blanket_impl` | a blanket `impl<T> Trait for T` (bounded or not) is declared; it would overlap every other impl of the trait | write a helper `fn Trait.helper<T: Bound>(x: T)` or a default trait method; `impl<T> Trait for Vec<T>` keeps a head and is fine |
 | `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
 | `sealed_field_read` | a read of a sealed field from outside the type's realm | read it through a `pub` method in the type's namespace |
-| `dbg_in_external` | an external dependency calls `dbg` or `std.dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |
+| `dbg_in_external` | an external dependency calls `dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |

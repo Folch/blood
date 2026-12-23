@@ -246,6 +246,46 @@ test "b654: cross-package pub beats same-file priv regardless of order or implic
     assert (n5.bindings.get("std.dbg") ?? blood.zero_hash()) == priv_dbg5
 }
 
+priv fn bt_resolves_unbound(src: str, item: u32, names: blood.Names, path: str, want: str) -> bool fails { blood.Rejected } {
+    let parsed = blood.parse(src)?
+    try {
+        let _ = blood.resolve.resolve_at(parsed, item, names, path)?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() == 1
+            && diags[0].code is .UnboundName
+            && diags[0].args.len() == 1
+            && diags[0].args[0] is .Word { text } && text == want
+        blood.Unsupported { .. } => false
+    }
+}
+
+test "projected std.dbg preserves same-file priv fn dbg and refuses spoofed namespace std" {
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, root: "std", entry: "" },
+        blood.PkgMeta { id: blood.PackageId.of_root("vendor/b"), trust: .User, allow_ffi: false, root: "vendor/b", entry: "" },
+    ]
+    let std_u = sv3_unit("std/dbg.blood", "namespace std; pub fn dbg(move x: u64, site: u64) -> u64 { x } pub fn dbg_site() -> u64 { 0 }")
+    let own_src = "namespace std; priv fn dbg() -> u64 { 20 } fn f() -> u64 { dbg() }"
+    let own_u = sv3_unit("vendor/b/dbg.blood", own_src)
+    let (_, own, _, own_names) = bt_stage_and_project([std_u.clone(), own_u], pkgs, 1, .None)?
+    let priv_dbg = bt_own_qual_handle(own, "std.dbg")
+    let resolved = blood.resolve.resolve_at(blood.parse(own_src)?, 1, own_names, "vendor/b/dbg.blood")?.def
+    let body = blood.resolve.spec_body(resolved)
+    assert resolved.exprs[body.id] is .Call { callee, args, .. } && args.len() == 0
+        && resolved.refs[callee.id] is .External { slot } && resolved.slots[slot.to_u64()].target == priv_dbg
+    assert bt_resolves_unbound("namespace std; fn g() -> u64 { std.dbg(7, 42) }", 0, own_names, "vendor/b/dbg.blood", "std.dbg")?
+
+    // Without a local priv fn dbg, projected names from namespace std refuse bare and qualified std.dbg.
+    let spoof_u = sv3_unit("vendor/b/spoof.blood", "namespace std; fn ok() -> u64 { 0 }")
+    let (_, _, _, spoof_names) = bt_stage_and_project([std_u, spoof_u], pkgs, 1, .None)?
+    assert bt_resolves_unbound("namespace std; fn f() { dbg() }", 0, spoof_names, "vendor/b/spoof.blood", "std.dbg")?
+    assert bt_resolves_unbound("namespace std; fn f() { dbg(7, 42) }", 0, spoof_names, "vendor/b/spoof.blood", "std.dbg")?
+    assert bt_resolves_unbound("namespace std; fn f() -> u64 { std.dbg(7, 42) }", 0, spoof_names, "vendor/b/spoof.blood", "std.dbg")?
+    assert bt_resolves_unbound("namespace std; fn f() -> u64 { std.dbg_site() }", 0, spoof_names, "vendor/b/spoof.blood", "std.dbg_site")?
+    assert bt_resolves_unbound("namespace std; fn f() -> u64 { dbg_site() }", 0, spoof_names, "vendor/b/spoof.blood", "std.dbg_site")?
+}
+
 test "ingest bind: names_from_projected omits testing_alias on repeats and stays order-independent" {
     let l1 = Lineage { hi: 1u64, lo: 1u64 }
     let l2 = Lineage { hi: 2u64, lo: 2u64 }

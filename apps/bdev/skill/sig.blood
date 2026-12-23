@@ -575,12 +575,26 @@ priv fn sig_kind_of(s: str) -> Option<SigKind> {
     .None
 }
 
-/// Whether the qualified declaration names `std.rt` internals, which the index hides.
+/// Whether `name` starts with exact symbol `sym` followed by space/tab, `<`, `(`, or end.
+priv fn sig_is_exact_name(name: str, sym: str) -> bool {
+    if !name.starts_with(sym) { return false }
+    let w: u64 = sym.len()
+    if name.len() == w { return true }
+    let c: u8 = name.byte(w)
+    sig_ws(c) || c == '<' || c == '('
+}
+
+/// Whether the qualified declaration names hidden `std` internals (`std.rt.*`, `std.dbg`, or
+/// `std.dbg_site`), which the index omits.
 priv fn sig_is_rt(ns: str, s: str, kind: SigKind) -> bool {
     let rest: str = sig_drop_word(s, "extern") ?? s.clone()
     for kw in ["fn", "struct", "enum", "const", "type", "trait", "layer", "bundle", "service"] {
         if sig_drop_word(rest, kw) is .Some(name) {
-            if name.starts_with("std.rt.") { return true }
+            if name.starts_with("std.rt.")
+                || sig_is_exact_name(name, "std.dbg")
+                || sig_is_exact_name(name, "std.dbg_site") {
+                return true
+            }
         }
     }
     if kind != SigKind.Impl { return false }
