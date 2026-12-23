@@ -4615,6 +4615,7 @@ test "check_type_ids_walk handles deep acyclic graphs iteratively and preserves 
 /// and cyclic `std.Box<T>` (`__blood_retain_*`) schedule element retains through
 /// `@__blood_schedule_clone` so cloning a 200,000-deep recursive `Tree` (`Node(Vec<Tree>)`) or
 /// `BoxList` (`Cons(u64, Box<BoxList>)`) runs in O(1) C stack frames, matching iterative drop.
+/// A 65-way tree also exercises the clone worklist's heap spill under a checked 1 MiB stack limit.
 test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively without stack overflow" {
     let m = empty_module()
     m.refs = [
@@ -4836,6 +4837,7 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
         glue_ir.push("define fastcc { i64, i64, i64 } ${bc}(i64 %d, i64 %al, i64 %cl, i64 %sz, i64 %ea, i64 %st) #0 {\n  %q = alloca { i64, i64, i64 }, align 8\n  %v0 = insertvalue { i64, i64, i64 } poison, i64 %d, 0\n  %v1 = insertvalue { i64, i64, i64 } %v0, i64 %cl, 1\n  %v2 = insertvalue { i64, i64, i64 } %v1, i64 0, 2\n  store { i64, i64, i64 } %v2, ptr %q, align 8\n  %qi = ptrtoint ptr %q to i64\n  %ign = call i64 @c_buf_copy(i64 %qi, i64 %al, i64 %cl, i64 %sz, i64 %ea, i64 %st)\n  %r = load { i64, i64, i64 }, ptr %q, align 8\n  ret { i64, i64, i64 } %r\n}\n")
         push_glue_text(mut glue_ir, defs)
         glue_ir.push("define void @call_retain_tree(ptr %p) #0 {\n  call void @__blood_retain_${tags[4]}(ptr nonnull %p)\n  ret void\n}\n")
+        glue_ir.push("define void @call_schedule_tree(ptr %p) #0 {\n  call void @__blood_schedule_clone(ptr nonnull %p, ptr nonnull @__blood_retain_${tags[4]})\n  ret void\n}\n")
         glue_ir.push("define void @call_drop_tree(ptr %p) #0 {\n  call void @__blood_drop_${tags[4]}(ptr nonnull %p)\n  ret void\n}\n")
         glue_ir.push("define ptr @call_cow_buf_tree(ptr %p, i64 %al, i64 %cl) #0 {\n  %r = call nonnull ptr @__blood_buf_cow_${tags[3]}(ptr nonnull %p, i64 %al, i64 %cl, ptr null)\n  ret ptr %r\n}\n")
         glue_ir.push("define void @call_drop_buf_tree(ptr %p) #0 {\n  call void @__blood_drop_${tags[3]}(ptr nonnull %p)\n  ret void\n}\n")
@@ -4868,7 +4870,11 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
         wasm_mod.push(ir32)
         wasm_mod.push("attributes #0 = { nounwind }\n")
 
-        let rt_ir = unit_rt_ir(RtInput { target: host_triple, arena_capacity_bytes: 65536, unchecked_bounds: false })?
+        // Instrument the runtime's heap-spill slow path without changing its production linkage.
+        let rt_ir = unit_rt_ir(RtInput { target: host_triple, arena_capacity_bytes: 65536, unchecked_bounds: false })?.replace(
+            "define private fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold noinline #0 {\nentry:\n",
+            "declare void @c_clone_spill() nounwind\ndefine private fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold noinline #0 {\nentry:\n  call void @c_clone_spill()\n",
+        )
         provide { std.os.Libc } {
             let cc = ir_judge_cc()
             assert cc != ""
@@ -4893,8 +4899,9 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             shard_test_write("$dir/shard_wasi.ll", shard_wasi)?
             assert glue_compile_ir(cc, "-O2", "wasm32-wasip1", "shard_wasi.ll", ir_judge_null_out(), dir)?
 
-            let drv: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+            let drv: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/resource.h>\n"
             drv.push("#define DEPTH 200000ULL\n")
+            drv.push("#define WIDTH 65ULL\n")
             drv.push("#define BOX_CAP ${std.rt.BOX_FREE_CAP}ULL\n")
             drv.push("typedef struct { void *p; uint64_t len; uint64_t cap; } BufH;\n")
             drv.push("typedef struct Tree { uint8_t tag; uint8_t pad[7]; uint64_t val; BufH kids; } Tree;\n")
@@ -4902,12 +4909,15 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             drv.push("_Static_assert(sizeof(Tree) == 40, \"Tree size\");\n")
             drv.push("_Static_assert(sizeof(BoxList) == 24, \"BoxList size\");\n")
             drv.push("extern void call_retain_tree(Tree *p);\n")
+            drv.push("extern void call_schedule_tree(Tree *p);\n")
             drv.push("extern void call_drop_tree(Tree *p);\n")
             drv.push("extern void *call_cow_buf_tree(BufH *p, uint64_t al, uint64_t cl);\n")
             drv.push("extern void call_drop_buf_tree(BufH *p);\n")
             drv.push("extern void call_retain_box(uintptr_t *p);\n")
             drv.push("extern void call_drop_box(uintptr_t *p);\n")
             drv.push("static int64_t live_blocks = 0;\n")
+            drv.push("static uint64_t clone_spills = 0;\n")
+            drv.push("void c_clone_spill(void) { clone_spills++; }\n")
             drv.push("static void *alloc16(size_t bytes) {\n")
             drv.push("  if (bytes < 16) bytes = 16;\n")
             drv.push("  void *p = NULL;\n")
@@ -4936,6 +4946,10 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             drv.push("  live_blocks--;\n")
             drv.push("}\n")
             drv.push("int main(void) {\n")
+            drv.push("  struct rlimit stack_limit;\n")
+            drv.push("  if (getrlimit(RLIMIT_STACK, &stack_limit) != 0) return 25;\n")
+            drv.push("  stack_limit.rlim_cur = 1024UL * 1024UL;\n")
+            drv.push("  if (setrlimit(RLIMIT_STACK, &stack_limit) != 0) return 26;\n")
             drv.push("  Tree orig;\n")
             drv.push("  memset(&orig, 0, sizeof(orig));\n")
             drv.push("  orig.tag = 0;\n")
@@ -5030,6 +5044,47 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             drv.push("  call_drop_box(&taken_orig);\n")
             drv.push("  call_drop_box(&taken_copy);\n")
             drv.push("  if (live_blocks != 0) return 24;\n")
+            // A 65-way node fills every inline clone slot before any child runs, forcing the
+            // next entry onto the heap worklist while all 65 children are still pending.
+            drv.push("  Tree wide;\n")
+            drv.push("  memset(&wide, 0, sizeof(wide));\n")
+            drv.push("  wide.tag = 1;\n")
+            drv.push("  wide.val = WIDTH;\n")
+            drv.push("  Tree *wide_nodes = (Tree *)alloc16((size_t)(WIDTH * sizeof(Tree)));\n")
+            drv.push("  for (uint64_t i = 0; i < WIDTH; i++) {\n")
+            drv.push("    Tree *leaf = (Tree *)alloc16(sizeof(Tree));\n")
+            drv.push("    memset(leaf, 0, sizeof(*leaf));\n")
+            drv.push("    leaf->tag = 0;\n")
+            drv.push("    leaf->val = 5000ULL + i;\n")
+            drv.push("    Tree *node = &wide_nodes[i];\n")
+            drv.push("    memset(node, 0, sizeof(*node));\n")
+            drv.push("    node->tag = 1;\n")
+            drv.push("    node->val = i + 1ULL;\n")
+            drv.push("    node->kids.p = leaf;\n")
+            drv.push("    node->kids.len = 1ULL;\n")
+            drv.push("    node->kids.cap = 1ULL;\n")
+            drv.push("  }\n")
+            drv.push("  wide.kids.p = wide_nodes;\n")
+            drv.push("  wide.kids.len = WIDTH;\n")
+            drv.push("  wide.kids.cap = WIDTH;\n")
+            drv.push("  if (live_blocks != (int64_t)(WIDTH + 1ULL)) return 27;\n")
+            drv.push("  Tree wide_cloned = wide;\n")
+            drv.push("  call_schedule_tree(&wide_cloned);\n")
+            drv.push("  if (live_blocks != (int64_t)(2ULL * (WIDTH + 1ULL))) return 28;\n")
+            drv.push("  if (clone_spills == 0) return 29;\n")
+            drv.push("  const Tree *wo = (const Tree *)wide.kids.p;\n")
+            drv.push("  const Tree *wc = (const Tree *)wide_cloned.kids.p;\n")
+            drv.push("  if (!wc || wc == wo) return 30;\n")
+            drv.push("  for (uint64_t i = 0; i < WIDTH; i++) {\n")
+            drv.push("    if (wc[i].tag != 1 || wc[i].val != i + 1ULL) return 31;\n")
+            drv.push("    if (wc[i].kids.len != 1ULL || wc[i].kids.cap != 1ULL || !wc[i].kids.p || wc[i].kids.p == wo[i].kids.p) return 32;\n")
+            drv.push("    const Tree *wl = (const Tree *)wc[i].kids.p;\n")
+            drv.push("    if (wl->tag != 0 || wl->val != 5000ULL + i) return 33;\n")
+            drv.push("  }\n")
+            drv.push("  call_drop_tree(&wide);\n")
+            drv.push("  if (live_blocks != (int64_t)(WIDTH + 1ULL)) return 34;\n")
+            drv.push("  call_drop_tree(&wide_cloned);\n")
+            drv.push("  if (live_blocks != 0) return 35;\n")
             drv.push("  return 0;\n")
             drv.push("}\n")
 
@@ -5040,12 +5095,7 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             assert glue_compile_ir(cc, "-O2", "", "glue.ll", "glue.o", dir)?
             assert glue_exit_ok(glue_run_prog(cc, ["-O2", "-c", "driver.c", "-o", "driver.o"], dir)?)
             assert glue_exit_ok(glue_run_prog(cc, ["-O2", "rt.o", "glue.o", "driver.o", "-o", "cyclic_clone_bin"], dir)?)
-            assert glue_exit_ok(glue_run_prog("/bin/sh", [
-                "-c",
-                "ulimit -s 1024 2>/dev/null || true; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 exec \"$$1\"",
-                "sh",
-                "$dir/cyclic_clone_bin",
-            ], dir)?)
+            assert glue_exit_ok(glue_run_prog("$dir/cyclic_clone_bin", [], dir)?)
         }
     }
 }

@@ -287,17 +287,30 @@ priv enum ElemRetain {
     Scheduled,
 }
 
+priv fn elem_retain_uses(mode: ElemRetain, copy_sym: str, etag: str) -> Vec<str> {
+    match mode {
+        .Flat => [copy_sym.clone()]
+        .Direct => [copy_sym.clone(), "@__blood_retain_${etag}"]
+        .Scheduled => [copy_sym.clone(), "@__blood_schedule_clone", "@__blood_retain_${etag}"]
+    }
+}
+
+priv fn elem_retain_call_ir(mode: ElemRetain, ptr: str, etag: str) -> str {
+    match mode {
+        .Flat => ""
+        .Direct => "call void @__blood_retain_${etag}(ptr nonnull ${ptr})"
+        .Scheduled => "call void @__blood_schedule_clone(ptr nonnull ${ptr}, ptr nonnull @__blood_retain_${etag})"
+    }
+}
+
 /// Trailing element-retain loop shared by `__blood_retain_*` (`from_lbl = "clone"`) and
 /// `__blood_buf_cow_*` (`from_lbl = "entry"`). Bounded by `%nl` (the `kept` count returned by
 /// `buf_copy_val_aligned` and stored in `%p`), never raw `%len` / `%copy_len`, so corrupt
 /// null-data or clamped copies cannot retain uninitialized slots. Cyclic owned buffers schedule
 /// each copied slot onto `@__blood_schedule_clone` so recursive containers clone iteratively.
 priv fn buf_elem_retain_tail(mode: ElemRetain, from_lbl: str, elem_lty: str, etag: str) -> str {
-    let call_ir = match mode {
-        ElemRetain.Flat => return "  br label %done\n"
-        ElemRetain.Direct => "call void @__blood_retain_${etag}(ptr nonnull %rep)"
-        ElemRetain.Scheduled => "call void @__blood_schedule_clone(ptr nonnull %rep, ptr nonnull @__blood_retain_${etag})"
-    }
+    if mode is .Flat { return "  br label %done\n" }
+    let call_ir = elem_retain_call_ir(mode, "%rep", etag)
     "  br label %rloop\nrloop:\n%ri = phi i64 [ 0, %${from_lbl} ], [ %rn, %rbody ]\n%rcmp = icmp ult i64 %ri, %nl\nbr i1 %rcmp, label %rbody, label %done\nrbody:\n%rep = getelementptr inbounds ${elem_lty}, ptr %new_items, i64 %ri\n${call_ir}\n%rn = add nuw i64 %ri, 1\nbr label %rloop\n"
 }
 
@@ -332,14 +345,10 @@ priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMem
         "  %ni = extractvalue { i64, i64, i64 } %cv, 0\n  %nl = extractvalue { i64, i64, i64 } %cv, 1\n  %nc = extractvalue { i64, i64, i64 } %cv, 2\n  %new_items = inttoptr i64 %ni to ptr\n  %nh0 = insertvalue $ht poison, ptr %new_items, 0\n  %nh1 = insertvalue $ht %nh0, i64 %nl, 1\n  %nh2 = insertvalue $ht %nh1, i64 %nc, 2\n  store $ht %nh2, ptr %p, align 8\n"
     }
     let cyclic: bool = owned && type_is_cyclic_or_unknown(m, memo.abi, ids[id])
-    let retain_mode = if cyclic { ElemRetain.Scheduled } else if owned { ElemRetain.Direct } else { ElemRetain.Flat }
+    let retain_mode: ElemRetain = if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
     let retain_loop = buf_elem_retain_tail(retain_mode, "clone", elem_lty, etag)
     let hint: str = if owned { "noinline" } else { "alwaysinline" }
-    let copy_uses: Vec<str> = match retain_mode {
-        ElemRetain.Flat => [copy_sym.clone()]
-        ElemRetain.Direct => [copy_sym.clone(), "@__blood_retain_${etag}"]
-        ElemRetain.Scheduled => [copy_sym.clone(), "@__blood_schedule_clone", "@__blood_retain_${etag}"]
-    }
+    let copy_uses = elem_retain_uses(retain_mode, copy_sym, etag)
     // Recursive-enum cells are headerless and carry no IMMORTAL_RC sentinel, so a live owned
     // `buf<T>` holding one must not stay backed by a static `cap == 0, len > 0` `.rodata` array:
     // `BufPush` / `BufGrowU8` would raw-`memcpy` `.rodata` `@qconst_cell_*` pointers into a
@@ -926,16 +935,13 @@ priv fn write_box_type_glue_in(
         "  store i64 %lni, ptr %p, align 8\n"
     }
     let cyclic: bool = owned && type_is_cyclic_or_unknown(m, memo.abi, ty)
-    let retain_mode = if cyclic { ElemRetain.Scheduled } else if owned { ElemRetain.Direct } else { ElemRetain.Flat }
-    let ret_uses: Vec<str> = match retain_mode {
-        ElemRetain.Flat => [copy_sym.clone()]
-        ElemRetain.Direct => [copy_sym.clone(), "@__blood_retain_${etag}"]
-        ElemRetain.Scheduled => [copy_sym.clone(), "@__blood_schedule_clone", "@__blood_retain_${etag}"]
-    }
-    let ret_elem: str = match retain_mode {
-        ElemRetain.Flat => ""
-        ElemRetain.Direct => "  %lptr = inttoptr i64 %lni to ptr\n  call void @__blood_retain_${etag}(ptr nonnull %lptr)\n"
-        ElemRetain.Scheduled => "  %lptr = inttoptr i64 %lni to ptr\n  call void @__blood_schedule_clone(ptr nonnull %lptr, ptr nonnull @__blood_retain_${etag})\n"
+    let retain_mode: ElemRetain = if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
+    let ret_uses = elem_retain_uses(retain_mode, copy_sym, etag)
+    let ret_elem: str = if retain_mode is .Flat {
+        ""
+    } else {
+        let call_ir = elem_retain_call_ir(retain_mode, "%lptr", etag)
+        "  %lptr = inttoptr i64 %lni to ptr\n  ${call_ir}\n"
     }
     glue_fn(
         mut out, mut memo,
