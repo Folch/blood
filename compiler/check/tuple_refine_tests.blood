@@ -1,0 +1,84 @@
+/// Tuple literal elements checked against closed expected element types refine like every other
+/// read into an expected type: widening a refined value to its base, checking narrowing against
+/// the rule, and aligning text-to-byte lending with `let`, struct fields, arrays, and branches.
+namespace blood.check;
+
+priv const TUPLE_REFINE_HEAD: str = "namespace std.text;\nfn push(mut s: str, x: str) = @intrinsic(\"str_push\");\nnamespace t;\ntype Small = u32 where self <= 1000u32;\ntype Tiny = Small where self <= 10u32;\ntype NonEmpty = str where self.len > 0u64;\nstruct Dec { c: Small, n: u64 }\nstruct Bad {}\nfn boom() fails { Bad } { fail Bad {} }\nfn mk_str() -> str { \"hi\" }\nfn bump(mut d: Dec) -> u64 { d.c = Small(0u32); d.n }\n"
+
+priv fn tuple_refine_probe(src: str, want: str) -> blood.own.ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    blood.own.compile_probe_closed("${blood.own.STRICT_STD}${TUPLE_REFINE_HEAD}${src}", want)?
+}
+
+priv fn tuple_refine_verdict(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    tuple_refine_probe(src, want)?.verdict
+}
+
+priv fn tuple_refine_lend_count(g: blood.cfg.Cfg) -> u64 {
+    let count = 0u64
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Intrinsic { row: .Lend, .. } { count += 1u64 }
+    }
+    count
+}
+
+test "tuple elements widen refined values to their base in lets, returns, and views" {
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { let t: (u32, u64) = (d.c, d.n); t }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c, d.n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(d: view Dec) -> (u32, u64) { (d.c, d.n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(c: Small, n: u64) -> (u32, u64) { (c, n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f() -> (u32, u64) { let c: Small = Small(5u32); (c, 1u64) }", ".f")? == "accepted"
+}
+
+test "tuple elements follow chained refinements and nested tuples" {
+    assert tuple_refine_verdict("fn f(a: Tiny, n: u64) -> (Small, u64) { (a, n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(a: Tiny, n: u64) -> (u32, u64) { (a, n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(a: Small, n: u64) -> (Tiny, u64) { (a, n) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> ((u32, u32), u64) { ((d.c, 1u32), d.n) }", ".f")? == "accepted"
+}
+
+test "tuple elements check constants and range-proved narrowing" {
+    assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (5u32, d.n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (5, d.n) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (Small, u64) { (2000u32, d.n) }", ".f")? == "check:contract_violation_static"
+    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { (x, 1u64) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(x: u32) -> (Small, u64) { if x <= 1000u32 { (x, 1u64) } else { (0u32, 0u64) } }", ".f")? == "accepted"
+}
+
+test "tuple elements widen refined text and lend text as bytes" {
+    assert tuple_refine_verdict("fn f(move s: NonEmpty) -> (str, u64) { (s, 1u64) }", ".f")? == "accepted"
+    let lent = tuple_refine_probe("fn f(s: str) -> ([u8], u64) { let t: ([u8], u64) = (s, 1u64); t }", ".f")?
+    assert lent.verdict == "accepted"
+    assert tuple_refine_lend_count(lent.cfg) == 1u64
+    let local = tuple_refine_probe("fn f() -> u64 { let s: str = std.text.concat(\"a\", \"b\"); let t: ([u8], u64) = (s, 1u64); t.0.len }", ".f")?
+    assert local.verdict == "accepted"
+    assert tuple_refine_lend_count(local.cfg) == 1u64
+    assert tuple_refine_verdict("fn f(s: str) -> ([u8], u64) { (s, 1u64) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(xs: [u8]) -> (str, u64) { (xs, 1u64) }", ".f")? == "check:type_mismatch"
+}
+
+test "tuple text lending obeys ownership like a let binding" {
+    assert tuple_refine_verdict("fn f(mut s: str) -> u64 { let t: ([u8], u64) = (s, 1u64); std.text.push(mut s, \"!\"); t.0.len }", ".f")? == "live_view"
+    let dangling_local = tuple_refine_verdict("fn f() -> ([u8], u64) { let local = std.text.concat(\"he\", \"llo\"); (local, 1u64) }", ".f")?
+    assert dangling_local == blood.code_name(blood.Code.ViewEscapes)
+    let dangling_temp = tuple_refine_verdict("fn f() -> ([u8], u64) { (mk_str(), 1u64) }", ".f")?
+    assert dangling_temp == blood.code_name(blood.Code.ViewEscapes)
+}
+
+test "tuple elements keep diverging siblings from resurrecting a dead builder" {
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u64, u32) fails { Bad } { (fail Bad {}, d.c) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) fails { Bad } { (d.c, fail Bad {}) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) fails { Bad } { defer boom()?; (d.c, fail Bad {}) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u64, u32) fails { Bad } { defer boom()?; (fail Bad {}, d.c) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) fails { Bad } { defer boom()?; (d.c, d.n) }", ".f")? == "accepted"
+}
+
+test "tuple element refinement evaluates with a later mutation of its source struct" {
+    assert tuple_refine_verdict("fn f(mut d: Dec) -> (u32, u64) { (d.c, bump(mut d)) }", ".f")? == "accepted"
+    assert tuple_refine_verdict("fn f(mut d: Dec) -> u64 { let t: (u32, u64) = (d.c, bump(mut d)); t.1 }", ".f")? == "accepted"
+}
+
+test "tuple element refinement keeps unrelated mismatches and arity errors" {
+    assert tuple_refine_verdict("fn f() -> (u32, u64) { (true, 1u64) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c, d.n, 1u64) }", ".f")? == "check:type_mismatch"
+    assert tuple_refine_verdict("fn f(d: Dec) -> (u32, u64) { (d.c,) }", ".f")? == "check:type_mismatch"
+}
