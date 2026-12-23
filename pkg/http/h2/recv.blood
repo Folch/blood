@@ -2,6 +2,9 @@
 /// connection-wide header-block cursor: TCP can split either arbitrarily.
 namespace http
 
+@derive(Copy)
+priv enum H2ContinuePolicy { Defer, Auto }
+
 /// Consume through one buffered event or the end of `src`. Retain `at` while draining
 /// coalesced frames. Send `out` even on failure: a stream error has queued
 /// RST_STREAM and decoding may continue; stream zero is terminal.
@@ -31,7 +34,7 @@ pub fn H2Conn.receive_stream(mut c: H2Conn, src: [u8], mut at: u64, mut out: std
 @cold
 priv fn h2_fail_recv(mut c: H2Conn, err: H2Error, mut out: std.bytes.Bytes) fails { H2Error } {
     if err.stream == 0 {
-        if !(c.phase is .Magic { .. }) { h2_goaway(mut c, err.code, mut out) }
+        if !c.sent_goaway && !(c.phase is .Magic { .. }) { h2_goaway(mut c, err.code, mut out) }
         h2_abort(mut c)
     } else {
         let had_open: bool = h2_find(c, err.stream) is .Some { .. }
@@ -378,7 +381,7 @@ priv fn h2_grpc_headers_finish(mut c: H2Conn, id: u32, end: bool, move head: H2G
     }
     c.streams[slot].meta = meta
     c.streams[slot].incoming = if end { .Complete } else { .Body }
-    h2_maybe_auto_continue(mut c, slot, id, end, true, mut out)
+    h2_maybe_auto_continue(mut c, slot, .Auto, mut out)
     if end {
         h2_check_length(id, meta, 0, true)?
     } else {
@@ -469,7 +472,7 @@ priv fn h2_grpc_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2F
         if res.kind == 2u8 { fail h2_error(res.stream, res.err_code) }
         return false
     }
-    let ev = h2_frame(mut c, frame_kind, flags, id, p, true, mut out, mut made_progress)?
+    let ev = h2_frame(mut c, frame_kind, flags, id, p, .Auto, mut out, mut made_progress)?
     out_ev = h2_fast_from_recv_option(move ev)
     !(out_ev is .None)
 }
@@ -534,7 +537,7 @@ priv fn h2_grpc_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.B
         let fpay = fv[9 .. 9 + len]
         let made_progress: bool = false
         if frame_kind is .Some(.Data) {
-            let ev_recv = try { h2_frame(mut c, frame_kind, flags, fid, fpay, true, mut out, mut made_progress)? } catch {
+            let ev_recv = try { h2_frame(mut c, frame_kind, flags, fid, fpay, .Auto, mut out, mut made_progress)? } catch {
                 err => {
                     frame.zeroize()
                     fail err
@@ -714,7 +717,7 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
                 let payload = src[at + 9 .. at + total]
                 at += total
                 let made_progress: bool = false
-                let event = h2_frame(mut c, frame_kind, flags, id, payload, false, mut out, mut made_progress)?
+                let event = h2_frame(mut c, frame_kind, flags, id, payload, .Defer, mut out, mut made_progress)?
                 let ev_ok: bool = event is .Some { .. } && !(event is .Some(H2RecvEvent.GoAway { .. }))
                 h2_record_idle(mut c, ev_ok || made_progress)?
                 if event is .Some { .. } { return event }
@@ -731,7 +734,7 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
         let flags = H2Flags.from_u8(frame.byte(4))
         let made_progress: bool = false
         let event = try { h2_frame(mut c, frame_kind, flags, h2_id(frame.view_of(), 5),
-            frame.view_range(9, 9 + len), false, mut out, mut made_progress)? } catch {
+            frame.view_range(9, 9 + len), .Defer, mut out, mut made_progress)? } catch {
             err => {
                 frame.zeroize()
                 fail err
@@ -748,7 +751,7 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
     .None
 }
 
-priv fn h2_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2Flags, id: u32, p: [u8], auto_continue: bool, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
+priv fn h2_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2Flags, id: u32, p: [u8], continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
     // Extensions may not replace initial SETTINGS or interrupt a field block.
     if c.phase is .Settings {
         if !(frame_kind is .Some(.Settings)) || flags.ack() { fail h2_error(0, .Protocol) }
@@ -756,7 +759,7 @@ priv fn h2_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2Flags,
     }
     if c.block is .Some(block) {
         if !(frame_kind is .Some(.Continuation)) || block.id != id { fail h2_error(0, .Protocol) }
-        return h2_fragment(mut c, block, flags, p, auto_continue, mut out, mut made_progress)?
+        return h2_fragment(mut c, block, flags, p, continue_policy, mut out, mut made_progress)?
     }
     let .Some(kind) = frame_kind else { return .None }
     match kind {
@@ -765,7 +768,7 @@ priv fn h2_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2Flags,
         .WindowUpdate | .Continuation => (),
     }
     match kind {
-        .Headers | .PushPromise => return h2_headers(mut c, kind, flags, id, p, auto_continue, mut out, mut made_progress)?,
+        .Headers | .PushPromise => return h2_headers(mut c, kind, flags, id, p, continue_policy, mut out, mut made_progress)?,
         .Data => return h2_data(mut c, flags, id, p, mut out, mut made_progress)?,
         .Settings => h2_settings(mut c, flags, p, mut out, mut made_progress)?,
         .WindowUpdate => h2_update(mut c, id, p, mut out, mut made_progress)?,
@@ -812,7 +815,7 @@ priv fn h2_payload(flags: H2Flags, p: [u8]) -> (u64, u64) fails { H2Error } {
     (1, p.len() - pad)
 }
 
-priv fn h2_headers(mut c: H2Conn, kind: H2FrameKind, flags: H2Flags, id: u32, p: [u8], auto_continue: bool, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
+priv fn h2_headers(mut c: H2Conn, kind: H2FrameKind, flags: H2Flags, id: u32, p: [u8], continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
     let (start, end) = h2_payload(flags, p)?
     let block = H2Block { id, end: flags.end_stream() }
     let from = start
@@ -828,10 +831,10 @@ priv fn h2_headers(mut c: H2Conn, kind: H2FrameKind, flags: H2Flags, id: u32, p:
         if end - from < 5 { fail h2_error(0, .FrameSize) }
         from += 5
     }
-    h2_fragment(mut c, block, flags, p[from..end], auto_continue, mut out, mut made_progress)?
+    h2_fragment(mut c, block, flags, p[from..end], continue_policy, mut out, mut made_progress)?
 }
 
-priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8], auto_continue: bool, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
+priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8], continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
     if fragment.len() > c.cfg.max_header_list
         || c.compressed.len() > c.cfg.max_header_list - fragment.len()
         || block.continuations > c.cfg.max_continuations {
@@ -890,15 +893,15 @@ priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8
         fail h2_error(0, .Protocol)
     }
     let .Ok(fields) = move decoded else { fail h2_error(id, .EnhanceYourCalm) }
-    h2_section(mut c, slot, block.end, move fields, auto_continue, mut out, mut made_progress)?
+    h2_section(mut c, slot, block.end, move fields, continue_policy, mut out, mut made_progress)?
 }
 
 /// Emit automatic `100 Continue` when this receive API enables it and the stream is eligible.
-priv fn h2_maybe_auto_continue(mut c: H2Conn, slot: u64, id: u32, end: bool, auto_continue: bool, mut out: std.bytes.Bytes) {
-    if end || !(c.cfg.mode is .Buffered || auto_continue) { return }
+priv fn h2_maybe_auto_continue(mut c: H2Conn, slot: u64, continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes) {
+    if !(c.cfg.mode is .Buffered || continue_policy is .Auto) { return }
     if !h2_begin_continue(mut c, slot) { return }
     let info = H2Message.response(100, b"")
-    h2_emit(mut c, id, info.headers, false, mut out)
+    h2_emit(mut c, c.streams[slot].id, info.headers, false, mut out)
 }
 
 /// The server can decline a request without waiting for the body. The final
@@ -917,7 +920,7 @@ priv fn h2_decline(mut c: H2Conn, slot: u64, status: u16, end: bool, mut out: st
     h2_drop(mut c, slot)
 }
 
-priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field>, auto_continue: bool, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
+priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field>, continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
     let id = c.streams[slot].id
     if c.streams[slot].incoming is .Complete { fail h2_error(id, .StreamClosed) }
     if c.streams[slot].incoming is .Body {
@@ -952,7 +955,7 @@ priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field
     }
     c.streams[slot].meta = meta
     c.streams[slot].incoming = if end { .Complete } else { .Body }
-    if server { h2_maybe_auto_continue(mut c, slot, id, end, auto_continue, mut out) }
+    h2_maybe_auto_continue(mut c, slot, continue_policy, mut out)
     if c.cfg.mode is .Streaming {
         if end { h2_check_length(id, meta, 0, true)? }
         // A live stream that has opened its headers is progress; declined streams never reach here.
