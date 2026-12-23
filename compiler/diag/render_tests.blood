@@ -801,7 +801,7 @@ test "drive render: numbered_lines strips CRLF and aligns 1000+ lines" {
 /// The whole `blood.Code` registry in `compiler/ir/codes.blood` order. The hint table's match has one
 /// arm per variant with no `_`, so a new code cannot compile without a sentence; this list walks every
 /// variant so none is left untested either.
-priv const ALL_CODES: [blood.Code; 92] = [
+priv const ALL_CODES: [blood.Code; 93] = [
     blood.Code.StoreError, blood.Code.InternalError, blood.Code.UnsupportedDefKind,
     blood.Code.UnsupportedType, blood.Code.UnsupportedPattern, blood.Code.InvalidIntrinsicSignature,
     blood.Code.TypeMismatch, blood.Code.InvalidOperator, blood.Code.UnknownField,
@@ -835,12 +835,13 @@ priv const ALL_CODES: [blood.Code; 92] = [
     blood.Code.PrivacyViolation,
     blood.Code.SealedFieldRead,
     blood.Code.DbgInExternal,
+    .NotCallable,
 ]
 
 /// A refusal a reader cannot act on costs a second turn: every code must hand back a real sentence,
 /// with a backticked token naming the syntax or verb that unblocks it, never "fix the error".
 test "diag_fix: every blood.Code variant carries a concrete, actionable repair hint" {
-    assert ALL_CODES.len == 92
+    assert ALL_CODES.len() == 93
     for code: blood.Code in ALL_CODES {
         let hint = blood.diag_fix(blood.Diag { code, site: blood.Site.Whole, args: [] })
         assert hint.len >= 40

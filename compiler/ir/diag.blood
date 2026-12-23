@@ -302,6 +302,7 @@ pub fn diag_fix(d: Diag) -> str {
         Code.TypeArgument => fix_word_or_site(d, "the call's type arguments are missing or ambiguous: write them at the call (`f<u64>(x)`), or annotate the value's type")
         Code.DotCall => fix_unless_site(d, "no companion or trait provides this `.method()`: inspect exports with `blood map --sig`, or call it as a free fn (`std.text.trim(s)`)")
         Code.SecondClassClosure => fix_unless_site(d, "pass the closure as a call argument, or keep it as a `fn(T) -> R` value, which copies its captures; wrap a generic, effectful or fallible fn in a closure literal: `{ x => my_fn(x) }`")
+        .NotCallable => fix_unless_site(d, "call a `fn` value or a callback parameter, or drop the parentheses to use the value directly")
         Code.ExternSignature => fix_unless_site(d, "an `extern` declaration the ABI refuses: match the C shape exactly (scalars and pointers, no callbacks or structs by value), and mark the binding `shareable extern service` only if its C functions are thread-safe")
         Code.RefutableLet => fix_unless_site(d, "this `let` pattern can miss: add `else { .. }` (`let .Some(v) = x else { return }`), or use `match`")
         Code.LetElseFallsThrough => fix_unless_site(d, "a `let .. else` block must diverge: end it in `fail`, `return`, `break` or `continue`")

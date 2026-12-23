@@ -164,6 +164,35 @@ pub fn ct_check_program_at(src: str, home: str, path: str) -> blood.Checked fail
     check_draft_at_ns(draft, fill_restore_dot_slots(draft, env), home, path, own_ns, move row_ns)?
 }
 
+test "a stored function or callback may hide a function and an untyped closure stays unsupported" {
+    let hdr = "namespace app\nfn count() -> u64 { 1 }\n"
+    let _ = ct_check_program_at("${hdr}fn run(count: () -> bool) -> bool { count() }", "app.run", "src/main.blood")?
+    let _ = ct_check_program_at("${hdr}fn run() -> bool { let count: fn() -> bool = { => true }; count() }", "app.run", "src/main.blood")?
+    assert try {
+        let _ = ct_check_program_at("${hdr}fn run() { let count = { => true }; count() }", "app.run", "src/main.blood")?
+        false
+    } catch {
+        blood.Unsupported { feature, .. } => feature is .Closure
+        _ => ?
+    }
+}
+
+test "calling a second-class closure outside a parameter still reports the closure restriction" {
+    let env = fx_env([.CallClosure { closure: "v0", args: [] }], fx_sig([], .Test { params: [] }))
+    let s = fx_state(env)
+    let unit = ty(mut s, .Unit, .Whole)?
+    let closure = ty(mut s, .Closure { params: [], ret: unit, forwards_fails: false }, .Whole)?
+    let local = new_view_local(mut s, closure)
+    let r = Request { expr: fx_e(0), scope: [Binding { name: "v0", local }], ctx: ordinary(.None, .Whole) }
+    assert try {
+        let _ = expr(env, mut s, r)?
+        false
+    } catch {
+        blood.Unsupported { feature, site, .. } => feature is .Closure && fx_site_is(site, 0)
+        _ => ?
+    }
+}
+
 priv fn ct_expect_code(src: str, home: str, path: str, want: str) -> bool fails { blood.Unsupported } {
     try {
         let _ = ct_check_program_at(src, home, path)?

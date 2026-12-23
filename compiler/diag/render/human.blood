@@ -1470,6 +1470,7 @@ pub fn guide_topic_for_code(code: blood.Code) -> str {
         | blood.Code.TypeArgument
         | blood.Code.DotCall
         | blood.Code.SecondClassClosure
+        | .NotCallable
         | blood.Code.RefutableLet
         | blood.Code.LetElseFallsThrough
         | blood.Code.UnboundName

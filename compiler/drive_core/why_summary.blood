@@ -545,6 +545,14 @@ priv fn diag_mismatch_clause(d: blood.Diag, names: SlotNames) -> Option<str> {
         return access_causal_clause(d, names.pres)
     }
     if tys.len() == 1 {
+        if d.code is .NotCallable {
+            let c = decode_access_cause(d)
+            let binding = if c.param is .Some(p) { "parameter ${parameter_word(p, names.pres)}" }
+                else if c.local is .Some(l) { "local ${local_word(l, names.pres)}" }
+                else { "this binding" }
+            let ty = if spell_ty(tys[0], names) is .Some(t) { " of type `$t`" } else { "" }
+            return .Some("cannot call $binding$ty")
+        }
         if !(d.code is blood.Code.TypeMismatch || d.code is blood.Code.InvalidOperator) { return Option<str>.None }
         let word = if d.code is blood.Code.InvalidOperator { diag_word_arg(d) ?? "" } else { "" }
         return match spell_ty(tys[0], names) {

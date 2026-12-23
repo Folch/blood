@@ -264,6 +264,38 @@ priv fn dx_stage_and_check_diag(src: str, item: str) -> (blood.Diag, blood.diag.
     }
 }
 
+test "a call names the local hiding a function and points to its binding" {
+    provide { std.os.Libc } {
+        let src = """
+            namespace app
+            fn count() -> u64 { 1 }
+            fn run() -> u64 {
+                let offset = { let first: u64 = 1; first }
+                let count: u64 = 2
+                count() + offset
+            }
+            """
+        let (d, ctx) = dx_stage_and_check_diag(src, "app.run")?
+        assert d.code is .NotCallable
+        let fault = blood.drive_core.Fault.rejected(.Check, "app.run", [d])
+        let msg = blood.diag.render_fault_with_store_context(fault, ctx, .Compact)
+        assert msg.contains("cannot call local `count` of type `u64`")
+        assert msg.contains("qualify the call")
+        assert msg.contains("6 |     count()")
+        assert msg.contains("5 |     let count: u64 = 2")
+        assert msg.contains("`count` bound here")
+
+        let (param, site) = dx_stage_and_check_diag("namespace app\nfn run(ready: bool) { ready() }", "app.run")?
+        let plain = blood.diag.render_diag_causal_with_store(param, site)
+        assert plain.contains("cannot call parameter `ready` of type `bool`")
+        assert !plain.contains("bound here")
+
+        let pattern = "namespace app\nenum Item { Empty, Value(u64) }\nfn run(item: Item) -> u64 { if item is .Value(count) { count() } else { 0 } }"
+        let (bound, scope) = dx_stage_and_check_diag(pattern, "app.run")?
+        assert blood.diag.render_diag_causal_with_store(bound, scope).contains("cannot call local `count` of type `u64`")
+    }
+}
+
 test "dx wiring: causal ownership diagnostics hydrate real variable names and secondary spans via Kind.SourceMap" {
     provide { std.os.Libc } {
         let lv_src = "namespace own;\nfn mutate_view(vm: str) {\n    let todo = vm\n    todo = \"x\"\n    ()\n}\n"

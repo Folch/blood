@@ -288,6 +288,7 @@ pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
             } else { "" }
         }
         blood.Code.DotCall => dot_call_hint(d)
+        .NotCallable => "if you meant a function with the same name, rename the binding or qualify the call with its namespace"
         blood.Code.LiteralOutOfRange => {
             if d.args.len() == 0u64 { return "" }
             if d.args.len() >= 3u64 && d.args[0u64] is blood.DiagArg.Ty { ty }

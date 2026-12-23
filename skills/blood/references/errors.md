@@ -77,6 +77,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `type_argument` | a generic call whose type arguments are missing or ambiguous | write them at the call, or give the value a typed slot |
 | `dot_call` | a `.method()` no companion or trait provides | find the method's owner with `blood map --sig` |
 | `second_class_closure` | a closure kept in a local or a field | pass the literal directly as a call argument |
+| `not_callable` | a call resolves to a local or parameter whose type cannot be called | if it hides a function, rename the binding or qualify the call (`app.total(...)`) |
 | `extern_signature` | an `extern` declaration whose signature the ABI refuses | match the C shape |
 | `refutable_let` | a `let` pattern that can miss, with no `else` | add `else`, or use `match` |
 | `let_else_falls_through` | a `let ... else` block that does not diverge | end it in `fail`, `break` or `continue` |

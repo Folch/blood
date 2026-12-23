@@ -10,7 +10,8 @@ pub struct CheckedBody {
     facts: blood.Facts
 }
 
-priv fn diag_tag(mut args: Vec<blood.DiagArg>, tag: str, value: u32) {
+/// Attach a named index for `decode_access_cause` to resolve against the source presentation.
+pub fn diag_tag(mut args: Vec<blood.DiagArg>, tag: str, value: u32) {
     args.push(blood.DiagArg.Word { text: tag.clone() })
     args.push(blood.DiagArg.Num { n: value.to_u64() })
 }

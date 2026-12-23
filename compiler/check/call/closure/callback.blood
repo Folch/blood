@@ -49,29 +49,37 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
         Option.None => callback_formal(name, count - params.len(), params.len()) ?? fail gap(at, blood.Feature.Closure)
     }
     let is_param = i < params.len()
-    if i >= s.b.g.locals.rows.len() { fail missing(at, blood.Construct.Malformed) }
+    if i >= local_count(s) { fail missing(at, .Malformed) }
+    let got = known_local_ty(mut s, i.to_u32(), at)?
+    let ret = match pat_node(s.b.g.types, got, at)? {
+        .Fn { ret, .. } => ret
+        .Closure { ret, .. } => if is_param { ret } else { fail gap(at, .Closure) }
+        _ => {
+            let evidence: Vec<blood.DiagArg> = [scalar_arg(s.b.g.types, got)]
+            if local_row(s, i.to_u32()).pres_local is .Some(slot) {
+                blood.own.diag_tag(mut evidence, if is_param { "param" } else { "local" }, slot)
+                if !is_param && (try env.pres_locals.expr_pres.index_of(.Some(slot))).ok() is .Some(id) && env.d.exprs[id] is .Let { value, .. } {
+                    blood.own.diag_tag(mut evidence, "bind_expr", value.id.to_u32())
+                }
+            }
+            fail reject(at, .NotCallable, evidence)
+        }
+    }
     if v_isolated_outer_local(s, i.to_u32()) {
         fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot call an outer callback from inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
     }
-    let (sig, formals, ret, forwards_fails): (blood.Sig, Vec<blood.SigParam>, blood.TyId, bool) = if is_param {
+    let (sig, formals, forwards_fails): (blood.Sig, Vec<blood.SigParam>, bool) = if is_param {
         let (fs, fwd): (Vec<blood.SigParam>, bool) = match pat_node(env.own.types, params[i].ty, at)? {
             blood.TyNode.Closure { params: formals, forwards_fails } => (formals, forwards_fails)
             blood.TyNode.Fn { params: formals, .. } => (formals, false)
             _ => fail gap(at, blood.Feature.Closure)
         }
         if fwd && r.ctx.mode is FailureMode.Plain { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this callback forwards its caller's failures, so a bare call lets them escape here: handle them inside `try ... catch`, or pass a callback whose failures are its own" }]) }
-        let got = known_local_ty(mut s, i.to_u32(), at)?
-        let rty: blood.TyId = match pat_node(s.b.g.types, got, at)? {
-            blood.TyNode.Closure { ret } | blood.TyNode.Fn { ret } => ret
-            _ => fail missing(at, blood.Construct.Malformed)
-        }
-        (env.own.clone(), fs, rty, fwd)
+        (env.own.clone(), fs, fwd)
     } else {
-        let got = known_local_ty(mut s, i.to_u32(), at)?
-        let blood.TyNode.Fn { ret: rty, .. } = pat_node(s.b.g.types, got, at)? else { fail gap(at, blood.Feature.Closure) }
         let tree = blood.detach_ty(s.b.g.types, got)
         let blood.TyNode.Fn { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
-        (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, false)
+        (blood.Sig { types: tree.types, ..env.own.clone() }, fs, false)
     }
     let inf: Infer = Infer { binds: [], self_ty: Option.None, self_mode: MatchSelf.Closed }
     for j in 0..env.own.generics.len() {
@@ -83,9 +91,8 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
         // Materialize aliased bindings (`for f in mut xs`) and non-parameter stored `fn` locals
         // called with arguments into a fresh local before evaluating arguments so
         // `f({ f = sub1; 5u64 })` and `f(swap(mut f))` invoke the pre-argument callable.
-        let fn_ty = known_local_ty(mut s, i.to_u32(), at)?
-        let tmp = new_view_local(mut s, fn_ty)
-        let src = v_local_use(mut s, i.to_u32(), [], fn_ty, r.expr)
+        let tmp = new_view_local(mut s, got)
+        let src = v_local_use(mut s, i.to_u32(), [], got, r.expr)
         if !v_bind(env, mut s, tmp, src)? {
             return v_dead(mut s, ret, r.expr)
         }
