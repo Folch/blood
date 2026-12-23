@@ -1010,9 +1010,11 @@ priv fn check_f64_one(lit: str, want_bits: u64) needs { std.r#test.Asserts } fai
     assert p.read_f64()?.to_bits() == want_bits
 }
 
-priv fn check_f64_lit(lit: str) needs { std.r#test.Asserts } fails { std.Malformed, std.json.Bad } {
-    check_f64_one(lit, std.num.parse_f64_bytes(lit)?.to_bits())?
+priv fn check_f64_lit(lit: str) -> u64 needs { std.r#test.Asserts } fails { std.Malformed, std.json.Bad } {
+    let bits = std.num.parse_f64_bytes(lit)?.to_bits()
+    check_f64_one(lit, bits)?
     if lit.byte(0) != '-' { check_f64_one("-${lit}", std.num.parse_f64_bytes("-${lit}")?.to_bits())? }
+    bits
 }
 
 test "integers, Number.text, negative zero, and SWAR Pull paths enforce bounds and digits" {
@@ -1120,8 +1122,7 @@ test "float decoders match IEEE-754 bits, fraction lanes, ties, and reject non-f
     for x in [std.f64.NAN, std.f64.from_bits(0xfff8_0000_0000_0001), std.f64.INFINITY, std.f64.NEG_INFINITY] { assert std.json.encode<f64>(x) == "null" }
     for x in [std.f32.NAN, std.f32.from_bits(0xffc0_0001), std.f32.INFINITY, std.f32.NEG_INFINITY] { assert std.json.encode<f32>(x) == "null" }
     for lit in PARSE_F64_CASES {
-        let want = std.num.parse_f64_bytes(lit)?.to_bits()
-        check_f64_lit(lit)?
+        let want = check_f64_lit(lit)?
         check_f64_pair("  [${lit},   12345678]", want, 12345678)?
         let cat = "${lit}{}"
         let pc = std.json.Pull.new(cat)
@@ -1129,7 +1130,7 @@ test "float decoders match IEEE-754 bits, fraction lanes, ties, and reject non-f
         assert pc.next_doc()? is .Some(.Object)
         assert_bad(try pull_f64("${lit},"))
     }
-    for lit in INT_F64_EXTRA { check_f64_lit(lit)? }
+    for lit in INT_F64_EXTRA { let _ = check_f64_lit(lit)? }
     for (s, w) in [("0.000000000000000000001", 1e-21f64), ("0e999999", 0.0), ("1.000000000000000000001", 1.0)] { assert std.json.decode<f64>(s)?.to_bits() == w.to_bits() }
     for b in ["", "-", "+1", ".5", "1.", "01", "-01", "00", "1e", "1e+", "1e400", "-1e400"] {
         let p = std.json.Pull.new(b)
@@ -1352,8 +1353,7 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     }
     for ok in ["0", "-0", "42", "1.10", "-3.14e+10", "1e400", "999999999999999999999999999999", "-65.613616999999977", "123456789012345678901234567890"] {
         assert std.json.encode(std.json.Number { text: ok.clone() }) == ok
-        assert std.json.encode(num_val(ok)) == ok
-        let _ = assert_wire(num_val(ok))
+        assert assert_wire(num_val(ok)) == ok
     }
     let mk = std.buf.new<str>()
     mk.push("a")
@@ -1427,16 +1427,14 @@ test "Number, put_raw, mismatched Object, and Value encode match wire bytes acro
     assert value_variant_tag(std.json.object().finish()) == 5
     let esc = "q\"b\\n\nt\tc\u{1}d\u{1f}e\u{7f}é😀中"
     for (v, w) in [(std.json.Value.Null, "null"), (.Bool(true), "true"), (.Bool(false), "false"), (str_val(""), "\"\""), (str_val(esc), "\"q\\\"b\\\\n\\nt\\tc\\u0001d\\u001fe\u{7f}é😀中\""), (.List(std.buf.new<std.json.Value>()), "[]"), (std.json.object().finish(), "{}"), (one_obj("a", num_val("1")), "{\"a\":1}"), (std.json.decode<std.json.Value>("[1,true,null,\"é\"]")?, "[1,true,null,\"é\"]")] {
-        std.r#test.assert_eq_str(w, std.json.encode(v), w)
-        let _ = assert_wire(v)
+        std.r#test.assert_eq_str(w, assert_wire(v), w)
     }
     let obj_e = one_obj(esc, str_val("${esc}0123456789abcdefghijklmnopqrstuvwxyz${esc}"))
-    let _ = assert_wire(obj_e)
-    assert std.json.decode<std.json.Value>(std.json.encode(obj_e))? == obj_e
+    let obj_txt = assert_wire(obj_e)
+    assert std.json.decode<std.json.Value>(obj_txt)? == obj_e
     for n in 252u64..257 {
         let v = str_val(ascii_run(n)?)
-        assert std.json.encode(v).len() == n + 2
-        let _ = assert_wire(v)
+        assert assert_wire(v).len() == n + 2
         let _ = assert_wire(str_val(rep("中", n / 3)))
     }
     let rich = std.json.decode<std.json.Value>("{\"a\":[null,true,false,12345,\"esc\\n😀\"],\"b\":{\"k\":-0.5}}")?
