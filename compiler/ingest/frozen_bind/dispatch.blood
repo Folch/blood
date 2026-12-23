@@ -264,19 +264,22 @@ priv fn fb_diag_realm(bo: ParBindOut, fi: u64, parsed: Option<blood.Surface>, fa
     }
 }
 
-/// Words already present in an accepted `did you mean` hint, or `None` when `text` is not that
-/// shape (so enrichment never rewrites an unrelated second argument).
-priv fn fb_near_hint_words(text: str, name: str) -> Option<Vec<str>> {
-    let full = blood.resolve.near_bound_message(name, "")
-    if full.len < 2 { return Option<Vec<str>>.None }
-    let base = full[0..full.len - 1]
-    if text.len < base.len + 1 || !text.starts_with(base) || !text.ends_with("?") { return Option<Vec<str>>.None }
-    let mid = text[base.len..text.len - 1].clone()
-    let words: Vec<str> = []
-    if mid.len != 0 {
-        for part in std.text.split(mid, " or ") { if part.len != 0 { words.push(part.clone()) } }
+/// Words already present in a `did you mean` hint shaped like `sample` (built by calling
+/// `near_bound_message` or `unknown_layer_message` with `"x"`), or `None` when `text` differs so
+/// enrichment never rewrites an unrelated second argument.
+priv fn fb_split_near_hint(text: str, sample: str) -> Option<Vec<str>> {
+    if sample.len() < 3 || !sample.ends_with("x?") { return .None }
+    let base = sample[0..sample.len() - 2]
+    if text.len() <= base.len() + 1 || !text.starts_with(base) || !text.ends_with("?") {
+        return .None
     }
-    Option<Vec<str>>.Some(words)
+    let mid = text[base.len()..text.len() - 1].clone()
+    let words: Vec<str> = []
+    for part in mid.split(" or ") {
+        if part.len() != 0 { words.push(part.clone()) }
+    }
+    if words.len() == 0 { return .None }
+    .Some(words)
 }
 
 /// Enrich cold `UnboundName` hints from an already-built batch table without rebuilding it.
@@ -590,23 +593,31 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                 let existing: Vec<str> = []
                 if alen == 2 {
                     let text = match bound[i].faults[fi].diags[di].args[1].clone() {
-                        blood.DiagArg.Word { text } => text
+                        .Word { text } => text
                         _ => continue
                     }
-                    if text == blood.resolve.unknown_layer_message(missed, "") {
-                        missing_layer = true
-                    } else if text == note {
+                    if text == note {
                         has_dollar_note = true
                     } else {
                         let hint = if text.ends_with(note_suffix) {
                             has_dollar_note = true
-                            text[0..text.len - note_suffix.len].clone()
+                            text[0..text.len() - note_suffix.len()].clone()
                         } else {
                             text
                         }
-                        match fb_near_hint_words(hint, missed) {
-                            Option.Some(words) => { for w in words { existing.push(w.clone()) } }
-                            Option.None => continue
+                        if hint == blood.resolve.unknown_layer_message(missed, "") {
+                            missing_layer = true
+                        } else if fb_split_near_hint(
+                            hint, blood.resolve.near_bound_message(missed, "x"),
+                        ) is .Some(words) {
+                            existing = move words
+                        } else if fb_split_near_hint(
+                            hint, blood.resolve.unknown_layer_message(missed, "x"),
+                        ) is .Some(words) {
+                            missing_layer = true
+                            existing = move words
+                        } else {
+                            continue
                         }
                     }
                 }
@@ -644,10 +655,10 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                     blood.resolve.near_bound_offer(mut acc, keys[ki])
                 }
                 let near = blood.resolve.near_bound_finish(acc)
-                if near == "" {
+                if near == "" && !(dropped_existing && missing_layer) {
                     if dropped_existing {
                         if has_dollar_note {
-                            bound[i].faults[fi].diags[di].args[1] = blood.DiagArg.Word { text: note.clone() }
+                            bound[i].faults[fi].diags[di].args[1] = .Word { text: note.clone() }
                         } else {
                             bound[i].faults[fi].diags[di].args.truncate(1)
                         }

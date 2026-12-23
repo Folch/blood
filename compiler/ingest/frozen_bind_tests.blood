@@ -2431,3 +2431,176 @@ test "frozen_bind: provide file-private companion skips test lineages and cross-
     let .Word { text: r_msg } = d_realm.args[1] else { fail NotFound {} }
     assert r_msg == blood.resolve.unknown_layer_message("blood.sec.Gate.Live", "")
 }
+
+/// Enriches a cloned `UnboundName` result whose `args` are replaced with `[missed, hint]` and
+/// returns the resulting `UnboundName` `args` words.
+priv fn fbt_reenrich_unbound(
+    base: ParBindOut, unit: SourceUnit, ix: NameIndex, missed: str, hint: str,
+) -> Vec<str> {
+    let probe: Vec<ParBindOut> = [base.clone()]
+    probe[0].faults[0].diags[0].args = [
+        .Word { text: missed.clone() },
+        .Word { text: hint.clone() },
+    ]
+    let units: Vec<SourceUnit> = [unit.clone()]
+    let trusts: Vec<u8> = [0u8]
+    fb_enrich_unbound_from_ix(mut probe, .Units { units: units.view_of() }, ix, trusts.view_of())
+    let d = probe[0].faults[0].diags[0]
+    assert d.code is .UnboundName
+    let words: Vec<str> = []
+    for arg in d.args {
+        if arg is .Word { text } { words.push(text.clone()) }
+    }
+    assert words.len() == d.args.len() && words.len() >= 1 && words[0] == missed
+    words
+}
+
+test "frozen_bind: unknown-layer enrichment keeps hints, drops tests, and reports priv targets" {
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta {
+            id: blood.PackageId.of_root("lib"),
+            trust: .User,
+            allow_ffi: false,
+            root: "lib",
+            entry: "",
+        },
+    ]
+
+    // 1. Exact-leaf cross-file layer outranks a looser 1-edit local hint from pass 1.
+    let other_src = "namespace other;\npub shareable service Dig { fn dig() -> u64 }\n"
+    let other_layer = "pub layer Dig.Live: Dig { fn dig() -> u64 { 1 } }\n"
+    let other = fb_unit("lib/other.blood", "${other_src}${other_layer}")
+    let caller_hdr = "namespace probe;\npub shareable service Dig { fn dig() -> u64 }\n"
+    let caller_layer = "pub layer Dig.Lve: Dig { fn dig() -> u64 { 2 } }\n"
+    let caller_fn = "fn f() -> u64 { provide { Dig.Live } { Dig.dig() } }\n"
+    let caller_body = "${caller_layer}${caller_fn}"
+    let caller = fb_unit("lib/caller.blood", "${caller_hdr}${caller_body}")
+    let solo = stage_projected(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: caller.clone() }] },
+        .WhenClean,
+        1,
+    )?
+    assert solo.faults.len() == 1 && solo.faults[0].diags.len() == 1
+    assert solo.faults[0].diags[0].code is .UnboundName
+    assert solo.faults[0].diags[0].args.len() == 2
+    assert solo.faults[0].diags[0].args[0] is .Word { text: "probe.Dig.Live" }
+    let .Word { text: solo_msg } = solo.faults[0].diags[0].args[1] else { fail NotFound {} }
+    assert solo_msg == blood.resolve.unknown_layer_message("probe.Dig.Live", "probe.Dig.Lve")
+
+    let seed_other = stage_projected(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: other }] },
+        .WhenClean,
+        1,
+    )?
+    let both = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: caller }] },
+        .WhenClean,
+        1,
+        seed_other.index.clone(),
+    )?
+    assert both.faults.len() == 1 && both.faults[0].diags.len() == 1
+    assert both.faults[0].diags[0].code is .UnboundName
+    assert both.faults[0].diags[0].args.len() == 2
+    assert both.faults[0].diags[0].args[0] is .Word { text: "probe.Dig.Live" }
+    let .Word { text: both_msg } = both.faults[0].diags[0].args[1] else { fail NotFound {} }
+    assert both_msg == blood.resolve.unknown_layer_message("probe.Dig.Live", "other.Dig.Live")
+
+    // 2. Test-named pass-1 suggestion is dropped; with no replacement, `args[1]` resets to the
+    //    bare unknown-layer message instead of truncating `args` to 1.
+    let tst_decl = "test \"ZzzOnly\" { () }\n"
+    let tst_fn = "fn f() -> u64 { provide { Dig.ZzzOnlx } { Dig.dig() } }\n"
+    let tst_body = "${tst_decl}${tst_fn}"
+    let tst_caller = fb_unit("lib/tst.blood", "${caller_hdr}${tst_body}")
+    let c_tst = stage_projected(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: tst_caller.clone() }] },
+        .Always,
+        1,
+    )?
+    let tst_units: Vec<SourceUnit> = [tst_caller.clone()]
+    let tst_dot = build_dot_index(c_tst.index)
+    let tst_lins = fbt_own_lins(tst_units, c_tst.index)
+    let trusts: Vec<u8> = [0u8]
+    let no_tl = c_tst.index.clone()
+    no_tl.test_lineages = Set.new<Lineage>()
+    let no_tl_out = frozen_m2_par_inner(
+        tst_units, no_tl, tst_dot, tst_lins, 1, false, trusts.view_of(),
+    )
+    let bare_zzz = blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "")
+    assert fbt_unbound_hint(no_tl_out, 0)
+        == blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "probe.ZzzOnly")
+
+    let with_tl_out = frozen_m2_par_inner(
+        tst_units, c_tst.index, tst_dot, tst_lins, 1, false, trusts.view_of(),
+    )
+    assert with_tl_out[0].faults[0].diags[0].code is .UnboundName
+    assert with_tl_out[0].faults[0].diags[0].args.len() == 2
+    assert with_tl_out[0].faults[0].diags[0].args[0] is .Word { text: "probe.Dig.ZzzOnlx" }
+    assert fbt_unbound_hint(with_tl_out, 0) == bare_zzz
+
+    // Preserve a trailing bare-dollar note when resetting after a dropped test suggestion.
+    let hint_tst = blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "probe.ZzzOnly")
+    let note_zzz = blood.resolve.bare_dollar_note("probe.Dig.ZzzOnlx")
+    let w_note = fbt_reenrich_unbound(
+        no_tl_out[0], tst_caller, c_tst.index,
+        "probe.Dig.ZzzOnlx", "${hint_tst}; ${note_zzz}",
+    )
+    assert w_note.len() == 2 && w_note[1] == "${bare_zzz}; ${note_zzz}"
+
+    // When a visible non-test binding exists, it replaces the dropped test suggestion.
+    let vis_layer = "pub layer Dig.ZzzOnlw: Dig { fn dig() -> u64 { 3 } }\n"
+    let vis_unit = fb_unit("lib/vis.blood", "${other_src}${vis_layer}")
+    let c_vis = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: vis_unit }] },
+        .Always,
+        1,
+        c_tst.index.clone(),
+    )?
+    let w_vis = fbt_reenrich_unbound(
+        no_tl_out[0],
+        tst_caller,
+        c_vis.index,
+        "probe.Dig.ZzzOnlx",
+        blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "probe.ZzzOnly"),
+    )
+    assert w_vis.len() == 2
+        && w_vis[1] == blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "other.Dig.ZzzOnlw")
+
+    // 3. Non-companion `priv` target with a pass-1 near hint still gets the visibility message.
+    let sec_unit = fb_unit("lib/sec.blood", "namespace sec;\npriv fn SecretFn() -> u64 { 1 }\n")
+    let c_sec = stage_projected(
+        IngestDelta { pkgs, ops: [.Upsert { unit: sec_unit }] },
+        .WhenClean,
+        1,
+    )?
+    let w_priv = fbt_reenrich_unbound(
+        no_tl_out[0],
+        tst_caller,
+        c_sec.index,
+        "sec.SecretFn",
+        blood.resolve.unknown_layer_message("sec.SecretFn", "probe.SecretF2"),
+    )
+    assert w_priv.len() == 2
+        && w_priv[1] == fb_priv_visibility_msg("sec.SecretFn", "lib/sec.blood", "", false, false)
+
+    // 4. Bare unknown-layer hint with a trailing bare-dollar note enriches while keeping the note.
+    let bare_live = blood.resolve.unknown_layer_message("probe.Dig.Live", "")
+    let want_live = blood.resolve.unknown_layer_message("probe.Dig.Live", "other.Dig.Live")
+    let note_live = blood.resolve.bare_dollar_note("probe.Dig.Live")
+    let w_bare_note = fbt_reenrich_unbound(
+        no_tl_out[0], tst_caller, seed_other.index,
+        "probe.Dig.Live", "${bare_live}; ${note_live}",
+    )
+    assert w_bare_note.len() == 2 && w_bare_note[1] == "${want_live}; ${note_live}"
+
+    // 5. Unrelated custom `args[1]` and empty `did you mean ?` hints are left unchanged.
+    let w_custom = fbt_reenrich_unbound(
+        no_tl_out[0], tst_caller, seed_other.index,
+        "probe.Dig.Live", "custom reason",
+    )
+    assert w_custom.len() == 2 && w_custom[1] == "custom reason"
+    let empty_hint = "unknown layer `probe.Dig.Live` in `provide`; did you mean ?"
+    let w_empty = fbt_reenrich_unbound(
+        no_tl_out[0], tst_caller, seed_other.index, "probe.Dig.Live", empty_hint,
+    )
+    assert w_empty.len() == 2 && w_empty[1] == empty_hint
+}
