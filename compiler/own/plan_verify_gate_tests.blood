@@ -3845,3 +3845,93 @@ test "loop element view rejects truncating the lender before the final read" {
         blood.prove.OwnInvalid { rule, .. } => rule is blood.prove.OwnRule.LenderKilled
     }
 }
+
+priv const GATE_PROJ: str = """
+namespace p;
+const FIRST: u64 = 0
+struct Log { next: u64, items: std.Vec<u64>, flag: bool }
+struct Space { log: Log }
+fn f_const(xss: std.Vec<std.Vec<Space>>) -> u64 { xss.items[0].items[FIRST].log.next }
+"""
+
+priv fn gate_lending_stages(run: GateRun) -> u64 {
+    let n: u64 = 0
+    for slot in run.f.slots {
+        if slot.kind is compiler.BirSlotKind.Temp && slot.ownership is compiler.BirSlotOwn.LendingTemp && slot.name.starts_with("stage") { n += 1 }
+    }
+    n
+}
+
+test "own plan gate: multi-step Bits read through borrowed counted temp stages instead of BorrowedDef" {
+    let run = gate_run(GATE_PROJ, ".f_const")?
+    assert gate_lending_stages(run) > 0
+    // No element clone, including a Copy of the enclosing Space.
+    assert pt_counted_copies(run) == 0
+    for block in run.f.blocks {
+        for inst in block.insts { assert !(inst.op is compiler.BirOp.BufGet) }
+    }
+
+    let pair = """
+    @derive(Copy) enum Phase { Before, After }
+    struct End { phase: Phase, spaces: std.Vec<Space> }
+    struct Pair { ends: std.Vec<End> }
+    fn f_pair(p: Pair) -> bool {
+        for _ in 0u64..2u64 {
+            if std.Vec.len<End>(p.ends) == 1 && std.Vec.len<u64>(p.ends.items[FIRST].spaces.items[FIRST].log.items) > 0 { break }
+        }
+        p.ends.items[FIRST].phase is .Before && p.ends.items[FIRST].spaces.items[FIRST].log.next == 0
+    }
+    """
+    assert gate_lending_stages(gate_run_body(compile_probe_closed("${GATE_PROJ}\n${pair}", ".f_pair")?)?) > 0
+
+    let cases: Vec<(str, str)> = [
+        (".f_expr", "fn f_expr(xss: std.Vec<std.Vec<Space>>) -> u64 { xss.items[0].items[0u64 + 0u64].log.next }"),
+        (".f_call", "fn id(i: u64) -> u64 { i }\nfn f_call(xss: std.Vec<std.Vec<Space>>) -> u64 { xss.items[0].items[id(0)].log.next }"),
+        (".f_lit", "fn f_lit(xss: std.Vec<std.Vec<Space>>) -> u64 { xss.items[0].items[0].log.next }"),
+        (".f_binop", "fn f_binop(xss: std.Vec<std.Vec<Space>>) -> u64 { xss.items[0].items[FIRST].log.next + 1u64 }"),
+        (".f_tuple", "fn f_tuple(xss: std.Vec<std.Vec<(u64, Space)>>) -> u64 { xss.items[0].items[FIRST].1.log.next }"),
+        (".f_depth3", "struct Inner { val: u64, items: std.Vec<u64> }\nstruct Mid { inner: Inner }\nstruct Outer { mid: Mid }\nfn f_depth3(xss: std.Vec<std.Vec<Outer>>) -> u64 { xss.items[0].items[FIRST].mid.inner.val }"),
+        (".f_bool_mut", "fn f_bool_mut(mut xss: std.Vec<std.Vec<Space>>) -> bool { let b = xss.items[0].items[FIRST].log.flag; std.Vec.push<std.Vec<Space>>(mut xss, std.Vec.new<Space>()); b }"),
+        (".f_loop_mut", "fn f_loop_mut(mut xss: std.Vec<std.Vec<Space>>) -> u64 { let n = 0u64; for _ in 0u64..2u64 { n = n + xss.items[0].items[FIRST].log.next }; std.Vec.push<std.Vec<Space>>(mut xss, std.Vec.new<Space>()); n }"),
+        (".f_cross_block_mut", "fn f_cross_block_mut(mut xss: std.Vec<std.Vec<Space>>, cond: bool) -> u64 { let n = if cond { xss.items[0].items[FIRST].log.next } else { 0u64 }; std.Vec.push<std.Vec<Space>>(mut xss, std.Vec.new<Space>()); n }"),
+    ]
+    for (name, src) in cases { let _ = gate_run_body(compile_probe_closed("${GATE_PROJ}\n${src}", name)?)? }
+
+    let linear_src = """
+    linear struct Tok { id: u64 }
+    struct LinLog { next: u64, items: std.Vec<u64>, tok: Tok }
+    struct LinSpace { log: LinLog }
+    fn f_lin_const(xss: std.Vec<std.Vec<LinSpace>>) -> u64 { xss.items[0].items[FIRST].log.next }
+    fn f_lin_expr(xss: std.Vec<std.Vec<LinSpace>>) -> u64 { xss.items[0].items[0u64 + 0u64].log.next }
+    """
+    let _ = gate_run("${GATE_PROJ}\n${linear_src}", ".f_lin_const")?
+    let _ = gate_run("${GATE_PROJ}\n${linear_src}", ".f_lin_expr")?
+
+    let plain = """
+    struct PlainLog { next: u64 }
+    struct CountedSpace { log: PlainLog, tag: std.Vec<u64> }
+    fn f_plain_mid(xss: std.Vec<std.Vec<CountedSpace>>) -> u64 { xss.items[0].items[FIRST].log.next }
+    fn f_single(xss: std.Vec<std.Vec<Log>>) -> u64 { xss.items[0].items[FIRST].next }
+    """
+    assert gate_lending_stages(gate_run("${GATE_PROJ}\n${plain}", ".f_plain_mid")?) == 0
+    assert gate_lending_stages(gate_run("${GATE_PROJ}\n${plain}", ".f_single")?) == 0
+
+    // Only intrinsics: the gate module has no bodies for ordinary callees.
+    let expr = """
+    fn f_eval_expr() -> u64 {
+        let log = Log { next: 42u64, items: std.Vec<u64> { items: std.buf_new<u64>() }, flag: false }
+        let xs = std.Vec<Space> { items: std.buf_new<Space>() }
+        std.buf_push<Space>(mut xs.items, Space { log: move log })
+        let xss = std.Vec<std.Vec<Space>> { items: std.buf_new<std.Vec<Space>>() }
+        std.buf_push<std.Vec<Space>>(mut xss.items, move xs)
+        xss.items[0].items[0u64 + 0u64].log.next
+    }
+    """
+    let ev = gate_run("${GATE_PROJ}\n${expr}", ".f_eval_expr")?
+    assert gate_lending_stages(ev) > 0
+    let m = ev.module
+    m.functions = [compiler.BirFunctionEntry { def: 0, function: ev.f }]
+    let heap = blood.eval.heap_new()
+    let result = blood.eval.run(m, 0, [], mut heap, blood.eval.Budget { max_steps: 200000 })?
+    assert result is blood.eval.Val.Bits { bits } && bits == 42u64
+}

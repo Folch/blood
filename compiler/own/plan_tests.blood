@@ -2167,3 +2167,89 @@ test "plan_seek_loan_indexed matches linear plan_seek_loan tie-breaking across t
     assert blood.Ordinal.index(plan_seek_loan_indexed(g, s209, mut tidx, mut p_t)) == 9u64
     assert p_t.loans.rows.len() == 10u64
 }
+
+test "plan_stage_borrowed_projections gates staging to borrowed counted bases with counted intermediates and Bits leaves" {
+    let pb = compile_probe(GATE_PROJ, ".f_const")?
+    assert pb.verdict == "accepted"
+    let (marked, _) = pt_kinds_parity_in(pb.cfg, pb.env, pb.callees)?
+    assert marked != std.u64.MAX
+
+    // Take the types from a probe and build `t = Read x; Bind n = t.log.next; return n`.
+    let src = """
+    namespace p;
+    struct Log { next: u64, items: std.Vec<u64> }
+    struct PlainLog { next: u64 }
+    struct Space { log: Log, plain_log: PlainLog }
+    fn seed(x: Space, y: Log, z: PlainLog, w: std.Vec<u64>) -> u64 { x.log.next }
+    """
+    let seed = compile_probe(src, ".seed")?
+    assert seed.verdict == "accepted"
+    let space = seed.cfg.locals.rows[0].ty
+    let log = seed.cfg.locals.rows[1].ty
+    let plain = seed.cfg.locals.rows[2].ty
+    let items = seed.cfg.locals.rows[3].ty
+    let bits = seed.cfg.header.ret
+    let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: bits }, types: seed.cfg.types }
+    let x = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: space, binder: blood.Binder.View })
+    let n = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: bits, binder: blood.Binder.Move })
+    let t = blood.push_id(mut g.temps, space)
+    let ret = blood.push_id(mut g.temps, bits)
+    let ix = blood.cfg.PlaceIndex {}
+    let param = ix.root(mut g, blood.cfg.Root.Local { local: x }, space)
+    let local = ix.root(mut g, blood.cfg.Root.Local { local: n }, bits)
+    let base = ix.root(mut g, blood.cfg.Root.Temp { temp: t }, space)
+    let field = blood.cfg.Step.Field { index: 0 }
+    let mid = ix.step(mut g, base, field, log)
+    let leaf = ix.step(mut g, mid, field, bits)
+    let read = blood.push_id(mut g.uses, blood.cfg.UseSite { place: param, how: blood.cfg.Use.View, op: blood.Ordinal.of(0) })
+    let bind = blood.push_id(mut g.uses, blood.cfg.UseSite { place: leaf, how: blood.cfg.Use.Copy, op: blood.Ordinal.of(1) })
+    let result = blood.push_id(mut g.uses, blood.cfg.UseSite { place: local, how: blood.cfg.Use.Value, op: blood.Ordinal.of(2) })
+    let op0 = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Read { dst: t, site: read }, .None)
+    let op1 = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Bind { local: n, site: bind }, .None)
+    let op2 = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Read { dst: ret, site: result }, .None)
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op0, op1, op2], term: blood.cfg.Term.Return { value: ret }, loop_head: .None })
+    let env = gate_env(g, seed.env)?
+    let run = gate_run_body(ProbeBody { name: "p.bind", cfg: g.clone(), env: seed.env, callees: seed.callees, verdict: "accepted" })?
+    assert run.planned.plan.temps.flags[0].kind.own is blood.cfg.TempOwn.Borrowed
+    assert gate_lending_stages(run) == 1
+
+    // Exercise the slot decision directly, adding an owned base, seven reads, and a bind.
+    let owned = blood.push_id(mut g.temps, space)
+    let copy = blood.push_id(mut g.uses, blood.cfg.UseSite { place: param, how: blood.cfg.Use.Copy, op: blood.Ordinal.of(3) })
+    let _ = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Read { dst: owned, site: copy }, .None)
+    let other = ix.root(mut g, blood.cfg.Root.Temp { temp: owned }, space)
+    let other_mid = ix.step(mut g, other, field, log)
+    let other_leaf = ix.step(mut g, other_mid, field, bits)
+    let plain_mid = ix.step(mut g, base, blood.cfg.Step.Field { index: 1 }, plain)
+    let plain_leaf = ix.step(mut g, plain_mid, field, bits)
+    let counted_leaf = ix.step(mut g, mid, blood.cfg.Step.Field { index: 1 }, items)
+    for place in [leaf, other_leaf, mid, counted_leaf, plain_leaf, leaf, leaf] {
+        let ty = g.place_view(place).ty
+        let dst = blood.push_id(mut g.temps, ty)
+        let site = blood.push_id(mut g.uses, blood.cfg.UseSite { place, how: blood.cfg.Use.Value, op: blood.Ordinal.of(g.ops.rows.len()) })
+        let _ = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Read { dst, site }, .None)
+    }
+    let items_local = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: items, binder: blood.Binder.Move })
+    let bind_items = blood.push_id(mut g.uses, blood.cfg.UseSite { place: counted_leaf, how: blood.cfg.Use.Copy, op: blood.Ordinal.of(g.ops.rows.len()) })
+    let _ = blood.cfg.cfg_append_op(mut g, blood.cfg.Op.Bind { local: items_local, site: bind_items }, .None)
+    env.defined_temps = blood.cfg.cfg_defined_temps(g)
+    let memo = compiler.abi_memo(env.module)
+    let layout = blood.cfg.TempLayout {}
+    for ty in g.temps.rows {
+        let storage = blood.cfg.lower_storage(env, ty, mut memo)?
+        layout.kinds.push(blood.cfg.TempKind { storage, own: blood.cfg.lower_temp_own(storage) })
+    }
+    layout.kinds[0].own = blood.cfg.TempOwn.Borrowed { loan: blood.Ordinal.of(0) }
+    let space_bir = blood.cfg.lower_type(env, space)?
+    plan_ensure_op(mut env, 11)
+    env.ops[9].elide_read = true
+    env.ops[10].slot = .Some(0)
+    env.header.slots.push(compiler.BirSlot { id: 0, name: "existing", ty: space_bir, kind: compiler.BirSlotKind.Temp })
+    plan_stage_borrowed_projections(g, layout, mut env, mut memo)?
+    assert env.header.slots.len() == 3
+    assert env.ops[1].slot is .Some(1) && env.ops[4].slot is .Some(2)
+    assert env.header.slots[1].ty == space_bir && env.header.slots[2].ty == space_bir
+    for i in 5..10 { assert env.ops[i].slot is .None }
+    assert env.ops[10].slot is .Some(0)
+    assert env.ops[11].slot is .None
+}

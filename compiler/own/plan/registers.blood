@@ -415,6 +415,53 @@ priv fn plan_reg_mark_consumes(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut p:
     }
 }
 
+/// A register projection would materialize each intermediate as owned. Only an
+/// addressable path can load the leaf directly from a slot instead.
+priv fn plan_proj_has_counted_mid(env: blood.cfg.WriteEnv, base_ty: u32, steps: Vec<blood.cfg.Step>, mut memo: compiler.AbiMemo) -> bool {
+    if steps.len() <= 1 || !plan_steps_addressable(env, base_ty, steps, mut memo, false) { return false }
+    let cur = base_ty
+    for j in 0..(steps.len() - 1) {
+        let next = blood.cfg.lower_step_bir_ty(env.module, cur, steps[j]) ?? return false
+        if compiler.owns_buf(env.module, next, mut memo) { return true }
+        cur = next
+    }
+    false
+}
+
+/// Stage a borrowed owner under its existing loan so a Bits read or bind never
+/// extracts an owned intermediate from it. Counted leaves keep their own rules.
+priv fn plan_stage_borrowed_projections(g: blood.cfg.Cfg, layout: blood.cfg.TempLayout, mut env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) fails { blood.Unsupported } {
+    for i in 0..g.ops.rows.len() {
+        if i < env.ops.len() && (env.ops[i].slot is Option.Some || env.ops[i].elide_read) { continue }
+        let site = match g.ops.rows[i] {
+            blood.cfg.Op.Read { dst, site } => {
+                let di = blood.Ordinal.index(dst)
+                if di >= layout.kinds.len() || layout.kinds[di].storage is blood.cfg.TempStorage.Counted { continue }
+                site
+            }
+            blood.cfg.Op.Bind { site } => site
+            _ => continue
+        }
+        let si = blood.Ordinal.index(site)
+        if si >= g.uses.rows.len() { continue }
+        let pid = g.uses.rows[si].place
+        if blood.Ordinal.index(pid) >= g.places.rows.len() { continue }
+        let place = g.place_view(pid)
+        if place.steps.len() <= 1 { continue }
+        let blood.cfg.Root.Temp { temp } = place.root else { continue }
+        let ti = blood.Ordinal.index(temp)
+        if ti >= layout.kinds.len() || ti >= g.temps.rows.len() || !blood.cfg.cfg_defines(env, temp) { continue }
+        if !(layout.kinds[ti].storage is blood.cfg.TempStorage.Counted && layout.kinds[ti].own is blood.cfg.TempOwn.Borrowed) { continue }
+        if blood.cfg.lower_storage(env, place.ty, mut memo)? is blood.cfg.TempStorage.Counted { continue }
+        let base_bir = blood.cfg.lower_type(env, g.temp_ty(temp))?
+        if !plan_proj_has_counted_mid(env, base_bir, place.steps, mut memo) { continue }
+        let id = env.header.slots.len().to_u32()
+        plan_ensure_op(mut env, i)
+        env.ops[i].slot = Option.Some(id)
+        env.header.slots.push(compiler.BirSlot { id, name: "stage$id", ty: base_bir, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+    }
+}
+
 /// Register ownership, one rule per op and no mode guess: a counted value is `Owned` unless a
 /// rule below proves it borrowed, and literal text is `Static`. A borrowed register is only ever
 /// defined by a slot read (`Read` release under a loan; a staged read through a computed thin
@@ -433,6 +480,7 @@ priv fn plan_registers(ctx: PlanRegCtx, acts: PlanActs, mut env: blood.cfg.Write
     }
     let loan_idx = PlanLoanIndex {}
     plan_reg_temp_own(ctx, env, ret_temps, stored_owned, local_loans, mut loan_idx, mut p, mut memo, mut layout)?
+    plan_stage_borrowed_projections(ctx.g, layout, mut env, mut memo)?
     plan_reg_binds(ctx, local_loans, mut loan_idx, mut env, mut p, mut memo, mut layout)?
     blood.cfg.lower_control_registers(mut env, ctx.g, mut layout, mut memo)?
     p.temps = blood.cfg.plan_temps(ctx.g, layout)
