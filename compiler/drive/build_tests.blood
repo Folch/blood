@@ -1950,3 +1950,166 @@ test "drive build: target-dead pruning preserves abnormal-exit hooks when linkin
         assert bt_shards_define_strong(win_out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC)?
     }
 }
+
+priv const VIEW_ARRAY_RET_SRC: str = """
+namespace repro
+
+pub struct Pair { pub a: view str, pub b: view str }
+
+pub fn views() -> [view str; 2] { ["n0", "n1"] }
+pub fn at(k: u64) -> u64 { views()[k].len() }
+pub fn at_local(k: u64) -> u64 {
+    let a = views()
+    a[k].len()
+}
+pub fn views3() -> [view str; 3] { ["n0", "n10", "n200"] }
+pub fn nested() -> [[view str; 2]; 2] { [["a", "bb"], ["ccc", "dddd"]] }
+pub fn tup_small() -> (view str, u64) { ("hi", 2) }
+pub fn tup_padded() -> (view str, u8) { ("hi", 9) }
+pub fn tup_sret() -> (view str, view str) { ("hi", "world") }
+pub fn view_words(x: view u64) -> [view u64; 4] { [x, x, x, x] }
+pub fn pair() -> Pair { Pair { a: "hi", b: "yo!" } }
+pub fn opt_views() -> Option<[view str; 2]> { .Some(["n0", "n1"]) }
+pub fn owned_strs() -> [str; 2] { ["n0", "n1"] }
+
+pub fn check_all() -> bool {
+    let n: u64 = 7
+    at(1) == 2
+        && at_local(0) == 2
+        && views3()[2].len() == 4
+        && nested()[1][0].len() == 3
+        && tup_small().0.len() == 2
+        && tup_padded().0.len() == 2
+        && tup_padded().1 == 9
+        && tup_sret().1.len() == 5
+        && view_words(n)[3] == 7
+        && pair().b.len() == 3
+        && (opt_views() is .Some(ov) && ov[1].len() == 2)
+        && owned_strs()[1].len() == 2
+}
+
+pub fn main() -> u8 {
+    if check_all() { 0 } else { 1 }
+}
+"""
+
+priv const VIEW_ARRAY_RET_TESTS_SRC: str = """
+namespace repro
+
+test "index" {
+    assert at(1) == 2
+    assert at_local(0) == 2
+    assert check_all()
+}
+"""
+
+priv fn run_view_array_test(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    dir: str,
+    mut std_lib: QueryStd,
+    std_id: blood.emit.BinaryIdentity,
+    engine: blood.runner.TestEngine,
+) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts,
+} fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal, std.os.Errno,
+} {
+    let req = TestRequest { targets: ["src/repro_tests.blood"], engine, release: engine is .Release }
+    let inv = tgt_inv(db, .Test { req: req.clone() })
+    let receipt = k2_test_checkout(mut disk, inv, req, dir, dir, mut std_lib, std_id, mut tgt_profile())?
+    if !receipt.ok { std.os.eprint(k2_render(receipt, .Compact).text)? }
+    assert receipt.ok && receipt.executed == 1 && receipt.passed == 1 && receipt.failed == 0 && receipt.refused == 0
+    assert receipt.choices.len() == 1 && receipt.choices[0].observation is .Some(obs) && obs.engine == engine
+}
+
+@timeout(secs: 180)
+test "drive e2e: calls returning [view str; N] and sret view aggregates pass dev, release, native, VM, and build (#240)" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved_env = bp_save_env([
+            "BLOOD_DEV_BACKEND",
+            "BLOOD_DEV_STANDALONE",
+            "BLOOD_NATIVE_TARGET",
+            "BLOOD_NO_VERDICT_CACHE",
+            "BLOOD_DEV_STRICT",
+            "BLOOD_TEST_VM",
+            "BLOOD_DEV_JIT",
+            "BLOOD_VERIFY",
+            "BLOOD_QUERY_V2_COLD",
+            "BLOOD_RT_SCRUB",
+            "BLOOD_RT_NOCACHE",
+            "BLOOD_RT_GUARD",
+        ])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        bp_unsetenv("BLOOD_DEV_STANDALONE")
+        bp_unsetenv("BLOOD_NATIVE_TARGET")
+        bp_unsetenv("BLOOD_DEV_STRICT")
+        bp_unsetenv("BLOOD_TEST_VM")
+        bp_unsetenv("BLOOD_DEV_JIT")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package { name: \"repro\", src: \"src\", entry: \"repro.main\" }\n")?
+        hot_build_write("$dir/src/main.blood", VIEW_ARRAY_RET_SRC)?
+        hot_build_write("$dir/src/repro_tests.blood", VIEW_ARRAY_RET_TESTS_SRC)?
+        let db = "$dir/db"
+
+        let ck = tgt_run_with_std(parse_args(["check"], db, .Compact)?, dir, mut std_lib, std_id)?
+        if ck.code != 0 { std.os.eprint("check: ${ck.text}")? }
+        assert ck.code == 0
+
+        let disk = blood.drive_core.system_disk()
+        // Execute `test "index"` on the BIR VM (stripping allocator-sanitizer knobs that require native).
+        let saved_rt = bp_save_env(["BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD"])
+        bp_unsetenv("BLOOD_RT_SCRUB")
+        bp_unsetenv("BLOOD_RT_NOCACHE")
+        bp_unsetenv("BLOOD_RT_GUARD")
+        run_view_array_test(mut disk, db, dir, mut std_lib, std_id, .Vm)?
+        bp_restore_env(saved_rt)
+
+        // Execute `test "index"` on default dev native and release native engines.
+        run_view_array_test(mut disk, db, dir, mut std_lib, std_id, .Native)?
+        run_view_array_test(mut disk, db, dir, mut std_lib, std_id, .Release)?
+
+        // Build and run both LLVM dev and release binaries.
+        let dev_bin = "$dir/repro-dev"
+        k2_build_expect_ok_std(dir, db, .Build { entry: "repro.main", out: dev_bin.clone(), dev: true }, mut std_lib, std_id)?
+        let dev_out = std.sys.Process.run_status(std.sys.command(dev_bin))?
+        assert blood.drive_core.exit_code(dev_out.status) == 0
+
+        let rel_bin = "$dir/repro-rel"
+        k2_build_expect_ok_std(dir, db, .Build { entry: "repro.main", out: rel_bin.clone(), dev: false }, mut std_lib, std_id)?
+        let rel_out = std.sys.Process.run_status(std.sys.command(rel_bin))?
+        assert blood.drive_core.exit_code(rel_out.status) == 0
+
+        // Explicitly select and strictly enforce the host's direct dev backend (no LLVM fallback).
+        let host = blood.drive_core.host_target_triple()
+        let direct_backend: Option<str> = if blood.dev_x64.supported() {
+            .Some("x64")
+        } else if std.os.macos() {
+            .Some("arm64")
+        } else {
+            .None
+        }
+        if direct_backend is .Some(backend) {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", backend)
+            let direct_bin = "$dir/repro-dev-$backend"
+            let can_native = qv2_native(.Build { entry: "repro.main", out: direct_bin.clone(), dev: true }, host)
+            if host == "x86_64-unknown-linux-gnu" || host == "aarch64-apple-darwin" { assert can_native }
+            if can_native {
+                blood.drive_core.host_setenv("BLOOD_DEV_STRICT", "1")
+                run_view_array_test(mut disk, db, dir, mut std_lib, std_id, .Native)?
+                k2_build_expect_ok_std(dir, db, .Build { entry: "repro.main", out: direct_bin.clone(), dev: true, no_fallback: true }, mut std_lib, std_id)?
+                let direct_out = std.sys.Process.run_status(std.sys.command(direct_bin))?
+                assert blood.drive_core.exit_code(direct_out.status) == 0
+            }
+        }
+    }
+}

@@ -937,7 +937,7 @@ test "PipeLane.Live retries stale reused keep-alive GET/HEAD/PUT once on a fresh
 @derive(Copy)
 priv enum PmSend { Ok, BrokenPipe, Reset, Aborted }
 
-priv enum PmRecv { Data { text: str }, Eof, Reset, Aborted }
+priv enum PmRecv { Data { text: str }, Raw { bytes: Vec<u8> }, Eof, Reset, Aborted }
 
 priv struct PmConn {
     sends: Vec<PmSend> = [],
@@ -1033,6 +1033,7 @@ priv layer PmCtrlMem: PmCtrl {
             if i >= s.conns[slot].recvs.len() { return PmRecv.Eof }
             match s.conns[slot].recvs[i] {
                 .Data { text } => .Data { text: text.clone() },
+                .Raw { bytes } => .Raw { bytes: bytes.clone() },
                 .Eof => .Eof,
                 .Reset => .Reset,
                 .Aborted => .Aborted,
@@ -1092,6 +1093,10 @@ priv layer PmMockNet: std.sys.Net needs { PmCtrl, std.sys.Clock.TestControl } {
             PmRecv.Data { text } => {
                 into.push_str(text)
                 text.len()
+            },
+            .Raw { bytes } => {
+                into.push_bytes(bytes)
+                bytes.len()
             },
             .Eof => 0u64,
             .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
@@ -1271,6 +1276,45 @@ test "pipe_chunk delivers expanded output byte for byte and propagates mid-chunk
                 assert t.peers[0].closes == 1
                 assert wt_session_idle(session)
             }
+        }
+    }
+}
+
+test "Outcome.Pipe reframes a reply with a status above 599 and header bytes that are not UTF-8" {
+    let cfg = PipeConfig {
+        client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+    }
+    provide {
+        R2LogMem, PmCtrlMem, std.sys.Poll.Test, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, SseHub.None, WorkerLane.None,
+    } {
+        provide { PmMockNet, ExpandedPipe(0), http.PipeLane.Live(cfg) } {
+            let upstream = b"HTTP/1.1 999 Denied\r\nX-Name: caf\xe9\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nno\r\n0\r\n\r\n"
+            PmCtrl.push(PmConn { recvs: [.Raw { bytes: upstream.to_vec() }] })
+            let router = compile_exchange()?
+            let session = ExchangeSession.new()
+            defer session.close()
+            let t = rs_net(1, 8192)
+            let r = Reactor.open(Config {}, RS_LISTENER, 1)?
+            defer r.close(mut t)
+            defer wt_release_lanes(mut r)
+            wt_submit(mut r, mut t, router, session, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+            for ms in 2..10 {
+                if t.peers[0].closed { break }
+                if std.sys.test_poll_interest(r.poll, PM_FD_BASE) is .Some(_) {
+                    std.sys.test_poll_ready(mut r.poll, PM_FD_BASE, std.sys.ReadySet.of(.Readable).with(.Writable))?
+                }
+                wt_idle_turn(mut r, mut t, router, session, ms)?
+            }
+            assert R2Log.snapshot().last_close == .Closed
+            let wire = t.peers[0].got.view_of()
+            let span = http.parse_reply_head_span(wire, false)?
+            assert span.status == 500 && span.framing is .Chunked
+            let headers = client_fetch_parse_headers(wire[span.head_start..span.head_end], .Get, "", 500)?
+            assert headers.get_bytes("X-Name") == .Some(b"caf\xe9")
+            assert headers.get_all("Transfer-Encoding") == ["chunked"]
+            assert headers.get_all("Connection") == ["close"]
+            assert wire[span.body_start..].eq("2\r\nno\r\n0\r\n\r\n")
         }
     }
 }

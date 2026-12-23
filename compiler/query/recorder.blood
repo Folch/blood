@@ -255,6 +255,14 @@ pub trait FrontReads {
     fn derive(mut ctx: Self, id: blood_core.DefId, world: blood.eval.World, move seal: blood.eval.Sealed) -> Option<blood.eval.DerivedBatch> from {} fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused }
     fn signature(mut ctx: Self, id: blood_core.DefId) -> Option<SigShellRow> from {} fails { blood_core.ReadFault }
     fn layout(mut ctx: Self, id: blood_core.DefId) -> Option<FrontSigRow> from {} fails { blood_core.ReadFault }
+    /// Like `layout`, preserving `SigShellRow` derive-provenance flags for unshared rows without a
+    /// second `signature` read (shelled nominals return their `Fields` row with default flags).
+    fn layout_shell(mut ctx: Self, id: blood_core.DefId) -> Option<SigShellRow> from {} fails { blood_core.ReadFault } {
+        match FrontReads.layout(mut ctx, id)? {
+            .Some(row) => .Some(SigShellRow { row })
+            .None => .None
+        }
+    }
     fn fields(mut ctx: Self, id: blood_core.DefId) -> FrontSigRow from {} fails { blood_core.ReadFault }
     /// The row `signature` (`.Signature`) or `layout` (`.Layout`) would return for `id`, with its
     /// signature left in the round's or the DAG epoch's shared pool, recording the same reads.
@@ -296,6 +304,9 @@ struct SharedSigRow {
     lin: blood.ingest.Lineage
     def_hash: blood.Hash
     is_struct: bool
+    derived_companion: bool = false
+    derived_primary: Option<blood_core.DefId> = .None
+    is_private: bool = false
     pool_idx: u32
     pool: std.rt.BorrowBacking<blood.Sig>
     edges: Vec<Option<blood.ingest.Lineage>>
@@ -582,13 +593,13 @@ priv fn horizon_signature(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(b
 
 /// Extract a `LayoutHeader` in place from `shared_front.signatures` when the row needs its
 /// separate `Fields` facet, avoiding cloning the full `SigShellRow` just to discard it.
-priv fn horizon_layout(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, Option<FrontSigRow>, LayoutHeader)> {
+priv fn horizon_layout(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, Option<SigShellRow>, LayoutHeader)> {
     if dag != 0 {
-        return ebr_with<blood_core.DefId, (blood_core.Read, SigShellRow), (blood_core.Read, Option<FrontSigRow>, LayoutHeader)>(dag_table(dag, .Signatures), id, |entry: (blood_core.Read, SigShellRow)| -> (blood_core.Read, Option<FrontSigRow>, LayoutHeader) {
+        return ebr_with<blood_core.DefId, (blood_core.Read, SigShellRow), (blood_core.Read, Option<SigShellRow>, LayoutHeader)>(dag_table(dag, .Signatures), id, |entry: (blood_core.Read, SigShellRow)| -> (blood_core.Read, Option<SigShellRow>, LayoutHeader) {
             layout_entry(entry)
         })
     }
-    let result: Option<(blood_core.Read, Option<FrontSigRow>, LayoutHeader)> = .None
+    let result: Option<(blood_core.Read, Option<SigShellRow>, LayoutHeader)> = .None
     std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
         if h.shared_front.signatures.len() != 0 && h.shared_front.signatures.get_view(id) is .Some(entry) {
             result = .Some(layout_entry(entry))
@@ -597,10 +608,10 @@ priv fn horizon_layout(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(bloo
     result
 }
 
-/// A signature row's layout header, and the row itself when it carries no separate `Fields` facet.
-priv fn layout_entry(entry: (blood_core.Read, SigShellRow)) -> (blood_core.Read, Option<FrontSigRow>, LayoutHeader) {
+/// A signature row's layout header, and its shell row when it carries no separate `Fields` facet.
+priv fn layout_entry(entry: (blood_core.Read, SigShellRow)) -> (blood_core.Read, Option<SigShellRow>, LayoutHeader) {
     let header = LayoutHeader.of(entry.1.row)
-    let inline: Option<FrontSigRow> = if entry.1.facts is .None { .Some(entry.1.row.clone()) } else { .None }
+    let inline: Option<SigShellRow> = if entry.1.facts is .None { .Some(entry.1.clone()) } else { .None }
     (entry.0, move inline, header)
 }
 
@@ -627,6 +638,9 @@ priv fn horizon_shared_row(raw: u64, id: blood_core.DefId, want: SharedRowUse) -
                     let row = entry.1.row
                     result = .Some((entry.0, .None, SharedSigRow {
                         lin: row.lin, def_hash: row.def_hash, is_struct: row.sig.node is .Struct
+                        derived_companion: entry.1.derived_companion,
+                        derived_primary: entry.1.derived_primary,
+                        is_private: entry.1.is_private,
                         pool_idx: at, pool, edges: row.edges.clone()
                     }))
                 }
@@ -636,6 +650,7 @@ priv fn horizon_shared_row(raw: u64, id: blood_core.DefId, want: SharedRowUse) -
                 if header.matches(row) {
                     result = .Some((entry.0, .Some(fentry.0), SharedSigRow {
                         lin: row.lin, def_hash: row.def_hash, is_struct: header.is_struct
+                        is_private: entry.1.is_private,
                         pool_idx: at, pool, edges: row.edges.clone()
                     }))
                 }
@@ -852,7 +867,7 @@ fn revalidate_fields(mut r: WaveRecorder, id: blood_core.DefId, key: blood_core.
 fn revalidate_loan(mut r: WaveRecorder, id: blood_core.DefId, key: blood_core.OutputKey, read: blood_core.Read) -> bool { revalidate_hot(mut r, .Loans, id, key, read) }
 
 @derive(Copy)
-priv enum HotKind { Signature, Layout, Fields }
+priv enum HotKind { Signature, Layout, LayoutShell, Fields }
 
 @derive(Copy)
 priv enum SigTake { Shell, Layout }
@@ -893,7 +908,13 @@ priv fn hot_take_fields(mut r: WaveRecorder, id: blood_core.DefId, stale: Option
 
 /// Shared hot-memo ladder for signature, layout, and fields reads, ending in the owned
 /// observation when no cached row answers.
+priv fn hot_layout_fields(move row: FrontSigRow, want_shell: bool) -> HotFetch {
+    if want_shell { .Sig(SigShellRow { row }) } else { .Front(row) }
+}
+
 priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> HotFetch fails { blood_core.ReadFault } {
+    let want_layout = kind is .Layout | .LayoutShell
+    let want_shell = kind is .LayoutShell
     if r.invalid { fail blood_core.ReadFault.Inconsistent }
     let provider = member_product(id, .Contract)
     let in_ring = r.ring.len() != 0 && r.ring.contains(provider)
@@ -902,13 +923,13 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
     let stale: Option<blood_core.Read> = .None
     if !in_ring {
         match kind {
-            .Signature | .Layout => if r.memo.signatures.get_view(id) is .Some(hit) {
+            .Signature | .Layout | .LayoutShell => if r.memo.signatures.get_view(id) is .Some(hit) {
                 if hit.verified != r.memo.epoch {
                     stale = .Some(hit.read)
-                } else if kind is .Layout && hit.row.facts is .Some(_) {
+                } else if want_layout && hit.row.facts is .Some(_) {
                     r.reads.push(hit.read)
                     let header = LayoutHeader.of(hit.row.row)
-                    return .Front(header.load(mut r, id)?)
+                    return hot_layout_fields(header.load(mut r, id)?, want_shell)
                 } else if !take {
                     r.reads.push(hit.read)
                     if kind is .Layout { return .Front(hit.row.row.clone()) }
@@ -943,11 +964,11 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                 r.reads.push(read)
                 return .Sig(row)
             }
-            .Layout => if horizon_layout(r.horizon, r.dag, id) is .Some((read, inline, header)) {
+            .Layout | .LayoutShell => if horizon_layout(r.horizon, r.dag, id) is .Some((read, inline, header)) {
                 r.reads.push(read)
                 match move inline {
-                    .Some(row) => return .Front(move row)
-                    .None => return .Front(header.load(mut r, id)?)
+                    .Some(shell) => if want_shell { return .Sig(move shell) } else { return .Front(move shell.row) }
+                    .None => return hot_layout_fields(header.load(mut r, id)?, want_shell)
                 }
             }
             .Fields => if horizon_fields(r.horizon, r.dag, id) is .Some((read, row)) {
@@ -967,22 +988,24 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                     r.reads.push(read)
                     return .Sig(hit.row.clone())
                 }
-                .Layout => {
+                .Layout | .LayoutShell => {
                     let take_inline = false
                     if r.memo.signatures.get_view(id) is .Some(hit) {
                         if hit.row.facts is .Some(_) {
                             r.reads.push(read)
                             let header = LayoutHeader.of(hit.row.row)
-                            return .Front(header.load(mut r, id)?)
+                            return hot_layout_fields(header.load(mut r, id)?, want_shell)
                         }
                         if !take {
                             r.reads.push(read)
+                            if want_shell { return .Sig(hit.row.clone()) }
                             return .Front(hit.row.row.clone())
                         }
                         take_inline = true
                     }
                     if take_inline {
-                        if hot_take_signature(mut r, id, .Layout, .Some(read)) is .Some(taken) { return move taken }
+                        let sig_take: SigTake = if want_shell { .Shell } else { .Layout }
+                        if hot_take_signature(mut r, id, sig_take, .Some(read)) is .Some(taken) { return move taken }
                     }
                 }
                 .Fields => if take {
@@ -1012,10 +1035,10 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
             return .Absent
         }
         let read = r.reads[r.reads.len() - 1]
-        if kind is .Layout && shell.facts is .Some(_) {
+        if want_layout && shell.facts is .Some(_) {
             let header = LayoutHeader.of(shell.row)
             r.memo.signatures.insert(id, HotSignature { read, row: move shell, verified: r.memo.epoch })
-            return .Front(header.load(mut r, id)?)
+            return hot_layout_fields(header.load(mut r, id)?, want_shell)
         }
         r.memo.signatures.insert(id, HotSignature { read, row: shell.clone(), verified: r.memo.epoch })
         if kind is .Layout { return .Front(move shell.row) }
@@ -1031,10 +1054,13 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
             }
             .Sig(row)
         }
-        .Layout => {
+        .Layout | .LayoutShell => {
             let .Some(shell) = FrontReads.signature(mut r, id)? else { return .Absent }
-            if shell.facts is .None { return .Front(move shell.row) }
-            .Front(LayoutHeader.of(shell.row).load(mut r, id)?)
+            if shell.facts is .None {
+                if want_shell { return .Sig(shell) }
+                return .Front(move shell.row)
+            }
+            hot_layout_fields(LayoutHeader.of(shell.row).load(mut r, id)?, want_shell)
         }
         .Fields => {
             let row = try { fields_row(id, required(mut r, .Output(key))?)? } catch {
@@ -1244,6 +1270,10 @@ impl FrontReads for WaveRecorder {
     // of the header. Replay *both* witnesses even on a two-projection hit.
     fn layout(mut r: Self, id: blood_core.DefId) -> Option<FrontSigRow> fails { blood_core.ReadFault } {
         if hot_fetch(mut r, id, .Layout)? is .Front(row) { .Some(row) } else { .None }
+    }
+
+    fn layout_shell(mut r: Self, id: blood_core.DefId) -> Option<SigShellRow> fails { blood_core.ReadFault } {
+        if hot_fetch(mut r, id, .LayoutShell)? is .Sig(row) { .Some(row) } else { .None }
     }
 
     // Never treat a nominal missing its second facet as an empty struct.

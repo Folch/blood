@@ -42,4 +42,5 @@ The compiler reads every target from `TARGET_PROFILES` in
 - `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
+- WebAssembly object compilation and linking (`--emit exe`, `--emit cdylib`; not `--emit ir`) need a Clang with the `wasm32` backend and `wasm-ld`; on macOS, Apple Command Line Tools `clang` lacks `wasm32`, so install Homebrew LLVM and LLD (`brew install llvm lld`) or set `BLOOD_CC` and `BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for building on Windows.

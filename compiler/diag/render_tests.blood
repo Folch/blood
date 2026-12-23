@@ -162,6 +162,22 @@ test "drive render: store errors and simple commands render cleanly without stri
         assert h.code == j.code && rt_valid_json(j.text)
     }
     assert render_store_error(errs[0], RenderFormat.Tty).code == 2u8
+    let io_tty = render_store_error(.Io { path: "/tmp/st", code: std.os.ENOSPC }, .Tty)
+    assert io_tty.code == 2
+    assert io_tty.text == "error: I/O fault: /tmp/st: No space left on device (ENOSPC, errno ${std.os.ENOSPC})\n"
+    let io_json = render_store_error(.Io { path: "/tmp/st", code: std.os.ENOSPC }, .Json)
+    let io_doc = std.json.decode<ErrorJson>(io_json.text.trim())?
+    assert !io_doc.ok
+    assert io_doc.error == "io"
+    assert io_doc.message == "/tmp/st: No space left on device (ENOSPC, errno ${std.os.ENOSPC})"
+    let typed_denied = render_store_error(.IoError { err: std.sys.io(.Denied, ""), fallback: "/std-store" }, .Tty)
+    assert typed_denied.code == 2
+    assert typed_denied.text == "error: I/O fault: /std-store: Permission denied\n"
+    let typed_eof = render_store_error(.IoError { err: std.sys.io(.UnexpectedEof, "/std-store/pack"), fallback: "/std-store" }, .Json)
+    let eof_doc = std.json.decode<ErrorJson>(typed_eof.text.trim())?
+    assert !eof_doc.ok
+    assert eof_doc.error == "io"
+    assert eof_doc.message == "/std-store/pack: Unexpected end of file"
     assert render_store_error(errs[3], RenderFormat.Tty).code == 1u8
     let std_h = render_store_error(errs[4], RenderFormat.Tty)
     assert std_h.code == 2u8 && std_h.text.starts_with("error: std-store /opt/std-store cannot be read by this compiler (branch head length at byte 80") && !std_h.text.contains("corrupt store")
@@ -481,9 +497,11 @@ test "drive render: an ownership gap with a reason prints the exact reason and l
         blood.partial_gap_text(blood.PartialGap.ElementNotFull, "the place"),
         blood.partial_gap_text(blood.PartialGap.ElementMoved, "the place"),
         blood.partial_gap_text(blood.PartialGap.NestedPrefix, "the place"),
+        blood.partial_gap_text(blood.PartialGap.CopyOutlived, "the place"),
     ]
     assert reasons[0].contains("move-only") && reasons[1].contains("write-back window")
     assert reasons[2].contains("already moved out") && reasons[3].contains("every parent full")
+    assert reasons[4].contains("outlives the copy")
     let mute = blood.Unsupported { feature: blood.Feature.Ownership, site: blood.Site.Whole }
     assert blood.drive_core.unsupported_detail(mute, Option<blood.Presentation>.None) == ""
 }
@@ -1442,7 +1460,7 @@ test "A22-P1-1: duplicate_definition normalizes mixed Windows separators and cas
     let seen: Set<str> = Set.new()
     dup_collect_in_file(
         DupQuery { flavor: win, primary_start: Option.Some(16u64), diag_site: site, prim_is_zero: false },
-        "d:\\ws\\src/foo.blood", src, "demo.helper", "D:\\ws\\src\\foo.blood",
+        DupFile { path: "d:\\ws\\src/foo.blood", source: src, default_ns: "" }, "demo.helper", "D:\\ws\\src\\foo.blood",
         mut out, mut seen,
     )
     assert out.len() == 0u64
@@ -1452,12 +1470,12 @@ test "A22-P1-1: duplicate_definition normalizes mixed Windows separators and cas
     let seen2: Set<str> = Set.new()
     dup_collect_in_file(
         DupQuery { flavor: win, primary_start: Option.None, diag_site: blood.Site.Whole, prim_is_zero: true },
-        "D:\\ws\\src\\foo.blood", src, "demo.helper", "D:\\ws\\src\\other.blood",
+        DupFile { path: "D:\\ws\\src\\foo.blood", source: src, default_ns: "" }, "demo.helper", "D:\\ws\\src\\other.blood",
         mut out2, mut seen2,
     )
     dup_collect_in_file(
         DupQuery { flavor: win, primary_start: Option.None, diag_site: blood.Site.Whole, prim_is_zero: true },
-        "d:\\ws\\src/foo.blood", src, "demo.helper", "D:\\ws\\src\\other.blood",
+        DupFile { path: "d:\\ws\\src/foo.blood", source: src, default_ns: "" }, "demo.helper", "D:\\ws\\src\\other.blood",
         mut out2, mut seen2,
     )
     assert out2.len() == 1u64
@@ -2385,7 +2403,7 @@ test "duplicate_definition scan ignores dotted short-name shadowing across names
     let seen: Set<str> = Set.new()
     dup_collect_in_file(
         DupQuery { flavor: std.path.PathFlavor.Posix, primary_start: Option.Some(namespaces.len() - 4u64), diag_site: blood.Site.Whole, prim_is_zero: false },
-        "src/shadow.blood", namespaces, "foo.Bar", "src/shadow.blood", mut out, mut seen,
+        DupFile { path: "src/shadow.blood", source: namespaces, default_ns: "" }, "foo.Bar", "src/shadow.blood", mut out, mut seen,
     )
     assert out.len() == 1u64 && out[0].loc.line == 5u64
     let tests = "namespace app;\ntest \"demo.helper\" { () }\nfn demo.helper() {}\nfn demo.helper() {}\n"
@@ -2393,7 +2411,7 @@ test "duplicate_definition scan ignores dotted short-name shadowing across names
     let seen2: Set<str> = Set.new()
     dup_collect_in_file(
         DupQuery { flavor: std.path.PathFlavor.Posix, primary_start: Option.Some(tests.len() - 4u64), diag_site: blood.Site.Whole, prim_is_zero: false },
-        "src/shadow_test.blood", tests, "demo.helper", "src/shadow_test.blood", mut out2, mut seen2,
+        DupFile { path: "src/shadow_test.blood", source: tests, default_ns: "" }, "demo.helper", "src/shadow_test.blood", mut out2, mut seen2,
     )
     assert out2.len() == 1u64 && out2[0].loc.line == 3u64
 }

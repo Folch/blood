@@ -389,6 +389,27 @@ test "parse_reply_head refuses Content-Length and Transfer-Encoding on 1xx and 2
     assert reply_of("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n", true)?.status == 200
 }
 
+test "a reply whose Connection names a framing field is framed by the field itself" {
+    let chunked = reply_of("HTTP/1.1 200 OK\r\nTransfer-Encoding:  chunked\r\nConnection: keep-alive\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nok\r\n0\r\n\r\nEXTRA", false)?
+    assert body_is(chunked, "ok")
+    let sized = reply_of("HTTP/1.1 200 OK\r\nConnection: Host, content-length\r\nContent-Length: 2\r\n\r\nokEXTRA", false)?
+    assert body_is(sized, "ok")
+    let unframed = reply_of("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\n\r\n2\r\nok\r\n0\r\n\r\n", false)?
+    assert body_is(unframed, "2\r\nok\r\n0\r\n\r\n")
+
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    assert reply_bad("HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding, a b\r\nContent-Length: 0\r\n\r\n")
+}
+
+test "requests and forwarded messages still refuse a Connection that names a framing field" {
+    for value in ["Host", "x, Content-Length", "Transfer-Encoding", "close, transfer-encoding"] {
+        assert !connection_value_ok(value, 0, value.len())
+    }
+    let head = scan_wire_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n\r\n", 0)
+    assert head is .Some(h) && h.bad_head
+}
+
 test "format_request_head and request_text_accept refuse CR/LF/NUL/DEL injection in accept and headers" {
     let u: http.Url = http.parse_url("http://api.example.test/x")?
     let nul_hdr: str = "X-A: a"

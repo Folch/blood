@@ -707,7 +707,7 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         }
     } catch {
         blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")
-        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, "$path: I/O error $code")
+        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, blood.drive_core.io_code_text(path, code))
         HostRefusal { text, .. } => k2_rejected(inv, text)
     }
     if base_req.slowest > 0u64 && receipt.replayed && receipt.slowest is .None {

@@ -419,7 +419,7 @@ pub fn dispatch_lint_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity,
         }
     } catch {
         blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
-        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault("$path: errno $code", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
         blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
     }
 }
@@ -447,7 +447,7 @@ priv fn lint_load_config_in(mut disk: blood.drive_core.Disk, flavor: std.path.Pa
     cfg_paths.push("$root/_.blood")
     try { Result<blood.lint.LintConfig, blood.diag.Rendered>.Ok(lint_config(mut disk, cfg_paths)?) } catch {
         blood.drive_core.Corrupt { what, .. } => Result<blood.lint.LintConfig, blood.diag.Rendered>.Err(lint_k2_error("invalid_config", what, fmt))
-        blood.drive_core.IoFailed { path, code } => Result<blood.lint.LintConfig, blood.diag.Rendered>.Err(lint_k2_error("invalid_config", "cannot read $path (errno $code)", fmt))
+        blood.drive_core.IoFailed { path, code } => .Err(lint_k2_error("invalid_config", "cannot read ${blood.drive_core.io_code_text(path, code)}", fmt))
     }
 }
 
@@ -548,7 +548,6 @@ fn exec_lint_v2_hooked(inv: CliInvocation, root: str, mut lib: QueryStd, identit
             cached_cfg = Option.Some(loaded.clone())
             Option.Some(loaded)
         } else { Option.None }
-        if !inv.frozen { qv2_mkdir(mut disk, inv.db) }
         let sowner = match lint_open_owner(inv) {
             Result.Ok(value) => value
             Result.Err(error) => return qv2_host_refused(HostRefusal { text: "the store cannot be opened: $error" }, fmt, 2u8)

@@ -1221,12 +1221,19 @@ priv fn k2_dirty_cone_offers_stable(
                 if prelude.get_view(ne.name.label) is .Some(_) { return false }
                 let n_body = (try k2_form(mut owner, id)).ok() ?? return false
                 let (_, nb) = (try blood.store_v2.form_buckets(n_body.form.view_of())).ok() ?? return false
-                if nb.len() != 0 { return false }
+                let name_bucket: Option<blood_core.ContentDigest> = if nb.len() != 0 {
+                    let m = (try blood.query.decode_form(ne.name.clone(), n_body)).ok() ?? return false
+                    if blood.query.has_dispatch_bucket(ne.name, m.visibility, nb.view_of()) { return false }
+                    blood.query.member_name_bucket(ne.name, m.visibility)
+                } else {
+                    .None
+                }
                 if !lookup_keys_ready {
                     for r in before_lookups { let _ = lookup_keys.insert(r.key) }
                     lookup_keys_ready = true
                 }
                 if lookup_keys.contains(blood.store_v2.candidate(ne.name)) { return false }
+                if name_bucket is .Some(b) && nb.contains(b) && lookup_keys.contains(blood.store_v2.bucket_key(b)) { return false }
             }
         }
     }

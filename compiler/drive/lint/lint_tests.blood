@@ -1095,3 +1095,52 @@ test "lint_load_config treats backslash as separator only under Windows flavor" 
         assert sys_probe.text.contains("invalid $ws/pkg/sub/blood-lint.json")
     }
 }
+
+test "issue #1821: non-pkg package with unfolded Type.main and lowercase companion page.main is not classified as binary by lint" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "issue-1821-lib-method-main")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        let lib_src = "namespace repro;\npub struct Page { pub code: u64, pub tag: str }\npub struct page { pub code: u64, pub tag: str }\npub struct Banner { pub tag: str }\npub struct Card { pub val: u64, pub tag: str }\npub trait HasMain { fn main(c: Self) -> u64; }\nimpl HasMain for Card { fn main(c: Card) -> u64 { c.val } }\npub service Layout { fn main() -> u64; }\npub fn Page.main(p: Page) -> u64 { p.code }\npub fn page.main(p: page) -> u64 { p.code }\npub fn Banner.main() -> u64 { 7 }\npub fn render(p: Page, lp: page, c: Card) -> u64 { p.main() + lp.main() + Banner.main() + c.main() + HasMain.main(c) }\npub fn use_layout() -> u64 needs { Layout } { Layout.main() }\npub fn lib_export(p: Page, lp: page, c: Card) -> u64 { render(p, lp, c) }\n"
+        // Unfolded `(ns: "repro.Unfolded", label: "main")` calls `lib_export` so reverting
+        // `graph.blood`'s entry-seed check alone would falsely wire `lib_export` once `repro.main` exists.
+        let unfolded_src = "namespace repro.Unfolded;\npub fn main() -> u64 { repro.lib_export(repro.Page { code: 1, tag: \"a\" }, repro.page { code: 2, tag: \"b\" }, repro.Card { val: 3, tag: \"c\" }) }\n"
+        let tests_src = "namespace repro;\ntest \"calls lib_export\" { let _ = lib_export(Page { code: 1, tag: \"a\" }, page { code: 2, tag: \"b\" }, Card { val: 3, tag: \"c\" }) }\n"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"apps/repro\"] }\n")
+        b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(root, "std/lib.blood", "namespace std;\n")
+        b2b_put(root, "apps/repro/package.blood", "Package { name: \"repro\", src: \".\" }\n")
+        b2b_put(root, "apps/repro/main.blood", lib_src)
+        b2b_put(root, "apps/repro/unfolded.blood", unfolded_src)
+        b2b_put(root, "apps/repro/repro_tests.blood", tests_src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 2, c: 9, d: 81 }, "")?
+
+        let ck = b2b_check(root, db, id)
+        assert ck.code == 0
+
+        // Placed under `apps/` (outside `uw_is_library_file`) with `lib_export` in `Wiring.TestOnly`:
+        // neither unfolded `(ns: "repro.Unfolded", label: "main")` nor folded lowercase companion
+        // `(ns: "repro", label: "page.main")` classifies `apps/repro` as binary, so `unwired_export` does not fire.
+        let lint_out = b2b_lint(root, b2b_inv(db, .Lint { targets: ["apps/repro/main.blood"], fix: .None }), id)
+        assert lint_out.code == 0 && !lint_out.text.contains("unwired_export")
+        // Symbol target forces full-graph wiring (`lint_k2_pkg_kinds` + `lint_k2_graph_and_wiring`).
+        let sym_out = b2b_lint(root, b2b_inv(db, .Lint { targets: ["repro.lib_export"], fix: .None }), id)
+        assert sym_out.code == 0 && !sym_out.text.contains("unwired_export")
+
+        let sys = blood.drive_core.system_disk()
+        let resolved = cli_resolve_build_cmd(mut sys, .Build { entry: "", out: "" }, "$root/apps/repro")
+        assert match resolved {
+            .Ok(_) => false
+            .Err(msg) => msg.contains("has no `entry:` field")
+        }
+
+        // Positive control: a real namespace-root `repro.main` classifies `apps/repro` as binary
+        // and still fires `unwired_export` on `lib_export` (proving `Unfolded.main` is no entry seed).
+        b2b_put(root, "apps/repro/entry.blood", "namespace repro;\npub fn main() -> u64 { 0 }\n")
+        let bin_lint = b2b_lint(root, b2b_inv(db, .Lint { targets: ["apps/repro/main.blood"], fix: .None }), id)
+        assert bin_lint.code == 1 && bin_lint.text.contains("unwired_export") && bin_lint.text.contains("lib_export")
+    }
+}

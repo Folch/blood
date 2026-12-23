@@ -1584,12 +1584,12 @@ test "K2 fast reach: exported const on empty bucket fails closed while plain con
             let eid = exp_id ?? fail NotFound {}
             let tid = plain_test_id ?? fail NotFound {}
 
-            // Confirm `@export` const actually carries zero semantic candidate buckets.
+            // Confirm `@export` const carries only its `PubMember` name-index bucket (no dispatch bucket).
             let cell = owner.fetch_input(owner.owner(), blood.store_v2.member(eid, .Form))?
             let raw = cell.bytes ?? fail NotFound {}
             let body = blood_core.unpacked<blood_core.DefContent>(raw) ?? fail NotFound {}
             let (_, buckets) = blood.store_v2.form_buckets(body.form.view_of())?
-            assert buckets.len() == 0u64
+            assert buckets == [blood.query.CandidateBucket.id(.PubMember { full: "app.EXP_VAL" })]
 
             let rq = k2_reach_request(q)
             let exp_seeds = Set.new<blood_core.DefId>()
@@ -2884,12 +2884,12 @@ test "K2 P1 dirty ws-reach: durable cert reuses across base advances, allows ung
     }
 }
 
-test "K2 P1 dirty ws-reach: uncalled std probing non-durable signature via shared trait impl reuses cert and fails closed on edit" {
+test "K2 P1 dirty ws-reach: uncalled std under StdOnly probes non-durable binding via shared bucket, stays incremental on edit, and fails closed on bucket change" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "k2-p1-extra-in")?
         defer { std.os.remove_all(dir) ?? () }
         // Field-projected receiver `h.inner.tag()` triggers an `OpenDot { op: "tag" }` lookup in
-        // uncalled `std.unused_probe`, probing cached `app.LocalTag.Signature` without emitting an edge.
+        // uncalled `std.unused_probe`, reading only `app.LocalTag.Binding` under `QtScope.StdOnly` without emitting an edge.
         // Mount `std` upstream with `lib.frozen = true` so it stays durable without `StdPrefix`.
         assert qv2_std_source(dir, "${KF_ASSERTS_SHIM}pub trait Tag { fn tag(x: Self) -> u64 }\npub struct StdBox { v: u64 }\npub struct Holder { inner: StdBox }\nimpl Tag for StdBox { fn tag(x: StdBox) -> u64 { x.v } }\npub fn unused_probe(h: Holder) -> u64 { h.inner.tag() }\npub fn unused_other() -> u64 { 2u64 }\n")? == 0u8
         let root = "$dir/app"
@@ -2936,9 +2936,9 @@ test "K2 P1 dirty ws-reach: uncalled std probing non-durable signature via share
         let .Incremental(chk2) = f2.reach else { fail NotFound {} }
         assert chk2 < chk1
 
-        // 3a. Editing `app.LocalTag` in place leaves the `OpenDot { op: "tag" }` candidate bucket
-        //     intact while touching its probed `.Form` -> fails closed via `durable_extra_inputs`
-        //     and matches the cold oracle.
+        // 3a. Under `QtScope.StdOnly`, `std.unused_probe` reads `app.LocalTag`'s `.Binding` (not
+        //     `.Form`), so editing `app.LocalTag` in place leaves `OpenDot { op: "tag" }` and
+        //     `durable_extra_inputs` intact: ws-durable stays incremental and matches the cold oracle.
         std.sys.Fs.write("$root/src/model.blood", std.bytes.of_str("namespace app;\npub trait LocalTag { fn tag(x: Self, k: u64) -> u64 }\npub struct LocalItem { n: u64 }\nimpl LocalTag for LocalItem { fn tag(x: LocalItem, k: u64) -> u64 { x.n + k } }\n"))?
         std.sys.Fs.write("$root/src/a_tests.blood", std.bytes.of_str("namespace app;\ntest \"hit\" { assert leaf(1u64) == 2u64 }\ntest \"model_ok\" { let m = LocalItem { n: 3u64 }; assert m.tag(0u64) == 3u64 }\n"))?
         let req_m = TestRequest { targets: ["src/model.blood"], all_reaching: true }
@@ -2948,7 +2948,7 @@ test "K2 P1 dirty ws-reach: uncalled std probing non-durable signature via share
         let f3a = k2_select_cached(mut o3a, .Some(p3a), d3a.clone(), q3a.clone(), req_m.clone(), a3a.clone(), "$dir/s3a-f", .Read(reach_dir.clone()), .None, false)?
         let c3a = k2_select(mut o3ac, .Some(p3ac), d3a, blood.query.QueryRequest { mode: .Cold, ..q3a }, req_m.clone(), a3a, "$dir/s3a-c", false)?
         assert f3a.plan == c3a.plan && kp_names(f3a.plan) == ["app.model_ok"]
-        assert !(f3a.reach is .Incremental(_))
+        assert f3a.reach is .Incremental(_)
 
         // 3b. Adding a new trait declaring `tag` mutates the shared `OpenDot { op: "tag" }`
         //     candidate bucket -> fails closed via `durable_cands` and matches the cold oracle.

@@ -956,7 +956,7 @@ priv fn qv2_json_render(mut cs: blood.query.QuerySession, records: u64, request:
     let (obs, count, names) = match move resolved {
         .Some(value) => value
         .None => try { cs.replay_evidence()? } catch {
-            fault => return blood.diag.Rendered { text: "error: evidence: ${qv2_query_fault_text(fault)}\n", code: 2u8 }
+            fault => return k2_render_query_message(k2_query_fault_kind(fault), "evidence: ${qv2_query_fault_text(fault)}", .Json)
         }
     }
     if used_replay {
@@ -1129,7 +1129,7 @@ priv fn qv2_render_verdict(issues: [blood.query.QueryIssue], fmt: blood.diag.Ren
 /// it and is disposable; neither is the checkout's business.
 priv fn qv2_open(dir: str) -> Result<blood.store_v2.Session, str> needs { std.sys.Fs } {
     try { .Ok(blood.query.QuerySession.open(dir)?) } catch {
-        std.sys.IoError { kind, path } => .Err("$path: ${kind.message()}")
+        std.sys.IoError { kind, path } => .Err(blood.drive_core.io_error_text(std.sys.io(kind, path), dir))
         fault => .Err("store recovery failed: $fault")
     }
 }
@@ -1142,7 +1142,7 @@ fn qv2_open_writer(dir: str, writer: u64, branch: str) -> Result<blood.store_v2.
     }
     let cuts = blood.store_v2.Cuts {}
     try { blood.store_v2.initialize_atomic(dir, writer, branch, mut cuts)? } catch {
-        std.sys.IoError { kind, path } => return .Err("initialization failed at $path: ${kind.message()}")
+        std.sys.IoError { kind, path } => return .Err("initialization failed at ${blood.drive_core.io_error_text(std.sys.io(kind, path), dir)}")
         fault => return .Err("store initialization failed: $fault")
     }
     qv2_open(dir)

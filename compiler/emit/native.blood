@@ -269,18 +269,12 @@ const NATIVE_INCLUDE_ENV: [str; 2] = ["SDKROOT", "INCLUDE"]
 /// Include-path and option-override variables Clang would read from the caller's environment.
 /// Every `clang` a native compile or probe starts runs without them (`native_cc_command`), so a
 /// package's sources see only the flags, `include_dirs`, and `-I` its manifest declares.
-pub const NATIVE_SCRUBBED_ENV: [str; 6] = ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS"]
+pub const NATIVE_SCRUBBED_ENV: [str; 6] = blood.drive_core.CC_SCRUBBED_ENV
 
 /// The inherited environment without `NATIVE_SCRUBBED_ENV` (names matched ASCII
 /// case-insensitively, as Windows reads them).
 pub fn native_cc_env() -> Vec<str> needs { std.os.Libc } {
-    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
-    let out: Vec<str> = []
-    for e in inherited {
-        let scrubbed = for name in NATIVE_SCRUBBED_ENV { if blood.drive_core.ascii_starts_with_ignore_case(e, "$name=") { break true } } else { false }
-        if !scrubbed { out.push(e.clone()) }
-    }
-    out
+    blood.drive_core.cc_scrubbed_env()
 }
 
 /// `argv` as the `Command` a native compile or probe runs: stderr captured, stdout dropped, and

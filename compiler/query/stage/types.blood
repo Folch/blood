@@ -336,7 +336,7 @@ priv fn qt_types_heads<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Sigs
     if draft.def.kind is .Impl { self_type, target, .. } {
         if qt_ty_head(v, draft.def, self_type.id) is .Some(h) {
             let _ = w.heads.insert(h)
-        } else {
+        } else if w.scope is .All {
             let lin = method_ref(draft.def, target) ?? fail blood_core.ReadFault.Inconsistent
             let ti = v.at.get_cloned(as_id(lin)) ?? fail blood_core.ReadFault.Inconsistent
             let sig = v.env.sig_view(ti.to_u64())
@@ -352,8 +352,8 @@ priv fn qt_types_heads<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Sigs
 
 /// Resolve a whole level of candidate and signature demands on each sweep. Only a
 /// settled sweep can support a negative spelling lookup.
-priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, mut draft: blood.Draft, lookup: DotSearch, mut std_rows: QtStdRows) -> QtClosure fails { blood_core.ReadFault } {
-    let w = QtClosure {}
+priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, home: QtHome, mut draft: blood.Draft, lookup: DotSearch, mut std_rows: QtStdRows) -> QtClosure fails { blood_core.ReadFault } {
+    let w = QtClosure { scope: qt_scope_of(home) }
     let flags = front_expr_flags(draft.def)
     qt_types_heads(mut ctx, mut v, draft, mut w)?
     // Residual stored dots wait for their owner row; an open draft alone carries any.
@@ -361,7 +361,7 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
     let released: Vec<blood.DotCandidate> = []
     if draft.open.len() != 0 { held = std.mem.take(mut draft.dots) }
     draft.dots.clear()
-    qt_trait_helpers(mut ctx, draft.open, mut held)?
+    qt_trait_helpers(mut v, mut ctx, draft.open, mut held, mut w)?
     // Any operation on this item can introduce a held helper's owner.
     w.lookup = if held.len() == 0 { lookup } else { .Declarations }
     let cursor: u64 = 0
@@ -384,6 +384,7 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
                 try { qt_spelling(mut v, mut ctx, draft.def, draft.open, expr, member, mut w)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
             }
         }
+        if ready { try { qt_static_derived_companions(mut v, mut ctx, home, draft.def, mut w)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
         if flags.has_eq { try { qt_std_rows(mut v, mut ctx, "Eq", mut w, mut std_rows.eq)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
         if flags.has_ord { try { qt_std_rows(mut v, mut ctx, "Ord", mut w, mut std_rows.ord)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
         if flags.has_for { try { qt_std_rows(mut v, mut ctx, "Iter", mut w, mut std_rows.iter)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
@@ -396,6 +397,7 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
     }
     for dot in move released { draft.dots.push(dot) }
     for dot in w.dots { draft.dots.push(dot.clone()) }
+    qt_attach_sibling_impls(v, mut draft.dots)
     w
 }
 
@@ -553,7 +555,15 @@ priv fn qt_check_interpolators<R: FrontReads>(mut ctx: R, own_id: blood_core.Def
     }
     draft.open = move kept
 }
-priv fn qt_types_check<R: blood_core.Reads + FrontReads>(mut ctx: R, member: QtHome, names: QtBindings, w: QtClosure, move draft: blood.Draft, move env: blood.Sigs) -> QtCheck fails { blood_core.ReadFault } {
+priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    member: QtHome,
+    names: QtBindings,
+    w: QtClosure,
+    move draft: blood.Draft,
+    move env: blood.Sigs,
+    coh_env: Option<blood.Sigs>,
+) -> QtCheck fails { blood_core.ReadFault } {
     let own_sig = env.sig_view(member.row.to_u64()).to_owned()
     let subject = env.defs[member.row]
     let own_pkg_id = qt_pkg_id(member.meta, member.name.pkg)
@@ -570,8 +580,12 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(mut ctx: R, member: QtH
             own_sig = move expanded_sig
         }
         if own_sig.node is blood.SigNode.Impl {
-            blood.check.check_impl_coherence(env, own_sig, .Some(blood.DefSubject.Definition { hi: id.hi, lo: id.lo }),
+            let own_subj: Option<blood.DefSubject> = .Some(.Definition { hi: id.hi, lo: id.lo })
+            blood.check.check_impl_coherence(env, own_sig, own_subj,
                 own_pkg_id, names.row_pkgs, blood.PackageId.of_root("std"), blood.Site.Whole)?
+            if coh_env is .Some(ce) {
+                blood.check.check_impl_overlap(ce, own_sig, own_subj, blood.Site.Whole)?
+            }
         }
         let own_ns: Option<str> = if names.home != "" { .Some(member.name.ns.clone()) } else { .None }
         let check_meta: Option<blood.PkgMeta> = match member.meta {
@@ -706,7 +720,8 @@ priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
         .Done(out) => return out
         .Open { home, draft, law, header_only } => (home, draft, law, header_only)
     }
-    let w = qt_types_closure(mut ctx, mut v, mut draft, lookup, mut std_rows)?
+    let w = qt_types_closure(mut ctx, mut v, home, mut draft, lookup, mut std_rows)?
+    let coh_env: Option<blood.Sigs> = if !header_only { qt_coherence_env(mut ctx, v, home, w)? } else { .None }
     let env = SigsView.finish(move v)
     qt_bind_handles(mut env)
     qt_rule_slots(mut env, draft.def)
@@ -715,7 +730,7 @@ priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
 
     let names = qt_types_bind_env(mut ctx, home, mut env)?
     let was_open = draft.open.len() != 0
-    let result = qt_types_check(mut ctx, home, names, w, move draft, move env)?
+    let result = qt_types_check(mut ctx, home, names, w, move draft, move env, coh_env)?
     match move result {
         .RetryDeclarations => qt_run_types(mut ctx, product, .Declarations, mut std_rows)?
         .Refused(answer) => qt_outputs(move answer, [])

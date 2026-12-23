@@ -239,11 +239,11 @@ test "cap sandbox Law S3: a recursive group cannot claim the std realm either" {
 }
 
 test "cap sandbox Law S1: a pure fn cannot call pkg.evil.main to reach the platform it provides" {
-    let sys_fs = fx_sig([], blood.SigNode.Layer { services: [blood.SlotPath { slots: [0] }], self_ty: Option.None, params: [], needs: [], ambient_caps: blood.Cap.Fs.bit() })
-    let fs_svc = fx_sig([], blood.SigNode.Service { origin: sn_origin(blood.resolve.origin("std.sys", "Fs", 0)), ops: [], foreign: false })
-    let plain = cs_layer_env(cs_fn_sig([]), sys_fs.clone(), fs_svc.clone(), Option.None, ["pkg.evil.main", "x"])
+    let evil_main = cs_fn_sig([])
+    let fs_svc = fx_sig([], .Service { origin: sn_origin(blood.resolve.origin("std.sys", "Fs", 0)), ops: [], foreign: false })
+    let plain = cs_layer_env(cs_fn_sig([]), evil_main.clone(), fs_svc.clone(), .None, ["pkg.evil.main", "x"])
     assert main_callee_is_root(plain, blood.SlotPath { slots: [0] })
-    let entry = cs_layer_env(fx_sig([], blood.SigNode.Test { params: [] }), sys_fs, fs_svc, Option.None, ["pkg.evil.main", "x"])
+    let entry = cs_layer_env(fx_sig([], .Test { params: [] }), evil_main, fs_svc, .None, ["pkg.evil.main", "x"])
     assert !main_callee_is_root(entry, blood.SlotPath { slots: [0] })
 }
 

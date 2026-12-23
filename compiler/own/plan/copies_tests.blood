@@ -1,0 +1,122 @@
+/// A payload bound out of a lent value is read in place, across blocks too. Where the plan copies it
+/// instead, a view that would outlive the copy is refused.
+namespace blood.own;
+
+priv const COPIES_STD: str = """
+struct Kept { xs: [u64] }
+struct KeptS { s: view str }
+struct Wrap { xs: std.Vec<u64> }
+struct Named { name: str, by: view str }
+struct Bag { o: std.Option<std.Vec<u64>>, n: std.Option<Named> }
+enum Shape { Line { w: Wrap }, Pair { a: std.Vec<u64>, b: std.Vec<u64> }, Empty }
+fn cut(b: buf<u64>) -> [u64] from { b } { std.buf_slice<u64>(b, 0u64, 1u64) }
+fn put(xs: [u64], mut k: Kept) { k.xs = xs }
+fn pick(a: view Wrap, b: view Wrap, c: bool) -> view Wrap from { a, b } { if c { a } else { b } }
+fn o_of(b: view Bag) -> std.Option<view std.Option<std.Vec<u64>>> from { b } { std.Option.Some { value: b.o } }
+fn n_of(b: view Bag) -> std.Option<view std.Option<Named>> from { b } { std.Option.Some { value: b.n } }
+"""
+
+/// How the plan takes `src`'s `.t`, once both verifiers pass it: "in place" when no slot of the body
+/// holds a copy to free, "copied" when one does, "refused" when a view would outlive one.
+priv fn copies_plan(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid } {
+    let run = try { gate_s2_run("${COPIES_STD}${src}", ".t")? } catch {
+        blood.Unsupported { feature: blood.Feature.Ownership, rule, .. } if blood.partial_gap_reason(rule) is .Some(blood.PartialGap.CopyOutlived) => return "refused"
+        _ => ?
+    }
+    let memo = compiler.abi_memo(run.module)
+    for i in run.planned.graph.header.param_count.to_u64()..run.f.slots.len() {
+        let sl = run.f.slots[i]
+        if !(sl.ownership is compiler.BirSlotOwn.LendingTemp) && compiler.owns_buf(run.module, sl.ty, mut memo) { return "copied" }
+    }
+    "in place"
+}
+
+test "plan copies: a payload bound out of a lent value is read in place by every pattern form" {
+    let opt = "o: view std.Option<std.Vec<u64>>, mut k: Kept"
+    let forms: Vec<(str, str)> = [
+        ("is", "fn t($opt) { if o is std.Option.Some { value: xs } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) } }"),
+        ("match", "fn t($opt) { match o { std.Option.Some { value: xs } => { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) }, std.Option.None => () } }"),
+        ("let else", "fn t($opt) { let std.Option.Some { value: xs } = o else { return }; k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) }"),
+        ("while is", "fn t($opt) { while o is std.Option.Some { value: xs } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64); break } }"),
+        ("guard", "fn t($opt, c: bool) { match o { std.Option.Some { value: xs } if c => put(std.buf_slice<u64>(xs.items, 0u64, 1u64), mut k), _ => () } }"),
+        ("whole mut struct", "fn t($opt) { if o is std.Option.Some { value: xs } { k = Kept { xs: std.buf_slice<u64>(xs.items, 0u64, 1u64) } } }"),
+        ("nested", "fn t(o: view std.Option<std.Option<std.Vec<u64>>>, mut k: Kept) { if o is std.Option.Some { value: std.Option.Some { value: xs } } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) } }"),
+        ("struct payload", "fn t(s: view Shape, mut k: Kept) { if s is Shape.Line { w } { k.xs = std.buf_slice<u64>(w.xs.items, 0u64, 1u64) } }"),
+        ("two payloads", "fn t(s: view Shape, mut k: Kept, mut j: Kept) { if s is Shape.Pair { a, b } { k.xs = std.buf_slice<u64>(a.items, 0u64, 1u64); j.xs = std.buf_slice<u64>(b.items, 0u64, 1u64) } }"),
+        ("text", "fn t(n: view std.Option<Named>, mut k: KeptS) { if n is std.Option.Some { value: v } { k.s = v.name } }"),
+        ("scrutinee bound twice", "fn t($opt, p: view std.Option<std.Vec<u64>>, c: bool) { let v = o; if c { v = p }; if v is std.Option.Some { value: xs } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) } }"),
+    ]
+    for (form, src) in forms { assert "$form: ${copies_plan(src)?}" == "$form: in place" }
+}
+
+test "plan copies: a view that outlives the copy it points into is refused" {
+    let bag = "b: view Bag, mut k: Kept"
+    let two = "a: view Wrap, b: view Wrap, c: bool"
+    let forms: Vec<(str, str)> = [
+        ("is", "fn t($bag) { if o_of(b) is std.Option.Some { value: std.Option.Some { value: xs } } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) } }"),
+        ("match, into a whole mut struct", "fn t($bag) { match o_of(b) { std.Option.Some { value: std.Option.Some { value: xs } } => { k = Kept { xs: std.buf_slice<u64>(xs.items, 0u64, 1u64) } }, _ => () } }"),
+        ("let else", "fn t($bag) { let std.Option.Some { value: std.Option.Some { value: xs } } = o_of(b) else { return }; k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) }"),
+        ("while is", "fn t($bag) { while o_of(b) is std.Option.Some { value: std.Option.Some { value: xs } } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64); break } }"),
+        ("text", "fn t(b: view Bag, mut k: KeptS) { if n_of(b) is std.Option.Some { value: std.Option.Some { value: v } } { k.s = v.name } }"),
+        ("field of a call's view", "fn t($two, mut k: Kept) { put(pick(a, b, c).xs, mut k) }"),
+        ("field of a call's view, into a whole mut struct", "fn t($two, mut k: Kept) { k = Kept { xs: pick(a, b, c).xs } }"),
+        ("joined branches", "fn t($two, mut k: Kept) { put(cut((if c { a.xs } else { b.xs }).items), mut k) }"),
+        ("returned", "fn t($two) -> [u64] from { a, b } { let xs = pick(a, b, c).xs; std.buf_slice<u64>(xs.items, 0u64, 1u64) }"),
+        ("held past the copy's next run", "fn t($two) -> u64 { let first = STATIC_SLICE; let i = 0u64; while i < 3u64 { let xs = pick(a, b, c).xs; if i == 0u64 { first = std.buf_slice<u64>(xs.items, 0u64, 1u64) }; i = i + 1u64 }; first[0] }"),
+    ]
+    for (form, src) in forms { assert "$form: ${copies_plan(src)?}" == "$form: refused" }
+}
+
+test "plan copies: a copy whose views end first, or that hands on what it only holds, is no error" {
+    let two = "a: view Wrap, b: view Wrap, c: bool"
+    let forms: Vec<(str, str, str)> = [
+        ("used here", "copied", "fn t(b: view Bag) -> u64 { if o_of(b) is std.Option.Some { value: std.Option.Some { value: xs } } { let s = std.buf_slice<u64>(xs.items, 0u64, 1u64); return s[0] }; 0u64 }"),
+        ("text cut to own", "copied", "fn t(b: view Bag) -> str { if n_of(b) is std.Option.Some { value: std.Option.Some { value: v } } { return std.text.slice(v.name, 0u64, 1u64) }; \"\" }"),
+        ("a view the copy holds", "copied", "fn t(b: view Bag, mut k: KeptS) { if n_of(b) is std.Option.Some { value: std.Option.Some { value: v } } { k.s = v.by } }"),
+        ("named with a let", "in place", "fn t($two, mut k: Kept) { let w = pick(a, b, c); k.xs = std.buf_slice<u64>(w.xs.items, 0u64, 1u64) }"),
+        ("taken inside each branch", "in place", "fn t($two, mut k: Kept) { put(if c { std.buf_slice<u64>(a.xs.items, 0u64, 1u64) } else { std.buf_slice<u64>(b.xs.items, 0u64, 1u64) }, mut k) }"),
+        ("opened one layer at a time", "in place", "fn t(b: view Bag, mut k: Kept) { if o_of(b) is std.Option.Some { value: o } { if o is std.Option.Some { value: xs } { k.xs = std.buf_slice<u64>(xs.items, 0u64, 1u64) } } }"),
+    ]
+    for (form, want, src) in forms { assert "$form: ${copies_plan(src)?}" == "$form: $want" }
+}
+
+/// Block 0 stores parameter 0's view in local 1 and reads it back whole; block 1 reads a field
+/// through what was read. With `again`, block 1 then stores local 1 a second time. Returns whether
+/// the field is read through local 1 itself, and how many drops the plan keeps.
+priv fn copies_across_blocks(again: bool) -> (bool, u64) fails { blood.Unsupported } {
+    let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+    let l1: blood.LocalId = blood.Ordinal.of(1)
+    let read = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+    let field = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+    let end = blood.push_id(mut g.temps, blood.Ordinal.of(0))
+    let from = pt_place(mut g, blood.cfg.Root.Local { local: blood.Ordinal.of(0) }, [], 4)
+    let whole = pt_place(mut g, blood.cfg.Root.Local { local: l1 }, [], 4)
+    let part = pt_place(mut g, blood.cfg.Root.Temp { temp: read }, [blood.cfg.Step.Deref, blood.cfg.Step.Field { index: 0 }], 1)
+    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0) })
+    let o0 = blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l1, site: s0 })
+    let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: whole, how: blood.cfg.Use.Value, op: blood.Ordinal.of(1) })
+    let o1 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: read, site: s1 })
+    let s2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: part, how: blood.cfg.Use.View, op: blood.Ordinal.of(2) })
+    let o2 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: field, site: s2 })
+    let s3 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: blood.cfg.Use.Value, op: blood.Ordinal.of(3) })
+    let o3 = if again { blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l1, site: s3 }) }
+        else { blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: end, scalar: blood.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false }) }
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o0, o1], term: blood.cfg.Term.Goto { to: blood.Ordinal.of(1) }, loop_head: Option.None })
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o2, o3], term: blood.cfg.Term.Return { value: end }, loop_head: Option.None })
+    let env = pt_borrow_env(g, 4)
+    env.header.slots.push(compiler.BirSlot { id: 1, name: "v", ty: 4, kind: compiler.BirSlotKind.Local })
+    let rels: Vec<blood.Release> = [blood.Release.Copy, blood.Release.Copy, blood.Release.Read, blood.Release.Copy]
+    let facts = blood.Facts { sig: empty_sig(1u32), complete: true }
+    for r in rels { let _ = blood.push_id(mut facts.release, r) }
+    let acts = PlanActs { drops: [blood.cfg.Drop { slot: 1u32, steps: [], at: blood.cfg.Point.AfterOp { op: o1 }, kind: blood.cfg.DropKind.Value }], restores: [], unknown: [Option<(u64, bool)>.None] }
+    let memo = compiler.abi_memo(env.module)
+    let lent: Vec<bool> = []
+    let ctx = PlanBorrowCtx { env, ix: plan_order(g), p: pt_plan_releases(rels), defs: own_temp_defs(g, TempDefMode.Unique), lent }
+    plan_borrowed_binds(ctx, facts, [false, false, false], [], mut g, mut memo, mut acts)?
+    (g.place_view(g.use_site(s2).place).root == blood.cfg.Root.Local { local: l1 }, acts.drops.len())
+}
+
+test "plan copies: a view local stored once is read through in a later block and its drop let go; one stored again is not" {
+    assert copies_across_blocks(false)? == (true, 0u64)
+    assert copies_across_blocks(true)? == (false, 1u64)
+}

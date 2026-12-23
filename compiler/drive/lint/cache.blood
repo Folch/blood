@@ -29,6 +29,11 @@ fn lint_open_owner(inv: CliInvocation) -> Result<blood.store_v2.Session, str> ne
     let store = k2_store_dir(inv.db)
     let policy = if inv.frozen { blood.drive.admit.AdmitPolicy.frozen() }
         else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.Incremental) }
+    if !inv.frozen {
+        try { blood.drive_core.fs_make_dir_all_checked(inv.db)? } catch {
+            err => return .Err(blood.drive_core.io_error_text(err, inv.db))
+        }
+    }
     let opened = admit_open_store_at(policy, store, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb)
     match opened {
         .Ok(owner) => .Ok(owner)
