@@ -719,31 +719,329 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
     v_carg_at(m, post, access)
 }
 
-/// Bare `Param` index of `sig`'s return when `r` sits in an unsigned-widening operand slot
-/// (`.Widen` origin with an unsigned expected type), shared by `fn_call_start`, `fn_call_finish`,
-/// and `call_arg_access`.
-pub fn fn_widen_ret_param(mut s: State, r: Request, sig: blood.Sig) -> Option<u32> fails { blood.Unsupported } {
-    if !(Mode.origin(r.ctx.elab) is .Some { value: .Widen { .. } }) { return .None }
-    let .Some(value) = Mode.closed(mut s, r.ctx.elab)? else { return .None }
-    if !(unsigned_bits(s.b.g.types, value) is .Some(_)) { return .None }
-    let .Fn { ret, .. } = sig.node else { return .None }
-    if blood.Ordinal.index(ret) >= sig.types.nodes.len() { return .None }
-    match sig.types.nodes[blood.Ordinal.index(ret)] {
+/// Bare `Param` index of `id` inside `sig.types`, if `id` is a bare type parameter.
+pub fn ty_bare_param_index(sig: blood.Sig, id: blood.TyId) -> Option<u32> {
+    if blood.Ordinal.index(id) >= sig.types.nodes.len() { return .None }
+    match sig.types.nodes[blood.Ordinal.index(id)] {
         .Param { index } => .Some(index)
         _ => .None
     }
 }
 
-/// Whether `ret` is a bare `Param` whose pre-binding against `value` must wait for arguments:
-/// either a `view V` hint (so invariant containers like `buf<V>.get(i)` infer `T = V` first) or an
-/// unsigned widening operand hint (so `x > std.num.min(k, 7u32)` and `x << std.num.min(k, 7u32)`
-/// infer `T = u32` from arguments and let `widen_unsigned_pair` zero-extend).
-priv fn fn_ret_hint_ambig(mut s: State, r: Request, t: Target, ret: blood.TyId, value: blood.TyId) -> bool fails { blood.Unsupported } {
-    if fn_widen_ret_param(mut s, r, t.sig)? is .Some(_) { return true }
-    blood.Ordinal.index(ret) < t.sig.types.nodes.len()
-        && t.sig.types.nodes[blood.Ordinal.index(ret)] is .Param
-        && blood.Ordinal.index(value) < s.b.g.types.nodes.len()
-        && s.b.g.types.nodes[blood.Ordinal.index(value)] is .View
+/// Bare `Param` index of `sig`'s return when `sig` is a function returning a bare type parameter.
+pub fn fn_ret_bare_param(sig: blood.Sig) -> Option<u32> {
+    let .Fn { ret, .. } = sig.node else { return .None }
+    ty_bare_param_index(sig, ret)
+}
+
+/// Whether `m` carries an unsigned-widening operand expectation (`ExpectOrigin.Widen`).
+pub fn mode_in_widen(m: Mode) -> bool {
+    Mode.origin(m) is .Some(.Widen { .. })
+}
+
+/// Whether generic slot `index` of `inf` has already settled to a closed type.
+priv fn fn_bind_is_closed(mut s: State, inf: Infer, index: u32) -> bool fails { blood.Unsupported } {
+    if index.to_u64() >= inf.binds.len() { return false }
+    match inf.binds[index.to_u64()] {
+        .Fixed { .. } => true
+        .Var { var } => elab_try_zonk(mut s, InferTable.ty_of(s.elab.inf, var))? is .Some(_)
+        .Open => false
+    }
+}
+
+/// Whether `t`'s open head inference variable is a scalar literal variable (`IntLit` or `FloatLit`),
+/// so it cannot represent a SIMD vector and must unify with a sibling vector's lane type.
+pub fn elab_var_is_scalar_lit(mut s: State, t: blood.TyId) -> bool {
+    let .Some(root) = elab_open_head_var(mut s, t) else { return false }
+    let idx = blood.Ordinal.index(root)
+    idx < s.elab.inf.slots.len() && match s.elab.inf.slots[idx] {
+        .Unbound { kind: .IntLit { .. } | .FloatLit { .. }, .. } => true
+        _ => false
+    }
+}
+
+/// Bare `Param` index of `sig`'s return when `r` sits in an unsigned-widening operand slot
+/// (`.Widen` origin with an unsigned expected type), shared by `fn_widen_defer_prebind`,
+/// `fn_finish_ret_hint`, and `call_arg_access`.
+pub fn fn_widen_ret_param(mut s: State, r: Request, sig: blood.Sig) -> Option<u32> fails { blood.Unsupported } {
+    if !mode_in_widen(r.ctx.elab) { return .None }
+    let .Some(value) = Mode.closed(mut s, r.ctx.elab)? else { return .None }
+    if !(unsigned_bits(s.b.g.types, value) is .Some(_)) { return .None }
+    fn_ret_bare_param(sig)
+}
+
+/// Whether checking is currently inside an open failure handler (`try`, `??`, or `try f()`) that
+/// will close before `elab_finalize` runs.
+pub fn call_in_open_handler(s: State) -> bool {
+    s.tries.len() != 0 || emit_in_open_handler(s.b)
+}
+
+/// Resolve an external definition's signature row in `env.sigs` for `fn_widen_defer_prebind`.
+priv fn fn_widen_callee_row(env: Env, callee: std.meta.Def, at: blood.Site) -> Option<u64> fails { blood.Unsupported } {
+    if callee.id >= env.d.refs.len() { return .None }
+    let .External { slot } = env.d.refs[callee.id] else { return .None }
+    let row = row_of(env, blood.SlotPath { slots: [slot] }, at)?
+    if row < env.sigs.sig_count() { .Some(row) } else { .None }
+}
+
+/// Closed non-view type of a place or length expression (`Param`, `Local`, builtin `.len` on
+/// `str`/slices/arrays, nested `.Field` over structs or tuples including generic structs, and
+/// `.Index` over arrays, slices, or `Vec`) without emitting CFG ops, or `.None` when open or
+/// unknown.
+priv fn fn_expr_known_ty(env: Env, mut s: State, r: Request, e: std.meta.Expr, depth: u32) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if depth >= 16 || e.id >= env.d.exprs.len() { return .None }
+    match env.d.exprs[e.id] {
+        .Param { index } if index.to_u64() < s.b.g.locals.rows.len() => {
+            let t = local_ty(mut s, index)?
+            if ty_open(mut s, t) { .None } else { .Some(scalar_peel_view_ty(s.b.g.types, t)) }
+        }
+        .Local { name } => {
+            let .Some(id) = (try { .Some(local(r.scope, name, site(e))?) } catch { blood.Rejected { .. } => .None }) else { return .None }
+            if id.to_u64() >= s.b.g.locals.rows.len() { return .None }
+            let t = local_ty(mut s, id)?
+            if ty_open(mut s, t) { .None } else { .Some(scalar_peel_view_ty(s.b.g.types, t)) }
+        }
+        .Field { base, field: name } => {
+            let .Some(bt) = fn_expr_known_ty(env, mut s, r, base, depth + 1)? else { return .None }
+            let bi = blood.Ordinal.index(bt)
+            if bi >= s.b.g.types.nodes.len() { return .None }
+            match s.b.g.types.nodes[bi] {
+                .Str | .Slice { .. } | .Array { .. } if name == "len" => .Some(index_ty(mut s, site(e))?)
+                .Tuple { items } => {
+                    let .Some(idx) = tuple_field_index(name) else { return .None }
+                    if idx < items.len() { .Some(scalar_peel_view_ty(s.b.g.types, items[idx])) } else { .None }
+                }
+                .Named { slot, args } => {
+                    let owner_slot = slot.clone()
+                    let owner_args = args.clone()
+                    let ssig = nominal_sig_view(env, owner_slot, site(e))?
+                    let .Struct { fields, .. } = ssig.node else { return .None }
+                    let found: Option<blood.TyId> = for f in fields { if f.name == name { break .Some(f.ty) } } else { .None }
+                    let .Some(fty) = found else { return .None }
+                    let inst = import_inst(env, mut s, ssig.types, owner_slot, fty, args_subst(owner_args), site(e))?
+                    if ty_open(mut s, inst) { .None } else { .Some(scalar_peel_view_ty(s.b.g.types, inst)) }
+                }
+                _ => .None
+            }
+        }
+        .Index { base, .. } => {
+            let .Some(bt) = fn_expr_known_ty(env, mut s, r, base, depth + 1)? else { return .None }
+            let bi = blood.Ordinal.index(bt)
+            if bi >= s.b.g.types.nodes.len() { return .None }
+            match s.b.g.types.nodes[bi] {
+                .Array { elem, .. } | .Slice { elem } => .Some(scalar_peel_view_ty(s.b.g.types, elem))
+                .Named { .. } => match std_vec(env, s, bt, site(e))? {
+                    .Some(elem) => .Some(scalar_peel_view_ty(s.b.g.types, elem))
+                    .None => .None
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Unique companion method unsigned return width for `mname` on `recv_ty`, read purely from
+/// `env.open.dots` without pushing obligations.
+priv fn fn_dot_method_unsigned_bits(env: Env, mut s: State, recv_ty: blood.TyId, mname: str) -> Option<u8> {
+    let .Known { head } = dot_head(mut s.elab.inf, s.b.g.types, env.sigs, recv_ty) else { return .None }
+    let chosen: Option<blood.Hash> = .None
+    let count: u64 = 0
+    for d in env.open.dots {
+        if d.member != mname || blood.resolve.dot_is_trait_fallback(d) { continue }
+        if !dot_owner_matches_head(env, mut s, d.owner, recv_ty, head) { continue }
+        let dup = match chosen { .Some(prev) => prev.eq(d.target), .None => false }
+        if !dup {
+            chosen = .Some(d.target)
+            count += 1
+            if count > 1 { return .None }
+        }
+    }
+    let .Some(fn_hash) = chosen else { return .None }
+    let .Some(row) = dot_sig_row(env, mut s, fn_hash) else { return .None }
+    if row >= env.sigs.sig_count() { return .None }
+    let csig = env.sigs.sig_view(row)
+    let .Fn { ret, .. } = csig.node else { return .None }
+    unsigned_bits(csig.types, ret)
+}
+
+/// Whether `pty` mentions any generic `Param` that also appears in `ret`.
+priv fn fn_ty_shares_ret_param(sig: blood.Sig, ret: blood.TyId, pty: blood.TyId) -> bool {
+    for g in 0..sig.generics.len() {
+        let idx = g.to_u32()
+        if sig_ty_mentions_param(sig.types, ret, idx) && sig_ty_mentions_param(sig.types, pty, idx) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct WidenWork {
+    priv expr: std.meta.Expr
+    priv sig_row: Option<u64>
+    priv formal: Option<blood.TyId>
+}
+
+/// Append call arguments whose formal type shares a generic `Param` with `ret_mask` in `sig`,
+/// pairing each argument with its owning signature row and formal type so outer and nested calls
+/// descend tuple/array/slice formals in lockstep.
+priv fn fn_push_ret_param_args(sig: blood.Sig, sig_row: Option<u64>, ret_mask: Vec<bool>, args: Vec<std.meta.CallArg>, mut work: Vec<WidenWork>) {
+    let .Fn { params, .. } = sig.node else { return }
+    let limit = if args.len() < params.len() { args.len() } else { params.len() }
+    for i in 0..limit {
+        let pty = params[i].ty
+        let relevant = for g in 0..ret_mask.len() {
+            if ret_mask[g] && sig_ty_mentions_param(sig.types, pty, g.to_u32()) { break true }
+        } else { false }
+        if relevant {
+            work.push(WidenWork { expr: args[i].value, sig_row, formal: .Some(pty) })
+        }
+    }
+}
+
+/// Generic parameter mask of `csig` whose return positions correspond to parts of `owner_formal`
+/// mentioning `owner_ret`: handles tuple-returning callees like `pair<A, B>(a, b) -> (A, B)`
+/// passed to `(T, u32)` without scanning `B` (which fills the fixed `u32` slot).
+priv fn fn_callee_ret_mask(owner_sig: blood.Sig, owner_formal: Option<blood.TyId>, csig: blood.Sig) -> Vec<bool> {
+    let .Fn { ret: cret, .. } = csig.node else { return [] }
+    let gc = csig.generics.len()
+    if owner_formal is .Some(fty)
+        && owner_sig.node is .Fn { ret: oret, .. }
+        && blood.Ordinal.index(fty) < owner_sig.types.nodes.len()
+        && owner_sig.types.nodes[blood.Ordinal.index(fty)] is .Tuple { items: fitems }
+        && blood.Ordinal.index(cret) < csig.types.nodes.len()
+        && csig.types.nodes[blood.Ordinal.index(cret)] is .Tuple { items: ritems } {
+        let mask: Vec<bool> = Vec.filled(gc, false)
+        let lim = if fitems.len() < ritems.len() { fitems.len() } else { ritems.len() }
+        for j in 0..lim {
+            if !fn_ty_shares_ret_param(owner_sig, oret, fitems[j]) { continue }
+            for g in 0..gc {
+                if sig_ty_mentions_param(csig.types, ritems[j], g.to_u32()) { mask[g] = true }
+            }
+        }
+        return mask
+    }
+    [sig_ty_mentions_param(csig.types, cret, g.to_u32()) for g in 0..gc]
+}
+
+/// Whether a bare-`Param` return call in an unsigned-widening slot (`x > g(..)` / `x << g(..)`)
+/// should defer pre-binding its return `Param` until arguments are checked. Returns `true` only
+/// when an argument (or nested tuple/array/slice element) constraining the return `Param` is
+/// positively known to carry an unsigned integer width different from the widening type (so
+/// `x > std.num.min(k, 7u32)`, `x << min(k, 7u32)`, `x > id(b.len())` with `u32` return, or
+/// `u8 < pick(a_u64, b_u64)` infer from arguments and widen); otherwise keeps the pre-bind so
+/// unrecognized or matching-width shapes preserve contextual typing.
+pub fn fn_widen_defer_prebind(env: Env, mut s: State, r: Request, sig: blood.Sig, args: Vec<std.meta.CallArg>) -> bool fails { blood.Unsupported } {
+    if args.len() == 0 { return false }
+    if !(fn_widen_ret_param(mut s, r, sig)? is .Some(_)) { return false }
+    let .Some(widen_ty) = Mode.closed(mut s, r.ctx.elab)? else { return false }
+    let .Some(widen_bits) = unsigned_bits(s.b.g.types, widen_ty) else { return false }
+    let work: Vec<WidenWork> = []
+    let outer_mask = fn_callee_ret_mask(sig, .None, sig)
+    fn_push_ret_param_args(sig, .None, outer_mask, args, mut work)
+    let hops = env.d.exprs.len() + 1
+    while hops > 0 && work.len() != 0 {
+        hops -= 1
+        let .Some(item) = (try work.pop()).ok() else { break }
+        let cur = item.expr
+        if cur.id >= env.d.exprs.len() { continue }
+        let owner_sig: view blood.Sig = match item.sig_row {
+            .Some(row) => env.sigs.sig_view(row)
+            .None => sig
+        }
+        match env.d.exprs[cur.id] {
+            .Lit { lit } => match lit {
+                .U8 { .. } if widen_bits != 8 => return true
+                .U16 { .. } if widen_bits != 16 => return true
+                .U32 { .. } if widen_bits != 32 => return true
+                .U64 { .. } if widen_bits != 64 => return true
+                _ => ()
+            }
+            .LitU64 { .. } if widen_bits != 64 => return true
+            .Param { .. } | .Local { .. } | .Field { .. } | .Index { .. } => {
+                if fn_expr_known_ty(env, mut s, r, cur, 0)? is .Some(kt)
+                    && unsigned_bits(s.b.g.types, kt) is .Some(kb) && kb != widen_bits {
+                    return true
+                }
+            }
+            .Def { target: ref_, type_args } if type_args.len() == 0 => {
+                if fn_widen_callee_row(env, ref_, site(cur))? is .Some(row) {
+                    let csig = env.sigs.sig_view(row)
+                    if csig.node is .Const { ty: cty, .. }
+                        && unsigned_bits(csig.types, cty) is .Some(cb) && cb != widen_bits {
+                        return true
+                    }
+                }
+            }
+            .Unary { operand, .. } | .Propagate { value: operand } | .Move { value: operand } =>
+                work.push(WidenWork { expr: operand, sig_row: item.sig_row, formal: item.formal })
+            .Binary { op, lhs, rhs } => {
+                work.push(WidenWork { expr: lhs, sig_row: item.sig_row, formal: item.formal })
+                if !is_shift_op(op) { work.push(WidenWork { expr: rhs, sig_row: item.sig_row, formal: item.formal }) }
+            }
+            .Tuple { items } => {
+                let matched_formal = if item.formal is .Some(fty)
+                    && owner_sig.node is .Fn { ret: oret, .. }
+                    && blood.Ordinal.index(fty) < owner_sig.types.nodes.len()
+                    && owner_sig.types.nodes[blood.Ordinal.index(fty)] is .Tuple { items: fitems } {
+                    let tlim = if items.len() < fitems.len() { items.len() } else { fitems.len() }
+                    for j in 0..tlim {
+                        if fn_ty_shares_ret_param(owner_sig, oret, fitems[j]) {
+                            work.push(WidenWork { expr: items[j], sig_row: item.sig_row, formal: .Some(fitems[j]) })
+                        }
+                    }
+                    true
+                } else { false }
+                if !matched_formal {
+                    for it in items { work.push(WidenWork { expr: it, sig_row: .None, formal: .None }) }
+                }
+            }
+            .List { items, clause: .None } => {
+                let elem_formal: Option<blood.TyId> = if item.formal is .Some(fty)
+                    && blood.Ordinal.index(fty) < owner_sig.types.nodes.len() {
+                    match owner_sig.types.nodes[blood.Ordinal.index(fty)] {
+                        .Array { elem, .. } | .Slice { elem } => .Some(elem)
+                        _ => .None
+                    }
+                } else { .None }
+                for it in items {
+                    if it is .Value { expr: e } { work.push(WidenWork { expr: e, sig_row: item.sig_row, formal: elem_formal }) }
+                }
+            }
+            .ArrayRepeat { value, .. } => {
+                let elem_formal: Option<blood.TyId> = if item.formal is .Some(fty)
+                    && blood.Ordinal.index(fty) < owner_sig.types.nodes.len()
+                    && owner_sig.types.nodes[blood.Ordinal.index(fty)] is .Array { elem, .. } {
+                    .Some(elem)
+                } else { .None }
+                work.push(WidenWork { expr: value, sig_row: item.sig_row, formal: elem_formal })
+            }
+            .Call { callee, type_args, args: cargs, has_member, .. } if type_args.len() == 0 => {
+                if open_dot(env.open, cur.id.to_u32()) is .Some(mname) && cargs.len() != 0 {
+                    if fn_expr_known_ty(env, mut s, r, cargs[0].value, 0)? is .Some(rt)
+                        && fn_dot_method_unsigned_bits(env, mut s, rt, mname) is .Some(rb) && rb != widen_bits {
+                        return true
+                    }
+                    continue
+                }
+                let .Some(row) = fn_widen_callee_row(env, callee, site(cur))? else { continue }
+                let csig = env.sigs.sig_view(row)
+                if csig.node is .Fn { ret, .. } && unsigned_bits(csig.types, ret) is .Some(rb) {
+                    if rb != widen_bits { return true }
+                } else if csig.generics.len() != 0 && cargs.len() != 0 {
+                    if !has_member {
+                        let inner_mask = fn_callee_ret_mask(owner_sig, item.formal, csig)
+                        fn_push_ret_param_args(csig, .Some(row), inner_mask, cargs, mut work)
+                    } else if csig.node is .Enum {
+                        for ca in cargs { work.push(WidenWork { expr: ca.value, sig_row: .None, formal: .None }) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
 }
 
 /// Omit an `ExpectOrigin.Widen` return hint once the bare `Param` return slot is already closed
@@ -751,30 +1049,25 @@ priv fn fn_ret_hint_ambig(mut s: State, r: Request, t: Target, ret: blood.TyId, 
 /// does not reject `u32` against `u64`.
 priv fn fn_finish_ret_hint(mut s: State, r: Request, t: Target, inf: Infer, expected_wire: Option<blood.TyId>) -> Option<blood.TyId> fails { blood.Unsupported } {
     let .Some(index) = fn_widen_ret_param(mut s, r, t.sig)? else { return expected_wire }
-    if index.to_u64() < inf.binds.len() {
-        let closed = match inf.binds[index.to_u64()] {
-            .Fixed { .. } => true
-            .Var { var } => elab_try_zonk(mut s, InferTable.ty_of(s.elab.inf, var))? is .Some(_)
-            .Open => false
-        }
-        if closed { return .None }
-    }
-    expected_wire
+    if fn_bind_is_closed(mut s, inf, index)? { .None } else { expected_wire }
 }
 
 /// Start a function call's inference; defer pre-binding a bare `Param` return against a `view V`
-/// or unsigned widening operand hint so arguments infer the return parameter first.
+/// hint so invariant containers like `buf<V>.get(i)` infer `T = V` from arguments first.
 pub fn fn_call_start(env: Env, mut s: State, r: Request, t: Target, written: Vec<std.meta.Ty>, hint: Option<blood.TyId>) -> Infer fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let blood.SigNode.Fn { ret, needs, has_requires, intrinsic, .. } = t.sig.node else { fail missing(at, blood.Construct.Malformed) }
     main_callee_guard(env, r.in_plain_fn || body_no_authority(s), t.path, at)?
     for p in needs { provide_require(env, s, r, rebase(env, t.path, p, at)?, at)? }
-    if has_requires && intrinsic is .Some(_) { fail missing(at, blood.Construct.Requires) }
-    let inf = infer_start(env, mut s, t.sig, written, MatchSelf.Closed, at)?
-    if written.len() == 0 && inf.binds.len() != 0 && hint is .Some(value) && !fn_ret_hint_ambig(mut s, r, t, ret, value)? {
-        let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }
+    if has_requires && intrinsic is .Some(_) { fail missing(at, .Requires) }
+    let inf = infer_start(env, mut s, t.sig, written, .Closed, at)?
+    let ret_view_ambig = fn_ret_bare_param(t.sig) is .Some(_)
+        && hint is .Some(v) && blood.Ordinal.index(v) < s.b.g.types.nodes.len()
+        && s.b.g.types.nodes[blood.Ordinal.index(v)] is .View
+    if written.len() == 0 && inf.binds.len() != 0 && hint is .Some(value) && !ret_view_ambig {
+        let mctx = MatchContext { self_mode: .Closed, rel: .Read, at }
         let st = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
-        if match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, ret, value, mut st)? { infer_commit(env, mut s, mut inf, st, ExpectOrigin.Return { site: at })? }
+        if match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, ret, value, mut st)? { infer_commit(env, mut s, mut inf, st, .Return { site: at })? }
     }
     inf
 }
@@ -918,7 +1211,7 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
         if work.open() && (r3_defer || open_arg_defer) {
             // A handler around the call (a `try`, `??` or `try f()`) is closed before the call settles,
             // so its failures would land where nothing catches them any more.
-            if raised.len() != 0 && (s.tries.len() != 0 || emit_in_open_handler(s.b)) {
+            if raised.len() != 0 && call_in_open_handler(s) {
                 let defaulted = work.clone()
                 if !(infer_default_unit_vars(mut s, mut defaulted)? && !defaulted.open()) {
                     fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "this call's type arguments settle only after the `try` around it is checked, so its failures cannot reach the `catch`: name its type arguments or annotate its result" }])

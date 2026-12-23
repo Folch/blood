@@ -692,7 +692,7 @@ test "bare literal against non-refined named struct reports type mismatch, not r
     assert rejected
 }
 
-pub fn sc_has_typed_binary(src: str, want_op: std.meta.BinOp, want_signed: bool, want_bits: u8) -> bool fails { blood.Rejected, blood.Unsupported } {
+priv fn has_typed_binary(src: str, want_op: std.meta.BinOp, want_signed: bool, want_bits: u8) -> bool fails { blood.Rejected, blood.Unsupported } {
     let fx = cp_source(src)?
     let saw = false
     for op in fx.cfg.ops.rows {
@@ -700,6 +700,20 @@ pub fn sc_has_typed_binary(src: str, want_op: std.meta.BinOp, want_signed: bool,
             let ok = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] is .Int { signed, bits }
                 && signed == want_signed && bits == want_bits
             if !ok { return false }
+            saw = true
+        }
+    }
+    saw
+}
+
+priv fn has_simd_binary(src: str, want_op: std.meta.BinOp, want_signed: bool, want_bits: u8, want_width: u32) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let fx = cp_source(src)?
+    let saw = false
+    for op in fx.cfg.ops.rows {
+        if op is .Pure { dst, scalar: .Binary { op: bin }, .. } && bin == want_op {
+            let .Simd { lane, width } = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] else { return false }
+            if !(width == want_width && fx.cfg.types.nodes[blood.Ordinal.index(lane)] is .Int { signed, bits }
+                && signed == want_signed && bits == want_bits) { return false }
             saw = true
         }
     }
@@ -733,55 +747,99 @@ test "untyped shift LHS keeps outer or sibling type instead of adopting narrower
         "fn f() -> u64 { let k = 2; let p = 1 << k; let m = 1 << p; m + 0u64 }",
         "fn f(p: u8, x: u64) -> bool { ((1 << p) << 1) > x }",
         "fn f(p: u8, x: u64) -> bool { (1 << (1 << p)) > x }",
+        "fn f(p: u8, x: u64) -> bool { ~(1 << p) > x }",
+        "fn id<T>(v: T) -> T { v }\nfn f(x: u64) -> bool { (1 << id(1)) > x }",
     ] {
-        assert sc_has_typed_binary(src, .Shl, false, 64)?
+        assert has_typed_binary(src, .Shl, false, 64)?
     }
-    assert sc_has_typed_binary("fn f(p: u8, x: u64) -> bool { (1024 >> p) < x }", .Shr, false, 64)?
+    assert has_typed_binary("fn f(p: u8, x: u64) -> bool { (1024 >> p) < x }", .Shr, false, 64)?
     // Nearer typed sibling wins over an outer widening hint (`u32` add, then widened to `u64`).
-    assert sc_has_typed_binary("fn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + k) }", .Add, false, 32)?
-    assert sc_has_typed_binary("fn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + k) }", .Shl, false, 32)?
-    assert sc_has_typed_binary("fn pick<T>(a: T, b: T) -> T { a }\nfn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + pick(k, 7u32)) }", .Add, false, 32)?
+    assert has_typed_binary("fn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + k) }", .Add, false, 32)?
+    assert has_typed_binary("fn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + k) }", .Shl, false, 32)?
+    assert has_typed_binary("fn pick<T>(a: T, b: T) -> T { a }\nfn f(x: u64, p: u32, k: u32) -> bool { x > ((1 << p) + pick(k, 7u32)) }", .Add, false, 32)?
+    assert has_typed_binary("fn f(x: u64, k: u32) -> bool { let p = 1; x > ((1 << p) + k) }", .Add, false, 32)?
+    assert has_typed_binary("fn f(x: u64, k: u32) -> bool { let p = 1; x > ((1 << p) + k) }", .Shl, false, 32)?
+    // Shared open shift count takes the narrowest unsigned LHS width regardless of statement order.
+    let _ = cp_source("fn f(x: u64, y: u32) -> (u64, u32) { let p = 1; let a = 1 << p; let b = 1 << p; (a + x, b + y) }")?
+    let _ = cp_source("fn f(x: u64, y: u32) -> (u32, u64) { let p = 1; let b = 1 << p; let a = 1 << p; (b + y, a + x) }")?
+    let _ = cp_source("fn f(x: u64, y: u32) -> (u64, u32) { let p = 1; let a = 1 << p; let b = 1 << p; let c = 1 << b; (a + x, c + y) }")?
+    let _ = cp_source("fn f(x: u64, y: u32) -> (u64, u32) { let p = 1; let a = 1 << p; let b = 1 << p; let c = 1 << (b << b); (a + x, c + y) }")?
+    let _ = cp_source("fn f() -> (u64, u32) { let p = 1; (1u64 << p, 1u32 << p) }")?
+    let _ = cp_source("fn f() -> (u32, u64) { let p = 1; (1u32 << p, 1u64 << p) }")?
+    let _ = cp_source("fn f() -> u64 { let p = 1; let a = 1u64 << p; let q: u8 = p; let _ = q; a }")?
     // Never << open_count terminates cleanly without hanging.
     let _ = cp_source("fn f() -> u64 { let p = 1; let m = (return 0u64) << p; m }")?
 }
 
 test "untyped shift LHS keeps SIMD broadcast shifts working" {
-    for (src, want_op, want_signed, want_bits) in [
-        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { 1 << v }", std.meta.BinOp.Shl, false, 64u8),
-        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { 1 >> v }", std.meta.BinOp.Shr, false, 64u8),
-        ("fn f(v: simd<u32, 4>) -> simd<u32, 4> { 1 << v }", std.meta.BinOp.Shl, false, 32u8),
-        ("fn f(v: simd<u32, 4>) -> simd<u32, 4> { 1 >> v }", std.meta.BinOp.Shr, false, 32u8),
-        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { 1 << v }", std.meta.BinOp.Shl, true, 32u8),
-        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { 1 >> v }", std.meta.BinOp.Shr, true, 32u8),
-        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { let y = 1 << v; y }", std.meta.BinOp.Shl, false, 64u8),
-        ("fn f(v: simd<u64, 4>) -> simd<bool, 4> { (1 << v) == v }", std.meta.BinOp.Shl, false, 64u8),
-        ("fn f(v: simd<u64, 4>) { let _ = 1 << v }", std.meta.BinOp.Shl, false, 64u8),
-        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { (1 + 2) << v }", std.meta.BinOp.Shl, false, 64u8),
-        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { (1 + 2) << v }", std.meta.BinOp.Shl, true, 32u8),
-    ] {
-        let fx = cp_source(src)?
-        let saw_simd_shift = false
-        for op in fx.cfg.ops.rows {
-            if op is .Pure { dst, scalar: .Binary { op: bin }, .. } && bin == want_op {
-                let .Simd { lane, width } = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] else { assert false; return }
-                assert width == 4 && fx.cfg.types.nodes[blood.Ordinal.index(lane)] is .Int { signed, bits } && signed == want_signed && bits == want_bits
-                saw_simd_shift = true
+    let simd_cases: Vec<(str, std.meta.BinOp, bool, u8)> = [
+        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { 1 << v }", .Shl, false, 64),
+        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { 1 >> v }", .Shr, false, 64),
+        ("fn f(v: simd<u32, 4>) -> simd<u32, 4> { 1 << v }", .Shl, false, 32),
+        ("fn f(v: simd<u32, 4>) -> simd<u32, 4> { 1 >> v }", .Shr, false, 32),
+        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { 1 << v }", .Shl, true, 32),
+        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { 1 >> v }", .Shr, true, 32),
+        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { let y = 1 << v; y }", .Shl, false, 64),
+        ("fn f(v: simd<u64, 4>) -> simd<bool, 4> { (1 << v) == v }", .Shl, false, 64),
+        ("fn f(v: simd<u64, 4>) { let _ = 1 << v }", .Shl, false, 64),
+        ("fn f(v: simd<u64, 4>) -> simd<u64, 4> { (1 + 2) << v }", .Shl, false, 64),
+        ("fn f(v: simd<i32, 4>) -> simd<i32, 4> { (1 + 2) << v }", .Shl, true, 32),
+        ("fn f(v: view view view simd<u64, 4>) -> simd<u64, 4> { let y = 1 << v; y }", .Shl, false, 64),
+        ("fn f(v: view view view simd<u64, 4>) { let _ = 1 << v }", .Shl, false, 64),
+        ("fn f(v: view view view simd<u64, 4>) -> simd<bool, 4> { v == 1 }", .Eq, false, 64),
+    ]
+    for (src, want_op, want_signed, want_bits) in simd_cases {
+        if want_op is .Eq {
+            let fx = cp_source(src)?
+            let saw_eq = false
+            for op in fx.cfg.ops.rows {
+                if op is .Pure { dst, scalar: .Binary { op: .Eq }, .. } {
+                    let .Simd { lane, width } = fx.cfg.types.nodes[blood.Ordinal.index(fx.cfg.temp_ty(dst))] else { assert false; return }
+                    assert width == 4 && fx.cfg.types.nodes[blood.Ordinal.index(lane)] is .Bool
+                    saw_eq = true
+                }
+            }
+            assert saw_eq
+        } else {
+            assert has_simd_binary(src, want_op, want_signed, want_bits, 4)?
+        }
+    }
+    // Deferred scalar shift broadcast against a SIMD sibling: `(1 << p) > v`.
+    let cmp_simd_fx = cp_source("fn f(p: u32, v: simd<u32, 4>) -> simd<bool, 4> { (1 << p) > v }")?
+    let saw_simd_gt = false
+    for op in cmp_simd_fx.cfg.ops.rows {
+        if op is .Pure { dst, scalar: .Binary { op: .Gt }, .. } {
+            let .Simd { lane, width } = cmp_simd_fx.cfg.types.nodes[blood.Ordinal.index(cmp_simd_fx.cfg.temp_ty(dst))] else { assert false; return }
+            assert width == 4 && cmp_simd_fx.cfg.types.nodes[blood.Ordinal.index(lane)] is .Bool
+            saw_simd_gt = true
+        }
+    }
+    assert saw_simd_gt
+    // SIMD shift under an open Mode.Check (generic closure return).
+    let closure_cases: Vec<(str, bool, u8)> = [
+        ("fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<u64, 4>) { let _ = apply { => 1 << v } }", false, 64),
+        ("fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<u64, 4>) -> simd<u64, 4> { let r = apply { => 1 << v }; r }", false, 64),
+        ("fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<i32, 4>) { let _ = apply { => 1 << v } }", true, 32),
+    ]
+    for (closure_src, want_signed, want_bits) in closure_cases {
+        let fx = cp_source(closure_src)?
+        let saw_closure_simd = false
+        for cl in fx.cfg.closures.rows {
+            for op in cl.body.ops.rows {
+                if op is .Pure { dst, scalar: .Binary { op: .Shl }, .. } {
+                    let .Simd { lane, width } = cl.body.types.nodes[blood.Ordinal.index(cl.body.temp_ty(dst))] else { assert false; return }
+                    assert width == 4 && cl.body.types.nodes[blood.Ordinal.index(lane)] is .Int { signed, bits }
+                        && signed == want_signed && bits == want_bits
+                    saw_closure_simd = true
+                }
             }
         }
-        assert saw_simd_shift
-    }
-    // SIMD shift under an open Mode.Check (generic closure return).
-    for closure_src in [
-        "fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<u64, 4>) { let _ = apply { => 1 << v } }",
-        "fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<u64, 4>) -> simd<u64, 4> { let r = apply { => 1 << v }; r }",
-        "fn apply<T>(f: || -> T) -> T { f() }\nfn f(v: simd<i32, 4>) { let _ = apply { => 1 << v } }",
-    ] {
-        let _ = cp_source(closure_src)?
+        assert saw_closure_simd
     }
 }
 
 test "unsigned widening comparisons and shifts infer generic calls from arguments before widening" {
-    let hdr = "struct E {}\nfn pick<T>(a: T, b: T) -> T { a }\nfn id<T>(v: T) -> T { v }\nfn first_of<T, U>(a: T, _b: U) -> T { a }\nfn fallible<T>(v: T) -> T fails { E } { v }\nfn fallible_u32(v: u32) -> u32 fails { E } { v }\nfn fallible_u8(v: u32) -> u8 fails { E } { 8u8 }\n"
+    let hdr = "struct E {}\nstruct BoxU64 { n: u64 }\nstruct Outer { inner: BoxU64 }\nstruct Wrap<T> { v: T }\nenum Opt<T> { Some(T), None }\nfn pick<T>(a: T, b: T) -> T { a }\nfn id<T>(v: T) -> T { v }\nfn some<T>(v: T) -> Opt<T> { Opt.Some(v) }\nfn opt_or<T>(o: Opt<T>, d: T) -> T { match o { .Some(v) => v, .None => d } }\nfn fst<T>(p: (T, T)) -> T { p.0 }\nfn to_u32(v: u32) -> u32 { v }\nfn choose<T>(_xs: [T; 2], fallback: T) -> T { fallback }\nfn choose2<T>(_xs: [[T; 2]; 2], fallback: T) -> T { fallback }\nfn nth<T>(_xs: [T], _i: u32, d: T) -> T { d }\nfn at2<T>(_xs: [T; 2], _i: u32, d: T) -> T { d }\nfn two<T>(_p: (T, T), _i: u8, d: T) -> T { d }\nfn pair<A, B>(a: A, b: B) -> (A, B) { (a, b) }\nfn fst_u32<T>(p: (T, u32)) -> T { p.0 }\nfn fst_nested<T>(p: (T, (T, u32))) -> T { p.0 }\nfn list_pair_u32<T>(xs: [(T, u32); 2]) -> T { xs[0].0 }\nfn unwrap_opt<T>(o: Opt<T>) -> T fails { E } { match o { .Some(v) => v, .None => fail E {} } }\nfn first_of<T, U>(a: T, _b: U) -> T { a }\nfn fallible<T>(v: T) -> T fails { E } { v }\nfn fallible_u32(v: u32) -> u32 fails { E } { v }\nfn fallible_u8(v: u32) -> u8 fails { E } { 8u8 }\n"
     for ok_body in [
         "fn f(x: u64, k: u32) -> bool { x > pick(k, 7u32) }",
         "fn f(x: u64, k: u32) -> u64 { x << pick(k, 7u32) }",
@@ -792,6 +850,54 @@ test "unsigned widening comparisons and shifts infer generic calls from argument
         "fn f(x: u64) -> bool { x > pick(1 + 2, 7u64) }",
         "fn f(x: u64, k: u32) -> bool { x > pick(1 + 2, k) }",
         "fn f(x: u64) -> bool { x > id(id(1)) }",
+        "fn f(x: u64) -> bool { x > id(~1) }",
+        "fn f(x: u64) -> bool { x > id(~id(1)) }",
+        "fn f(x: u64) -> bool { x > id(~1 & 7) }",
+        "fn f(x: u64) -> bool { x > id(id(1) + 2) }",
+        "fn f(x: u64) -> bool { x > id(to_u32(1)) }",
+        "fn f(x: u64) -> bool { x > fst((1, 2)) }",
+        "fn f(x: u64, y: u64) -> bool { x > fst((1, y)) }",
+        "fn smax<T>(xs: [T]) -> T { xs[0] }\nfn f(x: u64) -> bool { x > smax([1, 2]) }",
+        "fn f(x: u64) -> bool { x > opt_or(some(1), 2) }",
+        "fn f(x: u64, k: u32) -> bool { x > opt_or(some(k), 2) }",
+        "fn f(x: u64) -> bool { x > choose([1, 2], 3u64) }",
+        "fn f(x: u64, y: u64) -> bool { x > choose([1, 2], y) }",
+        "fn f(x: u64) -> bool { x > choose([1; 2], 3u64) }",
+        "fn f(x: u64) -> bool { x > id(choose([1; 2], 3u64)) }",
+        "fn f(x: u64, y: u64) -> bool { x > id(choose([1; 2], y)) }",
+        "fn f(x: u64, y: u64) -> bool { try { x > pick(fallible(1)?, y) } catch { E {} => false } }",
+        "fn f(x: u64, s: BoxU64) -> bool { x > choose([1, 2], s.n) }",
+        "fn f(x: u64, s: BoxU64) -> bool { x > fst((1, s.n)) }",
+        "fn f(x: u64, s: BoxU64) -> bool { try { x > pick(fallible(1)?, s.n) } catch { E {} => false } }",
+        "fn f(x: u64, s: Outer) -> bool { x > choose([1, 2], s.inner.n) }",
+        "fn f(x: u64, s: Outer) -> bool { try { x > pick(fallible(1)?, s.inner.n) } catch { E {} => false } }",
+        "fn f(x: u64, s: Outer, p: u8) -> bool { x > fst((1, s.inner.n << p)) }",
+        "fn f(x: u64, w: Wrap<u64>) -> bool { x > choose([1, 2], w.v) }",
+        "fn f(x: u64, p: (u64, u8)) -> bool { x > choose([1, 2], p.0) }",
+        "fn f(x: u64, xs: [u64]) -> bool { x > choose([1, 2], xs[0]) }",
+        "fn f(x: u64, xs: [u8]) -> bool { x > choose([1, 2], xs.len) }",
+        "fn f(x: u64, xs: [u8]) -> bool { x > fst((1, xs.len)) }",
+        "fn f(x: u64, s: str) -> bool { x > choose([1, 2], s.len) }",
+        "fn slice_len<T>(xs: [T]) -> u64 { xs.len }\nfn f(x: u64, xs: [u8]) -> bool { x > choose([1, 2], slice_len(xs)) }",
+
+        "fn f(x: u64, k: u64, p: u8) -> bool { x > fst((1, k << p)) }",
+        "fn f(x: u64, i: u32) -> bool { x > nth([1, 2], i, 3) }",
+        "fn f(x: u64, i: u32) -> u64 { x << nth([1, 2], i, 3) }",
+        "fn f(x: u64, i: u32) -> bool { x > at2([1, 2], i, 3) }",
+        "fn f(x: u64, i: u8) -> bool { x > two((1, 2), i, 3) }",
+        "fn f(x: u64, k: u32) -> bool { try { x > first_of(fallible(1)?, k) } catch { E {} => false } }",
+        "fn f(x: u64, k: u32) -> bool { x > fst_u32((1, k)) }",
+        "fn f(x: u64, k: u32) -> bool { x > fst_nested((1, (2, k))) }",
+        "fn f(x: u64, k: u32) -> bool { x > list_pair_u32([(1, k), (2, k)]) }",
+        "fn f(x: u64, k: u32) -> bool { x > id(fst_u32((1, k))) }",
+        "fn f(x: u64, k: u32) -> bool { x > id(fst_nested((1, (2, k)))) }",
+        "fn f(x: u64, k: u32) -> bool { x > id(list_pair_u32([(1, k), (2, k)])) }",
+        "fn f(x: u64, k: u32) -> bool { x > fst_u32(pair(1, k)) }",
+        "fn f(x: u64, k: u32) -> bool { x > id(fst_u32(pair(1, k))) }",
+        "fn f(x: u64) -> bool { x > choose([id(1), 2], 3u64) }",
+        "fn f(x: u64) -> bool { x > choose2([[1, 2], [3, 4]], 5u64) }",
+        "fn f(x: u64) -> bool { x > choose([1u32, 2u32], 3u32) }",
+        "fn f(x: u64) -> bool { try { x > id(1 << fallible(1)?) } catch { E {} => false } }",
         "fn f(x: u8, a: u64, b: u64) -> bool { x < pick(a, b) }",
         "fn f(x: u64, k: u32) -> bool { x > (pick(k, 7u32) + 1) }",
         "fn f(x: u64, k: u32) -> bool { let u = 1; let ok = x > first_of(k, u); let _: u8 = u; ok }",
@@ -799,6 +905,9 @@ test "unsigned widening comparisons and shifts infer generic calls from argument
         "fn f(x: u64, k: u32) -> bool fails { E } { x > pick(fallible(1)?, k) }",
         "fn f(x: u64) -> bool fails { E } { x > pick(fallible(1)?, 7u64) }",
         "fn f(x: u64) -> bool { try { x > pick(fallible(1)?, 7u64) } catch { E {} => false } }",
+        "fn f(x: u64, k: u32) -> bool { try { let _ = fallible(0u8)?; x > pick(id(1), k) } catch { E {} => false } }",
+        "fn f(x: u64) -> bool { try { x > unwrap_opt(Opt.Some(fallible(1)?))? } catch { E {} => false } }",
+        "fn f(x: u64) -> bool { try { x > unwrap_opt(Opt.Some(fallible(1u32)?))? } catch { E {} => false } }",
         "fn f(x: u64, k: u32) -> bool { try { x > pick(fallible_u32(1)?, k) } catch { E {} => false } }",
         "fn f(x: u64, k: u32) -> bool { try { x > pick(fallible(1u32)?, k) } catch { E {} => false } }",
         "fn f(x: u64, k: u32) -> bool { try { x > pick(fallible(k)?, 1) } catch { E {} => false } }",
@@ -822,7 +931,6 @@ test "unsigned widening comparisons and shifts infer generic calls from argument
         "fn f(x: u32, k: u64) -> u32 { x << pick(k, 7u64) }",
         "fn f(k: u32) -> u64 { pick(k, 7u32) }",
         "fn f(v: simd<u64, 4>, k: u32) -> simd<bool, 4> { v > pick(k, 7u32) }",
-        "fn f(x: u64, k: u32) -> bool { try { x > pick(fallible(1)?, k) } catch { E {} => false } }",
     ] {
         let rejected = try { let _ = cp_source(hdr.concat(bad_body))?; false } catch {
             blood.Rejected { diags } => diags.len() != 0 && diags[0].code is .TypeMismatch
@@ -830,6 +938,14 @@ test "unsigned widening comparisons and shifts infer generic calls from argument
         }
         assert rejected
     }
+    let try_deferred_fallible = try {
+        let _ = cp_source(hdr.concat("fn f(x: u64, k: u32) -> bool { try { x > pick(fallible(1)?, k) } catch { E {} => false } }"))?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() != 0 && diags[0].code is .TypeArgument
+        _ => ?
+    }
+    assert try_deferred_fallible
 }
 
 test "untyped shift LHS rejects unconstrained literals, wider counts, signed widening, and non-int counts" {
@@ -877,6 +993,14 @@ test "untyped shift LHS e2e: (1 << p) > x computes in u64 without trapping and O
     let ok_src = """
 namespace sh;
 struct E {}
+struct Batch { n: u32 }
+fn Batch.len(b: Batch) -> u32 { b.n }
+struct Batch64 { n: u64 }
+fn Batch64.len(b: Batch64) -> u64 { b.n }
+fn make_b64() -> Batch64 { Batch64 { n: 3u64 } }
+struct Slot<T> { v: T }
+fn Slot.get<T>(move s: Slot<T>) -> T fails { E } { s.v }
+fn choose<T>(_xs: [T; 2], move fallback: T) -> T { fallback }
 fn pick<T>(move a: T, move b: T) -> T { a }
 fn id<T>(move v: T) -> T { v }
 fn first_of<T, U>(move a: T, move _b: U) -> T { a }
@@ -924,11 +1048,18 @@ fn entry() -> u64 {
     if multi_open(10u64, 3u32) { sum += 512 }
     if in_try(10u64, 3u32) { sum += 1024 }
     if open_count() == 256u64 { sum += 2048 }
-    if nested_counts(3u8, 10u64) && 10u64 > id(id(1)) && 10u64 > pick(1 + 2, 7) { sum += 4096 }
+    let b32 = Batch { n: 3u32 }
+    let b64 = Batch64 { n: 3u64 }
+    let slot64 = Slot<u64> { v: 3u64 }
+    let slot_ok = try { 10u64 > choose([1, 2], (move slot64).get()?) } catch { E {} => false }
+    if nested_counts(3u8, 10u64) && 10u64 > id(id(1)) && 10u64 > pick(1 + 2, 7) && 10u64 > id(b32.len()) && 10u64 > choose([1, 2], b64.len()) && 10u64 > choose([1, 2], make_b64().len()) && slot_ok { sum += 4096 }
     sum
 }
 """
-    assert check_k2_run([], ok_src, "sh.entry", 200000)? == 8191u64
+    assert check_k2_run([], ok_src, "sh.entry", 200000)? == 8191
+    let to_u64_std: Vec<(str, str)> = [("std/u32.blood", "namespace std.u32;\npub fn to_u64(v: u32) -> u64 { 3u64 }\n")]
+    let to_u64_src = "namespace sh;\nfn choose<T>(_xs: [T; 2], move fallback: T) -> T { fallback }\nfn entry() -> u64 { let k: u32 = 3; if 10u64 > choose([1, 2], k.to_u64()) { 1 } else { 0 } }\n"
+    assert check_k2_run(to_u64_std, to_u64_src, "sh.entry", 200000)? == 1
 
     for trap_src in [
         "namespace sh;\nfn entry() -> u64 { if (1 << 64u8) > 0u64 { 1u64 } else { 0u64 } }\n",
@@ -936,7 +1067,7 @@ fn entry() -> u64 {
         "namespace sh;\nfn sh8(p: u8) -> u8 { 1 << p }\nfn entry() -> u64 { if sh8(8u8) == 0u8 { 1u64 } else { 0u64 } }\n",
     ] {
         let trapped = try { let _ = check_k2_run([], trap_src, "sh.entry", 200000)?; false } catch {
-            blood.eval.Trap { kind, .. } => kind is compiler.BirTrapKind.ShiftOutOfBounds
+            blood.eval.Trap { kind, .. } => kind is .ShiftOutOfBounds
             _ => ?
         }
         assert trapped

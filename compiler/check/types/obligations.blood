@@ -334,28 +334,77 @@ pub fn elab_finalize(env: Env, mut s: State) fails { blood.Rejected, blood.Unsup
     elab_settle_closures(mut s)?
 }
 
+@derive(Copy)
+priv struct OpenShiftCount {
+    priv root: blood.UVarId
+    priv rhs: u32
+    priv want: blood.TyId
+    priv count_ty: blood.TyId
+    priv at: blood.Site
+    priv blocked: bool = false
+}
+
 /// Close any still-open shift-count operand (`let p = 8; let m = 1 << p; m + 0u64`) to its
 /// already-closed non-`Never` LHS type once all other constraints have had a chance to type the
-/// count. Bounded by `pending_ops.len() + 1` and only counts a step when `rhs` actually closes.
+/// count. When one open shift count is shared across multiple unsigned shifts (`1u64 << p` and
+/// `1u32 << p`), picks the narrowest unsigned LHS width so the count widens cleanly into all of
+/// them regardless of statement order. Bounded by `pending_ops.len() + 1`.
 priv fn elab_solve_open_shift_counts(env: Env, mut s: State) -> bool fails { blood.Rejected, blood.Unsupported } {
     if s.elab.pending_ops.len() == 0 { return false }
     let any = false
     let cap = s.elab.pending_ops.len() + 1
     loop (pass: u64 = 0) {
         let step = false
+        let rows: Vec<OpenShiftCount> = []
+        let open_lhs_counts: Vec<blood.UVarId> = []
         for i in 0..s.elab.pending_ops.len() {
             let .Binary { op, lhs, rhs } = s.elab.pending_ops[i].kind else { continue }
             if !is_shift_op(op) { continue }
-            let lt = node_ty(mut s, lhs)?
-            if ty_open(mut s, lt) { continue }
             let rt = node_ty(mut s, rhs)?
             if !ty_open(mut s, rt) { continue }
+            let lt = node_ty(mut s, lhs)?
+            if ty_open(mut s, lt) {
+                if elab_open_head_var(mut s, rt) is .Some(rroot)
+                    && !(elab_open_head_var(mut s, lt) is .Some(lroot) && lroot == rroot) {
+                    open_lhs_counts.push(rroot)
+                }
+                continue
+            }
             let origin = v_origin(s, s.elab.pending_ops[i].node)
-            let base = scalar_peel_view_ty(s.b.g.types, refine_unwrap(env, mut s, lt, site(origin))?)
+            let at = site(origin)
+            let base = refine_unwrap(env, mut s, scalar_peel_view_ty(s.b.g.types, lt), at)?
             if ty_is_never(s.b.g.types, base) { continue }
-            let want = scalar_lane(s.b.g.types, base, site(origin))? ?? base
-            elab_unify_cty(env, mut s, want, rt, Rel.Read, ExpectOrigin.Branch { site: site(origin) }, blood.Code.TypeMismatch)?
-            if !ty_open(mut s, node_ty(mut s, rhs)?) {
+            let want = scalar_lane(s.b.g.types, base, at)? ?? base
+            let .Some(root) = elab_open_head_var(mut s, rt) else {
+                elab_unify_cty(env, mut s, want, rt, .Read, .Branch { site: at }, .TypeMismatch)?
+                if !ty_open(mut s, node_ty(mut s, rhs)?) { step = true; any = true }
+                continue
+            }
+            let found: Option<u64> = for k in 0..rows.len() { if rows[k].root == root { break .Some(k) } } else { .None }
+            match found {
+                .Some(k) => {
+                    match (unsigned_bits(s.b.g.types, want), unsigned_bits(s.b.g.types, rows[k].want)) {
+                        (.Some(nb), .Some(pb)) if nb < pb => {
+                            rows[k] = OpenShiftCount { root, rhs, want, count_ty: rt, at }
+                        }
+                        _ => ()
+                    }
+                }
+                .None => rows.push(OpenShiftCount { root, rhs, want, count_ty: rt, at })
+            }
+        }
+        // Close counts whose every distinct shift LHS is already closed first, so chained shifts
+        // (`a = 1 << p; b = 1 << p; c = 1 << (b << b)`) close `b` before choosing `p`'s width.
+        let ready_only = false
+        for row in mut rows {
+            row.blocked = for o in open_lhs_counts { if o == row.root { break true } } else { false }
+            if !row.blocked { ready_only = true }
+        }
+        for row in rows {
+            if ready_only && row.blocked { continue }
+            if !ty_open(mut s, node_ty(mut s, row.rhs)?) { continue }
+            elab_unify_cty(env, mut s, row.want, row.count_ty, .Read, .Branch { site: row.at }, .TypeMismatch)?
+            if !ty_open(mut s, node_ty(mut s, row.rhs)?) {
                 step = true
                 any = true
             }
@@ -410,9 +459,9 @@ priv fn elab_finalize_pass(env: Env, mut s: State) fails { blood.Rejected, blood
             }
             if s.elab.dots.len() != 0 { let more = std.mem.take(mut s.elab.dots); dots.append_move(move more); progressed = true }
             if !progressed && elab_solve_call_bounds(env, mut s)? { progressed = true }
-            if !progressed && elab_solve_open_shift_counts(env, mut s)? { progressed = true }
             if !progressed && elab_apply_unit_defaults(mut s)? { progressed = true }
             if !progressed && elab_apply_init_defaults(env, mut s)? { progressed = true }
+            if !progressed && elab_solve_open_shift_counts(env, mut s)? { progressed = true }
             if !progressed || pass + 1 >= cap { break }
             continue(pass + 1)
         }

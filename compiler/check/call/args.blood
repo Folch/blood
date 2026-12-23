@@ -149,24 +149,19 @@ pub fn call_arg_access(env: Env, mut s: State, r: Request, t: Target, mut inf: I
         let hint = infer_hint(env, mut s, t.sig, t.path, inf, p.ty, a)?
         let param_origin = ExpectOrigin.Param { site: a, index: i.to_u32() }
         let arg_mode: Mode = match hint {
-            .Some(h) => Mode.Check { expected: call_lent_text(env, mut s, t.sig, h, p, access, arg.value, receiver)?, origin: param_origin }
-            .None => if receiver is .None && t.sig.generics.len() != 0 && blood.Ordinal.index(p.ty) < t.sig.types.nodes.len()
-                && !call_arg_place(env, arg.value)? {
-                let p_is_widen_ret = fn_widen_ret_param(mut s, r, t.sig)? is .Some(ri)
-                    && t.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Param { index } && index == ri
-                if p_is_widen_ret && (s.tries.len() != 0 || emit_in_open_handler(s.b)) && !scalar_needs_peer_ty(env, arg.value) {
-                    r.ctx.elab
-                } else if t.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Named
-                    || call_open_empty_list(env, t.sig, p.ty, access, arg.value)
-                    || p_is_widen_ret
-                    || call_open_ret_param(mut s, r, t.sig, p.ty) {
-                    Mode.Check { expected: infer_param_cty(env, mut s, mut inf, t.sig, t.path, p.ty, param_origin)?, origin: param_origin }
+            .Some(h) => .Check { expected: call_lent_text(env, mut s, t.sig, h, p, access, arg.value, receiver)?, origin: param_origin }
+            .None => if receiver is .None && t.sig.generics.len() != 0 && blood.Ordinal.index(p.ty) < t.sig.types.nodes.len() {
+                let p_is_widen_ret = fn_widen_ret_param(mut s, r, t.sig)? is .Some(ri) && ty_bare_param_index(t.sig, p.ty) == .Some(ri)
+                if (t.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Named
+                        || call_open_empty_list(env, t.sig, p.ty, access, arg.value)
+                        || p_is_widen_ret
+                        || call_open_ret_param(mut s, r, t.sig, p.ty))
+                    && !call_arg_place(env, arg.value)? {
+                    .Check { expected: infer_param_cty(env, mut s, mut inf, t.sig, t.path, p.ty, param_origin)?, origin: param_origin }
                 } else if call_open_enum_var(env, t.sig, inf, p.ty, access, arg.value) is .Some(var) {
-                    Mode.Check { expected: InferTable.ty_of(s.elab.inf, var), origin: param_origin }
-                } else { Mode.Synth }
-            } else if receiver is .None && call_open_enum_var(env, t.sig, inf, p.ty, access, arg.value) is .Some(var) {
-                Mode.Check { expected: InferTable.ty_of(s.elab.inf, var), origin: param_origin }
-            } else { Mode.Synth }
+                    .Check { expected: InferTable.ty_of(s.elab.inf, var), origin: param_origin }
+                } else { .Synth }
+            } else { .Synth }
         }
         let mut_root_checked = false
         let n = match receiver {
@@ -174,18 +169,15 @@ pub fn call_arg_access(env: Env, mut s: State, r: Request, t: Target, mut inf: I
             Option.None => {
                 // Under `?` a call written as the argument is covered too (Pain #206): cover_operand.
                 let ar = cover_operand(env, r, arg.value, arg_mode)?
-                if !(r.ctx.value is ValueUse.Read) && arg_mode is Mode.Synth && access is blood.Binder.View && p.binder is blood.Binder.View
+                if !(r.ctx.value is .Read) && arg_mode is .Synth && access is .View && p.binder is .View
                     && s.elab.pending_unit_defaults.len() != 0
-                    && arg.value.id < env.d.exprs.len() && env.d.exprs[arg.value.id] is std.meta.ExprNode.Call
-                    && blood.Ordinal.index(p.ty) < t.sig.types.nodes.len()
-                    && match t.sig.types.nodes[blood.Ordinal.index(p.ty)] {
-                        blood.TyNode.Param { index } => index.to_u64() < t.sig.generics.len() && t.sig.generics[index.to_u64()].bounds.len() == 0
-                        _ => false
-                    } {
+                    && arg.value.id < env.d.exprs.len() && env.d.exprs[arg.value.id] is .Call
+                    && ty_bare_param_index(t.sig, p.ty) is .Some(index)
+                    && index.to_u64() < t.sig.generics.len() && t.sig.generics[index.to_u64()].bounds.len() == 0 {
                     ar.ctx.value = r.ctx.value
                 }
-                let v = if access is blood.Binder.Mut && call_indexed(env, arg.value)? { call_element_place(env, mut s, ar)? }
-                    else if access is blood.Binder.Mut {
+                let v = if access is .Mut && call_indexed(env, arg.value)? { call_element_place(env, mut s, ar)? }
+                    else if access is .Mut {
                         mut_root_checked = true
                         call_arg_mut_expr(env, mut s, ar, i)?
                     }
@@ -266,12 +258,8 @@ priv fn call_open_enum_var(env: Env, sig: blood.Sig, inf: Infer, pty: blood.TyId
 priv fn call_open_ret_param(mut s: State, r: Request, sig: blood.Sig, pty: blood.TyId) -> bool {
     let .Check { expected, .. } = r.ctx.elab else { return false }
     if !ty_open(mut s, expected) { return false }
-    let .Fn { ret, .. } = sig.node else { return false }
-    if blood.Ordinal.index(ret) >= sig.types.nodes.len() { return false }
-    match (sig.types.nodes[blood.Ordinal.index(ret)], sig.types.nodes[blood.Ordinal.index(pty)]) {
-        (.Param { index: ri }, .Param { index: pi }) => ri == pi
-        _ => false
-    }
+    let .Some(ri) = fn_ret_bare_param(sig) else { return false }
+    ty_bare_param_index(sig, pty) == .Some(ri)
 }
 
 /// An empty `[]` passed by read/move to a generic `[T]` or `[T; 0]` parameter before `T` is fixed

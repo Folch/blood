@@ -164,5 +164,5 @@ test "an arena refuses a bare word or another table's id as its index" {
 }
 
 test "index offset with untyped shift LHS types the literal as u64 and zero-extends the count" {
-    assert sc_has_typed_binary("fn f(xs: [u64], p: u8) -> u64 { xs[1 << p] }", .Shl, false, 64)?
+    assert has_typed_binary("fn f(xs: [u64], p: u8) -> u64 { xs[1 << p] }", .Shl, false, 64)?
 }
