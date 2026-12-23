@@ -95,20 +95,27 @@ priv fn plan_arg_uses_temp(g: blood.cfg.Cfg, arg: blood.cfg.Arg, temp: blood.cfg
     }
 }
 
-/// Whether argument `index` of call `oi` matches loan `from`: a use site whose use loan is `from`,
-/// or an argument path that overlaps one of the loan's lenders. Missing rows, invalid lender
-/// paths, and empty lender paths fail closed as matching.
-priv fn plan_call_arg_matches_loan(ctx: PlanCopyCtx, oi: u64, from: u64, index: u64) -> bool {
+/// Whether lowered argument `arg` of call `oi` matches loan `from`: a use site whose use loan is
+/// `from`, or an argument path that overlaps one of the loan's lenders. Missing rows, unmatched
+/// or synthesized arguments, invalid lender paths, and empty lender paths fail closed as matching.
+priv fn plan_call_arg_matches_loan(ctx: PlanCopyCtx, oi: u64, from: u64, arg: blood.cfg.Arg) -> bool {
     if oi >= ctx.g.ops.rows.len() || from >= ctx.flow.loans.metas.len() { return true }
     let meta = ctx.flow.loans.metas[from]
     let args = match ctx.g.ops.rows[oi] {
         .Call { args, .. } => args
         _ => return true
     }
-    if index >= args.len() { return true }
+    let g_arg: Option<blood.cfg.Arg> = for ga in args {
+        let same = match (arg, ga) {
+            (.Site { site: a }, .Site { site: b }) => a == b
+            (.Temp { temp: a }, .Temp { temp: b }) => a == b
+            _ => false
+        }
+        if same { break .Some(ga) }
+    } else { .None }
+    let .Some(orig) = g_arg else { return true }
     if meta.role is .Use {
-        let arg = args[index]
-        if arg is .Site { site } {
+        if orig is .Site { site } {
             let si = blood.Ordinal.index(site)
             if si >= ctx.flow.loans.use_loan.len() { return true }
             return ctx.flow.loans.use_loan[si] is .Some(lid) && blood.Ordinal.index(lid) == from
@@ -116,7 +123,7 @@ priv fn plan_call_arg_matches_loan(ctx: PlanCopyCtx, oi: u64, from: u64, index: 
         return false
     }
     if meta.lender_len == 0 { return true }
-    let arg_path = match flow_arg_path(ctx.g, ctx.domains, args[index]) {
+    let arg_path = match flow_arg_path(ctx.g, ctx.domains, orig) {
         .Some(path) => path
         .None => return true
     }
@@ -135,12 +142,12 @@ priv fn plan_stage_kept(ctx: PlanCopyCtx, oi: u64, from: u64, temp: blood.cfg.Te
     if ctx.out.ops.rows[oi] is .Call { args, .. } {
         let matched = false
         for j in 0..args.len() {
-            if !plan_arg_uses_temp(ctx.out, args[j], temp) || !plan_call_arg_matches_loan(ctx, oi, from, j) { continue }
+            if !plan_arg_uses_temp(ctx.out, args[j], temp) || !plan_call_arg_matches_loan(ctx, oi, from, args[j]) { continue }
             matched = true
             let found = false
             for sa in row.staged {
                 if sa.index != j { continue }
-                if !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[j]) is .Some(t) && t == temp) || !plan_slot_kept(ctx.env, row, sa.slot) { return false }
+                if found || !(blood.cfg.lower_staged_arg_temp(ctx.env, ctx.out, args[j]) is .Some(t) && t == temp) || !plan_slot_kept(ctx.env, row, sa.slot) { return false }
                 found = true
             }
             if !found { return false }

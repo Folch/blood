@@ -64,13 +64,13 @@ priv fn copies_loan_intrinsic_case(row: blood.intrinsics.IntrinsicId, own: blood
 }
 
 priv fn copies_push_call(mut g: blood.cfg.Cfg, mut out: blood.cfg.Cfg, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> blood.cfg.OpId {
-    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call { dst, callee: blood.Callee.SelfRef, args: args.clone(), type_args: [], evidence: [], conventions: [] })
-    blood.push_id(mut out.ops, blood.cfg.Op.Call { dst, callee: blood.Callee.SelfRef, args: args.clone(), type_args: [], evidence: [], conventions: [] })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call { dst, callee: .SelfRef, args: args.clone(), type_args: [], evidence: [], conventions: [] })
+    blood.push_id(mut out.ops, blood.cfg.Op.Call { dst, callee: .SelfRef, args: args.clone(), type_args: [], evidence: [], conventions: [] })
 }
 
 priv fn copies_push_intrinsic(mut g: blood.cfg.Cfg, mut out: blood.cfg.Cfg, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> blood.cfg.OpId {
-    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufSlice, args: args.clone() })
-    blood.push_id(mut out.ops, blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufSlice, args: args.clone() })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic { dst, row: .BufSlice, args: args.clone() })
+    blood.push_id(mut out.ops, blood.cfg.Op.Intrinsic { dst, row: .BufSlice, args: args.clone() })
 }
 
 priv fn copies_push_read(mut g: blood.cfg.Cfg, mut out: blood.cfg.Cfg, dst: blood.cfg.TempId, site: blood.cfg.UseId) -> blood.cfg.OpId {
@@ -87,7 +87,7 @@ priv fn copies_refuse_case(kind: CopiesRefuseCase) -> str fails { blood.Unsuppor
     let t0 = blood.push_id(mut g.temps, blood.TY_ZERO)
     let t1 = blood.push_id(mut g.temps, blood.TY_ZERO)
     let l0: blood.LocalId = blood.Ordinal.of(0u64)
-    let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: blood.TY_ZERO, binder: blood.Binder.Move })
+    let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: blood.TY_ZERO, binder: .Move })
     let pl0 = pt_place(mut g, .Local { local: l0 }, [], 1)
     let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl0, how: .Value, op: blood.Ordinal.of(0u64) })
     let op0 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: t1, site: s0 })
@@ -100,7 +100,7 @@ priv fn copies_refuse_case(kind: CopiesRefuseCase) -> str fails { blood.Unsuppor
     let m0 = pt_meta(.Use, op0, 0u32, 1u16)
     m0.source = .FrameLocal { root: .Local { local: l0 } }
     let m1 = pt_meta(.Result, op1, 0u32, 0u16)
-    m1.parents.push(loan0)
+    if kind is .ViewOwned || kind is .ViewBorrowed { m1.parents.push(loan0) }
     let parent_words: Vec<u64> = match kind {
         .ViewOwned | .ViewBorrowed => [0u64, 1u64]
         .UnrelatedValid => [0u64, 0u64]
@@ -215,31 +215,31 @@ priv fn copies_across_blocks(again: bool) -> (bool, u64) fails { blood.Unsupport
     let read = blood.push_id(mut g.temps, blood.Ordinal.of(4))
     let field = blood.push_id(mut g.temps, blood.Ordinal.of(1))
     let end = blood.push_id(mut g.temps, blood.Ordinal.of(0))
-    let from = pt_place(mut g, blood.cfg.Root.Local { local: blood.Ordinal.of(0) }, [], 4)
-    let whole = pt_place(mut g, blood.cfg.Root.Local { local: l1 }, [], 4)
-    let part = pt_place(mut g, blood.cfg.Root.Temp { temp: read }, [blood.cfg.Step.Deref, blood.cfg.Step.Field { index: 0 }], 1)
-    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: blood.cfg.Use.Value, op: blood.Ordinal.of(0) })
+    let from = pt_place(mut g, .Local { local: blood.Ordinal.of(0) }, [], 4)
+    let whole = pt_place(mut g, .Local { local: l1 }, [], 4)
+    let part = pt_place(mut g, .Temp { temp: read }, [.Deref, .Field { index: 0 }], 1)
+    let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: .Value, op: blood.Ordinal.of(0) })
     let o0 = blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l1, site: s0 })
-    let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: whole, how: blood.cfg.Use.Value, op: blood.Ordinal.of(1) })
+    let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: whole, how: .Value, op: blood.Ordinal.of(1) })
     let o1 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: read, site: s1 })
-    let s2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: part, how: blood.cfg.Use.View, op: blood.Ordinal.of(2) })
+    let s2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: part, how: .View, op: blood.Ordinal.of(2) })
     let o2 = blood.push_id(mut g.ops, blood.cfg.Op.Read { dst: field, site: s2 })
-    let s3 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: blood.cfg.Use.Value, op: blood.Ordinal.of(3) })
+    let s3 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: from, how: .Value, op: blood.Ordinal.of(3) })
     let o3 = if again { blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l1, site: s3 }) }
-        else { blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: end, scalar: blood.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false }) }
-    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o0, o1], term: blood.cfg.Term.Goto { to: blood.Ordinal.of(1) }, loop_head: Option.None })
-    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o2, o3], term: blood.cfg.Term.Return { value: end }, loop_head: Option.None })
+        else { blood.push_id(mut g.ops, blood.cfg.Op.Pure { dst: end, scalar: .Lit { bits: 0 }, args: [], traps: false }) }
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o0, o1], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+    let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [o2, o3], term: .Return { value: end }, loop_head: .None })
     let env = pt_borrow_env(g, 4)
-    env.header.slots.push(compiler.BirSlot { id: 1, name: "v", ty: 4, kind: compiler.BirSlotKind.Local })
-    let rels: Vec<blood.Release> = [blood.Release.Copy, blood.Release.Copy, blood.Release.Read, blood.Release.Copy]
+    env.header.slots.push(compiler.BirSlot { id: 1, name: "v", ty: 4, kind: .Local })
+    let rels: Vec<blood.Release> = [.Copy, .Copy, .Read, .Copy]
     let facts = blood.Facts { sig: empty_sig(1u32), complete: true }
     for r in rels { let _ = blood.push_id(mut facts.release, r) }
-    let acts = PlanActs { drops: [blood.cfg.Drop { slot: 1u32, steps: [], at: blood.cfg.Point.AfterOp { op: o1 }, kind: blood.cfg.DropKind.Value }], restores: [], unknown: [Option<(u64, bool)>.None] }
+    let acts = PlanActs { drops: [blood.cfg.Drop { slot: 1u32, steps: [], at: .AfterOp { op: o1 }, kind: .Value }], restores: [], unknown: [.None] }
     let memo = compiler.abi_memo(env.module)
     let lent: Vec<bool> = []
     let ctx = PlanBorrowCtx { env, ix: plan_order(g), p: pt_plan_releases(rels), defs: own_temp_defs(g, TempDefMode.Unique), lent }
     plan_borrowed_binds(ctx, facts, [false, false, false], [], mut g, mut memo, mut acts)?
-    (g.place_view(g.use_site(s2).place).root == blood.cfg.Root.Local { local: l1 }, acts.drops.len())
+    (g.place_view(g.use_site(s2).place).root == .Local { local: l1 }, acts.drops.len())
 }
 
 test "plan copies: a view local stored once is read through in a later block and its drop let go; one stored again is not" {
@@ -290,9 +290,10 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     let own_root = own_path_intern(mut tree, .Temp { temp: t }, [])
     let own_f0 = own_path_intern(mut tree, .Temp { temp: t }, [.Field { index: 0 }])
     let own_f1 = own_path_intern(mut tree, .Temp { temp: t }, [.Field { index: 1 }])
+    let own_t0 = own_path_intern(mut tree, .Temp { temp: t0 }, [])
     let own_u0 = own_path_intern(mut tree, .Temp { temp: t }, [.UnionField { index: 0 }])
     let own_u1 = own_path_intern(mut tree, .Temp { temp: t }, [.UnionField { index: 1 }])
-    tree.cfg_to_own = [own_f0, own_f1, own_root, own_u0, own_u1]
+    tree.cfg_to_own = [own_f0, own_f1, own_t0, own_u0, own_u1]
     own_path_finish_euler(mut tree)
     let d = fixture_domains()
     d.tree = move tree
@@ -317,41 +318,49 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     let flow = pt_empty_flow(move loans, 0u32)
     let env = pt_borrow_env(g, 1)
     let _ = env.defined_temps.insert(t)
-    env.header.slots.push(compiler.BirSlot { id: 1, name: "s1", ty: 0, kind: compiler.BirSlotKind.Temp })
-    env.header.slots.push(compiler.BirSlot { id: 2, name: "s2", ty: 0, kind: compiler.BirSlotKind.Temp, ownership: .CellDrop })
+    env.header.slots.push(compiler.BirSlot { id: 1, name: "s1", ty: 0, kind: .Temp })
+    env.header.slots.push(compiler.BirSlot { id: 2, name: "s2", ty: 0, kind: .Temp, ownership: .CellDrop })
     let one: Vec<blood.cfg.Arg> = [.Temp { temp: t }]
     let two: Vec<blood.cfg.Arg> = [.Temp { temp: t }, .Temp { temp: t }]
     let sites: Vec<blood.cfg.Arg> = [.Site { site: s0 }, .Site { site: s1 }]
     let union_args: Vec<blood.cfg.Arg> = [.Site { site: su0 }, .Site { site: su1 }]
     let intr_only_arg1_args: Vec<blood.cfg.Arg> = [.Temp { temp: t0 }, .Temp { temp: t }]
-    let o_one = copies_push_call(mut g, mut out, t0, one.clone())
+    let o_one = copies_push_call(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }] })
-    let o_one_drop = copies_push_call(mut g, mut out, t0, one.clone())
+    let o_one_drop = copies_push_call(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }], step_effects: [.DropSlot { slot: 0 }] })
-    let o_one_unstaged = copies_push_call(mut g, mut out, t0, one.clone())
+    let o_one_unstaged = copies_push_call(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit {})
-    let o_two = copies_push_call(mut g, mut out, t0, two.clone())
+    let o_two = copies_push_call(mut g, mut out, t0, two)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }] })
-    let o_two_drop = copies_push_call(mut g, mut out, t0, two.clone())
+    let o_two_drop = copies_push_call(mut g, mut out, t0, two)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 1 }] })
-    let o_two_dup = copies_push_call(mut g, mut out, t0, one.clone())
+    let o_two_dup = copies_push_call(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 0, slot: 1 }], step_effects: [.DropSlot { slot: 1 }] })
-    let o_two_unstaged = copies_push_call(mut g, mut out, t0, two.clone())
+    let o_two_dup_kept = copies_push_call(mut g, mut out, t0, one)
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 0, slot: 1 }] })
+    let o_two_unstaged = copies_push_call(mut g, mut out, t0, two)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }] })
-    let o_sites = copies_push_call(mut g, mut out, t0, sites.clone())
+    let o_sites = copies_push_call(mut g, mut out, t0, sites)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
-    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Make { dst: t0, shape: blood.cfg.Shape.Struct, parts: [] })
-    let o_make = blood.push_id(mut out.ops, blood.cfg.Op.Make { dst: t0, shape: blood.cfg.Shape.Struct, parts: [] })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call { dst: t0, callee: .SelfRef, args: sites, type_args: [], evidence: [], conventions: [] })
+    let o_shifted = blood.push_id(mut out.ops, blood.cfg.Op.Call { dst: t0, callee: .SelfRef, args: [.Temp { temp: t0 }, .Site { site: s0 }, .Site { site: s1 }], type_args: [], evidence: [], conventions: [] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 1, slot: 0 }, blood.cfg.StagedArg { index: 2, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call { dst: t0, callee: .SelfRef, args: [.Site { site: s1 }], type_args: [], evidence: [], conventions: [] })
+    let o_synth = blood.push_id(mut out.ops, blood.cfg.Op.Call { dst: t0, callee: .SelfRef, args: [.Site { site: s0 }, .Site { site: s1 }], type_args: [], evidence: [], conventions: [] })
+    env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Make { dst: t0, shape: .Struct, parts: [] })
+    let o_make = blood.push_id(mut out.ops, blood.cfg.Op.Make { dst: t0, shape: .Struct, parts: [] })
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
-    let o_intr = copies_push_intrinsic(mut g, mut out, t0, one.clone())
+    let o_intr = copies_push_intrinsic(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
-    let o_intr_drop = copies_push_intrinsic(mut g, mut out, t0, one.clone())
+    let o_intr_drop = copies_push_intrinsic(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32), step_effects: [.DropSlot { slot: 0 }] })
-    let o_intr_cell = copies_push_intrinsic(mut g, mut out, t0, one.clone())
+    let o_intr_cell = copies_push_intrinsic(mut g, mut out, t0, one)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(2u32) })
-    let o_intr_arg1 = copies_push_intrinsic(mut g, mut out, t0, two.clone())
+    let o_intr_arg1 = copies_push_intrinsic(mut g, mut out, t0, two)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
-    let o_intr_only_arg1 = copies_push_intrinsic(mut g, mut out, t0, intr_only_arg1_args.clone())
+    let o_intr_only_arg1 = copies_push_intrinsic(mut g, mut out, t0, intr_only_arg1_args)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let l0: blood.LocalId = blood.Ordinal.of(0u64)
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.Bind { local: l0, site: s0 })
@@ -364,7 +373,7 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
     let o_read_other = copies_push_read(mut g, mut out, t0, s2)
     env.ops.push(blood.cfg.OpEmit { slot: .Some(0u32) })
-    let o_union = copies_push_call(mut g, mut out, t0, union_args.clone())
+    let o_union = copies_push_call(mut g, mut out, t0, union_args)
     env.ops.push(blood.cfg.OpEmit { staged: [blood.cfg.StagedArg { index: 0, slot: 0 }, blood.cfg.StagedArg { index: 1, slot: 1 }], step_effects: [.DropSlot { slot: 0 }] })
     let mode = pt_empty_mode([])
     let live = pt_live(0u32, [], [], [])
@@ -376,6 +385,7 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_two), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_two_drop), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_two_dup), 0u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_two_dup_kept), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_two_unstaged), 0u64, t)
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 1u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 2u64, t)
@@ -384,6 +394,11 @@ test "plan copies: plan_stage_kept checks call arguments and non-call staging" {
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 4u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 7u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_sites), 8u64, t)
+    assert plan_stage_kept(ctx, blood.Ordinal.index(o_shifted), 1u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_shifted), 2u64, t)
+    assert plan_stage_kept(ctx, blood.Ordinal.index(o_shifted), 5u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_shifted), 4u64, t)
+    assert !plan_stage_kept(ctx, blood.Ordinal.index(o_synth), 1u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_make), 0u64, t)
     assert plan_stage_kept(ctx, blood.Ordinal.index(o_intr), 0u64, t)
     assert !plan_stage_kept(ctx, blood.Ordinal.index(o_intr_drop), 0u64, t)
