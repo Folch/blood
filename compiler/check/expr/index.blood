@@ -17,10 +17,23 @@ pub fn check_index_offset(env: Env, mut s: State, r: Request, e: std.meta.Expr) 
     let _ = elab_expect(env, mut s, widened, word, Rel.Read, ExpectOrigin.Index { site: site(e) }, blood.Code.InvalidIndexType)?
     let i = unview_unsigned_index(env, mut s, widened, e)?
     if i != n && quiet && s.vals[i.to_u64()].shape is .Temp { .. } { s.vals[i.to_u64()].info = .WidenedIndex }
-    // A block can reuse its tail literal's temp even when earlier statements mutate the
-    // container. Keep the temp, but don't let that literal certify the whole index as quiet.
-    if !quiet && s.vals[i.to_u64()].info is VInfo.Lit && s.vals[i.to_u64()].shape is VShape.Temp { temp } {
-        return v_temp(mut s, temp, word, e)
+    // A block can reuse its tail literal's temp (including a deferred bare integer literal whose
+    // `info` is later set to `VInfo.Lit` during finalization) or a local or field read even when
+    // earlier statements mutate the container. Settle and materialize any such value into a fresh
+    // plain temp so it cannot certify the whole index as quiet.
+    if !quiet {
+        let is_quiet = v_quiet(s, i)
+        let pending_lit = !is_quiet && s.vals[i.to_u64()].shape is .Temp { .. }
+            && (for pl in s.elab.lits { if pl.node == i { break true } } else { false })
+        if is_quiet || pending_lit {
+            elab_settle_place_ty(mut s, i)?
+            let t = v_ty(s, i)
+            if s.b.is_dead() { return v_dead(mut s, t, e) }
+            return match v_value(env, mut s, i)? {
+                .Some(temp) => v_temp(mut s, temp, t, e)
+                .None => v_dead(mut s, t, e)
+            }
+        }
     }
     i
 }
