@@ -28,6 +28,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
 | `watchos-sim-arm64` | `arm64-apple-watchos10.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
+| `none-x64` | `x86_64-unknown-none` | `staticlib`, `ir` | Bare ELF (not freestanding yet; still needs host C/TLS) |
 
 ## Other accepted spellings
 
@@ -35,10 +36,11 @@ The compiler reads every target from `TARGET_PROFILES` in
 - **Linux triples:** Distribution vendor tokens from `clang -dumpmachine` (such as `x86_64-redhat-linux-gnu` or `x86_64-alpine-linux-musl`) are accepted, as are `amd64` and `arm64`.
 - **Apple triples:** Omitting the OS version selects the floor shown above; versions below the floor are refused. `arm64_32`, `arm64e` and 32-bit Apple targets are not supported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.
+- **Bare ELF triples:** `-elf` is accepted as an environment alias (for example `x86_64-unknown-none-elf`).
 
 ## Notes
 
-- `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
+- `staticlib` is supported only for arm64 Apple slices, Linux ELF (glibc and musl) and bare ELF (`none-x64`, not freestanding yet) targets; Windows, WebAssembly and Android do not build static archives.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
 - See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for building on Windows.
