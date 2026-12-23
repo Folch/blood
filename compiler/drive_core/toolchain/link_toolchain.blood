@@ -39,18 +39,12 @@ pub fn link_wasm_ld_program() -> str needs { std.os.Libc } {
         if link_first_in_dirs_style(windows_llvm_dirs(), "wasm-ld", PathStyle.Windows) is .Some(value) { return value }
         return "wasm-ld.exe"
     }
-    let keg_dirs: Vec<str> = Vec.with_capacity<str>(LLD_FALLBACK_VERSIONS.len() * 2u64 + 1u64)
-    for ver in LLD_FALLBACK_VERSIONS {
-        keg_dirs.push("/usr/lib/llvm-$ver/bin")
-        keg_dirs.push("/opt/homebrew/opt/lld@$ver/bin")
-    }
-    keg_dirs.push("/opt/homebrew/opt/lld/bin")
     resolve_wasm_ld_for(
         ov,
         env_text("PATH"),
         ["/usr/bin", "/bin"],
         ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin"],
-        keg_dirs,
+        path_lld_keg_dirs(),
         .Posix,
     )
 }
@@ -80,27 +74,174 @@ priv fn resolve_wasm_ld_for(wasm_ld_override: str, path_env: str, std_dirs: Vec<
 /// Supported fallback versioned `ld.lld-<ver>` suffixes probed after LLVM 23 in descending order.
 priv const LLD_FALLBACK_VERSIONS: [u64; 7] = [22, 21, 20, 19, 18, 17, 16]
 
-/// Resolve an ELF `ld.lld` across `std_dirs`, `path_env` (split per `style`), and keg-only LLVM /
-/// Homebrew dirs, preferring `ld.lld-23` and LLVM 23 kegs, then versioned `ld.lld-22`..`ld.lld-16`,
-/// then unversioned `ld.lld` and generic keg dirs.
-priv fn resolve_elf_lld_for(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>, style: PathStyle) -> LinkLld needs { std.os.Libc } {
-    let path_dirs = split_path_list(path_env, style)
-    if link_first_in_dirs_style(std_dirs, "ld.lld-23", style) is Option.Some || link_first_in_dirs_style(path_dirs, "ld.lld-23", style) is Option.Some {
-        return LinkLld.Versioned { ver: 23 }
-    }
-    if link_first_in_dirs_style(keg23_dirs, "ld.lld-23", style) is .Some(value) { return LinkLld.At { path: value } }
-    if link_first_in_dirs_style(keg23_dirs, "ld.lld", style) is .Some(value) { return LinkLld.At { path: value } }
+/// Minimum unique `PATH` directories before parallelizing per-directory scans and probes with
+/// `PoolTasks` (below this, direct serial calls avoid pool dispatch overhead on local POSIX).
+priv const PATH_PAR_MIN_DIRS: u64 = 16
+
+priv fn path_lld_keg_dirs() -> Vec<str> {
+    let keg_dirs: Vec<str> = Vec.with_capacity<str>(LLD_FALLBACK_VERSIONS.len() * 2 + 1)
     for ver in LLD_FALLBACK_VERSIONS {
-        let name = "ld.lld-$ver"
-        if link_first_in_dirs_style(std_dirs, name, style) is Option.Some || link_first_in_dirs_style(path_dirs, name, style) is Option.Some {
-            return LinkLld.Versioned { ver }
+        keg_dirs.push("/usr/lib/llvm-$ver/bin")
+        keg_dirs.push("/opt/homebrew/opt/lld@$ver/bin")
+    }
+    keg_dirs.push("/opt/homebrew/opt/lld/bin")
+    keg_dirs
+}
+
+priv fn path_unique_dirs(path_env: str, style: PathStyle) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for d in split_path_list(path_env, style) {
+        if d != "" && seen.insert(d.clone()) { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn path_use_pool(dirs_len: u64) -> bool {
+    if dirs_len < PATH_PAR_MIN_DIRS || (std.os.target() is .Wasm) { return false }
+    let w = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    w >= 2
+}
+
+/// First executable `dir/name` across `dirs` (via [[host_tool_candidate_executable]], enforcing
+/// effective `X_OK` on POSIX and native binary extensions on Windows).
+priv fn path_dir_has_any_candidate(dir: str, cands: [str], style: PathStyle) -> bool needs { std.os.Libc } {
+    if dir == "" { return false }
+    for cn in cands {
+        if host_tool_candidate_executable(path_join_sep(dir, cn), style) { return true }
+    }
+    false
+}
+
+/// First executable `dir/name` across `dirs`, using [[host_tool_candidate_executable]] so
+/// `std_dirs`, `keg23_dirs`, `keg_dirs`, and `PATH` enforce the same effective `X_OK` check.
+priv fn path_first_executable_in(dirs: Vec<str>, name: str, style: PathStyle) -> Option<str> needs { std.os.Libc } {
+    let cands = exe_name_candidates(name, style)
+    for dir in dirs {
+        if dir == "" { continue }
+        for cn in cands {
+            let cand = path_join_sep(dir, cn)
+            if host_tool_candidate_executable(cand, style) { return .Some(cand) }
         }
     }
-    if link_first_in_dirs_style(std_dirs, "ld.lld", style) is Option.Some || link_first_in_dirs_style(path_dirs, "ld.lld", style) is Option.Some {
-        return LinkLld.Lld
+    .None
+}
+
+priv fn path_dir_has_candidate(dir: str, name: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    let cands = exe_name_candidates(name, style)
+    path_dir_has_any_candidate(dir, cands.view_of(), style)
+}
+
+priv fn path_has_candidate_in_dirs(dirs: [str], name: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    let cands = exe_name_candidates(name, style)
+    if path_use_pool(dirs.len()) {
+        let hits = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(dirs, 1) { d => path_dir_has_any_candidate(d, cands.view_of(), style) }
+        }
+        for hit in hits { if hit { return true } }
+        return false
     }
-    if link_first_in_dirs_style(keg_dirs, "ld.lld", style) is .Some(value) { return LinkLld.At { path: value } }
-    LinkLld.Absent
+    for d in dirs {
+        if path_dir_has_any_candidate(d, cands.view_of(), style) { return true }
+    }
+    false
+}
+
+/// Highest executable `ld.lld-<ver>` version (`16..=23`) and whether unversioned `ld.lld` is
+/// executable in `dir`, probing only candidates strictly above `min_ver` (plus `ld.lld` when
+/// `min_ver == 0` and `std_plain` is absent). Stays `stat`-only — never runs `list_dir` on
+/// `/usr/bin` — while collapsing all `PATH` version checks into one parallel pass over `dirs`.
+@derive(Copy)
+priv struct DirLldProbe {
+    priv best_ver: u64 = 0
+    priv has_plain: bool = false
+}
+
+priv fn path_probe_dir_lld(dir: str, min_ver: u64, style: PathStyle) -> DirLldProbe needs { std.os.Libc } {
+    let best = 0u64
+    if 23 > min_ver && path_dir_has_candidate(dir, "ld.lld-23", style) {
+        best = 23
+    } else {
+        for ver in LLD_FALLBACK_VERSIONS {
+            if ver <= min_ver { break }
+            if path_dir_has_candidate(dir, "ld.lld-$ver", style) {
+                best = ver
+                break
+            }
+        }
+    }
+    let has_plain = best == 0 && min_ver == 0 && path_dir_has_candidate(dir, "ld.lld", style)
+    DirLldProbe { best_ver: best, has_plain }
+}
+
+/// Highest executable `clang-NN` major version in `dir` (via [[host_tool_candidate_executable]]),
+/// or `0` if none.
+priv fn path_dir_newest_clang(dir: str, style: PathStyle) -> u64 needs { std.os.Libc } {
+    let suffix = if style is .Windows { ".exe" } else { "" }
+    let best = 0u64
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch { std.os.Errno { .. } => [] }
+    for e in entries {
+        let major = clang_major(e.name) ?? 0
+        if major > best && host_tool_candidate_executable(path_join_sep(dir, "clang-$major$suffix"), style) {
+            best = major
+        }
+    }
+    best
+}
+
+/// Resolve an ELF `ld.lld` across `std_dirs`, `path_env` (split per `style`), and keg-only LLVM /
+/// Homebrew dirs, preferring `ld.lld-23` and LLVM 23 kegs, then versioned `ld.lld-22`..`ld.lld-16`,
+/// then unversioned `ld.lld` and generic keg dirs. Deduplicates `PATH` and, when `PATH` has at
+/// least [[PATH_PAR_MIN_DIRS]] directories, probes the remaining version candidates above the
+/// best `std_dirs` hit in one parallel `PoolTasks` pass (no `list_dir`, no on-disk cache).
+priv fn resolve_elf_lld_for(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>, style: PathStyle) -> LinkLld needs { std.os.Libc } {
+    // Deduplicate non-empty directories, check tiny local `std_dirs` and `keg23_dirs` once, and
+    // probe `PATH` entries only for versions strictly above the best `std_dirs` hit (so local
+    // POSIX stays `stat`-only without running `list_dir` on `/usr/bin`, while `>= PATH_PAR_MIN_DIRS`
+    // directories run in one parallel `PoolTasks` pass).
+    let path_dirs = path_unique_dirs(path_env, style)
+    let pv = path_dirs.view_of()
+    if path_first_executable_in(std_dirs, "ld.lld-23", style) is .Some {
+        return .Versioned { ver: 23 }
+    }
+    let keg23 = if path_first_executable_in(keg23_dirs, "ld.lld-23", style) is .Some(v) {
+        Option.Some(v)
+    } else {
+        path_first_executable_in(keg23_dirs, "ld.lld", style)
+    }
+    if keg23 is .Some(value) {
+        return if pv.len() > 0 && path_has_candidate_in_dirs(pv, "ld.lld-23", style) { .Versioned { ver: 23 } } else { .At { path: value } }
+    }
+    let std_ver = 0u64
+    for ver in LLD_FALLBACK_VERSIONS {
+        if path_first_executable_in(std_dirs, "ld.lld-$ver", style) is .Some {
+            std_ver = ver
+            break
+        }
+    }
+    let std_plain = std_ver == 0 && path_first_executable_in(std_dirs, "ld.lld", style) is .Some
+    let best_ver = std_ver
+    let has_plain = std_plain
+    if pv.len() > 0 {
+        let min_ver = if std_ver > 0 { std_ver } else if std_plain { 1 } else { 0 }
+        let probes: Vec<DirLldProbe> = if path_use_pool(pv.len()) {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map_dynamic(pv, 1) { d => path_probe_dir_lld(d, min_ver, style) }
+            }
+        } else {
+            let out: Vec<DirLldProbe> = Vec.with_capacity(pv.len())
+            for d in pv { out.push(path_probe_dir_lld(d, min_ver, style)) }
+            out
+        }
+        for probe in probes {
+            if probe.best_ver > best_ver { best_ver = probe.best_ver }
+            if probe.has_plain { has_plain = true }
+        }
+    }
+    if best_ver > 0 { return .Versioned { ver: best_ver } }
+    if has_plain { return .Lld }
+    if path_first_executable_in(keg_dirs, "ld.lld", style) is .Some(value) { return .At { path: value } }
+    .Absent
 }
 
 priv fn resolve_elf_lld(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>) -> LinkLld needs { std.os.Libc } {
@@ -110,17 +251,11 @@ priv fn resolve_elf_lld(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>,
 /// The ELF `ld.lld` this host has, the one ELF linker that reads ThinLTO bitcode and runs the
 /// backend (`--thinlto-cache-dir`); GNU `ld` (bfd) fails on the object itself.
 pub fn link_elf_lld() -> LinkLld needs { std.os.Libc } {
-    let keg_dirs: Vec<str> = Vec.with_capacity<str>(LLD_FALLBACK_VERSIONS.len() * 2u64 + 1u64)
-    for ver in LLD_FALLBACK_VERSIONS {
-        keg_dirs.push("/usr/lib/llvm-$ver/bin")
-        keg_dirs.push("/opt/homebrew/opt/lld@$ver/bin")
-    }
-    keg_dirs.push("/opt/homebrew/opt/lld/bin")
     resolve_elf_lld(
         env_text("PATH"),
         ["/usr/bin", "/bin"],
         ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin"],
-        keg_dirs,
+        path_lld_keg_dirs(),
     )
 }
 
@@ -268,14 +403,17 @@ pub fn link_cc_program(kind: LinkKind, target: Target, cc_path: str, lto: LtoMod
 /// The executable `clang-NN` with the highest `NN` in `path`'s directories under `style`.
 priv fn newest_versioned_clang_for(path: str, style: PathStyle) -> Option<str> needs { std.os.Libc } {
     let suffix = if style is .Windows { ".exe" } else { "" }
-    let best: u64 = 0
-    for dir in split_path_list(path, style) {
-        let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch { std.os.Errno { .. } => [] }
-        for e in entries {
-            let major = clang_major(e.name) ?? 0
-            if major > best && host_tool_is_executable(path_join_sep(dir, "clang-$major$suffix"), style) {
-                best = major
-            }
+    let dirs = path_unique_dirs(path, style)
+    let best = 0u64
+    if path_use_pool(dirs.len()) {
+        let majors = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(dirs.view_of(), 1) { d => path_dir_newest_clang(d, style) }
+        }
+        for major in majors { if major > best { best = major } }
+    } else {
+        for d in dirs {
+            let major = path_dir_newest_clang(d, style)
+            if major > best { best = major }
         }
     }
     if best == 0 { .None } else { .Some("clang-$best$suffix") }

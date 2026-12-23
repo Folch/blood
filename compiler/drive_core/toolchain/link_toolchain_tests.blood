@@ -1801,3 +1801,89 @@ test "drive test_runner: blank --sysroot flags cannot override an injected Andro
     assert host_ws_sysroot_argv.contains("-O2")
     for a in host_ws_sysroot_argv { assert !a.starts_with("--sysroot=") }
 }
+
+priv fn ltt_write_file_mode(p: str, body: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    write_rsp(p, body)?
+    let fd = std.os.open(p, std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.raw, mode)?
+}
+
+test "drive_core: newest_versioned_clang and resolve_elf_lld match across >=16 unique/duplicate PATH dirs and enforce X_OK" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("path-tools-par")?
+        defer { std.os.remove_all(dir) ?? () }
+        let dirs: Vec<str> = []
+        for i in 0u64..18u64 {
+            let d = "$dir/d$i"
+            std.os.mkdir_all(d)?
+            dirs.push(d)
+        }
+        let p_c18 = "${dirs[1]}/clang-18"
+        let p_c21 = "${dirs[16]}/clang-21"
+        let p_l18 = "${dirs[1]}/ld.lld-18"
+        let p_l21 = "${dirs[16]}/ld.lld-21"
+        let p_l22 = "${dirs[17]}/ld.lld-22"
+        for f in [p_c18, p_c21, p_l18, p_l21] { ltt_write_file_mode(f, "#!/bin/sh\nexit 0\n", 0o755u32)? }
+        ltt_write_file_mode(p_l22, "not exec", 0o644u32)?
+        let path_env = "${std.text.join(dirs, ":")}:${dirs[2]}:$dir/absent"
+        assert newest_versioned_clang(path_env) == .Some("clang-21")
+        assert resolve_elf_lld_for(path_env, [], [], [], .Posix) == .Versioned { ver: 21u64 }
+        // Effective `X_OK` check: mode `0o001` (other-execute only) is rejected for non-root owners.
+        if host_geteuid() != 0 {
+            let p_c22 = "${dirs[17]}/clang-22"
+            let fd_c22 = std.os.open(p_c22, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 0o001u32)?
+            defer { let _ = try std.os.fchmod(fd_c22.raw, 0o644u32); std.os.close_quiet(move fd_c22) }
+            let fd_l22 = std.os.open(p_l22, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 0o644u32)?
+            defer { std.os.close_quiet(move fd_l22) }
+            std.os.fchmod(fd_l22.raw, 0o001u32)?
+            assert newest_versioned_clang(path_env) == .Some("clang-21")
+            assert resolve_elf_lld_for(path_env, [], [], [], .Posix) == .Versioned { ver: 21 }
+            // 1. Check `std_dirs`, `keg23_dirs`, `keg_dirs`, and `PATH` in `resolve_elf_lld_for`.
+            let std_001 = "$dir/std001"
+            std.os.mkdir_all(std_001)?
+            let fd_s = std.os.open("$std_001/ld.lld-23", std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 0o644u32)?
+            defer { let _ = try std.os.fchmod(fd_s.raw, 0o644u32); std.os.close_quiet(move fd_s) }
+            std.os.fchmod(fd_s.raw, 0o001u32)?
+            assert resolve_elf_lld_for(path_env, [std_001], [], [], .Posix) == .Versioned { ver: 21 }
+            std.os.fchmod(fd_l22.raw, 0o755u32)?
+        } else {
+            ltt_write_file_mode(p_l22, "#!/bin/sh\nexit 0\n", 0o755u32)?
+        }
+        assert resolve_elf_lld_for(path_env, [], [], [], .Posix) == .Versioned { ver: 22 }
+        let std_d = "$dir/std"
+        let keg23 = "$dir/keg23"
+        let keg = "$dir/keg"
+        std.os.mkdir_all(std_d)?
+        std.os.mkdir_all(keg23)?
+        std.os.mkdir_all(keg)?
+        // `std_dirs` plain `ld.lld` and keg fallback stay below a newer versioned `PATH` linker.
+        ltt_write_file_mode("$keg/ld.lld", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        ltt_write_file_mode("$std_d/ld.lld", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        assert resolve_elf_lld_for("", [], [], [keg.clone()], .Posix) == .At { path: "$keg/ld.lld" }
+        assert resolve_elf_lld_for("", [std_d.clone()], [], [keg.clone()], .Posix) == .Lld
+        assert resolve_elf_lld_for(path_env, [std_d.clone()], [], [keg.clone()], .Posix) == .Versioned { ver: 22u64 }
+        // `keg23` beats `ld.lld-22` on `PATH`, while `ld.lld-23` on `PATH` or `std_dirs` beats `keg23`.
+        ltt_write_file_mode("$keg23/ld.lld", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        assert resolve_elf_lld_for(path_env, [], [keg23.clone()], [], .Posix) == .At { path: "$keg23/ld.lld" }
+        ltt_write_file_mode("${dirs[17]}/ld.lld-23", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        assert resolve_elf_lld_for(path_env, [], [keg23.clone()], [], .Posix) == .Versioned { ver: 23u64 }
+        ltt_write_file_mode("$std_d/ld.lld-23", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        assert resolve_elf_lld_for(path_env, [std_d.clone()], [keg23.clone()], [], .Posix) == .Versioned { ver: 23u64 }
+        // Search-only (`0111`) directory still resolves `ld.lld` because probing stays `stat`-only.
+        let sdir = "$dir/s0111"
+        std.os.mkdir_all(sdir)?
+        ltt_write_file_mode("$sdir/ld.lld-21", "#!/bin/sh\nexit 0\n", 0o755u32)?
+        let dfd = std.os.open(sdir, std.os.O_RDONLY, 0u32)?
+        defer {
+            let _ = try std.os.fchmod(dfd.raw, 0o755u32)
+            std.os.close_quiet(move dfd)
+        }
+        std.os.fchmod(dfd.raw, 0o111u32)?
+        if (try std.os.list_dir(sdir)).is_err() {
+            let spath = "${std.text.join(dirs.view_of()[0..15].to_vec(), ":")}:$sdir"
+            assert resolve_elf_lld_for(spath, [], [], [], .Posix) == .Versioned { ver: 21u64 }
+        }
+    }
+}
