@@ -989,7 +989,7 @@ test "lint --frozen store open errors include the store cannot be opened prefix"
         let prof = blood.drive_core.RunProfile.with_sink(.Off)
         let res = exec_lint_v2(inv, root, mut lib, id, mut prof)?
         assert res.code == 2u8
-        assert res.text.contains("the store cannot be opened: ") && res.text.contains(std.sys.IoKind.Denied.message())
+        assert res.text.contains("the store cannot be opened: ") && res.text.contains(std.sys.io_of(code, "").kind.message())
     }
 }
 

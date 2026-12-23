@@ -153,8 +153,9 @@ priv enum Step {
 /// entries the walk already found.
 priv fn walk_skippable(kind: std.sys.IoKind) -> bool {
     match kind {
-        std.sys.IoKind.Denied => true,
-        std.sys.IoKind.NotFound => true,
+        .Denied => true,
+        .Other { code } => code == std.os.EPERM,
+        .NotFound => true,
         _ => false,
     }
 }

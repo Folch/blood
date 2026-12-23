@@ -426,6 +426,10 @@ priv fn is_tracked_gitlink_path(ix: git.index.Index, rel: [u8]) -> bool {
     (e.mode & 0xF000u32) == git.index.MODE_GITLINK
 }
 
+priv fn is_perm_denied(kind: std.sys.IoKind) -> bool {
+    kind is .Denied || (kind is .Other { code } && code == std.os.EPERM)
+}
+
 /// Single-pass fused worktree scan + index-to-worktree comparison for sorted index slice
 /// `ix[lo..hi]` rooted at `(abs_dir, rel_dir)`.
 ///
@@ -461,8 +465,10 @@ priv fn scan_worktree_dir(
             emit_missing_range(ix, lo, hi, has_conflicts, conflict_masks, mut entries)
             return
         },
-        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => return,
-        _ => ?,
+        err => {
+            if is_perm_denied(err.kind) { return }
+            fail err
+        },
     }
 
     // One in-memory pass over dir_entries: detect `.git` (nested repo) and `.gitignore` presence
@@ -732,9 +738,11 @@ priv fn walk_untracked_fallback(
     if depth > MAX_WALK_DEPTH { return }
     let dir_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
-        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => return,
         std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
-        _ => ?,
+        err => {
+            if is_perm_denied(err.kind) { return }
+            fail err
+        },
     }
     let has_gitignore: bool = for de in dir_entries {
         if de.name == ".gitignore" && de.kind is std.sys.FileKind.File { break true }

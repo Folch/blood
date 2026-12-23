@@ -598,7 +598,7 @@ priv fn fs_load_file_tier(
         IgnoreRead.Ok { data } => ReadFileRes.Ok { data },
         IgnoreRead.Skipped => ReadFileRes.Skip,
         IgnoreRead.Io { kind } => {
-            let quiet: bool = (quiet_dir && kind is std.sys.IoKind.IsDir) || (optional && (kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir || kind is std.sys.IoKind.Denied))
+            let quiet: bool = (quiet_dir && kind is .IsDir) || (optional && (kind is .NotFound || kind is .NotDir || kind is .Denied || (kind is .Other { code } && code == std.os.EPERM)))
             if quiet { ReadFileRes.Skip } else { ReadFileRes.Err }
         },
     }

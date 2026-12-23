@@ -1818,3 +1818,58 @@ test "diff_tree_to_index compares raw tree bytes and tolerates unsorted trees" {
         }
     }
 }
+
+priv layer StatusListFaultFs(suffix: str, code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with(suffix) { fail std.sys.io_of(code, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "status skips EPERM on child directories on sorted and unsorted index paths but propagates EIO" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-status-eperm")?
+        defer { let _: bool = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false } }
+        let d: str = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(d)?
+        let _ = git_ok(d, ["init", "-q", "-b", "main"])?
+        write_rel(d, "a.txt", "a\n")?
+        write_rel(d, "b.txt", "b\n")?
+        let _ = git_ok(d, ["add", "a.txt", "b.txt"])?
+        let _ = git_ok_dated(d, ["commit", "-q", "-m", "base"], "1700300300 +0000")?
+        std.sys.Fs.make_dir_all(std.path.join(d, "locked"))?
+        write_rel(d, "locked/hidden.txt", "h\n")?
+        write_rel(d, "ok.txt", "ok\n")?
+
+        let repo: Repo = open(d)?
+        provide { StatusListFaultFs("locked", std.os.EPERM) } {
+            let st: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+            assert st.len() == 1u64 && st[0u64].path == "ok.txt" && st[0u64].xy() == "??"
+        }
+        provide { StatusListFaultFs("locked", std.os.EIO) } {
+            let err_kind: Option<std.sys.IoKind> = try {
+                let _ = git.status.status(repo, git.status.Options.default())?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+                _ => ?,
+            }
+            assert err_kind == .Some(.Other { code: std.os.EIO })
+        }
+
+        // Exercise the unsorted index fallback path (walk_untracked_fallback) as well.
+        let oid_a: Oid = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, b"a\n")
+        let oid_b: Oid = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, b"b\n")
+        let uns_ix: Vec<u8> = build_test_index_v2(
+            [test_raw_bytes(b"b.txt"), test_raw_bytes(b"a.txt")],
+            [0x81A4u32, 0x81A4u32],
+            [oid_b, oid_a],
+        )
+        std.sys.Fs.write(std.path.join(d, ".git/index"), uns_ix)?
+        provide { StatusListFaultFs("locked", std.os.EPERM) } {
+            let st_uns: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+            assert st_uns.len() == 1u64 && st_uns[0u64].path == "ok.txt" && st_uns[0u64].xy() == "??"
+        }
+    }
+}
