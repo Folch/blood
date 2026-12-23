@@ -1076,59 +1076,30 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
     }
 }
 
-priv fn visit_quote_ref(d: blood.Def, r: std.meta.Def, visit: blood.Hash -> bool) -> bool {
-    let .Some(lin) = method_ref(d, r) else { return false }
-    visit(sig_identity(as_id(lin)))
+@derive(Copy, std.Eq, std.Hash)
+priv struct QuoteVisitKey {
+    priv hash: blood.Hash
+    priv role: blood.eval.PlanEffectRole
 }
 
-priv fn visit_quote_expr_target(d: blood.Def, e: std.meta.Expr, visit: blood.Hash -> bool) -> bool {
-    if e.id >= d.exprs.len() { return false }
-    match d.exprs[e.id] {
-        .Def { target, .. } => visit_quote_ref(d, target, visit)
-        .Call { callee, has_member: false, .. } => visit_quote_ref(d, callee, visit)
-        _ => false
-    }
-}
-
-/// Visit the external declaration edges `compiler/eval/plan/effects.blood` (`plan_wired_into`,
-/// `plan_layer_needs`, `plan_effect_call`) may resolve from `d`.
-priv fn any_quote_helper_edge(d: blood.Def, visit: blood.Hash -> bool) -> bool {
-    match d.kind {
-        .Bundle { items } => {
-            for item in items {
-                match item {
-                    .Wiring { item: arg } => if visit_quote_expr_target(d, arg.value, visit) { return true }
-                    .Service { service, layer } => {
-                        if visit_quote_ref(d, service, visit) { return true }
-                        if visit_quote_expr_target(d, layer, visit) { return true }
-                    }
-                }
-            }
-            false
+priv fn enqueue_quote_edges(
+    d: blood.Def,
+    role: blood.eval.PlanEffectRole,
+    mut seen: Set<QuoteVisitKey>,
+    mut todo: Vec<QuoteVisitKey>,
+) {
+    let _ = blood.eval.plan_any_effect_edge(d, role) { edge, next_role =>
+        if method_ref(d, edge) is .Some(lin) {
+            let key = QuoteVisitKey { hash: sig_identity(as_id(lin)), role: next_role }
+            if seen.insert(key) { todo.push(key) }
         }
-        .Layer { targets, services, .. } => {
-            for t in targets { if visit_quote_ref(d, t, visit) { return true } }
-            for s in services { if visit_quote_ref(d, s, visit) { return true } }
-            false
-        }
-        .Fn { func } => {
-            for s in func.services { if visit_quote_ref(d, s, visit) { return true } }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn enqueue_quote_edges(d: blood.Def, mut seen: Set<blood.Hash>, mut todo: Vec<blood.Hash>) {
-    let _ = any_quote_helper_edge(d) { edge =>
-        if seen.insert(edge) { todo.push(edge) }
         false
     }
 }
 
-/// Expand a quote's missing helper definitions, along with transitive `Bundle`, `Layer`, and callee
-/// `needs` edges read by `compiler/eval/plan/effects.blood`, into a lazily cloned `world`. Returns
-/// `.None` when `world` already holds every reachable lineage-backed definition.
+/// Expand a quote's missing helper definitions and the exact transitive effect edges classified by
+/// `blood.eval.plan_any_effect_edge` into a lazily cloned `world`. Returns `.None` when `world`
+/// already holds every reachable lineage-backed definition.
 priv fn expand_quote_helpers(
     mut r: WaveRecorder,
     world: blood.eval.World,
@@ -1138,36 +1109,41 @@ priv fn expand_quote_helpers(
         let .Some(h) = ref else { continue }
         match world.defs.get_view(h) {
             .None => if blood.ingest.slot_handle_lineage(h) is .Some(_) { break true }
-            .Some(d) => if (any_quote_helper_edge(d) { _ => true }) { break true }
+            .Some(d) => if (blood.eval.plan_any_effect_edge(d, .Root) { edge, _ => method_ref(d, edge) is .Some(_) }) { break true }
         }
     } else { false }
     if !needs_walk { return .None }
-    let todo: Vec<blood.Hash> = []
-    let seen: Set<blood.Hash> = Set.new()
+    let todo: Vec<QuoteVisitKey> = []
+    let seen: Set<QuoteVisitKey> = Set.new()
+    let probed: Set<blood.Hash> = Set.new()
     for ref in quote_rows {
-        if ref is .Some(h) && seen.insert(h) { todo.push(h) }
+        if ref is .Some(h) {
+            let key = QuoteVisitKey { hash: h, role: .Root }
+            if seen.insert(key) { todo.push(key) }
+        }
     }
     let expanded: Option<blood.eval.World> = .None
     let waiting: Option<blood_core.ReadFault> = .None
     let cursor: u64 = 0
     while cursor < todo.len() {
-        let h = todo[cursor]
+        let item = todo[cursor]
         cursor += 1
         let found = {
             let cur: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
-            if cur.defs.get_view(h) is .Some(d) {
-                enqueue_quote_edges(d, mut seen, mut todo)
+            if cur.defs.get_view(item.hash) is .Some(d) {
+                enqueue_quote_edges(d, item.role, mut seen, mut todo)
                 true
             } else { false }
         }
         if found { continue }
-        let lin = blood.ingest.slot_handle_lineage(h) ?? continue
+        if !probed.insert(item.hash) { continue }
+        let lin = blood.ingest.slot_handle_lineage(item.hash) ?? continue
         let copy = match move expanded {
             .Some(existing) => move existing
             .None => world.clone()
         }
         try { reflect_member_cached(mut r, mut copy, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
-        if copy.defs.get_view(h) is .Some(d) { enqueue_quote_edges(d, mut seen, mut todo) }
+        if copy.defs.get_view(item.hash) is .Some(d) { enqueue_quote_edges(d, item.role, mut seen, mut todo) }
         expanded = .Some(move copy)
     }
     if waiting is .Some(fault) { fail fault }
@@ -1267,7 +1243,12 @@ impl FrontReads for WaveRecorder {
         let settled = !r.ring.contains(key.provider)
         let want_items = world.defs.get_view(sig_identity(id)) is .Some(td)
             && td.kind is blood.DefKind.Trait { outputs, .. } && outputs.len() > 0
-        let need_quotes = seal.on_fn || want_items
+        // Matches `generate_define` (`compiler/eval/plan.blood`): non-generic service targets
+        // may also emit `DerivePlan.Define` and run effect inference.
+        let on_service = seal.params.len() == 0
+            && seal.schema.target.id < seal.schema.defs.len()
+            && seal.schema.defs[seal.schema.target.id].shape is .Service { .. }
+        let need_quotes = seal.on_fn || on_service || want_items
         if settled && r.lent() {
             if horizon_program_head(r.horizon, r.dag, id, need_quotes) is .Some((behavior, quote_rows, cold)) {
                 r.reads.push(behavior)

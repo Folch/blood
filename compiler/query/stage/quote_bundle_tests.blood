@@ -1,4 +1,4 @@
-namespace blood.query;
+namespace blood.query
 
 priv fn quote_add_dep(mut d: blood.Def, id: blood_core.DefId) -> std.meta.Def {
     let slot = d.slots.len().to_u16()
@@ -65,19 +65,17 @@ priv fn quote_pack_refl(label: str, move d: blood.Def) -> Vec<u8> fails { blood.
     blood_core.packed(header)
 }
 
-priv fn quote_publish_def(mut r: WaveRecorder, id: blood_core.DefId, label: str, move d: blood.Def) -> blood_core.Selector fails { blood.eval.Gap } {
+priv fn quote_publish_def(mut r: WaveRecorder, id: blood_core.DefId, label: str, move d: blood.Def) fails { blood.eval.Gap } {
     let raw = quote_pack_refl(label, move d)?
-    let (key, _) = se_refl_publish(mut r, id, raw.view_of())
-    .Output(key)
+    let _ = se_refl_publish(mut r, id, raw.view_of())
 }
 
-priv fn quote_publish_horizon(mut hz: Horizon, id: blood_core.DefId, label: str, move d: blood.Def) -> blood_core.Selector fails { blood.eval.Gap } {
+priv fn quote_publish_horizon(mut hz: Horizon, id: blood_core.DefId, label: str, move d: blood.Def) fails { blood.eval.Gap } {
     let raw = quote_pack_refl(label, move d)?
     let key = output_key(member_product(id, .Emit), .Behavior)
     let out = blood_core.Output { facet: .Behavior, answer: .Ready(move raw) }
     hz.digests.insert(key, blood_core.projection(out).digest)
     hz.computed.insert(key.provider, [move out])
-    .Output(key)
 }
 
 priv fn quote_emit_selector(id: blood_core.DefId) -> blood_core.Selector {
@@ -90,6 +88,33 @@ priv fn quote_read_count(reads: [blood_core.Read], sel: blood_core.Selector) -> 
         if rd.selector == sel { count += 1 }
     }
     count
+}
+
+priv fn quote_demand_count(demands: [blood_core.Selector], sel: blood_core.Selector) -> u64 {
+    let count: u64 = 0
+    for dm in demands {
+        if dm == sel { count += 1 }
+    }
+    count
+}
+
+priv enum QuoteDeriveOutcome {
+    Ok
+    Need(blood_core.Product)
+    Gap
+    Other
+}
+
+priv fn quote_derive_outcome(mut r: WaveRecorder, trait_id: blood_core.DefId, move seal: blood.eval.Sealed) -> QuoteDeriveOutcome {
+    try {
+        let _ = FrontReads.derive(mut r, trait_id, eval_world("x86_64-unknown-linux-gnu"), move seal)?
+        .Ok
+    } catch {
+        blood_core.ReadFault.Need(p) => .Need(p)
+        blood.eval.Gap { .. } => .Gap
+        blood_core.ReadFault.Unavailable | blood_core.ReadFault.Inconsistent => .Other
+        blood.eval.Trap { .. } | blood.eval.Refused { .. } => .Other
+    }
 }
 
 test "expand_quote_helpers returns None without reads for empty, pinned, and leaf-only quote rows" {
@@ -112,7 +137,7 @@ test "expand_quote_helpers returns None without reads for empty, pinned, and lea
     assert r.reads.len() == 0 && r.demands.len() == 0
 }
 
-test "expand_quote_helpers transitively reflects Bundle, Layer, and Fn needs edges and skips fails" {
+test "expand_quote_helpers reads exact wired Bundle and Layer w.defs edges without blocking on unread defs" {
     let (fence, probe) = spine_probe()
     let r = WaveRecorder { at: fence.head, product: probe.product }
 
@@ -121,41 +146,112 @@ test "expand_quote_helpers transitively reflects Bundle, Layer, and Fn needs edg
     let leaf_layer = se_id(7012)
     let leaf_svc = se_id(7013)
     let need_bundle = se_id(7014)
-    let need_svc = se_id(7015)
-    let pinned_svc = se_id(7016)
-    let pinned_layer = se_id(7017)
-    let pinned_need = se_id(7018)
-    let err_ty = se_id(7019)
-    let helper_fn = se_id(7020)
+    let need_layer = se_id(7015)
+    let need_svc = se_id(7016)
+    let need_layer_hidden = se_id(7017)
+    let pinned_svc = se_id(7018)
+    let pinned_layer = se_id(7019)
+    let pinned_target = se_id(7020)
+    let pinned_need = se_id(7021)
+    let pinned_bundle_svc = se_id(7022)
+    let pinned_bundle = se_id(7023)
+    let pinned_bundle_hidden = se_id(7024)
+    let fn_in_bundle = se_id(7025)
+    let fn_in_bundle_hidden = se_id(7026)
+    let err_ty = se_id(7027)
 
-    let _ = quote_publish_def(mut r, leaf_svc, "LeafSvc", quote_service_def(10))?
-    let _ = quote_publish_def(mut r, need_svc, "NeedSvc", quote_service_def(11))?
-    let _ = quote_publish_def(mut r, pinned_svc, "PinnedSvc", quote_service_def(12))?
-    let _ = quote_publish_def(mut r, pinned_need, "PinnedNeed", quote_service_def(13))?
-    let _ = quote_publish_def(mut r, need_bundle, "NeedBundle", quote_bundle_def([need_svc], []))?
-    let _ = quote_publish_def(mut r, leaf_layer, "LeafLayer", quote_layer_def([leaf_svc], [need_bundle], [err_ty]))?
-    let _ = quote_publish_def(mut r, pinned_layer, "PinnedLayer", quote_layer_def([pinned_svc], [pinned_need], []))?
-    let _ = quote_publish_def(mut r, inner, "Inner", quote_bundle_def([leaf_layer], []))?
-    let _ = quote_publish_def(mut r, outer, "Outer", quote_bundle_def([inner], [(pinned_svc, pinned_layer)]))?
-    let _ = quote_publish_def(mut r, helper_fn, "HelperFn", quote_fn_def([outer], [err_ty]))?
+    // Leave hash-only / unread defs unpublished so any over-read fails with `Need`.
+    quote_publish_def(mut r, need_svc, "NeedSvc", quote_service_def(11))?
+    quote_publish_def(mut r, pinned_need, "PinnedNeed", quote_service_def(14))?
+    quote_publish_def(mut r, need_layer, "NeedLayer", quote_layer_def([need_svc], [need_layer_hidden], []))?
+    quote_publish_def(mut r, need_bundle, "NeedBundle", quote_bundle_def([need_layer], []))?
+    quote_publish_def(mut r, leaf_layer, "LeafLayer", quote_layer_def([leaf_svc], [need_bundle], [err_ty]))?
+    quote_publish_def(mut r, pinned_layer, "PinnedLayer", quote_layer_def([pinned_target], [pinned_need], []))?
+    quote_publish_def(mut r, pinned_bundle, "PinnedBundle", quote_bundle_def([pinned_bundle_hidden], []))?
+    quote_publish_def(mut r, fn_in_bundle, "FnInBundle", quote_fn_def([fn_in_bundle_hidden], []))?
+    quote_publish_def(mut r, inner, "Inner", quote_bundle_def([leaf_layer], []))?
+    quote_publish_def(mut r, outer, "Outer", quote_bundle_def([inner, fn_in_bundle], [(pinned_svc, pinned_layer), (pinned_bundle_svc, pinned_bundle)]))?
 
     let world = eval_world("x86_64-unknown-linux-gnu")
-    let .Some(expanded) = expand_quote_helpers(mut r, world, [.Some(sig_identity(helper_fn))])? else {
+    let .Some(expanded) = expand_quote_helpers(mut r, world, [.Some(sig_identity(outer))])? else {
         assert false
         return
     }
-    assert !world.defs.contains(sig_identity(helper_fn))
-    for id in [helper_fn, outer, inner, leaf_layer, leaf_svc, need_bundle, need_svc, pinned_svc, pinned_layer, pinned_need] {
-        assert expanded.defs.contains(sig_identity(id))
+    assert !world.defs.contains(sig_identity(outer))
+    let expected = [outer, inner, leaf_layer, need_bundle, need_layer, need_svc, pinned_layer, pinned_need, pinned_bundle, fn_in_bundle]
+    for id in expected { assert expanded.defs.contains(sig_identity(id)) }
+    let skipped = [leaf_svc, pinned_svc, pinned_target, pinned_bundle_svc, need_layer_hidden, pinned_bundle_hidden, fn_in_bundle_hidden, err_ty]
+    for id in skipped {
+        assert !expanded.defs.contains(sig_identity(id))
+        assert quote_read_count(r.reads, quote_emit_selector(id)) == 0
     }
-    assert !expanded.defs.contains(sig_identity(err_ty))
-    assert quote_read_count(r.reads, quote_emit_selector(err_ty)) == 0
-    assert r.reads.len() == 10 && r.demands.len() == 0
+    assert r.reads.len() == expected.len() && r.demands.len() == 0
 
     // Already-complete transitive closure returns None without cloning or re-reading.
     let r_done = WaveRecorder { at: fence.head, product: probe.product }
-    assert expand_quote_helpers(mut r_done, expanded, [.Some(sig_identity(helper_fn))])? is .None
+    assert expand_quote_helpers(mut r_done, expanded, [.Some(sig_identity(outer))])? is .None
     assert r_done.reads.len() == 0 && r_done.demands.len() == 0
+}
+
+test "expand_quote_helpers expands Fn bundle needs via plan_need_item_ref and promotes roles without re-reading" {
+    let (fence, probe) = spine_probe()
+    let r_need = WaveRecorder { at: fence.head, product: probe.product }
+
+    let helper_fn = se_id(7080)
+    let top_layer = se_id(7081)
+    let top_layer_hidden = se_id(7082)
+    let outer = se_id(7083)
+    let member_layer = se_id(7084)
+    let member_target = se_id(7085)
+    let member_need_hidden = se_id(7086)
+    let pinned_svc = se_id(7087)
+    let pinned_layer_hidden = se_id(7088)
+    let err_ty = se_id(7089)
+
+    quote_publish_def(mut r_need, member_target, "MemberTarget", quote_service_def(60))?
+    quote_publish_def(mut r_need, pinned_svc, "PinnedSvc", quote_service_def(61))?
+    quote_publish_def(mut r_need, top_layer, "TopLayer", quote_layer_def([top_layer_hidden], [], []))?
+    quote_publish_def(mut r_need, member_layer, "MemberLayer", quote_layer_def([member_target], [member_need_hidden], []))?
+    quote_publish_def(mut r_need, outer, "Outer", quote_bundle_def([member_layer], [(pinned_svc, pinned_layer_hidden)]))?
+    quote_publish_def(mut r_need, helper_fn, "HelperFn", quote_fn_def([outer, top_layer], [err_ty]))?
+
+    let .Some(need_only) = expand_quote_helpers(mut r_need, eval_world("x86_64-unknown-linux-gnu"), [.Some(sig_identity(helper_fn))])? else {
+        assert false
+        return
+    }
+    let want_need = [helper_fn, outer, top_layer, member_layer, member_target, pinned_svc]
+    for id in want_need { assert need_only.defs.contains(sig_identity(id)) }
+    for id in [top_layer_hidden, member_need_hidden, pinned_layer_hidden, err_ty] {
+        assert !need_only.defs.contains(sig_identity(id))
+        assert quote_read_count(r_need.reads, quote_emit_selector(id)) == 0
+    }
+    assert r_need.reads.len() == want_need.len()
+
+    // In FIFO BFS from `[helper_fn, wrapper]`, `outer` pops as `TopNeed` before `Wired`, and
+    // `member_layer` pops as `BundleNeed` before `Wired`, promoting both while reading each once.
+    let wrapper = se_id(7093)
+    let pinned_layer_target = se_id(7094)
+    let r_both = WaveRecorder { at: fence.head, product: probe.product }
+    quote_publish_def(mut r_both, member_target, "MemberTarget", quote_service_def(60))?
+    quote_publish_def(mut r_both, pinned_svc, "PinnedSvc", quote_service_def(61))?
+    quote_publish_def(mut r_both, member_need_hidden, "MemberNeed", quote_service_def(62))?
+    quote_publish_def(mut r_both, pinned_layer_hidden, "PinnedLayer", quote_layer_def([pinned_layer_target], [], []))?
+    quote_publish_def(mut r_both, top_layer, "TopLayer", quote_layer_def([top_layer_hidden], [], []))?
+    quote_publish_def(mut r_both, member_layer, "MemberLayer", quote_layer_def([member_target], [member_need_hidden], []))?
+    quote_publish_def(mut r_both, outer, "Outer", quote_bundle_def([member_layer], [(pinned_svc, pinned_layer_hidden)]))?
+    quote_publish_def(mut r_both, wrapper, "Wrapper", quote_bundle_def([outer], []))?
+    quote_publish_def(mut r_both, helper_fn, "HelperFn", quote_fn_def([outer, top_layer], [err_ty]))?
+
+    let .Some(promoted) = expand_quote_helpers(mut r_both, eval_world("x86_64-unknown-linux-gnu"), [.Some(sig_identity(helper_fn)), .Some(sig_identity(wrapper))])? else {
+        assert false
+        return
+    }
+    for id in [member_target, pinned_svc, member_need_hidden, pinned_layer_hidden] {
+        assert promoted.defs.contains(sig_identity(id))
+    }
+    assert !promoted.defs.contains(sig_identity(pinned_layer_target))
+    assert quote_read_count(r_both.reads, quote_emit_selector(outer)) == 1
+    assert quote_read_count(r_both.reads, quote_emit_selector(member_layer)) == 1
 }
 
 test "expand_quote_helpers lazily clones when a pre-populated Bundle lacks a transitive member" {
@@ -166,7 +262,7 @@ test "expand_quote_helpers lazily clones when a pre-populated Bundle lacks a tra
     let inner = se_id(7031)
     let leaf_svc = se_id(7032)
 
-    let _ = quote_publish_def(mut r, leaf_svc, "LeafSvc", quote_service_def(20))?
+    quote_publish_def(mut r, leaf_svc, "LeafSvc", quote_service_def(20))?
     let world = eval_world("x86_64-unknown-linux-gnu")
     reflect_insert(mut world, sig_identity(outer), "app.Outer", quote_bundle_def([inner], []), [])
     reflect_insert(mut world, sig_identity(inner), "app.Inner", quote_bundle_def([leaf_svc], []), [])
@@ -179,23 +275,30 @@ test "expand_quote_helpers lazily clones when a pre-populated Bundle lacks a tra
     assert r.reads.len() == 1 && quote_read_count(r.reads, quote_emit_selector(leaf_svc)) == 1
 }
 
-test "expand_quote_helpers follows non-member Call layer constructors and ignores member calls and malformed refs" {
+test "expand_quote_helpers matches Call target rules in wired and need roles and ignores member calls and malformed refs" {
     let (fence, probe) = spine_probe()
     let r = WaveRecorder { at: fence.head, product: probe.product }
 
     let bad_bundle = se_id(7040)
     let param_layer = se_id(7041)
     let param_svc = se_id(7042)
+    let param_need = se_id(7091)
     let member_target = se_id(7043)
     let good_svc = se_id(7044)
     let pinned_svc = se_id(7045)
     let pinned_layer = se_id(7046)
+    let pinned_target = se_id(7047)
+    let pinned_need = se_id(7092)
+    let call_bundle = se_id(7048)
+    let call_bundle_child = se_id(7049)
 
-    let _ = quote_publish_def(mut r, param_svc, "ParamSvc", quote_service_def(30))?
-    let _ = quote_publish_def(mut r, param_layer, "ParamLayer", quote_layer_def([param_svc], [], []))?
-    let _ = quote_publish_def(mut r, good_svc, "GoodSvc", quote_service_def(31))?
-    let _ = quote_publish_def(mut r, pinned_svc, "PinnedSvc", quote_service_def(32))?
-    let _ = quote_publish_def(mut r, pinned_layer, "PinnedLayer", quote_layer_def([pinned_svc], [], []))?
+    quote_publish_def(mut r, param_need, "ParamNeed", quote_service_def(35))?
+    quote_publish_def(mut r, param_layer, "ParamLayer", quote_layer_def([param_svc], [param_need], []))?
+    quote_publish_def(mut r, good_svc, "GoodSvc", quote_service_def(31))?
+    quote_publish_def(mut r, pinned_need, "PinnedNeed", quote_service_def(36))?
+    // Keep `pinned_svc` out of `pinned_layer.targets` so the direct service edge is isolated.
+    quote_publish_def(mut r, pinned_layer, "PinnedLayer", quote_layer_def([pinned_target], [pinned_need], []))?
+    quote_publish_def(mut r, call_bundle, "CallBundle", quote_bundle_def([call_bundle_child], []))?
 
     let d = blood.codec.empty_def()
     let ref_param = quote_add_dep(mut d, param_layer)
@@ -203,6 +306,7 @@ test "expand_quote_helpers follows non-member Call layer constructors and ignore
     let ref_good = quote_add_dep(mut d, good_svc)
     let ref_psvc = quote_add_dep(mut d, pinned_svc)
     let ref_player = quote_add_dep(mut d, pinned_layer)
+    let ref_call_bundle = quote_add_dep(mut d, call_bundle)
     let ref_self = std.meta.Def { id: d.refs.len() }
     d.refs.push(.SelfRef)
     let ref_open = std.meta.Def { id: d.refs.len() }
@@ -219,6 +323,7 @@ test "expand_quote_helpers follows non-member Call layer constructors and ignore
         .Call { callee: ref_member, type_args: [], has_member: true, member: "mk", args: [] }
         .Def { target: ref_good, type_args: [] }
         .Call { callee: ref_player, type_args: [], has_member: false, member: "", args: [] }
+        .Call { callee: ref_call_bundle, type_args: [], has_member: false, member: "", args: [] }
         .Def { target: ref_self, type_args: [] }
         .Def { target: ref_open, type_args: [] }
         .Def { target: ref_oob_slot, type_args: [] }
@@ -238,21 +343,49 @@ test "expand_quote_helpers follows non-member Call layer constructors and ignore
             .Wiring { item: std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 7 } } }
             .Wiring { item: std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 8 } } }
             .Wiring { item: std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 9 } } }
+            .Wiring { item: std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 10 } } }
             .Wiring { item: std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 999 } } }
         ]
     }
     let world = eval_world("x86_64-unknown-linux-gnu")
-    reflect_insert(mut world, sig_identity(bad_bundle), "app.BadBundle", move d, [])
+    reflect_insert(mut world, sig_identity(bad_bundle), "app.BadBundle", d.clone(), [])
 
     let .Some(expanded) = expand_quote_helpers(mut r, world, [.Some(sig_identity(bad_bundle))])? else {
         assert false
         return
     }
-    for id in [param_layer, param_svc, good_svc, pinned_svc, pinned_layer] {
+    for id in [param_layer, param_need, good_svc, pinned_layer, pinned_need, call_bundle] {
         assert expanded.defs.contains(sig_identity(id))
     }
-    assert !expanded.defs.contains(sig_identity(member_target))
-    assert r.reads.len() == 5 && r.demands.len() == 0
+    for id in [param_svc, pinned_svc, pinned_target, member_target, call_bundle_child] {
+        assert !expanded.defs.contains(sig_identity(id))
+    }
+    assert r.reads.len() == 6 && r.demands.len() == 0
+
+    // Under TopNeed (`plan_need_item_ref`), a non-member Call to a Bundle descends into it,
+    // `ProvideItem.Service.service` is fetched alone, and `Layer` expands `targets` only.
+    let r_need = WaveRecorder { at: fence.head, product: probe.product }
+    let need_fn = se_id(7090)
+    quote_publish_def(mut r_need, param_svc, "ParamSvc", quote_service_def(30))?
+    quote_publish_def(mut r_need, param_layer, "ParamLayer", quote_layer_def([param_svc], [param_need], []))?
+    quote_publish_def(mut r_need, good_svc, "GoodSvc", quote_service_def(31))?
+    quote_publish_def(mut r_need, pinned_svc, "PinnedSvc", quote_service_def(32))?
+    quote_publish_def(mut r_need, call_bundle_child, "CallBundleChild", quote_service_def(34))?
+    quote_publish_def(mut r_need, call_bundle, "CallBundle", quote_bundle_def([call_bundle_child], []))?
+    let w_need = eval_world("x86_64-unknown-linux-gnu")
+    reflect_insert(mut w_need, sig_identity(need_fn), "app.NeedFn", quote_fn_def([bad_bundle], []), [])
+    reflect_insert(mut w_need, sig_identity(bad_bundle), "app.BadBundle", move d, [])
+    let .Some(exp_need) = expand_quote_helpers(mut r_need, w_need, [.Some(sig_identity(need_fn))])? else {
+        assert false
+        return
+    }
+    for id in [param_layer, param_svc, good_svc, pinned_svc, call_bundle, call_bundle_child] {
+        assert exp_need.defs.contains(sig_identity(id))
+    }
+    for id in [param_need, pinned_layer, member_target] {
+        assert !exp_need.defs.contains(sig_identity(id))
+    }
+    assert r_need.reads.len() == 6 && r_need.demands.len() == 0
 }
 
 test "expand_quote_helpers handles cycles, diamonds, and duplicate quote rows reading each member once" {
@@ -264,10 +397,10 @@ test "expand_quote_helpers handles cycles, diamonds, and duplicate quote rows re
     let layer_cyc = se_id(7052)
     let shared_svc = se_id(7053)
 
-    let _ = quote_publish_def(mut r, shared_svc, "SharedSvc", quote_service_def(40))?
-    let _ = quote_publish_def(mut r, layer_cyc, "LayerCyc", quote_layer_def([shared_svc], [cyc_a], []))?
-    let _ = quote_publish_def(mut r, cyc_b, "CycB", quote_bundle_def([cyc_a, shared_svc, layer_cyc], []))?
-    let _ = quote_publish_def(mut r, cyc_a, "CycA", quote_bundle_def([cyc_b, shared_svc], []))?
+    quote_publish_def(mut r, shared_svc, "SharedSvc", quote_service_def(40))?
+    quote_publish_def(mut r, layer_cyc, "LayerCyc", quote_layer_def([shared_svc], [cyc_a], []))?
+    quote_publish_def(mut r, cyc_b, "CycB", quote_bundle_def([cyc_a, shared_svc, layer_cyc], []))?
+    quote_publish_def(mut r, cyc_a, "CycA", quote_bundle_def([cyc_b, shared_svc], []))?
 
     let h_a = sig_identity(cyc_a)
     let world = eval_world("x86_64-unknown-linux-gnu")
@@ -282,35 +415,39 @@ test "expand_quote_helpers handles cycles, diamonds, and duplicate quote rows re
     assert r.reads.len() == 4
 }
 
-test "expand_quote_helpers batches missing transitive Need faults and fails fast on Inconsistent" {
+test "expand_quote_helpers batches and deduplicates transitive Need faults and fails fast on Inconsistent" {
     let (fence, probe) = spine_probe()
     let r_need = WaveRecorder { at: fence.head, product: probe.product }
 
+    // `bundle_key` sorts little-endian `put_hash` bytes; `7061..7065` (`0x1b95..0x1b99`) stay in
+    // ascending order without crossing a `0x100` boundary.
     let outer = se_id(7060)
     let miss1 = se_id(7061)
     let miss2 = se_id(7062)
     let ok_svc = se_id(7063)
-    let _ = quote_publish_def(mut r_need, ok_svc, "OkSvc", quote_service_def(50))?
-    let _ = quote_publish_def(mut r_need, outer, "Outer", quote_bundle_def([miss1, miss2, ok_svc], []))?
+    let dup_fn = se_id(7066)
+    quote_publish_def(mut r_need, ok_svc, "OkSvc", quote_service_def(50))?
+    quote_publish_def(mut r_need, outer, "Outer", quote_bundle_def([miss1, miss2, ok_svc], []))?
+    quote_publish_def(mut r_need, dup_fn, "DupFn", quote_fn_def([miss1], []))?
 
-    let res_need = try expand_quote_helpers(mut r_need, eval_world("x86_64-unknown-linux-gnu"), [.Some(sig_identity(outer))])
+    let res_need = try expand_quote_helpers(mut r_need, eval_world("x86_64-unknown-linux-gnu"), [.Some(sig_identity(outer)), .Some(sig_identity(dup_fn))])
     assert res_need is .Err(.Need(p)) && p == member_product(miss1, .Emit)
-    assert r_need.demands.contains(quote_emit_selector(miss1))
-    assert r_need.demands.contains(quote_emit_selector(miss2))
+    assert quote_demand_count(r_need.demands, quote_emit_selector(miss1)) == 1
+    assert quote_demand_count(r_need.demands, quote_emit_selector(miss2)) == 1
     assert quote_read_count(r_need.reads, quote_emit_selector(ok_svc)) == 1
 
     let r_bad = WaveRecorder { at: fence.head, product: probe.product }
     let corrupt = se_id(7064)
     let after = se_id(7065)
     let _ = se_refl_publish(mut r_bad, corrupt, b"\xff\xfe")
-    let _ = quote_publish_def(mut r_bad, outer, "OuterBad", quote_bundle_def([corrupt, after], []))?
+    quote_publish_def(mut r_bad, outer, "OuterBad", quote_bundle_def([corrupt, after], []))?
 
     let res_bad = try expand_quote_helpers(mut r_bad, eval_world("x86_64-unknown-linux-gnu"), [.Some(sig_identity(outer))])
     assert res_bad is .Err(.Inconsistent)
     assert !r_bad.demands.contains(quote_emit_selector(after))
 }
 
-test "WaveRecorder.derive horizon fast path shares expand_quote_helpers only when need_quotes is true" {
+test "WaveRecorder.derive horizon fast path shares expand_quote_helpers for fn and non-generic service targets" {
     let (fence, probe) = spine_probe()
     let trait_id = se_id(7070)
     let outer = se_id(7071)
@@ -318,8 +455,8 @@ test "WaveRecorder.derive horizon fast path shares expand_quote_helpers only whe
     let leaf_svc = se_id(7073)
 
     let hz = Horizon { store: blood.store_v2.Store.new(9, "hz-qb"), parameters: Map.new(), computed: Map.new(), digests: Map.new() }
-    let _ = quote_publish_horizon(mut hz, outer, "Outer", quote_bundle_def([inner], []))?
-    let _ = quote_publish_horizon(mut hz, inner, "Inner", quote_bundle_def([leaf_svc], []))?
+    quote_publish_horizon(mut hz, outer, "Outer", quote_bundle_def([inner], []))?
+    quote_publish_horizon(mut hz, inner, "Inner", quote_bundle_def([leaf_svc], []))?
     let beh_read = blood_core.Read {
         selector: .Output(output_key(member_product(trait_id, .Behavior), .Behavior))
         seen: .Present(blood_core.input_digest(b"drv"))
@@ -345,28 +482,26 @@ test "WaveRecorder.derive horizon fast path shares expand_quote_helpers only whe
     assert quote_read_count(r_need.reads, quote_emit_selector(outer)) == 1
     assert quote_read_count(r_need.reads, quote_emit_selector(inner)) == 1
 
+    // Non-generic service target without declared outputs may emit `DerivePlan.Define`.
+    let seal_svc = blood.eval.plan_draft_seal()
+    seal_svc.on_fn = false
+    seal_svc.schema.defs[seal_svc.schema.target.id].shape = .Service { ops: [], mounts: [], attrs: [], doc: "" }
+    let r_svc = WaveRecorder { horizon: raw_h, at: fence.head, product: probe.product }
+    assert quote_derive_outcome(mut r_svc, trait_id, move seal_svc) is .Need(p) && p == member_product(leaf_svc, .Emit)
+    assert r_svc.reads.len() == 3
+
+    // Generic service target is rejected by `generate_define`, so quotes are skipped.
+    let seal_gen_svc = blood.eval.plan_draft_seal()
+    seal_gen_svc.on_fn = false
+    seal_gen_svc.params = [blood.eval.SealParam { used: true }]
+    seal_gen_svc.schema.defs[seal_gen_svc.schema.target.id].shape = .Service { ops: [], mounts: [], attrs: [], doc: "" }
+    let r_gen = WaveRecorder { horizon: raw_h, at: fence.head, product: probe.product }
+    assert quote_derive_outcome(mut r_gen, trait_id, move seal_gen_svc) is .Gap
+    assert r_gen.reads == [beh_read] && r_gen.demands.len() == 0
+
     let seal_plain = blood.eval.plan_draft_seal()
     seal_plain.on_fn = false
     let r_skip = WaveRecorder { horizon: raw_h, at: fence.head, product: probe.product }
     assert quote_derive_outcome(mut r_skip, trait_id, move seal_plain) is .Gap
     assert r_skip.reads == [beh_read] && r_skip.demands.len() == 0
-}
-
-priv enum QuoteDeriveOutcome {
-    Ok
-    Need(blood_core.Product)
-    Gap
-    Other
-}
-
-priv fn quote_derive_outcome(mut r: WaveRecorder, trait_id: blood_core.DefId, move seal: blood.eval.Sealed) -> QuoteDeriveOutcome {
-    try {
-        let _ = FrontReads.derive(mut r, trait_id, eval_world("x86_64-unknown-linux-gnu"), move seal)?
-        .Ok
-    } catch {
-        blood_core.ReadFault.Need(p) => .Need(p)
-        blood.eval.Gap { .. } => .Gap
-        blood_core.ReadFault.Unavailable | blood_core.ReadFault.Inconsistent => .Other
-        blood.eval.Trap { .. } | blood.eval.Refused { .. } => .Other
-    }
 }

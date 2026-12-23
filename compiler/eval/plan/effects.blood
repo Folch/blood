@@ -55,21 +55,124 @@ priv fn plan_service_is_arena(w: World, h: blood.Hash) -> bool {
     }
 }
 
-/// Resolves one bundle member reference to its target hash, matching `plan_wired_expr`: a bare
-/// `Def` names a service, layer or nested bundle, and a non-member `Call` names a parameterized
-/// layer constructor.
-priv fn plan_need_item_hash(bd: blood.Def, owner: blood.Hash, item: std.meta.ProvideItem) -> Option<blood.Hash> fails { Gap } {
-    match item {
-        std.meta.ProvideItem.Wiring { item: arg } => {
-            if arg.value.id >= bd.exprs.len() { fail Gap { what: "provide item outside plan" } }
-            match bd.exprs[arg.value.id] {
-                std.meta.ExprNode.Def { target, .. } => Option.Some { value: plan_nonzero_ref(bd, owner, target)? },
-                std.meta.ExprNode.Call { callee, has_member: false, .. } => Option.Some { value: plan_nonzero_ref(bd, owner, callee)? },
-                _ => Option.None
-            }
-        }
-        std.meta.ProvideItem.Service { service, .. } => Option.Some { value: plan_nonzero_ref(bd, owner, service)? }
+@derive(Copy)
+priv enum ProvideTarget {
+    Def(std.meta.Def)
+    Call(std.meta.Def)
+}
+
+/// Resolves a provide-item expression to its bare `Def` or non-member `Call` target.
+priv fn plan_provide_target(d: blood.Def, e: std.meta.Expr) -> Option<ProvideTarget> fails { Gap } {
+    if e.id >= d.exprs.len() { fail Gap { what: "provide item outside plan" } }
+    match d.exprs[e.id] {
+        .Def { target, .. } => .Some(.Def(target))
+        .Call { callee, has_member: false, .. } => .Some(.Call(callee))
+        _ => .None
     }
+}
+
+/// Resolves one bundle member reference to its raw target `Def`: a bare `Def` names a service,
+/// layer, or nested bundle, and a non-member `Call` names a parameterized layer constructor.
+priv fn plan_need_item_ref(bd: blood.Def, item: std.meta.ProvideItem) -> Option<std.meta.Def> fails { Gap } {
+    match item {
+        .Wiring { item: arg } => match plan_provide_target(bd, arg.value)? {
+            .Some(.Def(target)) => .Some(target)
+            .Some(.Call(callee)) => .Some(callee)
+            .None => .None
+        }
+        .Service { service, .. } => .Some(service)
+    }
+}
+
+/// Context in which `compiler/eval/plan/effects.blood` inspects a reflected `blood.Def` in
+/// `w.defs`. Matches `plan_wired_into`, `plan_layer_needs`, `plan_effect_call`,
+/// `plan_service_is_arena`, and `plan_service_is_marker` so query-side quote prefetching loads
+/// only the transitive edges effect inference may read from `w.defs`.
+@derive(Copy, std.Eq, std.Hash)
+pub enum PlanEffectRole {
+    /// Direct quote row: may be called as a `Fn`, wired unpinned in `provide`, or read as a leaf.
+    Root
+    /// Unpinned `provide` def target (`plan_wired_def_target` with `only` `.None`).
+    Wired
+    /// Pinned `provide` layer or `provide` `Call` target: expands `Layer` only, never `Bundle`.
+    LayerOnly
+    /// Top-level `Fn.func.services` or `Layer.services` need (`plan_collect_need`, outside bundle).
+    TopNeed
+    /// Member inside a bundle-valued need (`plan_collect_need`, `in_bundle == true`): expands
+    /// nested `Bundle`s and `Layer.targets` only, never `Layer.services`.
+    BundleNeed
+    /// Leaf inspected only by `plan_service_is_arena` or `plan_service_is_marker`.
+    Leaf
+}
+
+/// Returns the `w.defs`-inspected edge of one wired `ProvideItem`, matching `plan_wired_item` and
+/// `plan_wired_expr`. `ProvideItem.Service.service` is recorded only as a hash in `mask.services`
+/// and `only`, so it is not fetched in wired mode.
+priv fn plan_wired_item_edge(d: blood.Def, item: std.meta.ProvideItem) -> Option<(std.meta.Def, PlanEffectRole)> {
+    let (expr, def_role): (std.meta.Expr, PlanEffectRole) = match item {
+        .Wiring { item: arg } => (arg.value, .Wired)
+        .Service { layer, .. } => (layer, .LayerOnly)
+    }
+    match (try plan_provide_target(d, expr)) {
+        .Ok(.Some(.Def(target))) => .Some((target, def_role))
+        .Ok(.Some(.Call(callee))) => .Some((callee, .LayerOnly))
+        _ => .None
+    }
+}
+
+/// Visits every `(ref, next_role)` edge that effect inference may look up in `w.defs` when `d` is
+/// entered in `role`. Wired `Layer.targets` and `ProvideItem.Service.service` stay hash-only in
+/// `PlanMask` and are skipped here, whereas bundle-need `Layer.targets` enter `found.services` /
+/// `wired_services` (checked by `plan_service_is_arena` / `plan_service_is_marker`) and bundle-need
+/// `ProvideItem.Service.service` enters `plan_collect_need` via `world_def_idx`. Out-of-bounds
+/// expressions are skipped here; the planner reports `Gap` when it validates them.
+pub fn plan_any_effect_edge(d: blood.Def, role: PlanEffectRole, visit: (std.meta.Def, PlanEffectRole) -> bool) -> bool {
+    match d.kind {
+        .Bundle { items } => match role {
+            .Root | .Wired => {
+                for item in items {
+                    if plan_wired_item_edge(d, item) is .Some((edge, next_role)) {
+                        if visit(edge, next_role) { return true }
+                    }
+                }
+                false
+            }
+            .TopNeed | .BundleNeed => {
+                for item in items {
+                    if (try plan_need_item_ref(d, item)) is .Ok(.Some(r)) {
+                        if visit(r, .BundleNeed) { return true }
+                    }
+                }
+                false
+            }
+            .LayerOnly | .Leaf => false
+        }
+        .Layer { targets, services, .. } => match role {
+            .Root | .Wired | .LayerOnly => {
+                for s in services { if visit(s, .TopNeed) { return true } }
+                false
+            }
+            .BundleNeed => {
+                for t in targets { if visit(t, .Leaf) { return true } }
+                false
+            }
+            .TopNeed | .Leaf => false
+        }
+        .Fn { func } => match role {
+            .Root => {
+                for s in func.services { if visit(s, .TopNeed) { return true } }
+                false
+            }
+            .Wired | .LayerOnly | .TopNeed | .BundleNeed | .Leaf => false
+        }
+        _ => false
+    }
+}
+
+/// Resolves one bundle member reference to its target hash, sharing `plan_need_item_ref`.
+priv fn plan_need_item_hash(bd: blood.Def, owner: blood.Hash, item: std.meta.ProvideItem) -> Option<blood.Hash> fails { Gap } {
+    let .Some(r) = plan_need_item_ref(bd, item)? else { return .None }
+    .Some(plan_nonzero_ref(bd, owner, r)?)
 }
 
 /// Inserts the leaf service hashes of one resolved need into `out`. Services are leaves; a
@@ -183,11 +286,10 @@ priv fn plan_wired_into(w: World, d: blood.Def, items: Vec<std.meta.ProvideItem>
 }
 
 priv fn plan_wired_expr(w: World, cur_def: blood.Def, owner: blood.Hash, e: std.meta.Expr, only: Option<blood.Hash>, mut mask: PlanMask, mut visited_bundles: Set<blood.Hash>, mut layers: Map<blood.Hash, PlanWiredLayer>, mut visits: u64, mut stack: Vec<PlanWireFrame>) fails { Gap } {
-    if e.id >= cur_def.exprs.len() { fail Gap { what: "provide item outside plan" } }
-    match cur_def.exprs[e.id] {
-        std.meta.ExprNode.Def { target } => plan_wired_def_target(w, cur_def, owner, target, only, mut mask, mut visited_bundles, mut layers, mut visits, mut stack)?,
-        std.meta.ExprNode.Call { callee, has_member: false, .. } => plan_wired_call_target(w, cur_def, owner, callee, only, mut mask, mut layers, mut visits)?,
-        _ => ()
+    match plan_provide_target(cur_def, e)? {
+        .Some(.Def(target)) => plan_wired_def_target(w, cur_def, owner, target, only, mut mask, mut visited_bundles, mut layers, mut visits, mut stack)?
+        .Some(.Call(callee)) => plan_wired_call_target(w, cur_def, owner, callee, only, mut mask, mut layers, mut visits)?
+        .None => ()
     }
 }
 
