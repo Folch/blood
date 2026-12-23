@@ -264,32 +264,22 @@ priv fn scan_delims_in(tokens: [LexToken], lo: u64, hi: u64, mut stack: Vec<Pars
     for i in lo..end {
         let t = tokens[i]
         let Tok.Punct { p } = t.kind else { continue }
-        match p {
-            Punct.LParen => stack.push(ParseOpen { close: Punct.RParen, lo: t.span.lo }),
-            Punct.LBracket => stack.push(ParseOpen { close: Punct.RBracket, lo: t.span.lo }),
-            Punct.LBrace => stack.push(ParseOpen { close: Punct.RBrace, lo: t.span.lo }),
-            Punct.RParen | Punct.RBracket | Punct.RBrace => {
-                let top = stack.pop() ?? return false
-                if !top.close.eq(p) { return false }
-                if stop_empty && stack.len() == 0 { return true }
-            },
-            _ => ()
+        if delim_close_for(p) is .Some(close) {
+            stack.push(ParseOpen { close, lo: t.span.lo })
+        } else if is_delim_close(p) {
+            let top = stack.pop() ?? return false
+            if !top.close.eq(p) { return false }
+            if stop_empty && stack.len() == 0 { return true }
         }
     }
     !stop_empty
-}
-
-/// Balance `()`/`[]`/`{}` across `c.tokens[lo..hi]` against `stack`.
-priv fn scan_delims(c: ParseCursor, lo: u64, hi: u64, mut stack: Vec<ParseOpen>, stop_empty: bool) -> bool {
-    scan_delims_in(c.tokens.view_of(), lo, hi, mut stack, stop_empty)
 }
 
 /// The innermost delimiter opened in `c.tokens[0..hi]` and never closed, or None when balanced or
 /// mismatched (a mismatched or extra close is not an unclosed opener).
 priv fn scan_unclosed(c: ParseCursor, hi: u64) -> Option<ParseOpen> {
     let stack: Vec<ParseOpen> = []
-    let end = if hi < c.tokens.len() { hi } else { c.tokens.len() }
-    if !scan_delims(c, 0, end, mut stack, false) || stack.len() == 0 { return Option<ParseOpen>.None }
+    if !scan_delims_in(c.tokens.view_of(), 0, hi, mut stack, false) || stack.len() == 0 { return Option<ParseOpen>.None }
     Option.Some(stack[stack.len() - 1])
 }
 

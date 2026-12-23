@@ -217,8 +217,8 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     assert pc_code(s2) is .Some(.UnclosedDelimiter)
     assert pc_offset(s2) == 14u32 && pc_word(s2).contains("missing `}`") && !pc_word(s2).contains("unsupported word")
 
-    // Missing `}` in if inside fn: outer `}` closes the `if`? Indentation keeps the fn/if diagnosed
-    // as `unclosed_delimiter` at an unclosed `{` rather than `unsupported word: fn`.
+    // Missing `}` in `if` inside `fn`: indentation reports `Code.UnclosedDelimiter` at an
+    // unclosed `{` rather than `unsupported word: fn`.
     let s3 = "fn a(c: bool) -> u64 {\n    if c {\n        1\n    2\n}\nfn b() -> u64 { 3 }\n"
     assert pc_refuses(s3).len() == 1
     assert pc_code(s3) is .Some(.UnclosedDelimiter)
@@ -260,18 +260,34 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     for i in 0u64..400u64 {
         many.push("fn f_${i}() -> u64 { ${i} }\n")
     }
-    let stray_off = many.len.to_u32()
+    let stray_off = many.len().to_u32()
     many.push("}\n")
     assert pc_refuses(many).len() == 1
     assert pc_code(many) is .Some(.UnclosedDelimiter)
     assert pc_offset(many) == stray_off && pc_word(many).contains("unmatched closing delimiter `}`")
 
-    // Peer-indented `pub` field inside a balanced struct with a later unclosed item must not be
-    // mistaken for a new item start (keeps the `r#struct` hint).
+    // Peer-indented `pub` or attributed field inside a balanced struct with a later unclosed item
+    // must not be mistaken for a new item start (keeps the `r#struct` hint).
     let pub_field = "struct A {\nstruct: u64\npub y: u64\n}\nfn broken() -> u64 {\n    1\n"
     assert pc_refuses(pub_field).len() == 1
     assert pc_code(pub_field) is .Some(.Syntax)
     assert pc_word(pub_field).contains("r#struct")
+
+    let attr_field = "struct A {\nstruct: u64\n@interior_mut pub y: u64\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(attr_field).len() == 1
+    assert pc_code(attr_field) is .Some(.Syntax)
+    assert pc_word(attr_field).contains("r#struct")
+
+    let attr_arg_field = "struct A {\nstruct: u64\n@cfg(foo) @interior_mut y: u64\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(attr_arg_field).len() == 1
+    assert pc_code(attr_arg_field) is .Some(.Syntax)
+    assert pc_word(attr_arg_field).contains("r#struct")
+
+    // Missing `}` right before an attributed item (`@inline fn`) still diagnoses `UnclosedDelimiter`.
+    let attr_item = "struct A {\n    x: u64\n@inline\nfn b() -> u64 { 1 }\n"
+    assert pc_refuses(attr_item).len() == 1
+    assert pc_code(attr_item) is .Some(.UnclosedDelimiter)
+    assert pc_offset(attr_item) == 9u32 && pc_word(attr_item).contains("missing `}`")
 
     // Missing inner `}` on a non-final method inside `impl` or `trait` must not be swallowed by
     // the enclosing outer `}` at smaller indentation.
@@ -283,10 +299,20 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     let trait_missing = "trait T {\n    fn a() -> u64 {\n        1\n    fn b() -> u64 { 2 }\n}\n"
     assert pc_refuses(trait_missing).len() == 1
     assert pc_code(trait_missing) is .Some(.UnclosedDelimiter)
-    assert pc_word(trait_missing).contains("missing `}`")
+    assert pc_offset(trait_missing) == 28u32 && pc_word(trait_missing).contains("missing `}`")
 
     let match_arm_missing = "fn f(x: u64) -> u64 {\n    match x {\n        1 => {\n            let a = 1\n        _ => 2\n    }\n}\n"
     assert pc_refuses(match_arm_missing).len() == 1
     assert pc_code(match_arm_missing) is .Some(.UnclosedDelimiter)
-    assert pc_word(match_arm_missing).contains("missing `}`")
+    assert pc_offset(match_arm_missing) == 49u32 && pc_word(match_arm_missing).contains("missing `}`")
+
+    // Tab indentation (4 columns) matches 4-space indentation for local closing.
+    let tab_space = "struct A {\n\tstruct: u64\n}\n"
+    let _ = tab_space
+    let tab_space_block = "    struct A {\n\t\tstruct: u64\n\t}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(tab_space_block).len() == 1
+    assert pc_code(tab_space_block) is .Some(.Syntax) && pc_word(tab_space_block).contains("r#struct")
+    let tab_space_mismatch = "impl T for Foo {\n\tfn a() -> u64 {\n\t\t1\n\tfn b() -> u64 { 2 }\n}\n"
+    assert pc_refuses(tab_space_mismatch).len() == 1
+    assert pc_code(tab_space_mismatch) is .Some(.UnclosedDelimiter)
 }

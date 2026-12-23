@@ -17,8 +17,9 @@ priv struct OpenDelim {
     priv indent: u64
 }
 
-/// Forward-only cursor tracking 1-based line number and leading horizontal-whitespace column
-/// count (tabs = 4 columns) so scanning every delimiter in a file stays linear (`O(src.len)`).
+/// Forward-only cursor tracking line number (1-based from construction, so [[LineCursor.at_offset]]
+/// yields relative line counts) and absolute leading horizontal-whitespace column count
+/// (tabs = 4 columns) so scanning every delimiter stays linear (`O(src.len())`).
 @derive(Copy)
 priv struct LineCursor {
     priv byte_pos: u64 = 0u64
@@ -28,15 +29,17 @@ priv struct LineCursor {
     priv indent_known: bool = false
 }
 
+/// Cursor anchored at `raw_at` (clamped to `src.len()`): yields relative `line` counts (starting
+/// at `1`) and absolute leading-whitespace `indent` on the line containing `raw_at`.
 priv fn LineCursor.at_offset(src: str, raw_at: u32) -> LineCursor {
-    let pos = if raw_at.to_u64() < src.len { raw_at.to_u64() } else { src.len }
+    let pos = if raw_at.to_u64() < src.len() { raw_at.to_u64() } else { src.len() }
     let ls = pos
     while ls > 0u64 && src.byte(ls - 1u64) != '\n' { ls = ls - 1u64 }
     LineCursor { byte_pos: pos, line_start: ls }
 }
 
 priv fn LineCursor.advance_to(mut cur: LineCursor, src: str, at: u32) -> (u64, u64) {
-    let lim = if at.to_u64() < src.len { at.to_u64() } else { src.len }
+    let lim = if at.to_u64() < src.len() { at.to_u64() } else { src.len() }
     while cur.byte_pos < lim {
         if src.byte(cur.byte_pos) == '\n' {
             cur.line = cur.line.saturating_add(1u64)
@@ -48,7 +51,7 @@ priv fn LineCursor.advance_to(mut cur: LineCursor, src: str, at: u32) -> (u64, u
     if !cur.indent_known {
         let col = 0u64
         let j = cur.line_start
-        while j < src.len {
+        while j < src.len() {
             let b = src.byte(j)
             if b == ' ' { col = col.saturating_add(1u64) }
             else if b == '\t' { col = col.saturating_add(4u64) }
@@ -65,29 +68,54 @@ priv fn is_item_head_tok(t: LexToken) -> bool {
     match t.kind {
         .Keyword { k: .Fn | .Struct | .Enum | .Const | .Test | .Namespace } => true
         .Context { k: .Trait | .Impl | .Service | .Layer | .Bundle | .Type | .Prop | .Extern | .Shareable } => true
-        .Punct { p: .At } => true
         _ => false
     }
 }
 
-/// Whether `tokens[i]` starts a declaration item (not a struct field such as `pub x: u64`,
-/// `priv x: u64`, or a keyword-typo field `struct: u64` followed by `:`).
+/// Skip zero or more leading `@path` / `@path(...)` attributes starting at `i` (matching
+/// `parse_attrs` in `attr.blood`), returning the index of the first token after them (or
+/// `tokens.len()` if an attribute or its parenthesized argument list is truncated).
+priv fn skip_attrs_at(tokens: [LexToken], start: u64) -> u64 {
+    let n = tokens.len()
+    let j = start
+    while j < n && tokens[j].kind is .Punct { p: .At } {
+        j += 1u64
+        if j >= n || !wordlike(tokens[j].kind) { return n }
+        j += 1u64
+        while j + 1u64 < n && tokens[j].kind is .Punct { p: .Dot } && wordlike(tokens[j + 1u64].kind) {
+            j += 2u64
+        }
+        if j < n && tokens[j].kind is .Punct { p: .LParen } {
+            let depth = 1u64
+            j += 1u64
+            while j < n && depth > 0u64 {
+                if tokens[j].kind is .Punct { p: .LParen } { depth += 1u64 }
+                else if tokens[j].kind is .Punct { p: .RParen } { depth -= 1u64 }
+                j += 1u64
+            }
+            if depth != 0u64 { return n }
+        }
+    }
+    j
+}
+
+/// Whether `tokens[i]` starts a declaration item after any leading `@...` attributes and
+/// visibility/`linear` modifiers (not a struct field such as `pub x: u64`, `priv x: u64`,
+/// `@interior_mut pub y: u64`, or a keyword-typo field `struct: u64` followed by `:`).
 priv fn is_item_start(tokens: [LexToken], i: u64) -> bool {
-    let t = tokens[i]
-    let j = if t.kind is .Keyword { k: .Priv } || t.kind is .Context { k: .Pub } {
-        if i + 1u64 >= tokens.len() { return false }
-        let k = i + 1u64
-        if tokens[k].kind is .Context { k: .Linear } { k + 1u64 } else { k }
+    let j = skip_attrs_at(tokens, i)
+    if j >= tokens.len() { return false }
+    let t = tokens[j]
+    j = if t.kind is .Keyword { k: .Priv } || t.kind is .Context { k: .Pub } {
+        let k = j + 1u64
+        if k < tokens.len() && tokens[k].kind is .Context { k: .Linear } { k + 1u64 } else { k }
     } else if t.kind is .Context { k: .Linear } {
-        i + 1u64
+        j + 1u64
     } else {
-        i
+        j
     }
     if j >= tokens.len() || !is_item_head_tok(tokens[j]) { return false }
-    if !(tokens[j].kind is .Punct { p: .At }) && j + 1u64 < tokens.len() && tokens[j + 1u64].kind is .Punct { p: .Colon } {
-        return false
-    }
-    true
+    !(j + 1u64 < tokens.len() && tokens[j + 1u64].kind is .Punct { p: .Colon })
 }
 
 priv fn is_stmt_or_item_start(tokens: [LexToken], i: u64) -> bool {
@@ -109,7 +137,7 @@ priv fn delim_close_for(p: Punct) -> Option<Punct> {
 }
 
 priv fn is_delim_close(p: Punct) -> bool {
-    p is .RParen || p is .RBracket || p is .RBrace
+    p is .RParen | .RBracket | .RBrace
 }
 
 priv fn unclosed_diag(lo: u32, hi: u32, msg: str) -> Diag {
@@ -153,7 +181,6 @@ priv fn parse_refine_bracket(src: str, tokens: [LexToken], move d: Diag) -> Diag
     if err_idx >= tokens.len() { return d }
     let err_tok = tokens[err_idx]
     let (err_line, err_indent) = line_cur.advance_to(src, err_tok.span.lo)
-    // 1. Parser stopped right on a stray closer with an empty stack, or a closer mismatching top.
     if err_tok.kind is .Punct { p } && is_delim_close(p) {
         if stack.len() == 0u64 {
             return unclosed_diag(err_tok.span.lo, err_tok.span.hi, "unmatched closing delimiter ${parse_found_tok(err_tok)} (no matching opener)")
@@ -165,31 +192,23 @@ priv fn parse_refine_bracket(src: str, tokens: [LexToken], move d: Diag) -> Diag
         }
     }
     let vague_word = parse_is_rhash(d) || parse_is_unsupported(d)
-    // 2. Parser stopped on a new line at `err_tok` while a delimiter opened on an earlier line is
-    //    still open and never closed cleanly.
     if stack.len() > 0u64 && err_tok.newline {
-        // 2a. Unclosed `(` or `[` hitting a new line starting with a statement/item keyword at or
-        //     outer to the opener's indentation (e.g. `let y = g(1, 2\n    let z = 3`).
         let top = stack[stack.len() - 1u64]
-        if (top.close is .RParen || top.close is .RBracket) && err_line > top.line && is_stmt_or_item_start(tokens, err_idx) && err_indent <= top.indent {
+        if top.close is .RParen | .RBracket && err_line > top.line && is_stmt_or_item_start(tokens, err_idx) && err_indent <= top.indent {
             if !parse_closed_ahead_in(tokens, err_idx, ParseOpen { close: top.close, lo: top.lo }) {
                 let want = Tokens.spelling(top.close)
                 return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(err_tok)})")
             }
         }
-        // 2b. Unclosed `{` hitting a newline-leading item starter or vague `r#` / `unsupported`
-        //     refusal (e.g. missing `}` of an `if`/`match`/method/struct before a peer line).
         if is_item_start(tokens, err_idx) || vague_word {
             if pick_unclosed_brace(src, tokens, stack.view_of(), err_idx, err_line, err_indent) is .Some(open) {
                 return unclosed_diag(open.lo, open.hi, "unclosed delimiter (missing `}` before ${parse_found_tok(err_tok)})")
             }
         }
     }
-    // 3. Same-line `r#` / `unsupported` refusal right after an unclosed `(` or `[` that does not
-    //    close with balanced delimiters ahead (hits a mismatched closer or EOF first).
     if stack.len() > 0u64 && vague_word {
         let top = stack[stack.len() - 1u64]
-        if (top.close is .RParen || top.close is .RBracket) && !parse_closed_ahead_in(tokens, err_idx, ParseOpen { close: top.close, lo: top.lo }) {
+        if top.close is .RParen | .RBracket && !parse_closed_ahead_in(tokens, err_idx, ParseOpen { close: top.close, lo: top.lo }) {
             let want = Tokens.spelling(top.close)
             return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(err_tok)})")
         }
@@ -222,9 +241,9 @@ priv fn brace_closes_locally(src: str, tokens: [LexToken], start: u64, indent: u
         let t = tokens[i]
         match t.kind {
             .Punct { p: .LBrace } => {
-                if t.newline {
+                if depth == 1i64 && t.newline {
                     let (_, ind) = cur.advance_to(src, t.span.lo)
-                    if depth == 1i64 && ind <= indent { return false }
+                    if ind <= indent { return false }
                 }
                 depth = depth + 1i64
             }
