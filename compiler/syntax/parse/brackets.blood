@@ -1,50 +1,57 @@
 /// Error-path delimiter diagnosis (`()`/`[]`/`{}`), never invoked on accepted parses.
 ///
-/// When `parse_scoped_with_scratch` rejects with a generic `Code.Syntax` message (such as
+/// When [[parse_scoped_with_scratch]] rejects with a generic `Code.Syntax` message (such as
 /// `` `struct` is a keyword; use `r#struct` ``, `unsupported word in this position`, or
 /// `unsupported item`) on a file whose `()`/`[]`/`{}` delimiters are unbalanced, this pass
-/// locates the unmatched delimiter (unclosed opener using line-indentation / top-level item
-/// cues, or stray/mismatched closer) and returns a single `Code.UnclosedDelimiter` diagnostic
-/// at that delimiter, leaving balanced files and specific `Code.Syntax` refusals untouched.
+/// locates the unmatched delimiter (unclosed opener using line-indentation / item-start cues, or
+/// stray/mismatched closer) and returns a single `Code.UnclosedDelimiter` diagnostic at that
+/// delimiter, leaving balanced files and specific `Code.Syntax` refusals untouched.
 namespace blood;
 
 @derive(Copy)
-priv struct BrkEntry {
+priv struct OpenDelim {
     priv close: Punct
     priv lo: u32
     priv hi: u32
-    priv line: u32
-    priv indent: u32
+    priv line: u64
+    priv indent: u64
 }
 
 /// Forward-only cursor tracking 1-based line number and leading horizontal-whitespace column
 /// count (tabs = 4 columns) so scanning every delimiter in a file stays linear (`O(src.len)`).
 @derive(Copy)
-priv struct BrkLineCursor {
+priv struct LineCursor {
     priv byte_pos: u64 = 0u64
-    priv line: u32 = 1u32
+    priv line: u64 = 1u64
     priv line_start: u64 = 0u64
-    priv indent: u32 = 0u32
+    priv indent: u64 = 0u64
     priv indent_known: bool = false
 }
 
-priv fn brk_advance_to(src: str, mut cur: BrkLineCursor, at: u32) -> (u32, u32) {
+priv fn LineCursor.at_offset(src: str, raw_at: u32) -> LineCursor {
+    let pos = if raw_at.to_u64() < src.len { raw_at.to_u64() } else { src.len }
+    let ls = pos
+    while ls > 0u64 && src.byte(ls - 1u64) != '\n' { ls = ls - 1u64 }
+    LineCursor { byte_pos: pos, line_start: ls }
+}
+
+priv fn LineCursor.advance_to(mut cur: LineCursor, src: str, at: u32) -> (u64, u64) {
     let lim = if at.to_u64() < src.len { at.to_u64() } else { src.len }
     while cur.byte_pos < lim {
         if src.byte(cur.byte_pos) == '\n' {
-            cur.line = cur.line + 1u32
+            cur.line = cur.line.saturating_add(1u64)
             cur.line_start = cur.byte_pos + 1u64
             cur.indent_known = false
         }
         cur.byte_pos = cur.byte_pos + 1u64
     }
     if !cur.indent_known {
-        let col: u32 = 0u32
-        let j: u64 = cur.line_start
+        let col = 0u64
+        let j = cur.line_start
         while j < src.len {
             let b = src.byte(j)
-            if b == ' ' { col = col + 1u32 }
-            else if b == '\t' { col = col + 4u32 }
+            if b == ' ' { col = col.saturating_add(1u64) }
+            else if b == '\t' { col = col.saturating_add(4u64) }
             else { break }
             j = j + 1u64
         }
@@ -54,256 +61,207 @@ priv fn brk_advance_to(src: str, mut cur: BrkLineCursor, at: u32) -> (u32, u32) 
     (cur.line, cur.indent)
 }
 
-priv fn brk_tok_spell(t: LexToken) -> str {
-    if t.kind is Tok.End { "end of file" }
-    else {
-        let s = if t.text.len != 0u64 { t.text } else { tok_kind_text(t.kind) }
-        "`${s}`"
-    }
-}
-
-priv fn brk_diag_is_rhash(d: Diag) -> bool {
-    for a in d.args { if a is DiagArg.Word { text } { return text.contains("use `r#") } }
-    false
-}
-
-priv fn brk_is_item_start(t: LexToken) -> bool {
+priv fn is_item_head_tok(t: LexToken) -> bool {
     match t.kind {
-        Tok.Keyword { k: Keyword.Fn | Keyword.Struct | Keyword.Enum | Keyword.Const | Keyword.Test | Keyword.Namespace | Keyword.Priv } => true
-        Tok.Context { k: ContextWord.Pub | ContextWord.Trait | ContextWord.Impl | ContextWord.Service | ContextWord.Layer | ContextWord.Bundle | ContextWord.Type | ContextWord.Prop | ContextWord.Extern | ContextWord.Shareable } => true
-        Tok.Punct { p: Punct.At } => true
+        .Keyword { k: .Fn | .Struct | .Enum | .Const | .Test | .Namespace } => true
+        .Context { k: .Trait | .Impl | .Service | .Layer | .Bundle | .Type | .Prop | .Extern | .Shareable } => true
+        .Punct { p: .At } => true
         _ => false
     }
 }
 
-priv fn brk_is_stmt_or_item_start(t: LexToken) -> bool {
-    if brk_is_item_start(t) { return true }
-    match t.kind {
-        Tok.Keyword { k: Keyword.Let | Keyword.Return | Keyword.While | Keyword.For | Keyword.Loop | Keyword.Break | Keyword.Continue } => true
-        Tok.Context { k: ContextWord.Defer | ContextWord.Errdefer } => true
+/// Whether `tokens[i]` starts a declaration item (not a struct field such as `pub x: u64`,
+/// `priv x: u64`, or a keyword-typo field `struct: u64` followed by `:`).
+priv fn is_item_start(tokens: [LexToken], i: u64) -> bool {
+    let t = tokens[i]
+    let j = if t.kind is .Keyword { k: .Priv } || t.kind is .Context { k: .Pub } {
+        if i + 1u64 >= tokens.len() { return false }
+        let k = i + 1u64
+        if tokens[k].kind is .Context { k: .Linear } { k + 1u64 } else { k }
+    } else if t.kind is .Context { k: .Linear } {
+        i + 1u64
+    } else {
+        i
+    }
+    if j >= tokens.len() || !is_item_head_tok(tokens[j]) { return false }
+    if !(tokens[j].kind is .Punct { p: .At }) && j + 1u64 < tokens.len() && tokens[j + 1u64].kind is .Punct { p: .Colon } {
+        return false
+    }
+    true
+}
+
+priv fn is_stmt_or_item_start(tokens: [LexToken], i: u64) -> bool {
+    if is_item_start(tokens, i) { return true }
+    match tokens[i].kind {
+        .Keyword { k: .Let | .Return | .While | .For | .Loop | .Break | .Continue } => true
+        .Context { k: .Defer | .Errdefer } => true
         _ => false
     }
 }
 
-priv fn brk_is_delim_open(p: Punct) -> Option<Punct> {
+priv fn delim_close_for(p: Punct) -> Option<Punct> {
     match p {
-        Punct.LParen => Option.Some(Punct.RParen)
-        Punct.LBracket => Option.Some(Punct.RBracket)
-        Punct.LBrace => Option.Some(Punct.RBrace)
-        _ => Option.None
+        .LParen => .Some(.RParen)
+        .LBracket => .Some(.RBracket)
+        .LBrace => .Some(.RBrace)
+        _ => .None
     }
 }
 
-priv fn brk_is_delim_close(p: Punct) -> bool {
-    p is Punct.RParen || p is Punct.RBracket || p is Punct.RBrace
+priv fn is_delim_close(p: Punct) -> bool {
+    p is .RParen || p is .RBracket || p is .RBrace
 }
 
-priv fn brk_make(lo: u32, hi: u32, msg: str) -> Diag {
-    Diag { code: Code.UnclosedDelimiter, site: Site.Text { lo, hi }, args: [DiagArg.Word { text: msg.clone() }] }
+priv fn unclosed_diag(lo: u32, hi: u32, msg: str) -> Diag {
+    Diag { code: .UnclosedDelimiter, site: .Text { lo, hi }, args: [.Word { text: msg.clone() }] }
 }
 
-/// Whether the entire token stream's `()`/`[]`/`{}` delimiters are balanced (fast check; returns
-/// early on the first mismatch or stray closer).
-priv fn brk_balanced(tokens: [LexToken]) -> bool {
-    let stack: Vec<Punct> = []
-    for t in tokens {
-        let Tok.Punct { p } = t.kind else { continue }
-        if brk_is_delim_open(p) is Option.Some(want) {
-            stack.push(want)
-        } else if brk_is_delim_close(p) {
-            let top = stack.pop() ?? return false
-            if !top.eq(p) { return false }
-        }
-    }
-    stack.len() == 0u64
+/// Whether the entire token stream's `()`/`[]`/`{}` delimiters are balanced (reusing
+/// [[scan_delims_in]]; returns early on the first mismatch or stray closer).
+priv fn delims_balanced(tokens: [LexToken]) -> bool {
+    let stack: Vec<ParseOpen> = []
+    scan_delims_in(tokens, 0u64, tokens.len(), mut stack, false) && stack.len() == 0u64
 }
 
 /// Refines a single generic `Code.Syntax` refusal on an unbalanced token stream into a
 /// `Code.UnclosedDelimiter` pointing at the offending opener or stray closer.
 priv fn parse_refine_bracket(src: str, tokens: [LexToken], move d: Diag) -> Diag {
-    if !(d.code is Code.Syntax) { return d }
-    let generic = parse_says_little(d)
-    if !generic { return d }
-    if brk_balanced(tokens) { return d }
-    let Site.Text { lo: err_lo, .. } = d.site else { return d }
-    let stack: Vec<BrkEntry> = []
-    let line_cur = BrkLineCursor {}
-    let err_idx: u64 = tokens.len()
-    let i: u64 = 0u64
-    while i < tokens.len() {
+    if !(d.code is .Syntax) || !parse_says_little(d) || delims_balanced(tokens) { return d }
+    let .Text { lo: err_lo, .. } = d.site else { return d }
+    let stack: Vec<OpenDelim> = []
+    let line_cur = LineCursor {}
+    let err_idx = tokens.len()
+    for i in 0u64..tokens.len() {
         let t = tokens[i]
-        if err_idx == tokens.len() && t.span.lo >= err_lo {
+        if t.span.hi > err_lo || t.span.lo >= err_lo {
             err_idx = i
             break
         }
-        if t.kind is Tok.Punct { p } {
-            if brk_is_delim_open(p) is Option.Some(want) {
-                let (ln, ind) = brk_advance_to(src, mut line_cur, t.span.lo)
-                stack.push(BrkEntry { close: want, lo: t.span.lo, hi: t.span.hi, line: ln, indent: ind })
-            } else if brk_is_delim_close(p) {
-                let top = stack.pop() ?? return brk_make(t.span.lo, t.span.hi, "unmatched closing delimiter ${brk_tok_spell(t)} (no matching opener)")
+        if t.kind is .Punct { p } {
+            if delim_close_for(p) is .Some(want) {
+                let (ln, ind) = line_cur.advance_to(src, t.span.lo)
+                stack.push(OpenDelim { close: want, lo: t.span.lo, hi: t.span.hi, line: ln, indent: ind })
+            } else if is_delim_close(p) {
+                let top = stack.pop() ?? return unclosed_diag(t.span.lo, t.span.hi, "unmatched closing delimiter ${parse_found_tok(t)} (no matching opener)")
                 if !top.close.eq(p) {
                     let want = Tokens.spelling(top.close)
-                    return brk_make(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${brk_tok_spell(t)})")
+                    return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(t)})")
                 }
             }
         }
-        i = i + 1u64
     }
     if err_idx >= tokens.len() { return d }
     let err_tok = tokens[err_idx]
-    let (err_line, err_indent) = brk_advance_to(src, mut line_cur, err_tok.span.lo)
+    let (err_line, err_indent) = line_cur.advance_to(src, err_tok.span.lo)
     // 1. Parser stopped right on a stray closer with an empty stack, or a closer mismatching top.
-    if err_tok.kind is Tok.Punct { p } && brk_is_delim_close(p) {
+    if err_tok.kind is .Punct { p } && is_delim_close(p) {
         if stack.len() == 0u64 {
-            return brk_make(err_tok.span.lo, err_tok.span.hi, "unmatched closing delimiter ${brk_tok_spell(err_tok)} (no matching opener)")
+            return unclosed_diag(err_tok.span.lo, err_tok.span.hi, "unmatched closing delimiter ${parse_found_tok(err_tok)} (no matching opener)")
         }
         let top = stack[stack.len() - 1u64]
         if !top.close.eq(p) {
             let want = Tokens.spelling(top.close)
-            return brk_make(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${brk_tok_spell(err_tok)})")
+            return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(err_tok)})")
         }
     }
+    let vague_word = parse_is_rhash(d) || parse_is_unsupported(d)
     // 2. Parser stopped on a new line at `err_tok` while a delimiter opened on an earlier line is
-    //    still open and never closed cleanly (either unmatched in the file or only closed after an
-    //    extra-nesting top-level shift).
+    //    still open and never closed cleanly.
     if stack.len() > 0u64 && err_tok.newline {
         // 2a. Unclosed `(` or `[` hitting a new line starting with a statement/item keyword at or
         //     outer to the opener's indentation (e.g. `let y = g(1, 2\n    let z = 3`).
         let top = stack[stack.len() - 1u64]
-        if (top.close is Punct.RParen || top.close is Punct.RBracket) && err_line > top.line && brk_is_stmt_or_item_start(err_tok) && err_indent <= top.indent {
-            if !brk_closed_with_balance(tokens, err_idx, top.close) {
+        if (top.close is .RParen || top.close is .RBracket) && err_line > top.line && is_stmt_or_item_start(tokens, err_idx) && err_indent <= top.indent {
+            if !parse_closed_ahead_in(tokens, err_idx, ParseOpen { close: top.close, lo: top.lo }) {
                 let want = Tokens.spelling(top.close)
-                return brk_make(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${brk_tok_spell(err_tok)})")
+                return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(err_tok)})")
             }
         }
-        // 2b. Unclosed `{` hitting a top-level item starter at column <= the opener's line indent
-        //     (so a later unbalanced item in the same file never masks a real typo like `struct: u64`
-        //     inside an indented, balanced struct body).
-        if brk_is_item_start(err_tok) {
-            if brk_pick_unclosed_brace(src, tokens, stack.view_of(), err_idx, err_indent) is Option.Some(open) {
-                return brk_make(open.lo, open.hi, "unclosed delimiter (missing `}` before ${brk_tok_spell(err_tok)})")
-            }
-        }
-        // 2c. Inside an inner block (e.g. missing `}` of an `if`/`match` before an outer statement),
-        //     if the refusal says `use \`r#\`` or `unsupported word` and there is an unclosed `{`
-        //     whose closing `}` is missing according to brace depth, blame the innermost unclosed
-        //     brace whose indentation matches or exceeds `err_indent`.
-        if (brk_diag_is_rhash(d) || parse_is_unsupported(d)) && brk_net_brace_deficit(tokens) > 0i64 {
-            let k = stack.len()
-            while k > 0u64 {
-                k = k - 1u64
-                let entry = stack[k]
-                if entry.close is Punct.RBrace && err_line > entry.line && entry.indent >= err_indent {
-                    if !brk_brace_closes_locally(src, tokens, err_idx, entry.indent) {
-                        return brk_make(entry.lo, entry.hi, "unclosed delimiter (missing `}` before ${brk_tok_spell(err_tok)})")
-                    }
-                    break
-                }
+        // 2b. Unclosed `{` hitting a newline-leading item starter or vague `r#` / `unsupported`
+        //     refusal (e.g. missing `}` of an `if`/`match`/method/struct before a peer line).
+        if is_item_start(tokens, err_idx) || vague_word {
+            if pick_unclosed_brace(src, tokens, stack.view_of(), err_idx, err_line, err_indent) is .Some(open) {
+                return unclosed_diag(open.lo, open.hi, "unclosed delimiter (missing `}` before ${parse_found_tok(err_tok)})")
             }
         }
     }
-    // 3. Same-line `r#` / `unsupported` refusal right after an unclosed `(` or `[` when `(`/`[`
-    //    hits an outer item starter or mismatched closer ahead without being closed first.
-    if stack.len() > 0u64 && (brk_diag_is_rhash(d) || parse_is_unsupported(d)) {
+    // 3. Same-line `r#` / `unsupported` refusal right after an unclosed `(` or `[` that does not
+    //    close with balanced delimiters ahead (hits a mismatched closer or EOF first).
+    if stack.len() > 0u64 && vague_word {
         let top = stack[stack.len() - 1u64]
-        if (top.close is Punct.RParen || top.close is Punct.RBracket) && !brk_closed_with_balance(tokens, err_idx, top.close) {
+        if (top.close is .RParen || top.close is .RBracket) && !parse_closed_ahead_in(tokens, err_idx, ParseOpen { close: top.close, lo: top.lo }) {
             let want = Tokens.spelling(top.close)
-            return brk_make(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${brk_tok_spell(err_tok)})")
+            return unclosed_diag(top.lo, top.hi, "unclosed delimiter (missing `${want}` before ${parse_found_tok(err_tok)})")
         }
     }
     d
 }
 
-/// Whether `want` closes the current top opener scanning from `start` before hitting any
-/// mismatched closer or end of stream.
-priv fn brk_closed_with_balance(tokens: [LexToken], start: u64, want: Punct) -> bool {
-    let stack: Vec<Punct> = [want]
-    for i in start..tokens.len() {
-        let Tok.Punct { p } = tokens[i].kind else { continue }
-        if brk_is_delim_open(p) is Option.Some(c) {
-            stack.push(c)
-        } else if brk_is_delim_close(p) {
-            let top = stack.pop() ?? return false
-            if !top.eq(p) { return false }
-            if stack.len() == 0u64 { return true }
-        }
-    }
-    false
-}
-
 /// Total `count('{') - count('}')` across `tokens`.
-priv fn brk_net_brace_deficit(tokens: [LexToken]) -> i64 {
-    let delta: i64 = 0i64
+priv fn net_brace_deficit(tokens: [LexToken]) -> i64 {
+    let delta = 0i64
     for t in tokens {
         match t.kind {
-            Tok.Punct { p: Punct.LBrace } => { delta = delta + 1i64 }
-            Tok.Punct { p: Punct.RBrace } => { delta = delta - 1i64 }
+            .Punct { p: .LBrace } => { delta = delta + 1i64 }
+            .Punct { p: .RBrace } => { delta = delta - 1i64 }
             _ => ()
         }
     }
     delta
 }
 
-/// Whether scanning forward from `start` sees a line-leading `}` (at column `<= indent`) that
-/// closes the current brace depth `1` before any line-leading item starter at column `<= indent`
-/// or another opening `{` at column `<= indent`. Used to avoid blaming a locally balanced block
-/// (e.g. `struct A {\n    struct: u64\n}`) when an unrelated item later in the file is unclosed.
-priv fn brk_brace_closes_locally(src: str, tokens: [LexToken], start: u64, indent: u32) -> bool {
-    let depth: i64 = 1i64
-    let cur = BrkLineCursor {}
-    if start < tokens.len() {
-        cur.byte_pos = tokens[start].span.lo.to_u64()
-        let ls = cur.byte_pos
-        while ls > 0u64 && src.byte(ls - 1u64) != '\n' { ls = ls - 1u64 }
-        cur.line_start = ls
-    }
-    let i = start
-    while i < tokens.len() {
+/// Whether scanning forward from `start` sees a line-leading `}` at column `== indent` (or a
+/// same-line `}`) that closes brace depth `1` before any line-leading item starter or opening `{`
+/// at column `<= indent`. Requiring exact `ind == indent` prevents an outer closing `}` (e.g.
+/// enclosing `impl`/`trait`/`match`) from swallowing a missing inner `}`, while keeping a locally
+/// balanced block's own error when an unrelated item later in the file is unclosed.
+priv fn brace_closes_locally(src: str, tokens: [LexToken], start: u64, indent: u64) -> bool {
+    let depth = 1i64
+    let cur = if start < tokens.len() { LineCursor.at_offset(src, tokens[start].span.lo) } else { LineCursor {} }
+    for i in start..tokens.len() {
         let t = tokens[i]
         match t.kind {
-            Tok.Punct { p: Punct.LBrace } => {
+            .Punct { p: .LBrace } => {
                 if t.newline {
-                    let (_, ind) = brk_advance_to(src, mut cur, t.span.lo)
+                    let (_, ind) = cur.advance_to(src, t.span.lo)
                     if depth == 1i64 && ind <= indent { return false }
                 }
                 depth = depth + 1i64
             }
-            Tok.Punct { p: Punct.RBrace } => {
+            .Punct { p: .RBrace } => {
                 depth = depth - 1i64
                 if depth == 0i64 {
                     if !t.newline { return true }
-                    let (_, ind) = brk_advance_to(src, mut cur, t.span.lo)
-                    return ind <= indent
+                    let (_, ind) = cur.advance_to(src, t.span.lo)
+                    return ind == indent
                 }
             }
-            _ => if t.newline && depth == 1i64 && i > start && brk_is_item_start(t) {
-                let (_, ind) = brk_advance_to(src, mut cur, t.span.lo)
+            _ => if t.newline && depth == 1i64 && i > start && is_item_start(tokens, i) {
+                let (_, ind) = cur.advance_to(src, t.span.lo)
                 if ind <= indent { return false }
             }
         }
-        i = i + 1u64
     }
     false
 }
 
-/// Picks the most likely unclosed `{` from `stack` when `err_tok` is a newline-leading item
-/// starter at `err_indent`. Requires `entry.indent >= err_indent` and a positive file-wide brace
-/// deficit, and skips a `{` that still closes cleanly at matching indentation before the next
-/// peer-indented item (so an unrelated unclosed `{` later in the file never hides a genuine typo
-/// such as `struct: u64` inside a balanced struct).
-priv fn brk_pick_unclosed_brace(src: str, tokens: [LexToken], stack: [BrkEntry], err_idx: u64, err_indent: u32) -> Option<BrkEntry> {
-    if brk_net_brace_deficit(tokens) <= 0i64 { return Option.None }
+/// Picks the innermost unclosed `{` from `stack` when the parser stopped on a later line
+/// (`err_line > entry.line`) with `entry.indent >= err_indent` and a positive file-wide brace
+/// deficit. Stops and returns `.None` if that `{` closes locally at exact matching indentation
+/// before the next peer-or-outer item (so an unrelated unclosed `{` later in the file never hides a
+/// genuine typo such as `struct: u64` inside a balanced struct).
+priv fn pick_unclosed_brace(src: str, tokens: [LexToken], stack: [OpenDelim], err_idx: u64, err_line: u64, err_indent: u64) -> Option<OpenDelim> {
+    if net_brace_deficit(tokens) <= 0i64 { return .None }
     let k = stack.len()
     while k > 0u64 {
         k = k - 1u64
         let entry = stack[k]
-        if entry.close is Punct.RBrace && entry.indent >= err_indent {
-            if !brk_brace_closes_locally(src, tokens, err_idx, entry.indent) {
-                return Option.Some(entry)
+        if entry.close is .RBrace && err_line > entry.line && entry.indent >= err_indent {
+            if !brace_closes_locally(src, tokens, err_idx, entry.indent) {
+                return .Some(entry)
             }
-            return Option.None
+            return .None
         }
     }
-    Option.None
+    .None
 }
