@@ -265,20 +265,22 @@ priv fn fb_diag_realm(bo: ParBindOut, fi: u64, parsed: Option<blood.Surface>, fa
 }
 
 /// Words already present in a `did you mean` hint shaped like `sample` (built by calling
-/// `near_bound_message` or `unknown_layer_message` with `"x"`), or `None` when `text` differs so
-/// enrichment never rewrites an unrelated second argument.
+/// `near_bound_message` or `unknown_layer_message` with `"x"`, so `sample` ends in `"x?"`), or
+/// `None` when `text` differs so enrichment never rewrites an unrelated second argument.
 priv fn fb_split_near_hint(text: str, sample: str) -> Option<Vec<str>> {
-    if sample.len() < 3 || !sample.ends_with("x?") { return .None }
     let base = sample[0..sample.len() - 2]
-    if text.len() <= base.len() + 1 || !text.starts_with(base) || !text.ends_with("?") {
+    if text.len() < base.len() + 1 || !text.starts_with(base) || !text.ends_with("?") {
         return .None
     }
-    let mid = text[base.len()..text.len() - 1].clone()
+    let mid = text[base.len()..text.len() - 1]
     let words: Vec<str> = []
-    for part in mid.split(" or ") {
-        if part.len() != 0 { words.push(part.clone()) }
+    if mid.len() != 0 {
+        // hand: clone until std.text.split accepts a sub-slice without view_escapes
+        let owned = mid.clone()
+        for part in std.text.split(owned, " or ") {
+            if part.len() != 0 { words.push(part.clone()) }
+        }
     }
-    if words.len() == 0 { return .None }
     .Some(words)
 }
 
@@ -388,20 +390,41 @@ priv fn fb_priv_gate_entry(po: PrivOwner, is_own: bool, path: str, ns: str, shor
 /// same-package siblings in the failing item's lexical namespace `lex`) whenever a test was dropped
 /// from pass-1 hints, so an exact or alphabetically earlier test leaf cannot displace a valid
 /// private suggestion.
-priv fn fb_offer_visible_privates(mut acc: blood.resolve.NearBound, ix: NameIndex, path: str, trust: Option<blood.PackageTrust>, lex: Option<str>, own_privs: [str]) {
+/// True when `owner` is `None` or `display` has `owner` as its exact dotted owner prefix.
+priv fn fb_matches_owner(owner: Option<str>, display: str) -> bool {
+    let .Some(prefix) = owner else { return true }
+    display.len() > prefix.len()
+        && display.starts_with(prefix)
+        && ing_last_dot(display) == prefix.len()
+}
+
+priv fn fb_offer_visible_privates(
+    mut acc: blood.resolve.NearBound,
+    ix: NameIndex,
+    path: str,
+    trust: Option<blood.PackageTrust>,
+    lex: Option<str>,
+    own_privs: [str],
+    owner: Option<str>,
+) {
     if path != "" {
         if ix.by_file.get_view(path) is .Some(file_keys) {
             for k in file_keys.view_of() {
                 if k is BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } && unit_path == path && ing_last_dot(name) == name.len && !name.contains(" ") {
                     if ix.entries.get_view(k) is .Some(entry) && !ix.test_lineages.contains(entry.lineage) {
-                        blood.resolve.near_bound_offer(mut acc, blood.declared_join(ns, name))
+                        let cand = blood.declared_join(ns, name)
+                        if fb_matches_owner(owner, cand) {
+                            blood.resolve.near_bound_offer(mut acc, cand)
+                        }
                     }
                 }
             }
         }
     } else {
         for sp in own_privs {
-            blood.resolve.near_bound_offer(mut acc, sp)
+            if fb_matches_owner(owner, sp) {
+                blood.resolve.near_bound_offer(mut acc, sp)
+            }
         }
     }
     if ix.privs.len() > 0 {
@@ -419,7 +442,10 @@ priv fn fb_offer_visible_privates(mut acc: blood.resolve.NearBound, ix: NameInde
                 continue
             }
             if fb_priv_gate_entry(po, is_own, path, pk.ns, pk.short, trust) {
-                blood.resolve.near_bound_offer(mut acc, blood.declared_join(pk.ns, pk.short))
+                let cand = blood.declared_join(pk.ns, pk.short)
+                if fb_matches_owner(owner, cand) {
+                    blood.resolve.near_bound_offer(mut acc, cand)
+                }
             }
         }
     }
@@ -508,6 +534,11 @@ priv fn fb_priv_visibility_msg(qualified: str, owner_file: str, short_use: str, 
     }
 }
 
+/// Whether `fb_qualified_priv_msg` may report a private enclosing prefix (ordinary unresolved
+/// paths) or only the full target (unknown-layer diagnostics whose owner already resolved).
+@derive(Copy)
+priv enum PrivMatch { AnyPrefix, FullTarget }
+
 /// Explain when an unresolved qualified path (or a prefix such as a `priv enum` before a variant)
 /// names a same-package `priv` item declared in another file, instead of reporting it as simply
 /// unbound or offering an unrelated `did you mean` suggestion.
@@ -519,6 +550,7 @@ priv fn fb_qualified_priv_msg(
     lex: Option<str>,
     own_privs: [str],
     missed: str,
+    scope: PrivMatch,
 ) -> Option<str> {
     let Option.Some(item_ns) = lex else { return Option.None }
     if ing_last_dot(missed) == missed.len { return Option.None }
@@ -548,11 +580,16 @@ priv fn fb_qualified_priv_msg(
                         }
                     }
                 }
+                if scope is .FullTarget && end < missed.len() {
+                    end = dot
+                    continue
+                }
                 let can_use_short = !owner.file_only && item_ns == ns
                 let short_use = if can_use_short { missed[ns.len + 1u64..missed.len] } else { "" }
                 return Option.Some(fb_priv_visibility_msg(cand, owner.file, short_use, can_use_short, owner.file_only))
             }
         }
+        if scope is .FullTarget && ix.frozen.keys.slots.len() == 0 { break }
         end = dot
     }
     Option.None
@@ -599,6 +636,8 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                     if text == note {
                         has_dollar_note = true
                     } else {
+                        // Strip any trailing bare-dollar note before matching (defensive for
+                        // unknown-layer hints, which the resolver only emits on `provide` paths).
                         let hint = if text.ends_with(note_suffix) {
                             has_dollar_note = true
                             text[0..text.len() - note_suffix.len()].clone()
@@ -623,7 +662,11 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                 }
                 let (lex, bind_ns) = fb_diag_realm(bound[i], fi, parsed, bound[i].faults[fi].span, bound[i].faults[fi].diags[di].site)
                 if has_privs {
-                    if fb_qualified_priv_msg(ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), missed) is Option.Some(priv_msg) {
+                    let priv_scope: PrivMatch = if missing_layer { .FullTarget } else { .AnyPrefix }
+                    if fb_qualified_priv_msg(
+                        ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), missed,
+                        priv_scope,
+                    ) is .Some(priv_msg) {
                         let msg = if has_dollar_note { "${priv_msg}; ${note}" } else { priv_msg }
                         if alen == 1 {
                             bound[i].faults[fi].diags[di].args.push(blood.DiagArg.Word { text: msg })
@@ -636,25 +679,51 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                 let is_user = trust is Option.Some(blood.PackageTrust.User)
                 let realm_ns = if is_user { "" } else { match lex { Option.Some(v) => v.clone(), Option.None => "" } }
                 let realm_bind = if is_user { "" } else { bind_ns }
-                let acc = blood.resolve.near_bound_new(missed, path, realm_ns, trust, realm_bind)
+                let kept: Vec<str> = []
                 let dropped_existing = false
-                for w in existing {
-                    if has_tests && fb_display_is_test(ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), w) {
+                for w in move existing {
+                    if has_tests && fb_display_is_test(
+                        ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), w,
+                    ) {
                         dropped_existing = true
                         continue
                     }
-                    blood.resolve.near_bound_offer_display(mut acc, w)
+                    kept.push(move w)
                 }
-                if has_tests && dropped_existing {
-                    fb_offer_visible_privates(mut acc, ix, path, trust, lex, snippet_privs.view_of())
-                }
+                let owner_dot = if missing_layer { ing_last_dot(missed) } else { missed.len() }
+                let has_owner = owner_dot > 0 && owner_dot < missed.len()
+                let passes: u64 = if has_owner { 2 } else { 1 }
                 let keys = pub_by_name.keys_view()
                 let vals = pub_by_name.values_view()
-                for ki in 0..keys.len {
-                    if has_tests && ix.test_lineages.contains(vals[ki]) { continue }
-                    blood.resolve.near_bound_offer(mut acc, keys[ki])
+                let near = ""
+                for pass in 0..passes {
+                    let owner: Option<str> = if has_owner && pass == 0 {
+                        .Some(missed[0..owner_dot].clone())
+                    } else {
+                        .None
+                    }
+                    let acc = blood.resolve.near_bound_new(
+                        missed, path, realm_ns, trust, realm_bind,
+                    )
+                    for w in kept {
+                        if fb_matches_owner(owner, w) {
+                            blood.resolve.near_bound_offer_display(mut acc, w)
+                        }
+                    }
+                    if has_tests && dropped_existing {
+                        fb_offer_visible_privates(
+                            mut acc, ix, path, trust, lex, snippet_privs.view_of(), owner,
+                        )
+                    }
+                    for ki in 0..keys.len() {
+                        if has_tests && ix.test_lineages.contains(vals[ki]) { continue }
+                        if fb_matches_owner(owner, keys[ki]) {
+                            blood.resolve.near_bound_offer(mut acc, keys[ki])
+                        }
+                    }
+                    near = blood.resolve.near_bound_finish(move acc)
+                    if near != "" { break }
                 }
-                let near = blood.resolve.near_bound_finish(acc)
                 if near == "" && !(dropped_existing && missing_layer) {
                     if dropped_existing {
                         if has_dollar_note {
