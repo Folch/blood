@@ -562,7 +562,7 @@ fn k2_prepare_choice_cohort(
             if exec is .Binary(bin_path, v) { .Some((bin_path.clone(), v, t.clone())) } else { .None }
         } else { .None }
     let obs = k2_observe(mut disk, env.owner, env.pin, mut h, env.cold, mut native_memo, env.path, move exec, move t, cut, mut prof, mut phase)?
-    if move cohort_shrink is .Some((bin_path, v, snap_t)) && (obs.stop is .Failed | .Crash) && obs.reduced == "" {
+    if move cohort_shrink is .Some((bin_path, v, snap_t)) && obs.stop is .Failed && obs.reduced == "" {
         if (try cs.closed_cohort_member(env.prod, env.hit.id)).ok() is .Some(prog) {
             blood.runner.shrink_native_prop_failure(prog, snap_t, h.policy, v, bin_path, mut obs)
         }

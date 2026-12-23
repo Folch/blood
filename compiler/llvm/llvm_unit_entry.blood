@@ -797,21 +797,12 @@ priv fn push_entry_prop_parse(mut out: str, nparams: u64, pal: u64) {
     out.push("  store i1 true, ptr %is_prop, align 1\n  br label %args_parse_$nparams\n")
 }
 
-/// Strong override of the runtime prelude's weak `@__blood_prop_trap_flush` hook. When armed for
-/// a single native strict-replay trial (`PROP_TAPE_MODE_REPLAY`), a terminating trap (`assert`,
-/// bounds, overflow, etc.) closes the active tape and publishes `Active | PROP_SLOT_FLAG_EXACT`
-/// on exact consumption or `Drift` otherwise before `_exit(101)`.
-priv fn push_prop_trap_flush_def(mut out: str, prt: EntryPropRt) {
-    out.push("@__bp_armed = internal global i8 0, align 1\n@__bp_slot = internal global i64 0, align 8\n@__bp_tape = internal global i64 0, align 8\n@__bp_nonce = internal global i64 0, align 8\n@__bp_trial = internal global i64 0, align 8\n@__bp_seed = internal global i64 0, align 8\n@__bp_acc = internal global i64 0, align 8\n@__bp_rej = internal global i64 0, align 8\ndefine hidden void @${RT_HOOK_PROP_TRAP_FLUSH}() cold noinline #0 {\nentry:\n  %was = atomicrmw xchg ptr @__bp_armed, i8 0 acq_rel\n  %ok = icmp ne i8 %was, 0\n  br i1 %ok, label %do_flush, label %done\ndo_flush:\n  %h = load i64, ptr @__bp_slot, align 8\n  %t = load i64, ptr @__bp_tape, align 8\n  %nonce = load i64, ptr @__bp_nonce, align 8\n  %trial = load i64, ptr @__bp_trial, align 8\n  %seed = load i64, ptr @__bp_seed, align 8\n  %acc = load i64, ptr @__bp_acc, align 8\n  %rej = load i64, ptr @__bp_rej, align 8\n  %fl = call fastcc i8 ${prt.tape_close.raw}(i64 %t)\n  %dr = and i8 %fl, ${std.rt.PROP_TAPE_CLOSE_DRIFTED}\n  %is_dr = icmp ne i8 %dr, 0\n  %kind = select i1 %is_dr, i8 ${std.tape.PROP_SLOT_KIND_DRIFT}, i8 ${std.tape.PROP_SLOT_KIND_ACTIVE}\n  %sflags = select i1 %is_dr, i8 0, i8 ${std.tape.PROP_SLOT_FLAG_EXACT}\n  %w = call fastcc i8 ${prt.slot_write.raw}(i64 %h, i8 %kind, i8 %sflags, i64 %nonce, i64 %trial, i64 %seed, i64 %acc, i64 %rej)\n  br label %done\ndone:\n  ret void\n}\n\n")
-}
-
 /// The property-test loop blocks emitted after the `-b` loop: open the progress slot, run up to
 /// `max_attempts` trials (stopping at `target_accepted`), write `Done`, and close the slot. A dispatch
 /// call passes `nparams` case words (`1 + entry_batch_words(tests)`): `%pd`, `%p_cseed`, zero-padded
 /// extra word slots (`i64 0`, empty when the batch has no extra word widths, i.e. `entry_batch_words(tests) == 1` (`nparams == 2`)),
 /// then the tape pointer, matching `-r` for mixed batches.
-priv fn push_entry_prop_loop(mut out: str, dispatch_sym: UnitSym, prt: EntryPropRt, res: str, arena: EntryArena, arena_sym: Option<UnitSym>, nparams: u64, pal: u64, target: LlvmTarget) {
-    let trap_flush = !target_is_wasm(target)
+priv fn push_entry_prop_loop(mut out: str, dispatch_sym: UnitSym, prt: EntryPropRt, res: str, arena: EntryArena, arena_sym: Option<UnitSym>, nparams: u64, pal: u64) {
     out.push("prop_init:\n  store i8 0, ptr $res, align 1\n  %pslot_p = getelementptr inbounds ptr, ptr %argv, i64 9\n  %pslot_s = load ptr, ptr %pslot_p, align $pal\n  %pslot_u = ptrtoint ptr %pslot_s to i64\n  %pslot_h = call fastcc i64 ${prt.slot_open.raw}(i64 %pslot_u)\n  %pslot_ok = icmp ne i64 %pslot_h, 0\n  br i1 %pslot_ok, label %prop_mode_load, label %prop_io_err\nprop_mode_load:\n  %pmode = load i64, ptr %p_mode, align 8\n  %pmode_replay = icmp eq i64 %pmode, ${std.rt.PROP_TAPE_MODE_REPLAY}\n  br i1 %pmode_replay, label %prop_tok_load, label %prop_tok_done\nprop_tok_load:\n  %ptok_p = getelementptr inbounds ptr, ptr %argv, i64 10\n  %ptok_s = load ptr, ptr %ptok_p, align $pal\n  %ptok_t = ptrtoint ptr %ptok_s to i64\n  br label %prop_tok_done\nprop_tok_done:\n  %ptok_u = phi i64 [ %ptok_t, %prop_tok_load ], [ 0, %prop_mode_load ]\n  %pd = load i64, ptr %cli_slot_0, align 8\n  %pseed = load i64, ptr %p_seed, align 8\n  %ptgt = load i64, ptr %p_target, align 8\n  %pmax = load i64, ptr %p_max, align 8\n  %pzp = load i64, ptr %p_zp, align 8\n  %pnonce = load i64, ptr %p_nonce, align 8\n")
     if arena is EntryArena.Used {
         out.push("  %pwm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %p_wm0 = load i64, ptr %pwm_p, align 8\n")
@@ -820,13 +811,7 @@ priv fn push_entry_prop_loop(mut out: str, dispatch_sym: UnitSym, prt: EntryProp
     let dparts: Vec<str> = ["i64 %pd", "i64 %p_cseed"]
     for _i in 2..nparams { dparts.push("i64 0") }
     dparts.push("i64 %ptape")
-    let call_ir: str = "  %pret = call fastcc i8 ${dispatch_sym.raw}(${c_join(dparts)})\n"
-    if trap_flush {
-        out.push("  br i1 %pmode_replay, label %prop_arm, label %prop_do_call\nprop_arm:\n  store i64 %pslot_h, ptr @__bp_slot, align 8\n  store i64 %ptape, ptr @__bp_tape, align 8\n  store i64 %pnonce, ptr @__bp_nonce, align 8\n  store i64 %pi, ptr @__bp_trial, align 8\n  store i64 %p_cseed, ptr @__bp_seed, align 8\n  store i64 %pacc, ptr @__bp_acc, align 8\n  store i64 %prej, ptr @__bp_rej, align 8\n  store atomic i8 1, ptr @__bp_armed release, align 1\n  br label %prop_do_call\nprop_do_call:\n${call_ir}  br i1 %pmode_replay, label %prop_disarm, label %prop_close_tape\nprop_disarm:\n  %bp_was = atomicrmw xchg ptr @__bp_armed, i8 0 acq_rel\n  %bp_mine = icmp ne i8 %bp_was, 0\n  br i1 %bp_mine, label %prop_close_tape, label %prop_close_err\nprop_close_tape:\n")
-    } else {
-        out.push(call_ir)
-    }
-    out.push("  %ptflags = call fastcc i8 ${prt.tape_close.raw}(i64 %ptape)\n  %pdrift_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_DRIFTED}\n  %pdrift_nz = icmp ne i8 %pdrift_b, 0\n  br i1 %pdrift_nz, label %prop_drift, label %prop_chk_ret\nprop_chk_ret:\n  %pret_nz = icmp ne i8 %pret, 0\n  br i1 %pret_nz, label %prop_test_fail, label %prop_post\nprop_post:\n  %prej_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_REJECTED}\n  %prej_b_nz = icmp ne i8 %prej_b, 0\n  %pacc_inc = add i64 %pacc, 1\n  %prej_inc = add i64 %prej, 1\n  %pacc_next = select i1 %prej_b_nz, i64 %pacc, i64 %pacc_inc\n  %prej_next = select i1 %prej_b_nz, i64 %prej_inc, i64 %prej\n")
+    out.push("  %pret = call fastcc i8 ${dispatch_sym.raw}(${c_join(dparts)})\n  %ptflags = call fastcc i8 ${prt.tape_close.raw}(i64 %ptape)\n  %pdrift_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_DRIFTED}\n  %pdrift_nz = icmp ne i8 %pdrift_b, 0\n  br i1 %pdrift_nz, label %prop_drift, label %prop_chk_ret\nprop_chk_ret:\n  %pret_nz = icmp ne i8 %pret, 0\n  br i1 %pret_nz, label %prop_test_fail, label %prop_post\nprop_post:\n  %prej_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_REJECTED}\n  %prej_b_nz = icmp ne i8 %prej_b, 0\n  %pacc_inc = add i64 %pacc, 1\n  %prej_inc = add i64 %prej, 1\n  %pacc_next = select i1 %prej_b_nz, i64 %pacc, i64 %pacc_inc\n  %prej_next = select i1 %prej_b_nz, i64 %prej_inc, i64 %prej\n")
     push_entry_arena_reset(mut out, EntryArenaResetSpec { pfx: "pr", wm_reg: "%p_wm0", latch_lbl: "prop_latch" }, arena, arena_sym, pal)
     out.push("prop_latch:\n  %pi_next = add i64 %pi, 1\n  br label %prop_hdr\nprop_finish:\n  %pw2 = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.tape.PROP_SLOT_KIND_DONE}, i8 0, i64 %pnonce, i64 %pi, i64 %pseed, i64 %pacc, i64 %prej)\n  %pw2_ok = icmp eq i8 %pw2, 0\n  br i1 %pw2_ok, label %prop_ok, label %prop_finish_err\nprop_ok:\n  store i8 0, ptr $res, align 1\n  br label %prop_close_done\nprop_finish_err:\n  %pw3 = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.tape.PROP_SLOT_KIND_ERROR}, i8 0, i64 %pnonce, i64 %pi, i64 %pseed, i64 %pacc, i64 %prej)\n  %pw3_ok = icmp eq i8 %pw3, 0\n  %pw3_rc = select i1 %pw3_ok, i8 2, i8 ${std.tape.PROP_SLOT_ERR_EXIT}\n  store i8 %pw3_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_test_fail:\n  br i1 %pmode_replay, label %prop_fail_exact, label %prop_fail_store\nprop_fail_exact:\n  %pfe = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.tape.PROP_SLOT_KIND_ACTIVE}, i8 ${std.tape.PROP_SLOT_FLAG_EXACT}, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pfe_ok = icmp eq i8 %pfe, 0\n  %pfe_rc = select i1 %pfe_ok, i8 %pret, i8 ${std.tape.PROP_SLOT_ERR_EXIT}\n  store i8 %pfe_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_fail_store:\n  store i8 %pret, ptr $res, align 1\n  br label %prop_close_done\nprop_drift:\n  %pdw = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.tape.PROP_SLOT_KIND_DRIFT}, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pdw_ok = icmp eq i8 %pdw, 0\n  %pdw_rc = select i1 %pdw_ok, i8 2, i8 ${std.tape.PROP_SLOT_ERR_EXIT}\n  store i8 %pdw_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_close_err:\n  %pcew = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.tape.PROP_SLOT_KIND_ERROR}, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pcew_ok = icmp eq i8 %pcew, 0\n  %pcew_rc = select i1 %pcew_ok, i8 2, i8 ${std.tape.PROP_SLOT_ERR_EXIT}\n  store i8 %pcew_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_close_done:\n  %pc_r = call fastcc i8 ${prt.slot_close.raw}(i64 %pslot_h)\n  br label %tb_done\nprop_io_err:\n  store i8 2, ptr $res, align 1\n  br label %tb_done\n")
 }
@@ -1013,7 +998,7 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
             push_entry_arena_reset(mut out, EntryArenaResetSpec { pfx: "b", wm_reg: "%b_wm0", latch_lbl: "b_latch" }, spec.arena, spec.arena_sym, pal)
             out.push("b_latch:\n  %bi_next = add i64 %bi, 1\n  br label %b_hdr\n")
             if spec.prop_rt is Option.Some(prt) {
-                push_entry_prop_loop(mut out, dispatch_sym, prt, res, spec.arena, spec.arena_sym, nparams, pal, target)
+                push_entry_prop_loop(mut out, dispatch_sym, prt, res, spec.arena, spec.arena_sym, nparams, pal)
             }
             out.push("tb_done:\n  %tb_r = load i8, ptr $res, align 1\n  %tb_rc = zext i8 %tb_r to i32\n  %tb_ok = icmp eq i8 %tb_r, 0\n  br i1 %tb_ok, label %tb_print, label %tb_exit\ntb_print:\n")
             out.push("  %pu_0 = call i32 (ptr, ...) @printf(ptr nonnull @.str_unit)\n  %nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n  br label %tb_exit\ntb_exit:\n")
@@ -1108,9 +1093,6 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     push_sorted_defs(mut out, traps.sites)
     push_sorted_defs(mut out, traps.allocs)
     out.push("\n")
-    if !target_is_wasm(target) {
-        if spec.prop_rt is .Some(prt) { push_prop_trap_flush_def(mut out, prt) }
-    }
     out.push(body)
     out.push(main_ir)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))

@@ -425,9 +425,9 @@ test "changing a callee signature changes its callers unit" {
 }
 
 /// Every definition, hidden global and type the shared runtime unit carries answers to one row
-/// of the hidden runtime table, except three weak no-ops a strong definition replaces at link, so
-/// the table has no row for any of them: the trap handlers' `blood_restore_abnormal_exit` (`pkg/term/exit.c`),
-/// `__b2_stage_ids_ptr` (the stage-id image a self-build links in) and `__blood_prop_trap_flush` (the `TestBatch` strict-replay trap hook).
+/// of the hidden runtime table, except two weak no-ops a strong definition replaces at link, so
+/// the table has no row for either: the trap handlers' `blood_restore_abnormal_exit` (`pkg/term/exit.c`)
+/// and `__b2_stage_ids_ptr` (the stage-id image a self-build links in).
 test "typed runtime declarations preserve named types and aligns and cover every runtime export" {
     let rt = unit_rt_ir(test_rt_input())?
     let table = runtime_decls(RtMode.Program)
@@ -452,7 +452,7 @@ test "typed runtime declarations preserve named types and aligns and cover every
     let ty_count: u64 = 0
     for i in 0..rt_lines.len() {
         let l = rt_lines[i]
-        if l.starts_with("define ") && !l.starts_with("define private ") && !l.contains("@blood_restore_abnormal_exit") && !l.contains("@__b2_stage_ids_ptr") && !l.contains("@__blood_prop_trap_flush") { def_count = def_count + 1 }
+        if l.starts_with("define ") && !l.starts_with("define private ") && !l.contains("@blood_restore_abnormal_exit") && !l.contains("@__b2_stage_ids_ptr") { def_count = def_count + 1 }
         // The root, TLS and thread-id singletons each unit declares itself, at its mode (`rt_cell_global`).
         else if l.starts_with("@__blood_rt_root ") || l.starts_with("@__blood_rt_tls ") || l.starts_with("@__blood_tls_tid ") { continue }
         else if l.starts_with("@") && l.contains(" = hidden ") { glob_count = glob_count + 1 }

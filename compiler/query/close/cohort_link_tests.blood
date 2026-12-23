@@ -987,15 +987,15 @@ priv fn clt_verify_rejects(links: Map<blood_core.Product, LinkInputs>, indexes: 
 }
 
 test "cohort link: resolve_prop_runtime returns sorted missing helpers only under trusted std" {
-    let (untrusted_tape, _) = clt_prop_tape(blood.PackageTrust.User, .None)
+    let (untrusted_tape, _) = clt_prop_tape(.User, .None)
     let untrusted = resolve_prop_runtime(mut untrusted_tape, CloseTarget { triple: "aarch64-apple-darwin" })?
     assert untrusted.len() == 0u64
 
-    let (missing_tape, _) = clt_prop_tape(blood.PackageTrust.Std, .Some(2u64))
+    let (missing_tape, _) = clt_prop_tape(.Std, .Some(2u64))
     let missing = resolve_prop_runtime(mut missing_tape, CloseTarget { triple: "aarch64-apple-darwin" })?
     assert missing.len() == 0u64
 
-    let (full_tape, ids) = clt_prop_tape(blood.PackageTrust.Std, .None)
+    let (full_tape, ids) = clt_prop_tape(.Std, .None)
     let target = CloseTarget { triple: "aarch64-apple-darwin", runtime: [clt_prop_root(3u64, ids[3])] }
     let got = resolve_prop_runtime(mut full_tape, target)?
     let want_idx: [u64; 4] = [4u64, 2u64, 1u64, 0u64]

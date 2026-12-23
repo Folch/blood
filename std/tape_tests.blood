@@ -704,7 +704,7 @@ test "prop_slot_decode rejects wrong lengths, magic, version, reserved, flags, k
     assert magic_bad
 
     let bad_ver: [u8; 64] = raw
-    bad_ver[12u64] = 2u8
+    bad_ver[12u64] = 1u8
     prop_slot_resign(mut bad_ver)
     let ver_bad: bool = try { let _ = std.tape.prop_slot_decode(bad_ver)?; false } catch { std.Malformed { at } => at == 12u64 }
     assert ver_bad
@@ -884,7 +884,7 @@ test "prop_tape_open builds fresh, zero-probe and strict replay tapes and reject
     let trailing_bytes: Vec<u8> = prop_rt_test_cstr(trailing_tok)
     let trailing_slice: [u8] = trailing_bytes.view_of()
     let p_trailing: u64 = std.rt.prop_tape_open(7u64, std.rt.PROP_TAPE_MODE_REPLAY, prop_rt_test_u8_ptr(trailing_slice))
-    assert trailing_bytes.len() == trailing_slice.len
+    assert trailing_bytes.len() == trailing_slice.len()
     assert p_trailing != 0u64
     assert std.rt.prop_tape_close(p_trailing) == std.rt.PROP_TAPE_CLOSE_DRIFTED
 
@@ -893,7 +893,7 @@ test "prop_tape_open builds fresh, zero-probe and strict replay tapes and reject
     let eof_bytes: Vec<u8> = prop_rt_test_cstr(eof_tok)
     let eof_slice: [u8] = eof_bytes.view_of()
     let p_eof: u64 = std.rt.prop_tape_open(7u64, std.rt.PROP_TAPE_MODE_REPLAY, prop_rt_test_u8_ptr(eof_slice))
-    assert eof_bytes.len() == eof_slice.len
+    assert eof_bytes.len() == eof_slice.len()
     assert p_eof != 0u64
     let t_eof: std.Tape = std.rt.cell_load_at<std.Tape>(p_eof)
     assert t_eof.pick(2u64) == 0u64
@@ -905,7 +905,7 @@ test "prop_tape_open builds fresh, zero-probe and strict replay tapes and reject
     let wide_bytes: Vec<u8> = prop_rt_test_cstr(wide_tok)
     let wide_slice: [u8] = wide_bytes.view_of()
     let p_wide: u64 = std.rt.prop_tape_open(7u64, std.rt.PROP_TAPE_MODE_REPLAY, prop_rt_test_u8_ptr(wide_slice))
-    assert wide_bytes.len() == wide_slice.len
+    assert wide_bytes.len() == wide_slice.len()
     assert p_wide != 0u64
     let t_wide: std.Tape = std.rt.cell_load_at<std.Tape>(p_wide)
     assert t_wide.pick(2u64) == 0u64
@@ -917,7 +917,7 @@ test "prop_tape_open builds fresh, zero-probe and strict replay tapes and reject
     let both_bytes: Vec<u8> = prop_rt_test_cstr(both_tok)
     let both_slice: [u8] = both_bytes.view_of()
     let p_both: u64 = std.rt.prop_tape_open(7u64, std.rt.PROP_TAPE_MODE_REPLAY, prop_rt_test_u8_ptr(both_slice))
-    assert both_bytes.len() == both_slice.len
+    assert both_bytes.len() == both_slice.len()
     assert p_both != 0u64
     let t_both: std.Tape = std.rt.cell_load_at<std.Tape>(p_both)
     t_both.rejected = true
@@ -1033,7 +1033,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
         b
     }
     let exact_raw: [u8] = exact_bytes.view_of()
-    assert exact_raw.len == std.tape.PROP_SLOT_BYTES
+    assert exact_raw.len() == std.tape.PROP_SLOT_BYTES
     let exact: std.tape.PropSlot = std.tape.prop_slot_decode(exact_raw)?
     assert exact_bytes.len() == std.tape.PROP_SLOT_BYTES
     assert exact.kind is .Active
@@ -1070,7 +1070,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
         b
     }
     let third_raw: [u8] = third_bytes.view_of()
-    assert third_raw.len == std.tape.PROP_SLOT_BYTES
+    assert third_raw.len() == std.tape.PROP_SLOT_BYTES
     let third: std.tape.PropSlot = std.tape.prop_slot_decode(third_raw)?
     assert third_bytes.len() == std.tape.PROP_SLOT_BYTES
     assert third.kind is .Drift
@@ -1087,7 +1087,7 @@ test "prop_slot_open write close round-trips active and done records at offset z
         b
     }
     let fourth_raw: [u8] = fourth_bytes.view_of()
-    assert fourth_raw.len == std.tape.PROP_SLOT_BYTES
+    assert fourth_raw.len() == std.tape.PROP_SLOT_BYTES
     let fourth: std.tape.PropSlot = std.tape.prop_slot_decode(fourth_raw)?
     assert fourth_bytes.len() == std.tape.PROP_SLOT_BYTES
     assert fourth.kind is .Error

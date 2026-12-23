@@ -128,7 +128,7 @@ fn k2_reach_key(owner: blood.store_v2.Session, prior: Option<blood.store_v2.Sess
     let coverage = blood.query.seal_coverage(rq)
     bind.Pack.pack(k2_reach_env_key_of(move rq), mut bytes.items)
     bind.Pack.pack(coverage, mut bytes.items)
-    blood_core.digest("b2.drive.reach.inputs.v2", bytes.view_of())
+    blood_core.digest("b2.drive.reach.inputs.v3", bytes.view_of())
 }
 
 fn k2_pack_enveloped<T: bind.Pack>(domain: str, value: T) -> Option<Vec<u8>> {

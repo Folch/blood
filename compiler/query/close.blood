@@ -2245,12 +2245,10 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
         for k in 0..g_lins.len() {
             if g_split_rt[k].len() == 0 { continue }
             let ids: Vec<blood_core.DefId> = []
-            for (ri, sid) in g_split_rt[k] {
+            for (_, sid) in g_split_rt[k] {
                 ids.push(sid)
             }
-            if ids.len() != 0 {
-                summary_add_concrete(mut g_sum, .Member { def: g_lins[k] }, ids)
-            }
+            summary_add_concrete(mut g_sum, .Member { def: g_lins[k] }, ids)
         }
         let seeds: Vec<CloseNode> = [.Member { def: lin } for lin in g_lins]
         close_graph(seeds, g_sum)
@@ -2303,7 +2301,7 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
         } else {
             let k_nodes = if use_prop { all_rt_nodes.clone() } else { rt_nodes.clone() }
             k_nodes.reserve(g_split_rt[k].len())
-            for (ri, sid) in g_split_rt[k] {
+            for (_, sid) in g_split_rt[k] {
                 k_nodes.push(.Member { def: as_lineage(sid) })
             }
             let k_reach2 = close_reach(k_nodes, summaries)

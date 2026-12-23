@@ -95,7 +95,7 @@ priv fn prop_shrink_budget(t: SelectedTest, p: TestPolicy) -> u64 {
     if t.prop is .Some(_) { p.prop_shrink_probes ?? p.shrink_probes } else { p.shrink_probes }
 }
 
-/// Whether a failed native taped test `t` is eligible for single-trial VM shrinking + native confirm.
+/// Whether a failed native taped test `t` is eligible for single-trial VM replay and native confirmation.
 pub fn may_shrink_native_prop(t: SelectedTest, p: TestPolicy) -> bool {
     t.prop is .Some(_) && t.abi.has_tape && !t.abi.vm_only() && t.abi.runs_in_vm() && !t.process &&
         !(p.source is .Replay(_)) && !(p.source is .Search(_)) && !p.trace && prop_shrink_budget(t, p) > 0u64
@@ -809,7 +809,7 @@ priv fn finish_native_prop_fail(
     sanitizer: compiler.Sanitizer,
 ) {
     out.failure_sig = if out.stop is .Failed { native_prop_failure_sig(stderr, out.detail) } else { .None }
-    out.failure_tag = if out.stop is .Failed | .Crash { extract_fail_tag(stderr) } else { .None }
+    out.failure_tag = if out.stop is .Failed { extract_fail_tag(stderr) } else { .None }
     if fail_zp {
         out.zero_probe = true
         out.seed = .None
@@ -1658,23 +1658,13 @@ priv fn native_prop_failure_sig(stderr: str, fallback: str) -> NativeFailureSig 
     .Header(line.clone())
 }
 
-priv fn native_prop_outcome_matches(want_stop: TestStop, want_detail: str, want_sig: NativeFailureSig, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
-    if want_stop is .Failed {
-        let .Fail { message, exit_code, .. } = res else { return false }
-        let got_tag = extract_fail_tag(stderr)
-        if want_tag is .Some(wt) { return got_tag == .Some(wt) }
-        if got_tag is .Some(_) { return false }
-        let got_detail = if message == "" { "exit $exit_code" } else { message }
-        return native_prop_failure_sig(stderr, got_detail) == want_sig
-    }
-    if want_stop is .Crash {
-        let .Crash { signal, .. } = res else { return false }
-        if !want_detail.starts_with("signal $signal:") { return false }
-        let got_tag = extract_fail_tag(stderr)
-        if want_tag is .Some(wt) { return got_tag == .Some(wt) }
-        return got_tag is .None
-    }
-    false
+priv fn native_prop_outcome_matches(want_sig: NativeFailureSig, want_tag: Option<u64>, res: blood.drive_core.TestOutcome, stderr: str) -> bool {
+    let .Fail { message, exit_code, .. } = res else { return false }
+    let got_tag = extract_fail_tag(stderr)
+    if want_tag is .Some(wt) { return got_tag == .Some(wt) }
+    if got_tag is .Some(_) { return false }
+    let got_detail = if message == "" { "exit $exit_code" } else { message }
+    native_prop_failure_sig(stderr, got_detail) == want_sig
 }
 
 priv fn confirm_native_prop_token(
@@ -1682,8 +1672,6 @@ priv fn confirm_native_prop_token(
     dispatch: u32,
     seed: u64,
     tok: str,
-    want_stop: TestStop,
-    want_detail: str,
     want_sig: NativeFailureSig,
     want_tag: Option<u64>,
     tier: blood.query.TestTier,
@@ -1706,13 +1694,16 @@ priv fn confirm_native_prop_token(
     if !(s.kind is .Active) || s.trial != 0u64 || !s.replay_exact { return false }
     let res = c3_exit_outcome(row, "${row.stdout}${row.stderr}", row.elapsed_ms, limit_ms)
     if is_prop_slot_err(res) { return false }
-    native_prop_outcome_matches(want_stop, want_detail, want_sig, want_tag, res, row.stderr)
+    native_prop_outcome_matches(want_sig, want_tag, res, row.stderr)
 }
 
-/// Shrink a failed native taped test's original witness on the VM, then confirm the
-/// reduced (or original) replay witness against the native binary before advertising it.
+/// Replay a failed native taped test once on the VM to extract its original draw tape, then
+/// confirm that strict-replay witness against the native binary before advertising it.
+/// Only `fails` returns (`.Errored` in the VM) currently reach `prop_fail_exact` and publish
+/// `replay_exact`; signal crashes and terminating traps fail closed without publishing a
+/// strict-replay witness, so they return early without spending unconfirmable shrink probes.
 pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTest, p: TestPolicy, validated: ValidatedNativeCase, bin: str, mut out: TestObservation) needs { std.os.Libc } {
-    if !may_shrink_native_prop(t, p) || !(out.stop is .Failed | .Crash) || out.stop_note is .AllRejected | .NonReproducing || out.reduced != "" ||
+    if !may_shrink_native_prop(t, p) || !(out.stop is .Failed) || out.stop_note is .AllRejected | .NonReproducing || out.reduced != "" || out.original != "" ||
         validated.test_def != t.cone.test_def || prog.const_trap is .Trapped { .. } || !matches_singleton_test(prog, t) {
         return
     }
@@ -1743,48 +1734,15 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
     let cap = blood.eval.TraceCapture { tape }
     let run = blood.eval.eval_test_case_sim_timed(vt.module, mut ix, 0, words.clone(), fail_seed, budget, vm_target_os(t.target), mut cap, t.limit_ms)
     let .Finished { verdict } = run else { return }
+    let .Errored { .. } = verdict else { return }
     if sim_drift(cap.tape) is .Some(_) { return }
     let draws = fuzz_used_draws(cap.tape, words.view_of())
-    let vm_obs = TestObservation { engine: .Vm, stop: .Failed, seed: .Some(fail_seed), ran: 1u64 }
-    let orig_trap: Option<u64> = .None
-    let orig_func: u32 = 0u32
-    let orig_site: Option<u32> = .None
-    let orig_tag: Option<u64> = .None
-    let orig_errored = false
-    match verdict {
-        .Fail { kind, func, site, detail, .. } if vm_trap_final(kind) => {
-            orig_trap = .Some(compiler.trap_code(kind))
-            orig_func = func
-            orig_site = site
-            orig_tag = extract_fail_tag(detail)
-            let spans: Vec<std.tape.Span> = if cap.tape is .Some(tp) { tp.spans.clone() } else { [] }
-            let limit = prop_shrink_budget(t, p)
-            let vm_t = SelectedTest { engine: .Vm, ..t.clone() }
-            let vm_p = TestPolicy {
-                engine: .Vm,
-                source: .Seeds(SimSpan { start: fail_seed, count: 1u64 }),
-                shrink_probes: limit,
-                prop_shrink_probes: .Some(limit),
-                trace: false,
-                ..p.clone()
-            }
-            shrink_failure(mut vm_obs, vm_t, vm_p, vt.module, mut ix, budget, draws.clone(), kind, .Some((func, site)), detail, move spans)
-        }
-        .Errored { .. } => orig_errored = true
-        _ => return
-    }
     let orig_vm_exact = if sim_case_words_of(fail_seed, widths.view_of(), .Witness { draws: draws.clone() }, true) is .Ok((w2, tape2)) {
         let cap2 = blood.eval.TraceCapture { tape: tape2 }
         let run2 = blood.eval.eval_test_case_sim_timed(vt.module, mut ix, 0, w2, fail_seed, budget, vm_target_os(t.target), mut cap2, t.limit_ms)
-        if run2 is .Finished { verdict: v2 } && sim_drift(cap2.tape) is .None {
-            if orig_errored {
-                v2 is .Errored { .. }
-            } else {
-                v2 is .Fail { kind: k2, func: f2, site: s2, detail: d2, .. } &&
-                    orig_trap == .Some(compiler.trap_code(k2)) && f2 == orig_func && s2 == orig_site && extract_fail_tag(d2) == orig_tag
-            }
-        } else { false }
+        run2 is .Finished { verdict: v2 } && v2 is .Errored { .. } && sim_drift(cap2.tape) is .None
     } else { false }
+    if !orig_vm_exact { return }
     let orig_tok = std.tape.replay_token(t.name, fail_seed, draws)
     let slot_dir = blood.drive_core.scratch_work_dir("b2-prop-confirm") ?? return
     defer { std.os.remove_all(slot_dir) ?? () }
@@ -1806,38 +1764,12 @@ pub fn shrink_native_prop_failure(prog: blood.query.ClosedBundle, t: SelectedTes
         if batch_dir != "" { std.os.remove_all(batch_dir) ?? () }
     }
     let slot_base = abs_against(slot_dir, cwd)
-    let want_detail = out.detail.clone()
-    let want_sig = out.failure_sig.clone()
-    let want_tag = out.failure_tag
-    let confirmed_reduced = vm_obs.reduced != "" && confirm_native_prop_token(
-        abs, validated.dispatch, fail_seed, vm_obs.reduced.clone(), out.stop,
-        want_detail, want_sig, want_tag, tier, t.limit_ms,
+    if confirm_native_prop_token(
+        abs, validated.dispatch, fail_seed, orig_tok.clone(),
+        out.failure_sig.clone(), out.failure_tag, tier, t.limit_ms,
         guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 1u64,
-    )
-    if confirmed_reduced {
-        if orig_vm_exact && (vm_obs.reduced == orig_tok || confirm_native_prop_token(
-            abs, validated.dispatch, fail_seed, orig_tok, out.stop,
-            want_detail, want_sig, want_tag, tier, t.limit_ms,
-            guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 2u64,
-        )) {
-            out.original = orig_tok.clone()
-        }
-        out.reduced = vm_obs.reduced
-        out.probes = vm_obs.probes
-        out.probe_limit = vm_obs.probe_limit
-        out.confirmations = if out.original != "" && out.reduced != out.original { 2u64 } else { 1u64 }
-        out.seed = .Some(fail_seed)
-        out.rerun = "blood test --replay ${sim_shell_arg(out.reduced)} --engine vm"
-        return
-    }
-    if orig_vm_exact && confirm_native_prop_token(
-        abs, validated.dispatch, fail_seed, orig_tok, out.stop,
-        want_detail, want_sig, want_tag, tier, t.limit_ms,
-        guard, sanitizer, cwd, mut batch_dir, mut host_env, slot_base, 2u64,
     ) {
-        out.original = orig_tok.clone()
-        out.probes = vm_obs.probes
-        out.probe_limit = vm_obs.probe_limit
+        out.original = orig_tok
         out.confirmations = 1u64
         out.seed = .Some(fail_seed)
         out.rerun = "blood test --replay ${sim_shell_arg(out.original)} --engine vm"

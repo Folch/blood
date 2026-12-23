@@ -266,13 +266,12 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
     push_trap_handler_for(mut common_lib, "hidden ", "integer_overflow", 1u64, true, LlvmTarget.X86_64Linux)
     let want_common_lib = "@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine private void @__blood_trap_common_lib(ptr %site, ptr %msg, i32 %code, i1 %fatal, i64 %fpi) cold noreturn noinline #0 {\nentry:\n${IN_TRAP_ENTRY_IR}${decode_t}  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpl = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 %code, ptr %tcpl, align 4\nbr i1 %is_loc_t, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %jfin\njfin:\n${FAIL_QUIET_ZERO_IR}call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_t, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %pfin\npfin:\n%is_utf8 = icmp eq ptr %msg, @.trap_str_${trap_code_1based(BirTrapKind.Utf8Boundary)}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n%wu8 = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_utf8_hint)\nbr label %pdone\npdone:\n${RESTORE_ABNORMAL_IR}call void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\ndefine hidden void @__blood_trap_integer_overflow(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_trap_integer_overflow_impl(ptr %site, i1 false)\n  unreachable\n}\n\ndefine private void @__blood_trap_integer_overflow_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_1, i32 1, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n"
     assert common_lib == want_common_lib
-    assert !common_lib.contains("__blood_prop_trap_flush")
 
     let decode_b: str = ""
     push_site_decode_ir(mut decode_b, "b", "%site")
     let bounds_prog: str = ""
     push_bounds_trap_handler_for(mut bounds_prog, "hidden ", false, LlvmTarget.X86_64Linux)
-    let want_bounds_prog = "define hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n${decode_b}br i1 %is_loc_b, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %pfin\npfin:\n${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @__blood_prop_trap_flush()\ncall void @_exit(i32 101)\nunreachable\n}\n\n"
+    let want_bounds_prog = "define hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n${decode_b}br i1 %is_loc_b, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %pfin\npfin:\n${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\n"
     assert bounds_prog == want_bounds_prog
 
     let bounds_win: str = ""
@@ -285,7 +284,6 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
     push_win_err_fmt_ir(mut want_bounds_win, "be", "ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len")
     want_bounds_win.push("br label %pfin\npfin:\n${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\n")
     assert bounds_win == want_bounds_win
-    assert !bounds_win.contains("__blood_prop_trap_flush")
 
     let among_wasi: str = ""
     push_among_handler_for(mut among_wasi, "hidden ", true, 4u64, LlvmTarget.Wasm32Wasi)
@@ -296,21 +294,20 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
     assert among_wasi.contains("call void @_longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\n")
     assert among_wasi.contains("%w0_l = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_among_loc_head, ptr nonnull @.trap_str_1, i32 %fn_len_a0, ptr %fn_name_a0, ptr %loc_ptr_a0)\n")
     assert among_wasi.contains("${RESTORE_ABNORMAL_IR}%fp = call ptr @llvm.frameaddress.p0(i32 0)\n%fpi = ptrtoint ptr %fp to i64\ncall void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\n")
-    assert !among_wasi.contains("__blood_prop_trap_flush")
 }
 
 test "Windows COFF !llvm.linker.options alternatename merges without duplicates and ignores comments or strings" {
-    let want_prog = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:__blood_prop_trap_flush=__blood_default___blood_prop_trap_flush\"}\n"
-    let want_prog_and_exp = "!llvm.linker.options = !{!0, !1, !2, !3, !4}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:__blood_prop_trap_flush=__blood_default___blood_prop_trap_flush\"}\n!4 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n"
+    let want_prog = "!llvm.linker.options = !{!0, !1, !2}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n"
+    let want_lib = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n"
 
-    // Program-mode weak stubs followed by export-frame scope unwind merges !4 instead of dropping it.
+    // Program-mode weak stubs followed by export-frame scope unwind merges !3 instead of dropping it.
     let prog_then_exp: str = ""
     push_among_handler_for(mut prog_then_exp, "hidden ", false, 8u64, LlvmTarget.X86_64Windows)
     assert prog_then_exp.contains(want_prog)
     assert !prog_then_exp.contains("blood_rt_scope_unwind")
     assert std.text.count(prog_then_exp, "!llvm.linker.options =") == 1u64
     write_export_frame_runtime(mut prog_then_exp, "hidden ", ExportFrameMode.Embedded, LlvmTarget.X86_64Windows)
-    assert prog_then_exp.contains(want_prog_and_exp)
+    assert prog_then_exp.contains(want_lib)
     assert std.text.count(prog_then_exp, "!llvm.linker.options =") == 1u64
     assert std.text.count(prog_then_exp, "/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind") == 1u64
 
@@ -323,7 +320,6 @@ test "Windows COFF !llvm.linker.options alternatename merges without duplicates 
     let want_rev = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!2 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!3 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n"
     assert exp_then_lib.contains(want_rev)
     assert std.text.count(exp_then_lib, "!llvm.linker.options =") == 1u64
-    assert !exp_then_lib.contains("__blood_prop_trap_flush")
 
     // Repeated calls and duplicate inputs are idempotent; Program-mode export_frame emits none.
     let before_dup = exp_then_lib.clone()

@@ -143,12 +143,8 @@ pub fn std.tape.is_exact(t: std.Tape) -> bool {
 pub fn std.tape.check_exact(t: std.Tape) -> Option<str> {
     if std.tape.is_exact(t) { return .None }
     match t.bad {
-        .Some(value) => Option.Some(if value.width == 0 { "witness ended before draw ${value.at}" } else { "witness draw ${value.at} does not fit width ${value.width}" })
-        .None => {
-            let held: u64 = t.draws.len()
-            let read: u64 = t.at
-            if read == held { Option.None } else { Option.Some("witness holds ${held} draws, the run read ${read}") }
-        }
+        .Some(value) => .Some(if value.width == 0 { "witness ended before draw ${value.at}" } else { "witness draw ${value.at} does not fit width ${value.width}" })
+        .None => .Some("witness holds ${t.draws.len()} draws, the run read ${t.at}")
     }
 }
 
@@ -511,7 +507,7 @@ pub fn std.tape.decode_token(token: str) -> std.tape.Replay fails { std.Malforme
 /// ASCII `BLDPSLOT`.
 pub const std.tape.PROP_SLOT_MAGIC: u64 = 0x544f_4c53_5044_4c42u64;
 /// Format version stored in bits 32..64 of the meta word of a progress slot.
-pub const std.tape.PROP_SLOT_VERSION: u32 = 1u32;
+pub const std.tape.PROP_SLOT_VERSION: u32 = 2u32;
 /// Size in bytes of the little-endian progress-slot record.
 pub const std.tape.PROP_SLOT_BYTES: u64 = 64u64;
 /// Kind byte for an in-progress property trial.
@@ -522,9 +518,9 @@ pub const std.tape.PROP_SLOT_KIND_DONE: u8 = 2u8;
 pub const std.tape.PROP_SLOT_KIND_DRIFT: u8 = 3u8;
 /// Kind byte for a harness-side property-loop error (e.g. tape open or slot write failure).
 pub const std.tape.PROP_SLOT_KIND_ERROR: u8 = 4u8;
-/// Exit code emitted by the native `-p` loop when writing a terminal `Error` or `Drift` progress
-/// slot fails, so the runner distinguishes failed status publication from a stale `Active` trial
-/// exiting with code 2.
+/// Exit code emitted by the native `-p` loop when writing a terminal `Error`, `Drift`, or
+/// exact-replay `Active | PROP_SLOT_FLAG_EXACT` progress slot fails, so the runner distinguishes
+/// failed status publication from a stale `Active` trial exiting with code 2.
 pub const std.tape.PROP_SLOT_ERR_EXIT: u8 = 125u8;
 /// Flag bit recording that the zero-probe trial ran.
 pub const std.tape.PROP_SLOT_FLAG_ZERO_PROBE: u8 = 1u8;
@@ -601,7 +597,7 @@ pub fn std.tape.prop_slot_decode(bytes: [u8]) -> std.tape.PropSlot fails { std.M
     let reserved: u64 = (meta >> 16u64) & 0xFFFFu64
     if reserved != 0u64 { fail std.Malformed { at: 10u64 } }
     let flags: u64 = (meta >> 8u64) & 0xFFu64
-    if flags > std.tape.PROP_SLOT_FLAG_EXACT.to_u64() { fail std.Malformed { at: 9u64 } }
+    if !std.prop_slot_flags_valid(std.tape.PROP_SLOT_KIND_ACTIVE, flags.to_u8()) { fail std.Malformed { at: 9u64 } }
     let kind_b: u64 = meta & 0xFFu64
     let kind: std.tape.PropSlotKind = if kind_b == std.tape.PROP_SLOT_KIND_ACTIVE.to_u64() {
         .Active

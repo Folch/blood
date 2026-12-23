@@ -251,7 +251,7 @@ priv fn q_dead_exclusions(roots: Vec<str>) -> Vec<str> {
         "tests (DefTag.Test: test-runner roots; used to classify test-only definitions)",
         "trait impls (DefTag.Impl: selected implicitly by trait dispatch)",
         "entry points (program roots: ${std.text.join(roots, ", ")})",
-        "compiler/runtime/std implicit hooks (blood.link.rt_roots, rt_print_roots, blood.resolve.implicit_std_names, quote_std_names, std.test.RecordAsserts)",
+        "compiler/runtime/std implicit hooks (blood.link.rt_roots, rt_print_roots, RT_PROP_HELPERS, blood.resolve.implicit_std_names, quote_std_names, std.test.RecordAsserts)",
         "test-file helpers called by tests (definitions in *_tests.blood / *_test.blood / *_spec.blood / tests.blood / */tests/*)"
     ]
 }
