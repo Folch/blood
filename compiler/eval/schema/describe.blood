@@ -140,7 +140,7 @@ priv fn schema_shape_work<R: RulePrinter>(w: World, h: blood.Hash, shown: Shown,
                 let op = ops[i]
                 if i >= shown.params.len() { fail Gap { what: "schema service parameter names" } }
                 let sig = schema_fn_work<R>(w, h, d, op.name, op.params, shown.params[i], op.ret, op.errors, [], .None, mut s, mut memo, mut cache, mut work)?
-                sigs.push(std.meta.OpSig { sig, suspends: false, attrs: schema_op_attrs_work(w, h, d, op.attrs, mut s, mut work)?, doc: world_member_doc(w, h, DocMember.Op { name: op.name.clone() }), symbol: op.symbol.clone() })
+                sigs.push(std.meta.OpSig { sig, suspends: op.suspends, attrs: schema_op_attrs_work(w, h, d, op.attrs, mut s, mut work)?, doc: world_member_doc(w, h, DocMember.Op { name: op.name.clone() }), symbol: op.symbol.clone() })
             }
             std.meta.DefShape.Service { ops: sigs, mounts: [], attrs: schema_op_attrs_work(w, h, d, attrs, mut s, mut work)?, doc: w.docs.get(h) ?? "" }
         }
