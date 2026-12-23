@@ -185,7 +185,7 @@ pub enum Error {
     /// disallowed framing bytes.
     MalformedToken,
     /// Input or decoded segment exceeded a configured [[Limits]] cap, or [[verify_with]]'s
-    /// `max_sig_bytes` exceeded [[MAX_EXTERNAL_SIG_BYTES]].
+    /// `max_sig_bytes` exceeded [[MAX_EXTERNAL_SIG_BYTES]] (8192 bytes).
     TokenTooLarge { max: u64, actual: u64 },
     /// A segment was not valid strict unpadded base64url (RFC 4648 §5 / RFC 7515 §2).
     InvalidBase64 { segment: Segment },
@@ -237,9 +237,13 @@ pub enum Error {
     PayloadNotObject,
 }
 
-/// Maximum decoded signature length in bytes accepted by [[verify_with]] (1024 bytes; covers
-/// RSA-8192 without heap allocation).
-pub const MAX_EXTERNAL_SIG_BYTES: u64 = 1024
+/// Maximum decoded signature length in bytes accepted by [[verify_with]] (8192 bytes).
+///
+/// [[verify_with]] decodes signatures up to 1024 bytes into a stack buffer. Larger signatures use
+/// an exact-sized heap buffer bounded by this ceiling. This covers RSA-8192 (1024 bytes) and all
+/// FIPS 204 / RFC 9964 ML-DSA parameter sets: ML-DSA-44 (2420 bytes), ML-DSA-65 (3309 bytes), and
+/// ML-DSA-87 (4627 bytes).
+pub const MAX_EXTERNAL_SIG_BYTES: u64 = 8192
 
 /// Bounded resource limits enforced before decoding or allocating untrusted tokens.
 @derive(Copy, Eq, Show)

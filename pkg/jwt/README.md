@@ -30,17 +30,19 @@ Practices).
   `@derive(std.Json)` (`sign_typed`, `verify_typed<T>`).
 - Safe `kid`-based key rotation via `peek_header`, returning a distinct `UnverifiedHeader` type.
 - External-algorithm JWS inspection and verification via `peek_raw_header_with` and `verify_with`
-  (`RawHeader` / `RawToken`, stack-buffered signatures up to `MAX_EXTERNAL_SIG_BYTES` = 1024 bytes,
-  reusing the same RFC 8725 verify-before-decode, strict base64url, header, `Limits`, and claims
-  checks without adding crypto dependencies or capabilities).
+  (`RawHeader` / `RawToken`, a 1024-byte stack signature buffer and an exact-sized heap buffer up to
+  `MAX_EXTERNAL_SIG_BYTES` = 8192 bytes). The heap path covers ML-DSA-44 (2420 bytes), ML-DSA-65
+  (3309 bytes), and ML-DSA-87 (4627 bytes) while reusing the same RFC 8725 verify-before-decode,
+  strict base64url, header, `Limits`, and claims checks without adding crypto dependencies or
+  capabilities).
 
 **Explicitly out of scope (fail closed):**
-- `"alg": "none"` (unsecured JWTs) — unconditionally rejected.
-- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`) — not built into `std.crypto`;
+- `"alg": "none"` (unsecured JWTs): unconditionally rejected.
+- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`): not built into `std.crypto`;
   callers provide their own verifier callback via `verify_with`.
 - JWE (encrypted 5-segment tokens, `"enc"`), JWS JSON Serialization, detached/unencoded payloads
   (`"b64": false`, RFC 7797), compression (`"zip"`), and `"crit"` critical header extensions.
-- Remote key fetching (`jku`/`x5u`/JWKS HTTP) or trusting embedded header keys (`jwk`/`x5c`) —
+- Remote key fetching (`jku`/`x5u`/JWKS HTTP) or trusting embedded header keys (`jwk`/`x5c`):
   `caps: []` guarantees zero network or ambient I/O access; callers always supply a `VerifyingKey`.
 - Nested JWTs (`cty: "JWT"`) are not automatically unwrapped; callers inspect `header.cty`.
 - Pre-1.0 pure-Blood cryptography (`std.crypto`) has not yet been independently audited.
@@ -59,7 +61,8 @@ Practices).
    such as `"\\u0061lg"` / `"\\u0065xp"`) in both header and payload.
 5. **Bounded resources (`Limits`):** Caps encoded token size (16 KiB), decoded header (4 KiB),
    decoded payload (16 KiB), top-level field counts (64 / 256), and `aud` array length (64) before
-   allocating.
+   allocating. The default 16 KiB token limit accommodates an ML-DSA-87 signature's 6170 base64url
+   characters alongside its header and payload.
 6. **Overflow-safe time checks & constant-time MACs:** `exp`/`nbf`/`iat` checks handle arbitrary
    `i64` timestamps and `u64` leeway without overflow; HMAC tags are compared with
    `std.crypto.ct_eq_fixed` and temporary tag/MAC buffers are wiped via `std.mem.volatile_zero`.
@@ -100,7 +103,7 @@ pub fn verify_typed<T: std.Json>(token: str, key: VerifyingKey, validation: Vali
 pub fn validate_claims(claims: Claims, validation: Validation) fails { Error }
 
 // External-Algorithm Inspection & Verification (pass AlgorithmSet.empty() in Validation)
-pub const MAX_EXTERNAL_SIG_BYTES: u64 = 1024
+pub const MAX_EXTERNAL_SIG_BYTES: u64 = 8192
 pub fn peek_raw_header_with(token: str, limits: Limits = Limits.default()) -> RawHeader fails { Error }
 pub fn verify_with(
     token: str,

@@ -524,6 +524,14 @@ priv fn zero_alloc_peek_header(tok: str) -> jwt.UnverifiedHeader fails { jwt.Err
     jwt.peek_header(tok)?
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_verify_with_stack_signature(
+    token: str,
+    validation: jwt.Validation,
+) -> jwt.RawToken fails { jwt.Error } {
+    jwt.verify_with(token, ["RS256"], validation, 1024) { _, _, _ => false }?
+}
+
 test "hot paths achieve zero heap allocations with preallocated output and inline claims" {
     let secret = make_hs256_secret()
     let sk = jwt.SigningKey.hs256(secret)?
@@ -1060,8 +1068,9 @@ priv fn expect_verify_with_err_uncalled(
     assert res == .Err(want)
 }
 
-test "verify_with succeeds for external algorithms, exact signing_input, and 1/1024-byte signature boundaries" {
-    assert jwt.MAX_EXTERNAL_SIG_BYTES == 1024
+test "verify_with succeeds for external algorithms, exact signing_input, and stack/heap signature boundaries" {
+    assert jwt.MAX_EXTERNAL_SIG_BYTES == 8192
+    assert jwt.Limits.default().max_token_bytes == 16_384
     let v = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.empty(),
         now: 1_750_000_000,
@@ -1123,13 +1132,35 @@ test "verify_with succeeds for external algorithms, exact signing_input, and 1/1
     }?
     assert ok1.payload_json == pay_ok_raw
 
-    // Exact 1024-byte signature boundary (RSA-8192, max_sig_bytes = MAX_EXTERNAL_SIG_BYTES).
+    // Exact 1024-byte stack boundary, including zero-allocation signature decoding.
     let sig1024 = make_long_secret(1024, 0x5Au8)
     let tok1024 = "${hdr_b64}.${pay_ok_b64}.${std.enc.base64_str(sig1024.view_of(), .UrlNoPad)}"
     let got1024 = jwt.verify_with(tok1024, ["RS256"], v_plain, jwt.MAX_EXTERNAL_SIG_BYTES) { _, _, sig =>
         sig.eq(sig1024.view_of())
     }?
     assert got1024.header.alg == "RS256"
+    let zero_alloc_res: Result<jwt.RawToken, jwt.Error> = try {
+        .Ok(zero_alloc_verify_with_stack_signature(tok1024, v_plain)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert zero_alloc_res == .Err(.InvalidSignature)
+
+    // Exact 1025-byte heap boundary.
+    let sig1025 = make_long_secret(1025, 0x6Bu8)
+    let tok1025 = "${hdr_b64}.${pay_ok_b64}.${std.enc.base64_str(sig1025.view_of(), .UrlNoPad)}"
+    let got1025 = jwt.verify_with(tok1025, ["RS256"], v_plain, 1025) { _, _, sig =>
+        sig.eq(sig1025.view_of())
+    }?
+    assert got1025.header.alg == "RS256"
+
+    // Exact 8192-byte heap ceiling.
+    let sig8192 = make_long_secret(jwt.MAX_EXTERNAL_SIG_BYTES, 0x7Cu8)
+    let tok8192 = "${hdr_b64}.${pay_ok_b64}.${std.enc.base64_str(sig8192.view_of(), .UrlNoPad)}"
+    let got8192 = jwt.verify_with(tok8192, ["RS256"], v_plain, jwt.MAX_EXTERNAL_SIG_BYTES) { _, _, sig =>
+        sig.eq(sig8192.view_of())
+    }?
+    assert got8192.header.alg == "RS256"
 
     // Canonical built-in header fast path works via verify_with too.
     let ed_hdr_b64 = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9"
@@ -1166,6 +1197,54 @@ test "verify_with succeeds for external algorithms, exact signing_input, and 1/1
     let got2 = jwt.verify_with(tok2, ["RS256"], v_plain, 2) { _, _, sig => sig.eq(sig2) }?
     assert got2.header.alg == "RS256"
     expect_verify_with_err_uncalled(tok2, ["RS256"], v_plain, 1, .InvalidSignature)
+}
+
+test "verify_with round-trips RFC 9964 ML-DSA signatures before payload decoding" {
+    let v = jwt.Validation.with_algorithms(jwt.AlgorithmSet.empty(), 1_750_000_000)
+    let pay_raw = "{\"exp\":2000000000}"
+    let pay_b64 = make_base64url_str(pay_raw)
+    let algs = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+    let sig_lens: [u64; 3] = [2420, 3309, 4627]
+    let sig_b64_lens: [u64; 3] = [3227, 4412, 6170]
+
+    for i in 0..algs.len() {
+        let alg = algs[i]
+        let hdr_b64 = make_base64url_str("{\"alg\":\"${alg}\",\"typ\":\"JWT\"}")
+        let sig_bytes = make_long_secret(sig_lens[i], (0x40 + i).to_u8())
+        let sig_b64 = std.enc.base64_str(sig_bytes.view_of(), .UrlNoPad)
+        assert sig_b64.len() == sig_b64_lens[i]
+        let token = "${hdr_b64}.${pay_b64}.${sig_b64}"
+        assert token.len() <= jwt.Limits.default().max_token_bytes
+        let expected_input_str = "${hdr_b64}.${pay_b64}"
+        let expected_input: [u8] = expected_input_str
+        let calls: u64 = 0
+        let seen_ok = false
+        let got = jwt.verify_with(token, [alg.clone()], v, sig_lens[i]) { hdr, input, sig =>
+            calls += 1
+            seen_ok = hdr.alg == alg && input.eq(expected_input) && sig.eq(sig_bytes.view_of())
+            seen_ok
+        }?
+        assert calls == 1
+        assert seen_ok
+        assert got.header.alg == alg
+        assert got.payload_json == pay_raw
+
+        // A rejected ML-DSA signature fails before an invalid payload can be decoded.
+        let reject_calls: u64 = 0
+        let reject_seen = false
+        let rejected: Result<jwt.RawToken, jwt.Error> = try {
+            .Ok(jwt.verify_with("${hdr_b64}.AAAAA.${sig_b64}", [alg.clone()], v, sig_lens[i]) { hdr, _, sig =>
+                reject_calls += 1
+                reject_seen = hdr.alg == alg && sig.eq(sig_bytes.view_of())
+                false
+            }?)
+        } catch {
+            e => .Err(e)
+        }
+        assert reject_calls == 1
+        assert reject_seen
+        assert rejected == .Err(.InvalidSignature)
+    }
 }
 
 test "verify_with verifies signature BEFORE decoding or parsing payload" {
@@ -1295,10 +1374,10 @@ test "verify_with enforces RFC 8725 allowlist, none rejection, sig limits, and h
     let hdr_lower = make_base64url_str("{\"alg\":\"rs256\",\"typ\":\"JWT\"}")
     expect_verify_with_err_uncalled("${hdr_lower}.${pay}.${sig32}", ["RS256"], v, 64, .UnsupportedAlgorithm)
 
-    // max_sig_bytes bounds: 0, 1025, u64.MAX, and signature of max_sig_bytes + 1.
+    // max_sig_bytes bounds: 0, 8193, u64.MAX, and signature of max_sig_bytes + 1.
     expect_verify_with_err_uncalled(tok_rs, ["RS256"], v, 0, .InvalidSignature)
-    expect_verify_with_err_uncalled(tok_rs, ["RS256"], v, 1025, .TokenTooLarge { max: 1024, actual: 1025 })
-    expect_verify_with_err_uncalled(tok_rs, ["RS256"], v, std.u64.MAX, .TokenTooLarge { max: 1024, actual: std.u64.MAX })
+    expect_verify_with_err_uncalled(tok_rs, ["RS256"], v, 8193, .TokenTooLarge { max: 8192, actual: 8193 })
+    expect_verify_with_err_uncalled(tok_rs, ["RS256"], v, std.u64.MAX, .TokenTooLarge { max: 8192, actual: std.u64.MAX })
     let sig65 = std.enc.base64_str(make_long_secret(65, 1u8).view_of(), .UrlNoPad)
     expect_verify_with_err_uncalled("${hdr_rs}.${pay}.${sig65}", ["RS256"], v, 64, .InvalidSignature)
     let sig1025 = std.enc.base64_str(make_long_secret(1025, 2u8).view_of(), .UrlNoPad)

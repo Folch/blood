@@ -12,6 +12,9 @@ priv const HDR_B64_TYP_HS384: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzM4NCJ9"
 priv const HDR_B64_TYP_HS512: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9"
 priv const HDR_B64_TYP_EDDSA: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9"
 
+/// Largest external signature decoded into [[verify_with]]'s stack buffer.
+priv const STACK_EXTERNAL_SIG_BYTES: u64 = 1024
+
 @derive(Copy)
 priv struct CompactSpans {
     priv dot1: u64
@@ -1031,9 +1034,11 @@ pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fa
 ///   empty strings or `"none"` in any ASCII case (else [[Error.UnsupportedAlgorithm]]).
 ///   `validation.allowed_algorithms` is ignored (never unioned with `allowed_algs`); pass
 ///   [[AlgorithmSet.empty]].
-/// - `1 <= max_sig_bytes <= MAX_EXTERNAL_SIG_BYTES` (1024; stack-allocated buffer covering
-///   RSA-8192). `0` fails [[Error.InvalidSignature]]; values above [[MAX_EXTERNAL_SIG_BYTES]]
-///   fail [[Error.TokenTooLarge]].
+/// - `1 <= max_sig_bytes <= MAX_EXTERNAL_SIG_BYTES` (8192 bytes). Decoded signatures up to 1024
+///   bytes use a stack buffer; larger signatures use an exact-sized heap buffer bounded by
+///   [[MAX_EXTERNAL_SIG_BYTES]]. This covers RSA-8192 (1024 bytes), ML-DSA-44 (2420 bytes),
+///   ML-DSA-65 (3309 bytes), and ML-DSA-87 (4627 bytes). `0` fails [[Error.InvalidSignature]];
+///   values above [[MAX_EXTERNAL_SIG_BYTES]] fail [[Error.TokenTooLarge]].
 /// - Compact framing, [[Limits]], strict unpadded base64url header/signature decoding, UTF-8 and
 ///   surrogate rejection, duplicate-key rejection (including Unicode escapes),
 ///   `crit`/`b64`/`zip`/`enc` rejection, exact (case-sensitive) `header.alg` membership in
@@ -1091,17 +1096,28 @@ pub fn verify_with(
     if sig_dec_len == 0 || sig_dec_len > max_sig_bytes {
         fail .InvalidSignature
     }
-    let sig_buf: [u8; 1024] = [0u8; 1024]
-    let sig_len = try { std.enc.base64_decode_into(sig_b64, .UrlNoPad, mut sig_buf)? } catch {
-        std.Malformed { .. } => fail .InvalidBase64 { segment: .Signature }
+    let verified = if sig_dec_len <= STACK_EXTERNAL_SIG_BYTES {
+        let sig_buf: [u8; 1024] = [0; 1024]
+        let sig_len = try { std.enc.base64_decode_into(sig_b64, .UrlNoPad, mut sig_buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Signature }
+        }
+        if sig_len != sig_dec_len || sig_len > max_sig_bytes {
+            fail .InvalidSignature
+        }
+        verify_sig(header, bytes[0..spans.dot2], sig_buf[0..sig_len])
+    } else {
+        provide { std.mem.Arena } {
+            let heap_buf = std.slice.new<u8>(sig_dec_len, 0)
+            let sig_len = try { std.enc.base64_decode_into(sig_b64, .UrlNoPad, mut heap_buf)? } catch {
+                std.Malformed { .. } => fail .InvalidBase64 { segment: .Signature }
+            }
+            if sig_len != sig_dec_len || sig_len > max_sig_bytes {
+                fail .InvalidSignature
+            }
+            verify_sig(header, bytes[0..spans.dot2], heap_buf[0..sig_len])
+        }
     }
-    if sig_len == 0 || sig_len > max_sig_bytes {
-        fail .InvalidSignature
-    }
-
-    if !verify_sig(header, bytes[0..spans.dot2], sig_buf[0..sig_len]) {
-        fail .InvalidSignature
-    }
+    if !verified { fail .InvalidSignature }
 
     let (claims, payload_json) = decode_and_validate_payload(bytes[spans.dot1 + 1..spans.dot2], validation)?
     RawToken { header, claims, payload_json }
