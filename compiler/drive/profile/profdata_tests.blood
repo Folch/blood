@@ -1222,12 +1222,32 @@ test "qv2_check_pgo_use_build_collisions: Windows junction folds dotdot lexicall
         // Header-vs-vintage refusal folds ordinary Windows paths lexically before reparse points.
         assert qv2_pgo_vintage_header_refusal("${other}/app.dll", "${link_oth}\\..\\app.dll.pgo-vintage") is .None
         assert qv2_pgo_vintage_header_refusal("${root}/app.dll", "${link_oth}\\..\\app.dll.pgo-vintage") is .Some(_)
-        // Final symlink after a lexically eliminated junction resolves via `stat_follow_os` for duplicate detection.
-        let raw_sym = "${root}/raw-sym.profraw"
-        let raw_hard = "${root}/raw-hard.profraw"
-        if (try std.os.symlink(raw_dummy.clone(), raw_sym.clone())).is_ok() && (try std.os.link(raw_dummy, raw_hard.clone())).is_ok() {
-            let dres = profile_merge_standalone("${root}/merged-dup.profdata", .None, ["${link_oth}\\..\\raw-sym.profraw", raw_hard], [], .Json)
-            assert dres.code != 0u8 && dres.text.contains("duplicate merge input")
+        // Final directory junction after a lexically eliminated junction resolves via `stat_follow_os` (unprivileged on Windows).
+        let raw_dir = "${root}/raws"
+        std.sys.Fs.make_dir_all(raw_dir.clone())?
+        let raw_in = "${raw_dir}/in.profraw"
+        blood.drive_core.write_rsp(raw_in.clone(), "x")?
+        let other_jdir = "${other}/jdir"
+        std.sys.Fs.make_dir_all(other_jdir.clone())?
+        blood.drive_core.write_rsp("${other_jdir}/in.profraw", "y")?
+        let jdir_win = std.path.normalize_in(.Windows, "${root}/jdir")
+        let raw_dir_win = std.path.normalize_in(.Windows, raw_dir)
+        let mkjd = std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "mklink /J \"${jdir_win}\" \"${raw_dir_win}\""))?
+        assert mkjd.status is .Code { code: 0u8 }
+        defer { let _ = try std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "rmdir \"${jdir_win}\"")) }
+        let dres_j = profile_merge_standalone("${root}/merged-dup-j.profdata", .None, ["${link_oth}\\..\\jdir", raw_in], [], .Json)
+        assert dres_j.code != 0u8 && dres_j.text.contains("duplicate merge input")
+        // Also cover a final file symlink when Windows permits unprivileged/Developer-Mode `mklink`.
+        let sym_win = std.path.normalize_in(.Windows, "${root}/raw-sym.profraw")
+        let dummy_win = std.path.normalize_in(.Windows, raw_dummy)
+        let mks = try std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "mklink \"${sym_win}\" \"${dummy_win}\""))
+        if mks is .Ok(so) && so.status is .Code { code: 0u8 } {
+            defer { std.os.unlink_quiet(sym_win) }
+            let raw_hard = "${root}/raw-hard.profraw"
+            if (try std.os.link(raw_dummy, raw_hard.clone())).is_ok() {
+                let dres = profile_merge_standalone("${root}/merged-dup.profdata", .None, ["${link_oth}\\..\\raw-sym.profraw", raw_hard], [], .Json)
+                assert dres.code != 0u8 && dres.text.contains("duplicate merge input")
+            }
         }
     }
 }
