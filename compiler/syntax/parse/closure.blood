@@ -97,31 +97,36 @@ priv fn block_skip_from_brace(c: ParseCursor, start: u64, n: u64) -> Option<u64>
     }
 }
 
-/// Skip a balanced parenthesized expression or argument list starting at `(`, returning the index
-/// after `)`; used by `$(...)` quote splices and `if`-condition expression-head lookahead.
+/// Skip a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning the index after `)`; shared by `$(...)` quote splices, `if`-condition lookahead, and
+/// attribute lookahead in [[skip_attrs_at]].
 @overflow(wrap)
-priv fn block_skip_expr_parens(c: ParseCursor, open_idx: u64, n: u64) -> Option<u64> {
-    let bound = if n < c.tokens.len() { n } else { c.tokens.len() }
-    if open_idx >= bound || !(c.tokens[open_idx].kind is Tok.Punct { p: Punct.LParen }) { return Option.None }
+priv fn block_skip_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> Option<u64> {
+    let bound = if n < tokens.len() { n } else { tokens.len() }
+    if open_idx >= bound || !(tokens[open_idx].kind is Tok.Punct { p: Punct.LParen }) { return .None }
     let stack: [u8; 128] = [0u8; 128]
-    stack[0u64] = 0u8
-    loop (i: u64 = open_idx + 1u64, sp: u64 = 1u64) {
-        if i >= bound { break Option.None }
-        match c.tokens[i].kind {
-            Tok.End => break Option.None
-            Tok.Punct { p: Punct.LParen } => { if sp >= 128u64 { break Option.None }; stack[sp] = 0u8; continue(i + 1u64, sp + 1u64) }
-            Tok.Punct { p: Punct.LBracket } => { if sp >= 128u64 { break Option.None }; stack[sp] = 1u8; continue(i + 1u64, sp + 1u64) }
-            Tok.Punct { p: Punct.LBrace } => { if sp >= 128u64 { break Option.None }; stack[sp] = 2u8; continue(i + 1u64, sp + 1u64) }
+    stack[0] = 0u8
+    loop (i: u64 = open_idx + 1, sp: u64 = 1) {
+        if i >= bound { break .None }
+        match tokens[i].kind {
+            Tok.End => break .None
+            Tok.Punct { p: Punct.LParen } => { if sp >= 128 { break .None }; stack[sp] = 0u8; continue(i + 1, sp + 1) }
+            Tok.Punct { p: Punct.LBracket } => { if sp >= 128 { break .None }; stack[sp] = 1u8; continue(i + 1, sp + 1) }
+            Tok.Punct { p: Punct.LBrace } => { if sp >= 128 { break .None }; stack[sp] = 2u8; continue(i + 1, sp + 1) }
             Tok.Punct { p: Punct.RParen } => {
-                if stack[sp - 1u64] != 0u8 { break Option.None }
-                if sp == 1u64 { break Option.Some { value: i + 1u64 } }
-                continue(i + 1u64, sp - 1u64)
+                if stack[sp - 1] != 0u8 { break .None }
+                if sp == 1 { break .Some(i + 1) }
+                continue(i + 1, sp - 1)
             }
-            Tok.Punct { p: Punct.RBracket } => { if stack[sp - 1u64] != 1u8 { break Option.None }; continue(i + 1u64, sp - 1u64) }
-            Tok.Punct { p: Punct.RBrace } => { if stack[sp - 1u64] != 2u8 { break Option.None }; continue(i + 1u64, sp - 1u64) }
-            _ => continue(i + 1u64, sp)
+            Tok.Punct { p: Punct.RBracket } => { if stack[sp - 1] != 1u8 { break .None }; continue(i + 1, sp - 1) }
+            Tok.Punct { p: Punct.RBrace } => { if stack[sp - 1] != 2u8 { break .None }; continue(i + 1, sp - 1) }
+            _ => continue(i + 1, sp)
         }
     }
+}
+
+priv fn block_skip_expr_parens(c: ParseCursor, open_idx: u64, n: u64) -> Option<u64> {
+    block_skip_expr_parens_in(c.tokens.view_of(), open_idx, n)
 }
 
 /// Whether the pipe at `i` touches `=` (`|=`), as a compound-assignment operator rather than a

@@ -72,50 +72,53 @@ priv fn is_item_head_tok(t: LexToken) -> bool {
     }
 }
 
-/// Skip zero or more leading `@path` / `@path(...)` attributes starting at `i` (matching
-/// `parse_attrs` in `attr.blood`), returning the index of the first token after them (or
-/// `tokens.len()` if an attribute or its parenthesized argument list is truncated).
-priv fn skip_attrs_at(tokens: [LexToken], start: u64) -> u64 {
+/// Skip zero or more leading `@path` / `@path(...)` attributes starting at `start` (matching
+/// `parse_attrs` in `attr.blood` and reusing [[block_skip_expr_parens_in]] for balanced argument
+/// lists), returning the index of the first token after them (or `.None` if an attribute head or
+/// its parenthesized argument list is truncated or mismatched, such as `@foo([)`).
+priv fn skip_attrs_at(tokens: [LexToken], start: u64) -> Option<u64> {
     let n = tokens.len()
     let j = start
     while j < n && tokens[j].kind is .Punct { p: .At } {
-        j += 1u64
-        if j >= n || !wordlike(tokens[j].kind) { return n }
-        j += 1u64
-        while j + 1u64 < n && tokens[j].kind is .Punct { p: .Dot } && wordlike(tokens[j + 1u64].kind) {
-            j += 2u64
+        j += 1
+        if j >= n || !wordlike(tokens[j].kind) { return .None }
+        j += 1
+        while j + 1 < n && tokens[j].kind is .Punct { p: .Dot } && wordlike(tokens[j + 1].kind) {
+            j += 2
         }
         if j < n && tokens[j].kind is .Punct { p: .LParen } {
-            let depth = 1u64
-            j += 1u64
-            while j < n && depth > 0u64 {
-                if tokens[j].kind is .Punct { p: .LParen } { depth += 1u64 }
-                else if tokens[j].kind is .Punct { p: .RParen } { depth -= 1u64 }
-                j += 1u64
-            }
-            if depth != 0u64 { return n }
+            let .Some(after) = block_skip_expr_parens_in(tokens, j, n) else { return .None }
+            j = after
         }
     }
-    j
+    .Some(j)
+}
+
+/// Whether `tokens[start..]` starts a declaration item (after any attributes were already skipped
+/// to `start`), rejecting struct fields such as `pub x: u64`, `priv x: u64`, or a keyword-typo
+/// field `struct: u64` followed by `:`.
+priv fn is_item_after_attrs(tokens: [LexToken], start: u64) -> bool {
+    let n = tokens.len()
+    if start >= n { return false }
+    let t = tokens[start]
+    let j = if t.kind is .Keyword { k: .Priv } || t.kind is .Context { k: .Pub } {
+        let k = start + 1
+        if k < n && tokens[k].kind is .Context { k: .Linear } { k + 1 } else { k }
+    } else if t.kind is .Context { k: .Linear } {
+        start + 1
+    } else {
+        start
+    }
+    if j >= n || !is_item_head_tok(tokens[j]) { return false }
+    !(j + 1 < n && tokens[j + 1].kind is .Punct { p: .Colon })
 }
 
 /// Whether `tokens[i]` starts a declaration item after any leading `@...` attributes and
 /// visibility/`linear` modifiers (not a struct field such as `pub x: u64`, `priv x: u64`,
 /// `@interior_mut pub y: u64`, or a keyword-typo field `struct: u64` followed by `:`).
 priv fn is_item_start(tokens: [LexToken], i: u64) -> bool {
-    let j = skip_attrs_at(tokens, i)
-    if j >= tokens.len() { return false }
-    let t = tokens[j]
-    j = if t.kind is .Keyword { k: .Priv } || t.kind is .Context { k: .Pub } {
-        let k = j + 1u64
-        if k < tokens.len() && tokens[k].kind is .Context { k: .Linear } { k + 1u64 } else { k }
-    } else if t.kind is .Context { k: .Linear } {
-        j + 1u64
-    } else {
-        j
-    }
-    if j >= tokens.len() || !is_item_head_tok(tokens[j]) { return false }
-    !(j + 1u64 < tokens.len() && tokens[j + 1u64].kind is .Punct { p: .Colon })
+    let .Some(j) = skip_attrs_at(tokens, i) else { return false }
+    is_item_after_attrs(tokens, j)
 }
 
 priv fn is_stmt_or_item_start(tokens: [LexToken], i: u64) -> bool {
@@ -236,26 +239,41 @@ priv fn net_brace_deficit(tokens: [LexToken]) -> i64 {
 /// balanced block's own error when an unrelated item later in the file is unclosed.
 priv fn brace_closes_locally(src: str, tokens: [LexToken], start: u64, indent: u64) -> bool {
     let depth = 1i64
+    let attr_checked_to = 0u64
     let cur = if start < tokens.len() { LineCursor.at_offset(src, tokens[start].span.lo) } else { LineCursor {} }
     for i in start..tokens.len() {
         let t = tokens[i]
         match t.kind {
             .Punct { p: .LBrace } => {
-                if depth == 1i64 && t.newline {
+                if depth == 1 && t.newline {
                     let (_, ind) = cur.advance_to(src, t.span.lo)
                     if ind <= indent { return false }
                 }
-                depth = depth + 1i64
+                depth += 1
             }
             .Punct { p: .RBrace } => {
-                depth = depth - 1i64
-                if depth == 0i64 {
+                depth -= 1
+                if depth == 0 {
                     if !t.newline { return true }
                     let (_, ind) = cur.advance_to(src, t.span.lo)
                     return ind == indent
                 }
             }
-            _ => if t.newline && depth == 1i64 && i > start && is_item_start(tokens, i) {
+            .Punct { p: .At } => if t.newline && depth == 1 && i > start && i >= attr_checked_to {
+                // Record the scanned run end so stacked `@` attributes (or repeated unclosed
+                // `@(` lines) stay linear instead of rescanning the tail `O(n^2)` times.
+                match skip_attrs_at(tokens, i) {
+                    .Some(after) => {
+                        attr_checked_to = after
+                        if is_item_after_attrs(tokens, after) {
+                            let (_, ind) = cur.advance_to(src, t.span.lo)
+                            if ind <= indent { return false }
+                        }
+                    }
+                    .None => { attr_checked_to = tokens.len() }
+                }
+            }
+            _ => if t.newline && depth == 1 && i > start && is_item_after_attrs(tokens, i) {
                 let (_, ind) = cur.advance_to(src, t.span.lo)
                 if ind <= indent { return false }
             }

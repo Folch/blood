@@ -283,36 +283,52 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     assert pc_code(attr_arg_field) is .Some(.Syntax)
     assert pc_word(attr_arg_field).contains("r#struct")
 
-    // Missing `}` right before an attributed item (`@inline fn`) still diagnoses `UnclosedDelimiter`.
+    // Same-line `@inline fn` stays recognized as an item boundary (even with a col-0 `}` later).
     let attr_item = "struct A {\n    x: u64\n@inline\nfn b() -> u64 { 1 }\n"
     assert pc_refuses(attr_item).len() == 1
     assert pc_code(attr_item) is .Some(.UnclosedDelimiter)
-    assert pc_offset(attr_item) == 9u32 && pc_word(attr_item).contains("missing `}`")
+    assert pc_offset(attr_item) == 9 && pc_word(attr_item).contains("missing `}`")
+
+    let attr_inline_item = "struct A {\nstruct: u64\n@inline fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_refuses(attr_inline_item).len() == 1
+    assert pc_code(attr_inline_item) is .Some(.UnclosedDelimiter)
+    assert pc_offset(attr_inline_item) == 9 && pc_word(attr_inline_item).contains("missing `}`")
+
+    // Unclosed `@(` lines and stacked `@` attributes inside a balanced struct stay linear.
+    let stacked: str = "struct A {\nstruct: u64\n"
+    for i in 0..120 {
+        stacked.push("@attr_${i}\n")
+    }
+    stacked.push("pub y: u64\n}\nfn broken() -> u64 {\n    1\n")
+    assert pc_code(stacked) is .Some(.Syntax) && pc_word(stacked).contains("r#struct")
+
+    let bad_attr = "struct A {\nstruct: u64\n@foo([) fn b() -> u64 { 1 }\n}\nfn broken() -> u64 {\n    1\n"
+    assert pc_code(bad_attr) is .Some(.Syntax) && pc_word(bad_attr).contains("r#struct")
 
     // Missing inner `}` on a non-final method inside `impl` or `trait` must not be swallowed by
     // the enclosing outer `}` at smaller indentation.
     let impl_missing = "impl T for Foo {\n    fn a() -> u64 {\n        1\n    fn b() -> u64 { 2 }\n}\n"
     assert pc_refuses(impl_missing).len() == 1
     assert pc_code(impl_missing) is .Some(.UnclosedDelimiter)
-    assert pc_offset(impl_missing) == 35u32 && pc_word(impl_missing).contains("missing `}`")
+    assert pc_offset(impl_missing) == 35 && pc_word(impl_missing).contains("missing `}`")
 
     let trait_missing = "trait T {\n    fn a() -> u64 {\n        1\n    fn b() -> u64 { 2 }\n}\n"
     assert pc_refuses(trait_missing).len() == 1
     assert pc_code(trait_missing) is .Some(.UnclosedDelimiter)
-    assert pc_offset(trait_missing) == 28u32 && pc_word(trait_missing).contains("missing `}`")
+    assert pc_offset(trait_missing) == 28 && pc_word(trait_missing).contains("missing `}`")
 
     let match_arm_missing = "fn f(x: u64) -> u64 {\n    match x {\n        1 => {\n            let a = 1\n        _ => 2\n    }\n}\n"
     assert pc_refuses(match_arm_missing).len() == 1
     assert pc_code(match_arm_missing) is .Some(.UnclosedDelimiter)
-    assert pc_offset(match_arm_missing) == 49u32 && pc_word(match_arm_missing).contains("missing `}`")
+    assert pc_offset(match_arm_missing) == 49 && pc_word(match_arm_missing).contains("missing `}`")
 
-    // Tab indentation (4 columns) matches 4-space indentation for local closing.
-    let tab_space = "struct A {\n\tstruct: u64\n}\n"
-    let _ = tab_space
-    let tab_space_block = "    struct A {\n\t\tstruct: u64\n\t}\nfn broken() -> u64 {\n    1\n"
+    // Tab indentation (4 columns) matches 4-space indentation inside `brace_closes_locally`
+    // (peer-indented `struct:` at 4 spaces forces `brace_closes_locally` to check `\t}` == 4).
+    let tab_space_block = "    struct A {\n    struct: u64\n\t}\nfn broken() -> u64 {\n    1\n"
     assert pc_refuses(tab_space_block).len() == 1
     assert pc_code(tab_space_block) is .Some(.Syntax) && pc_word(tab_space_block).contains("r#struct")
     let tab_space_mismatch = "impl T for Foo {\n\tfn a() -> u64 {\n\t\t1\n\tfn b() -> u64 { 2 }\n}\n"
     assert pc_refuses(tab_space_mismatch).len() == 1
     assert pc_code(tab_space_mismatch) is .Some(.UnclosedDelimiter)
+    assert pc_offset(tab_space_mismatch) == 32 && pc_word(tab_space_mismatch).contains("missing `}`")
 }

@@ -279,7 +279,7 @@ priv fn scan_delims_in(tokens: [LexToken], lo: u64, hi: u64, mut stack: Vec<Pars
 /// mismatched (a mismatched or extra close is not an unclosed opener).
 priv fn scan_unclosed(c: ParseCursor, hi: u64) -> Option<ParseOpen> {
     let stack: Vec<ParseOpen> = []
-    if !scan_delims_in(c.tokens.view_of(), 0, hi, mut stack, false) || stack.len() == 0 { return Option<ParseOpen>.None }
+    if !scan_delims_in(c.tokens.view_of(), 0, hi, mut stack, false) || stack.len() == 0 { return .None }
     Option.Some(stack[stack.len() - 1])
 }
 

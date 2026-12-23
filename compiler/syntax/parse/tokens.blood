@@ -74,7 +74,7 @@ priv fn expect_fail(c: ParseCursor, spelling: str) -> Rejected {
 priv fn parse_found_tok(t: LexToken) -> str {
     if t.kind is .End { "end of file" }
     else {
-        let spell = if t.text.len != 0 { t.text } else { tok_kind_text(t.kind) }
+        let spell = if t.text.len() != 0 { t.text } else { tok_kind_text(t.kind) }
         "`${spell}`"
     }
 }
