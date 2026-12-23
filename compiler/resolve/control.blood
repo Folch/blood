@@ -573,37 +573,74 @@ pub fn pat_open_prelude_name(d: blood.Def, p: std.meta.Pat) -> str {
     }
 }
 
-priv fn expr_result_open_dot(d: blood.Def, e: std.meta.Expr, require_all: bool) -> bool {
-    let work: Vec<u64> = [e.id]
-    let saw_dot = false
-    let left: u64 = d.exprs.len()
-    loop {
-        let cur = work.pop() ?? break saw_dot
-        if left == 0 || cur >= d.exprs.len() { break false }
-        left -= 1
-        match d.exprs[cur] {
-            std.meta.ExprNode.Block { has_tail, tail, .. } => if has_tail { work.push(tail.id) } else if require_all { break false }
-            std.meta.ExprNode.Let { body, .. } | std.meta.ExprNode.Destructure { body, .. }
-            | std.meta.ExprNode.Defer { body, .. } | std.meta.ExprNode.Errdefer { body, .. }
-            | std.meta.ExprNode.Region { body } | std.meta.ExprNode.ProvideItems { body, .. }
-            | std.meta.ExprNode.Move { value: body } => work.push(body.id)
-            std.meta.ExprNode.If { then_branch, else_branch, .. } => { work.push(then_branch.id); work.push(else_branch.id) }
-            std.meta.ExprNode.Match { arms, .. } => for arm in arms { work.push(arm.body.id) }
-            std.meta.ExprNode.Try { body, arms, .. } => {
-                work.push(body.id)
-                for arm in arms { work.push(arm.body.id) }
-            }
-            std.meta.ExprNode.Return | std.meta.ExprNode.Break | std.meta.ExprNode.Recur | std.meta.ExprNode.Fail => ()
-            std.meta.ExprNode.EnumInit { ty: def, .. } => {
-                if def.id < d.refs.len() && d.refs[def.id] is blood.DefRef.Open { saw_dot = true; if !require_all { break true } }
-                else if require_all { break false }
-            }
-            std.meta.ExprNode.Call { callee, has_member: true, .. } => {
-                if callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.Open { saw_dot = true; if !require_all { break true } }
-                else if require_all { break false }
-            }
-            _ => if require_all { break false }
+/// One step in traversing an expression's non-diverging result positions.
+@derive(Copy)
+pub enum ExprResultStep {
+    /// A value-producing leaf (including a tail-less block, which produces `()`).
+    Leaf
+    /// A diverging exit (`return`, `break`, `continue`, `fail`).
+    Diverge
+    /// Continue directly with `next` (any extra sibling branches were pushed onto `work`).
+    Next { next: u64 }
+    /// All child result positions were pushed onto `work`; pop the next entry.
+    Pushed
+}
+
+/// Expand `d.exprs[cur]` into its result-position children. Callers enforce `cur < d.exprs.len()`
+/// and a bounded step count.
+pub fn expr_result_step(d: blood.Def, cur: u64, mut work: Vec<u64>) -> ExprResultStep {
+    match d.exprs[cur] {
+        std.meta.ExprNode.Block { has_tail: true, tail, .. } => .Next { next: tail.id }
+        std.meta.ExprNode.Let { body: next, .. }
+        | std.meta.ExprNode.Destructure { body: next, .. }
+        | std.meta.ExprNode.Defer { body: next, .. }
+        | std.meta.ExprNode.Errdefer { body: next, .. }
+        | std.meta.ExprNode.Region { body: next }
+        | std.meta.ExprNode.ProvideItems { body: next, .. }
+        | std.meta.ExprNode.Move { value: next } => .Next { next: next.id }
+        std.meta.ExprNode.If { then_branch, else_branch, .. } => {
+            work.push(else_branch.id)
+            .Next { next: then_branch.id }
         }
+        std.meta.ExprNode.Match { arms, .. } => {
+            for arm in arms { work.push(arm.body.id) }
+            .Pushed
+        }
+        std.meta.ExprNode.Try { body, arms, .. } => {
+            for arm in arms { work.push(arm.body.id) }
+            .Next { next: body.id }
+        }
+        std.meta.ExprNode.Return { .. }
+        | std.meta.ExprNode.Break { .. }
+        | std.meta.ExprNode.Recur { .. }
+        | std.meta.ExprNode.Fail { .. } => .Diverge
+        _ => .Leaf
+    }
+}
+
+priv fn expr_result_open_dot(d: blood.Def, e: std.meta.Expr, require_all: bool) -> bool {
+    let n = d.exprs.len()
+    let work: Vec<u64> = []
+    let saw_dot = false
+    loop (cur: u64 = e.id, left: u64 = n) {
+        if left == 0 || cur >= n { break false }
+        match expr_result_step(d, cur, mut work) {
+            .Next { next } => continue(next, left - 1)
+            .Diverge | .Pushed => ()
+            .Leaf => {
+                let is_dot = match d.exprs[cur] {
+                    std.meta.ExprNode.EnumInit { ty: def, .. } => def.id < d.refs.len() && d.refs[def.id] is blood.DefRef.Open
+                    std.meta.ExprNode.Call { callee, has_member: true, .. } => callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.Open
+                    _ => false
+                }
+                if is_dot {
+                    saw_dot = true
+                    if !require_all { break true }
+                } else if require_all { break false }
+            }
+        }
+        let next = work.pop() ?? break saw_dot
+        continue(next, left - 1)
     }
 }
 

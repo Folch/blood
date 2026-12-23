@@ -251,7 +251,7 @@ fn touch() { }
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { .of(1u32) } else { Id.of(2u32) }; x.raw }", "ok"),
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { .{ a: 1u32, b: 2u32 } } else { Pair { a: 3u32, b: 4u32 } }; x.a }", "ok"),
         ("${defs}fn probe(c: bool, p: Pair) -> u32 { let x = if c { .{ a: 1u32, ..p } } else { p }; x.a }", "ok"),
-        // if/else: unparameterized generic unit variants (including all-caps owner)
+        // if/else: unparameterized generic unit variants (including all-caps `KM.None` spelling, which resolves to `EnumInit`)
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { Opt.None } else { Opt.Some(1u32) }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { Opt.Some(1u32) } else { Opt.None }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { KM.None } else { KM.Some(1u32) }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
@@ -263,6 +263,7 @@ fn touch() { }
         ("${defs}fn probe(o: Opt<u32>) -> u32 { let x = if o is .Some(v) { .Some(v) } else { Opt.Some(0u32) }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(a: bool, b: bool) -> u32 { let x = if a { .None } else if b { Opt.None } else { Opt.Some(1u32) }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(a: bool, b: bool) -> u32 { let x = if a { Opt.Some(1u32) } else if b { .None } else { Opt.None }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
+        ("${defs}fn probe(a: bool, b: bool) -> u32 { let x = if a { .None } else if b { Opt.Some(1u32) } else { .None }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(a: bool, b: bool) -> u32 { let x = if a { Opt.Some(1u32) } else if b { return 9u32 } else { .None }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         // match arms: untyped first, untyped middle, untyped last, and block tail
         ("${defs}fn probe(k: u32) -> u32 { let x = match k { 0u32 => .None, 1u32 => Opt.None, 2u32 => Opt.Some(7u32), _ => { touch(); .Some(8u32) } }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
@@ -273,6 +274,7 @@ fn touch() { }
         // defaulted generic unit variants pick up a sibling's non-default argument instead of defaulting early
         ("${defs}fn probe(c: bool) -> u32 { let x = if c { DefOpt.None } else { DefOpt.Some(true) }; match x { .Some(v) => if v { 1u32 } else { 0u32 }, .None => 0u32 } }", "ok"),
         ("${defs}fn probe(k: u32) -> u32 { let x = try { let _ = step(k)?; DefOpt.None } catch { _ => DefOpt.Some(true) }; match x { .Some(v) => if v { 1u32 } else { 0u32 }, .None => 0u32 } }", "ok"),
+        ("${defs}fn probe(c: bool, k: u32) -> u32 { let x = try { let _ = step(k)?; if c { Opt.None } else { Opt.None } } catch { _ => Opt.Some(7u32) }; match x { .Some(v) => v, .None => 0u32 } }", "ok"),
         // rejections when neither side pins a concrete type
         ("${defs}fn probe(c: bool) { let _ = if c { .Some(1u32) } else { .None } }", "rej:dot_call:the leading-dot call .Some has no expected type here to name its owner: write the full name, as Type.Some(..)"),
         ("${defs}fn probe(c: bool) { let _ = if c { .None } else { .Some(1u32) } }", "rej:unsupported_type:.None has no expected type here to name its enum: write the full name, as Enum.None"),
@@ -284,6 +286,11 @@ fn touch() { }
         ("${defs}fn probe(k: u32) { let _ = try { let _ = step(k)?; Opt.None } catch { _ => Opt.None } }", "rej:type_argument:"),
         ("${defs}fn probe(k: u32) { let _ = try { let _ = step(k)?; .None } catch { _ => Opt.Some(1u32) } }", "rej:unsupported_type:.None has no expected type here to name its enum: write the full name, as Enum.None"),
         ("${defs}fn probe(c: bool) { let _ = if c { .None } else { return } }", "rej:unsupported_type:.None has no expected type here to name its enum: write the full name, as Enum.None"),
+        ("${defs}fn probe(c: bool) { let _ = if c { Opt.None } else { return } }", "rej:type_argument:"),
+        ("${defs}fn probe(k: u32) -> u32 { let x = try { let _ = step(k)?; Opt.None } catch { _ => return 0u32 }; let _: Opt<u32> = x; 0u32 }", "rej:type_argument:"),
+        ("${defs}fn probe(k: u32) { let _ = try { let _ = step(k)?; .Some(1u32) } catch { _ => Opt.Some(2u32) } }", "rej:dot_call:the leading-dot call .Some has no expected type here to name its owner: write the full name, as Type.Some(..)"),
+        ("${defs}fn probe(k: u32) { let _ = try { let _ = step(k)?; .{ a: 1u32, b: 2u32 } } catch { _ => Pair { a: 3u32, b: 4u32 } } }", "rej:unsupported_type:inferred struct literal .{ ... } has no expected type here; write Opts { ... }"),
+        ("${defs}fn probe(k: u32) -> u32 { let _ = match k { 0u32 => .None, _ => return 0u32 }; 0u32 }", "rej:unsupported_type:.None has no expected type here to name its enum: write the full name, as Enum.None"),
     ]
     let bad = ""
     for (src, want) in cases {
