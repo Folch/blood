@@ -29,12 +29,15 @@ priv fn bracket_choices(
         },
         .DynSlice { from, to, optional, .. } => {
             let starts = std.buf.new<Value>()
+            defer { drain_buf_iter(mut starts) }
             let held: Option<HeldFault> = match from {
                 .Some(f) => eval_held(mut ast, f, input, mut starts),
                 .None => { starts.push(.Null); .None },
             }
+            defer { drop_held_fault(mut held) }
             for i in 0..starts.len() {
                 let ends = std.buf.new<Value>()
+                defer { drain_buf_iter(mut ends) }
                 let failed: Option<HeldFault> = match to {
                     .Some(t) => eval_held(mut ast, t, input, mut ends),
                     .None => { ends.push(.Null); .None },
@@ -42,9 +45,9 @@ priv fn bracket_choices(
                 for j in 0..ends.len() {
                     choices.push(slice_projection(clone_value(starts.get(i)), clone_value(ends.get(j)), optional))
                 }
-                if failed is .Some { return move failed }
+                if failed is .Some(_) { return move failed }
             }
-            move held
+            std.mem.replace(mut held, .None)
         },
         _ => .None,
     }
@@ -85,8 +88,9 @@ priv fn selections(
                 .DynIndex { target: next, .. } | .DynSlice { target: next, .. } => {
                     let choices: Vec<Projection> = []
                     let failed = bracket_choices(mut ast, target, input, mut choices)
-                    if failed is .Some {
+                    if failed is .Some(_) {
                         pending.truncate(0)
+                        drop_held_fault(mut held)
                         held = move failed
                     }
                     if choices.len() == 0 { break }
@@ -169,16 +173,22 @@ priv fn dynamic_into(
     mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     let held: Option<HeldFault> = .None
+    defer { drop_held_fault(mut held) }
     let chains = selections(mut ast, id, input, mut held)
     for chain in chains {
         let bases = std.buf.new<Value>()
         let failed = eval_held(mut ast, chain.target, input, mut bases)
+        defer { drop_held_fault(mut failed) }
         let hits: Vec<PathBranch> = []
         let n = bases.len()
         for i in 0..n / 2 { bases.swap(i, n - 1 - i) }
         while bases.len() != 0 {
             try { projected(bases.pop(), [], chain.rev, mut hits)? } catch {
-                err => { drain_buf_iter(mut bases); failed = .Some(hold_fault(mut ast, err)) },
+                err => {
+                    drain_buf_iter(mut bases)
+                    drop_held_fault(mut failed)
+                    failed = .Some(hold_fault(mut ast, err))
+                },
             }
         }
         for i in 0..hits.len() / 2 { hits.swap(i, hits.len() - 1 - i) }
@@ -186,9 +196,9 @@ priv fn dynamic_into(
             let hit = hits.items.pop()
             out.push(move hit.value)
         }
-        raise_held(mut ast, move failed)?
+        raise_held(mut ast, mut failed)?
     }
-    raise_held(mut ast, move held)?
+    raise_held(mut ast, mut held)?
 }
 
 priv fn project_rev_borrowed(

@@ -92,10 +92,10 @@ priv fn apply_walk(
     mut ast: Ast, f: NodeId, move v: Value, want: WalkWant, mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     if want is .All || !multiple(ast.flow, f) {
-        eval_owned_into(mut ast, f, move v, mut out)?;
+        eval_owned_into(mut ast, f, move v, mut out)?
         return
     }
-    let holder = std.buf.one(move v);
+    let holder = std.buf.one(move v)
     defer { drain_buf_iter(mut holder) }
     first_by_into(mut ast, f, holder.get(0), mut out)?
 }
@@ -103,7 +103,7 @@ priv fn apply_walk(
 /// What the innermost open container wants, or `root` when there is none.
 priv fn walk_want(frames: Vec<WalkPostFrame>, root: WalkWant) -> WalkWant {
     if frames.len() == 0 { return root }
-    if frames[frames.len() - 1] is .Obj { .First } else { .All }
+    if frames[frames.len() - 1] is .Obj(_) { .First } else { .All }
 }
 
 /// Enforces `MAX_TREE_DEPTH` on `cur_in` (whose height upper bound is `in_ub`) BEFORE exposing it
@@ -225,7 +225,7 @@ priv fn walk_deep(
     let kbox: Vec<buf<str>> = [];
     let handoff = std.buf.new<Value>();
     let cur = move start;
-    let produced = std.buf.new<Value>();
+    let produced = std.buf.new<Value>()
     let res: Option<Fault> = try {
         loop {
             let code = step_walk_down(move cur, mut lbox, mut kbox, mut frames, mut handoff);
@@ -237,7 +237,7 @@ priv fn walk_deep(
             }
             let leaf_val = handoff.pop();
             let leaf_ub = leaf_depth_ub(leaf_val);
-            let prod_ub = eval_walk_node(mut ast, f, move leaf_val, leaf_ub, env_max_d, outer_ub, walk_want(frames, want), mut produced)?;
+            let prod_ub = eval_walk_node(mut ast, f, move leaf_val, leaf_ub, env_max_d, outer_ub, walk_want(frames, want), mut produced)?
             let stepped = false;
             while frames.len() > 0 {
                 let frame = frames.items.pop();
@@ -271,7 +271,7 @@ priv fn walk_deep(
                         let max_c = of.max_child_ub;
                         let a = move of.acc;
                         if produced.len() != 0 {
-                            a.set(ks.get(at - 1), produced.pop());
+                            a.set(ks.get(at - 1), produced.pop())
                             if prod_ub > max_c { max_c = prod_ub }
                         }
                         if at < ks.len() {
@@ -310,7 +310,7 @@ priv fn walk_into_at(
     mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     if depth >= FAST_WALK_DEPTH {
-        walk_deep(mut ast, f, clone_value(v), want, mut out)?;
+        walk_deep(mut ast, f, clone_value(v), want, mut out)?
         return
     }
     let rebuilt: Value = match v {
@@ -371,7 +371,7 @@ priv fn walk_owned_into(mut ast: Ast, arg: NodeId, move input: Value, mut out: b
         walk_deep(mut ast, arg, move input, .All, mut out)?
     } else {
         let err_opt: Option<Fault> = try {
-            walk_into_at(mut ast, arg, input, 0, .All, mut out)?;
+            walk_into_at(mut ast, arg, input, 0, .All, mut out)?
             .None
         } catch { err => .Some(err) };
         drop_value_iter(move input);

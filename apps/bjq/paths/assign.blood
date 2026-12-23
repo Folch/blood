@@ -43,13 +43,15 @@ priv fn eval_assign_into(
     // output at all instead of failing to index 5 (jq 1.7). `|=` must read the path first: its
     // right side runs on each old value.
     let values: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut values) }
     let held = eval_held(mut ast, rhs, input, mut values)
+    defer { drop_held_fault(mut held) }
     for i in 0..values.len() {
         let built = assign_value(mut ast, path, op, input, values.get(i))?
         observe_value_depth(mut ast, built)
         out.push(move built)
     }
-    raise_held(mut ast, move held)?
+    raise_held(mut ast, mut held)?
 }
 
 /// One assignment result. The paths are a filter too: evaluate it once for
@@ -436,19 +438,20 @@ priv fn eval_assign_owned_into(
     }
     if !(op is AssignOp.Update) && !literal_rhs {
         let held = eval_held(mut ast, rhs, input, mut rv)
+        defer { drop_held_fault(mut held) }
         if rv.len() == 0u64 {
             drop_value_iter(move input)
-            raise_held(mut ast, move held)?
+            raise_held(mut ast, mut held)?
             return
         }
-        if rv.len() > 1 || held is .Some {
+        if rv.len() > 1 || held is .Some(_) {
             for i in 0..rv.len() {
                 let built = assign_value(mut ast, path, op, input, rv.get(i))?
                 observe_value_depth(mut ast, built)
                 out.push(move built)
             }
             drop_value_iter(move input)
-            raise_held(mut ast, move held)?
+            raise_held(mut ast, mut held)?
             return
         }
     }

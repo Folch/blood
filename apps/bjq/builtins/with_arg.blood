@@ -114,7 +114,7 @@ priv fn map_values_into(mut ast: Ast, arg: NodeId, input: Value, mut out: buf<Va
             ok.reserve(keys.len());
             ov.reserve(keys.len());
             for i in 0..keys.len() {
-                first_by_into(mut ast, arg, values.get(i), mut ov)?;
+                first_by_into(mut ast, arg, values.get(i), mut ov)?
                 if ov.len() > ok.len() { ok.push(keys.get(i).clone()) }
             }
             out.push(guard_container_depth(mut ast, object_of(move ok, move ov), 1)?)
@@ -493,7 +493,7 @@ priv fn builtin2_into(
         Builtin.All => any_all_into(mut ast, Option.Some(a), Option.Some(b), input, true, mut out)?,
         Builtin.InStream => in_stream_into(mut ast, a, Option.Some(b), input, mut out)?,
         Builtin.IndexStream => index_stream_into(mut ast, Option.Some(a), b, input, mut out)?,
-        Builtin.JoinIndex => join_index_into(mut ast, a, b, input, mut out)?,
+        .JoinIndex => join_index_into(mut ast, a, b, input, mut out)?,
         Builtin.Setpath => setpath_into(mut ast, a, b, input, mut out)?,
         Builtin.Skip => skip_by_into(mut ast, a, b, input, mut out)?,
         Builtin.Recurse => recurse_all_into(mut ast, Option.Some(a), Option.Some(b), input, mut out)?,
@@ -512,7 +512,7 @@ priv fn builtin3_into(
     mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     match op {
-        Builtin.JoinIndex => join_stream_into(mut ast, a, b, c, .None, input, mut out)?,
+        .JoinIndex => join_stream_into(mut ast, a, b, c, .None, input, mut out)?,
         _ => fail runtime("internal: invalid three-argument builtin"),
     }
 }
@@ -529,7 +529,7 @@ priv fn builtin4_into(
     mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     match op {
-        Builtin.JoinIndex => join_stream_into(mut ast, a, b, c, .Some(d), input, mut out)?,
+        .JoinIndex => join_stream_into(mut ast, a, b, c, .Some(d), input, mut out)?,
         _ => fail runtime("wrong number of arguments to a function"),
     }
 }

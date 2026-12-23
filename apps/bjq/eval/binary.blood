@@ -219,9 +219,11 @@ priv fn eval_binary_node_into(
     }
     if is_short_circuit_op(op) {
         let lefts: buf<Value> = std.buf.new<Value>()
+        defer { drain_buf_iter(mut lefts) }
         let held = eval_held(mut ast, left, input, mut lefts)
+        defer { drop_held_fault(mut held) }
         apply_short_circuit_into(mut ast, op, lefts, right, input, mut held, mut out)?
-        raise_held(mut ast, move held)?
+        raise_held(mut ast, mut held)?
         return
     }
     if op is BinOp.Add
@@ -366,7 +368,7 @@ priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf
     let has_sc: bool = false
     loop {
         match ast.nodes[cur.raw] {
-            Node.Binary { op, left, right } if !(ast.flow[cur.raw] is .Product) => {
+            .Binary { op, left, right } if !(ast.flow[cur.raw] is .Product) => {
                 if is_short_circuit_op(op) { has_sc = true }
                 steps.push(BinStep { node: cur, op, right })
                 cur = left
@@ -399,6 +401,7 @@ priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf
     let lefts: buf<Value> = std.buf.new<Value>()
     defer { drain_buf_iter(mut lefts) }
     let held: Option<HeldFault> = .None
+    defer { drop_held_fault(mut held) }
     let r_idx: u64 = r_spans.len()
     if hi == n {
         if !is_short_circuit_op(steps[n - 1].op) && steps[n - 1].node.raw < ast.same_read_eq.len() && ast.same_read_eq[steps[n - 1].node.raw] {
@@ -415,7 +418,7 @@ priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf
         if is_short_circuit_op(step.op) {
             if hi == 0 {
                 apply_short_circuit_into(mut ast, step.op, lefts, step.right, input, mut held, mut out)?
-                raise_held(mut ast, move held)?
+                raise_held(mut ast, mut held)?
                 return
             }
             let next: buf<Value> = std.buf.new<Value>()
@@ -430,7 +433,7 @@ priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf
             let sp: Span = r_spans[r_idx]
             if hi == 0 {
                 apply_strict_span_into(step.op, lefts, r_pool, sp, mut out)?
-                raise_held(mut ast, move held)?
+                raise_held(mut ast, mut held)?
                 return
             }
             let next: buf<Value> = std.buf.new<Value>()
@@ -443,7 +446,7 @@ priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf
     }
     reverse_buf(mut lefts)
     while lefts.len() > 0 { out.push(lefts.pop()) }
-    raise_held(mut ast, move held)?
+    raise_held(mut ast, mut held)?
 }
 
 /// Short-circuiting `//`, `and`, and `or` matching jq 1.7: `false and (1/0)` -> `false`,

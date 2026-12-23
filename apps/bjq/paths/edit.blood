@@ -566,18 +566,38 @@ priv fn path_del(move v: Value, steps: [PathStep], at: u64) -> Value fails { Fau
     edit_path(move v, steps[at..steps.len], .None)?
 }
 
-/// jq's order on two path steps: the order of the values they are written as.
-priv fn step_cmp(a: PathStep, b: PathStep) -> std.Ordering {
-    if a is .Key { name } && b is .Key { name: other } { return std.text.cmp(name, other) }
+@derive(Copy)
+priv enum StepOrder { Less, Equal, Greater, NaNTie }
+
+/// jq's order on two path steps: the order of the values they are written as. Two NaNs stop
+/// comparison immediately (matching jq's `jv_cmp`) so later steps do not reorder NaN paths.
+priv fn step_order(a: PathStep, b: PathStep) -> StepOrder {
+    if a is .Key { name } && b is .Key { name: other } {
+        return match std.text.cmp(name, other) {
+            .Less => .Less,
+            .Equal => .Equal,
+            .Greater => .Greater,
+        }
+    }
     if a is .Idx { at, spelling } && b is .Idx { at: other, spelling: other_spelling } {
         if at < other { return .Less }
         if at > other { return .Greater }
         if spelling is .None && other_spelling is .None { return .Equal }
     }
-    value_cmp(path_step_value(a), path_step_value(b))
+    if a is .NaN && b is .NaN { return .NaNTie }
+    let va = path_step_value(a)
+    let vb = path_step_value(b)
+    let ord = match value_cmp_at(va, vb, 0, .Relation) {
+        .Equal => StepOrder.Equal,
+        .Greater => StepOrder.Greater,
+        .Less => if value_cmp_at(vb, va, 0, .Relation) is .Less { StepOrder.NaNTie } else { StepOrder.Less },
+    }
+    drop_value_iter(move va)
+    drop_value_iter(move vb)
+    ord
 }
 
-/// jq's `==` on two path steps. NaN sorts beside itself in [[step_cmp]] but never equals itself,
+/// jq's `==` on two path steps. NaN ties in [[step_order]] but never equals itself,
 /// so two slices with a NaN bound stay separate deletions.
 priv fn step_eq(a: PathStep, b: PathStep) -> bool {
     if a is .Key { name } && b is .Key { name: other } { return name == other }
@@ -597,18 +617,22 @@ priv fn shared_steps(a: Path, b: Path) -> u64 {
     n
 }
 
-priv fn path_cmp(a: Path, b: Path) -> std.Ordering {
+priv fn path_cmp(a: Path, b: Path) -> Ordering {
     for i in 0..std.num.min(a.steps.len(), b.steps.len()) {
-        let c = step_cmp(a.steps[i], b.steps[i])
-        if !(c is .Equal) { return c }
+        match step_order(a.steps[i], b.steps[i]) {
+            .Less => return .Less,
+            .Greater => return .Greater,
+            .NaNTie => return .Equal,
+            .Equal => (),
+        }
     }
-    std.Ord.cmp(a.steps.len(), b.steps.len())
+    Ord.cmp(a.steps.len(), b.steps.len())
 }
 
 /// `paths` in jq's order, without those an earlier path already covers: deleting a prefix
 /// deletes everything below it, and jq never looks there.
 priv fn sorted_paths(move paths: Vec<Path>) -> Vec<Path> {
-    paths.sort_by(|a: Path, b: Path| -> std.Ordering { path_cmp(a, b) })
+    paths.sort_by { a, b => path_cmp(a, b) }
     let kept = 0u64
     for i in 0..paths.len() {
         if kept != 0 && shared_steps(paths[kept - 1], paths[i]) == paths[kept - 1].steps.len() { continue }
@@ -690,7 +714,12 @@ priv fn delete_paths(move base: Value, move paths: Vec<Path>) -> Value fails { F
 }
 
 /// Deletes the keys `ordered[leaves[..]].steps[at]` from `owner`, all resolved before any goes.
-priv fn remove_keys(move owner: Value, ordered: Vec<Path>, leaves: Vec<u64>, at: u64) -> Value fails { Fault } {
+priv fn remove_keys(
+    move owner: Value,
+    ordered: Vec<Path>,
+    leaves: Vec<u64>,
+    at: u64,
+) -> Value fails { Fault } {
     if leaves.len() == 0 { return move owner }
     for leaf in leaves {
         try { check_removal(owner, ordered[leaf].steps[at])? } catch {
@@ -711,7 +740,7 @@ priv fn remove_keys(move owner: Value, ordered: Vec<Path>, leaves: Vec<u64>, at:
                 let n = size.to_i64()
                 for i in resolve_slice_lo(start, n)..resolve_slice_hi(end, n) { doomed[i.to_u64()] = true }
             },
-            .NaN | .Raw => (),
+            .NaN | .Raw { .. } => (),
         }
     }
     match move owner {

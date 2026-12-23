@@ -403,11 +403,14 @@ priv fn join_index_into(
     mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     let indexes: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut indexes) }
     let held = eval_held(mut ast, a, input, mut indexes)
+    defer { drop_held_fault(mut held) }
     // jq evaluates the index filter first: an index stream with no value makes the whole call
     // empty, so `5 | JOIN(empty; .id)` never iterates `5`.
     if indexes.len() != 0 {
         let rows = std.buf.new<Value>()
+        defer { drain_buf_iter(mut rows) }
         iterate_into(input, false, 0, mut rows)?
         for i in 0..indexes.len() {
             let pairs: buf<Value> = std.buf.new<Value>()
@@ -417,7 +420,7 @@ priv fn join_index_into(
             out.push(guard_container_depth(mut ast, list_of(move pairs), 1)?)
         }
     }
-    raise_held(mut ast, move held)?
+    raise_held(mut ast, mut held)?
 }
 
 /// The three- and four-argument `JOIN` outside a pipe: [[join_stream_limited]] into `out`.

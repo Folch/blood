@@ -449,6 +449,7 @@ priv fn paths_bind_one(
         let saved_try_esc = ast.try_escape
         let failed: Option<Fault> = try {
             let held: Option<HeldFault> = .None
+            defer { drop_held_fault(mut held) }
             let rows = pattern_rows(mut ast, pattern, holder.get(0), i, mut held)?
             defer { drop_pattern_rows(mut rows) }
             while rows.len() != 0 && !path_target_done(ast, t_idx) {
@@ -457,7 +458,7 @@ priv fn paths_bind_one(
                 defer { pop_frame(mut ast, frame, prev) }
                 path_stage_at(mut ast, body, pconts, at, mut prefix, at_path, detached, t_idx)?
             }
-            if !path_target_done(ast, t_idx) { raise_held(mut ast, move held)? }
+            if !path_target_done(ast, t_idx) { raise_held(mut ast, mut held)? }
             .None
         } catch {
             err => .Some(err),
