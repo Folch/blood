@@ -33,11 +33,11 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 }
 ```
 
-- Release builds keep overflow checks. Compare them with a rival that does too (`rustc -O -C overflow-checks=yes`) and targets the same CPU.
-- For a program, try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` followed by `--pgo use=merged.profdata`. Collect the profile again after a real change.
-- `BLOOD_THREADS` sets the `PoolTasks` width, `BLOOD_JOBS` the compiler's workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
+- Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
+- Try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
+- `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
 - `BLOOD_CPU` picks the CPU to build for: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. By default, x86-64 builds need AVX2 (`x86-64-v3`) and Mac builds need an M1.
-- To check a hot path for allocations, warm it up, then see that `heap_allocs()` and `buffer_copies()` don't move. In parallel code, check inside each worker.
+- To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
 

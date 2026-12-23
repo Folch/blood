@@ -509,17 +509,10 @@ pub fn test_env_with_temp_dir(move env: Vec<str>, temp_dir: str) -> Vec<str> {
     test_env_with_temp_dir_for(move env, temp_dir, host_child_env_os())
 }
 
-/// `fstat(raw_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
+/// `fstat(dir_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
 /// non-zero file identity.
-priv fn host_temp_fd_dir_id(raw_fd: i32) -> Option<std.sys.FileId> needs { std.os.Libc } {
-    let raw_st = std.sys.zero_stat()
-    let ok: bool = try {
-        let _ = std.os.Libc.fstat(raw_fd, mut raw_st)?
-        true
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if !ok { return .None }
+priv fn host_temp_fd_dir_id(dir_fd: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = (try dir_fd.borrow().fstat()).ok() ?? return .None
     let st = std.sys.stat_meta(raw_st)
     if !(st.kind is std.sys.FileKind.Dir) { return .None }
     st.file_id()
@@ -582,7 +575,7 @@ pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Li
             return .None
         }
     }
-    let fd_id = host_temp_fd_dir_id(dir_fd.raw_fd())
+    let fd_id = host_temp_fd_dir_id(dir_fd)
     let at_id = host_temp_at_dir_id(parent_fd, leaf)
     let .Some(fid) = fd_id else {
         std.os.DirFd.close_quiet(move dir_fd)
@@ -627,7 +620,7 @@ pub fn test_host_temp_finish(move scope: HostTempScope) needs { std.os.Libc } {
             defer std.os.DirFd.close_quiet(move parent_fd)
             let cleared = {
                 defer std.os.DirFd.close_quiet(move dir_fd)
-                if host_temp_fd_dir_id(dir_fd.raw_fd()) == .Some(want_id) {
+                if host_temp_fd_dir_id(dir_fd) == .Some(want_id) {
                     std.os.DirFd.clear_tree(dir_fd) ?? ()
                     true
                 } else {

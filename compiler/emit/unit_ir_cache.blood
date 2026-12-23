@@ -1,4 +1,4 @@
-/// Per-unit scan-flag caching (`k2.emit.scan-table.v17`) for fast incremental builds.
+/// Per-unit scan-flag caching (`EMIT_SCAN_FILE_DOMAIN`) for fast incremental builds.
 namespace blood.emit;
 
 /// Minimum scan misses before scan decode/keying fans out across `PoolTasks`.
@@ -278,9 +278,12 @@ priv fn emit_scan_keys(
 /// adds `local_may_alloc` and `has_heap_budget` for cross-shard heap-deadline elision, and v15
 /// raises the cross-shard `@inline(always)` leaf ceiling to 2048 w-ops and 64 KiB packed BIR, and
 /// v16 adds each Release row's `inline_class` (`ScanInlineClass`) for LTO shard classification,
-/// and v17 adds `target_reach` (`TargetReachScan`) for target-pruned reachability.
+/// v17 adds `target_reach` (`TargetReachScan`) for target-pruned reachability, and v18 adds
+/// `switch_arm_inline` to `ResolvedCallee` and `BodyMarks` (invalidating packed `CachedUnitScan`
+/// rows).
 ///
-/// Binary layout (header magic `"BLST"`, version `17`, 3 reserved zero bytes):
+/// Binary layout (header magic `"BLST"`, version byte `EMIT_SCAN_FORMAT_VERSION` in
+/// `unit_ir_cache/file.blood`, 3 reserved zero bytes):
 /// - One or more contiguous base chunks (`kind = 1`), each storing a leading LE `u64` count,
 ///   fixed-width 32-byte LE row keys (cross-checked against every unpacked row key on load and save),
 ///   and the matching `bind.Pack`-encoded `EmitScanTable`.
@@ -289,6 +292,6 @@ priv fn emit_scan_keys(
 /// - Every frame begins with a fixed 41-byte header (`kind: u8`, `body_len: u64` LE, and 32-byte
 ///   LE BLAKE3 derive-key digest under `EMIT_SCAN_FILE_DOMAIN` over `[kind] || body`).
 /// Earlier headerless single-frame caches do not match the `"BLST"` header and rebuild cleanly.
-pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v17"
+pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v18"
 /// Largest scan table a build reads back; a longer file is not a table, and the scan decodes cold.
 pub const EMIT_SCAN_FILE_MAX_BYTES: u64 = 1073741824u64

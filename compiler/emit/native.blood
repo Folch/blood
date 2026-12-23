@@ -409,7 +409,7 @@ priv fn native_lib_cands(l: str, os: NativeLibOs) -> Vec<str> {
     match os {
         NativeLibOs.Apple => {
             let ext = compiler.target_profile(compiler.LlvmTarget.Aarch64MacOs).dylib_ext()
-            ["lib$l$ext", "lib$l.tbd", "lib$l.a"]
+            ["lib$l$ext", "lib$l.tbd", "lib$l.so", "lib$l.a"]
         }
         NativeLibOs.Windows => if blood.drive_core.ascii_ends_with_ignore_case(l, ".lib") {
             [l.clone()]

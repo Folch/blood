@@ -1,4 +1,4 @@
-/// `fetch.blood` verification: strict IP/SSRF policy, URL and Location validation, header
+/// `h1/fetch.blood` verification: strict IP/SSRF policy, URL and Location validation, header
 /// HTTP/1.1 framing & smuggling refusals, native AES-GCM FFI linkage from `pkg/tls`,
 /// and single-hop `fetch_once` SSRF/retry checks over loopback TCP sockets.
 namespace http;

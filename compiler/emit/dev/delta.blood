@@ -68,31 +68,6 @@ priv fn dev_obj_sym_of_raw(raw: str, is_macho: bool) -> str {
     if is_macho { "_$ident" } else { ident }
 }
 
-priv fn dev_sym_map_insert(mut map: Map<str, str>, sym: str, key: str) {
-    match map.index_of_opt(sym) {
-        .Some(idx) => {
-            if map.values_view()[idx] != "" && map.values_view()[idx] != key {
-                map.insert_str_view(sym, "")
-            }
-        }
-        .None => map.insert_str_view(sym, key.clone())
-    }
-}
-
-priv fn dev_resolve_inlined_deps(inlined_syms: Vec<str>, sym_to_key: Map<str, str>, obj_macho: Option<bool>) -> Option<Vec<str>> {
-    let dep_set = Set.new<str>()
-    for sym in inlined_syms {
-        let hit = match obj_macho {
-            .Some(is_macho) => sym_to_key.get_view(dev_obj_sym_of_raw(sym, is_macho))
-            .None => sym_to_key.get_view(sym)
-        }
-        let .Some(dep_key) = hit else { return .None }
-        if dep_key == "" { return .None }
-        let _ = dep_set.insert_str_view(dep_key)
-    }
-    .Some(compiler.sorted_text(dep_set.items_view()))
-}
-
 priv fn dev_sym_hash_insert(mut map: Map<str, Option<blood.Hash>>, sym: str, id: blood.Hash) {
     match map.lookup(sym) {
         .Some(prev) => {

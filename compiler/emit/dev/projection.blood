@@ -548,29 +548,29 @@ priv fn dev_direct_parts(ctx: DirectWorkerCtx, work: Vec<DevWork>, leaf_pool: De
 /// Resolve each lowered direct unit's `inlined_syms` against surviving direct units only (keyed by
 /// lowered object symbol). Drops units with an unresolved dependency to a fixpoint so transitive
 /// callers of declined or dropped units also return to the provider.
-priv fn dev_resolve_partition_deps(entries: Vec<(str, str, Vec<str>)>, is_macho: bool) -> Vec<Option<Vec<str>>> {
+priv fn dev_resolve_partition_deps(entries: Vec<(blood.Hash, str, Vec<str>)>, is_macho: bool) -> Vec<Option<Vec<str>>> {
     let n = entries.len()
     let out: Vec<Option<Vec<str>>> = Vec.with_capacity(n)
-    let sym_to_key = Map.with_capacity<str, str>(n)
+    let sym_to_id = Map.with_capacity<str, Option<blood.Hash>>(n)
     let active_inlined: Vec<u64> = []
     for i in 0..n {
-        let (key, obj_sym, syms) = entries[i]
-        if obj_sym != "" { dev_sym_map_insert(mut sym_to_key, obj_sym, key) }
-        if syms.len() > 0u64 { active_inlined.push(i) }
+        let (id, obj_sym, syms) = entries[i]
+        if obj_sym != "" { dev_sym_hash_insert(mut sym_to_id, obj_sym, id) }
+        if syms.len() > 0 { active_inlined.push(i) }
         out.push(.Some([]))
     }
-    if active_inlined.len() == 0u64 { return out }
+    if active_inlined.len() == 0 { return out }
     let changed = true
     while changed {
         changed = false
         for idx in active_inlined {
             if out[idx] is .None { continue }
             let (_, obj_sym, syms) = entries[idx]
-            match dev_resolve_inlined_deps(syms, sym_to_key, .Some(is_macho)) {
+            match dev_resolve_inlined_dep_hashes(syms, sym_to_id, is_macho) {
                 .Some(deps) => { out[idx] = .Some(deps) }
                 .None => {
                     out[idx] = .None
-                    if obj_sym != "" { let _ = sym_to_key.remove(obj_sym) }
+                    if obj_sym != "" { let _ = sym_to_id.remove(obj_sym) }
                     changed = true
                 }
             }
@@ -661,7 +661,7 @@ priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: Dir
     }
     let resolved_deps: Vec<Option<Vec<str>>> = if any_inlined {
         let is_macho = compiler.target_from_triple(ctx.target) is .Some(.Aarch64MacOs)
-        let meta: Vec<(str, str, Vec<str>)> = [(item.0.hex(), item.1.symbols[0].name.clone(), item.3.clone()) for item in lowered]
+        let meta: Vec<(blood.Hash, str, Vec<str>)> = [(item.0, item.1.symbols[0].name.clone(), item.3.clone()) for item in lowered]
         dev_resolve_partition_deps(meta, is_macho)
     } else { [] }
     let n_low = lowered.len()

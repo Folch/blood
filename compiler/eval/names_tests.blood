@@ -1993,3 +1993,257 @@ test "names encode and apply charge equivalent logical work near the walk visit 
     let shown = names_decode(d, blob.view_of())?
     assert names_encode(shown)? == blob
 }
+
+test "names quote path lookup is iterative on a deep QuoteTree" {
+    let depth = EVAL_TREE_STACK_LIMIT
+    let tree: std.meta.QuoteTree = .Lit { literal: .Int { high: 0, low: 97 } }
+    for _ in 0..depth {
+        let inner: std.meta.QuoteTree = move tree
+        tree = .Field { base: inner, field: .Ident { name: "f" } }
+    }
+    let path: Vec<u8> = Vec.filled(depth, QSTEP_BASE)
+    let path_bytes: u64 = 0
+    assert names_quote_at(tree, path, 0, mut path_bytes)? is .LitInt
+    let bad_step: Vec<u8> = Vec.filled(depth, QSTEP_BASE)
+    bad_step[depth / 2] = QSTEP_RHS
+    assert try { let _ = names_quote_at(tree, bad_step, 0, mut path_bytes)?; false } catch { Gap { what } => what == "names: quote path" }
+    let too_deep: Vec<u8> = Vec.filled(depth + 1, QSTEP_BASE)
+    assert try { let _ = names_quote_at(tree, too_deep, 0, mut path_bytes)?; false } catch { Gap { what } => what == "names: quote path" }
+}
+
+test "names refs and character ordinals charge the visit limit before allocating" {
+    let blob: Vec<u8> = []
+    let r = NamesReader { visits: EVAL_PLAN_VISIT_LIMIT - 1 }
+    let allocs = std.perf.heap_allocs()
+    assert try { apply_refs(blob.view_of(), mut r, 2)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == allocs
+    assert r.visits == EVAL_PLAN_VISIT_LIMIT - 1
+
+    let r_big = NamesReader {}
+    let allocs_big = std.perf.heap_allocs()
+    assert try { apply_refs(blob.view_of(), mut r_big, EVAL_PLAN_VISIT_LIMIT + 1)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == allocs_big
+
+    let r_max = NamesReader {}
+    let max_allocs = std.perf.heap_allocs()
+    assert try { apply_refs(blob.view_of(), mut r_max, std.u64.MAX)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == max_allocs && r_max.visits == 0
+
+    let d = blood.codec.empty_def()
+    let refs: Vec<std.meta.Def> = [std.meta.Def { id: 0 }, std.meta.Def { id: 1 }]
+    let rest: Vec<u8> = [0]
+    let w = NamesEncoder { visits: EVAL_PLAN_VISIT_LIMIT - 1 }
+    let encode_allocs = std.perf.heap_allocs()
+    assert try { encode_refs(d, refs, rest.view_of(), mut w)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == encode_allocs
+    assert w.out.len() == 0
+
+    let rest_empty: Vec<u8> = []
+    let w_order = NamesEncoder { visits: EVAL_PLAN_VISIT_LIMIT - 1 }
+    let order_allocs = std.perf.heap_allocs()
+    assert try { encode_refs(d, refs, rest_empty.view_of(), mut w_order)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == order_allocs && w_order.out.len() == 0
+
+    let tail: Vec<u8> = []
+    blood.codec.put_le(mut tail, 2, 4)
+    blood.codec.put_le(mut tail, 0, 4)
+    blood.codec.put_le(mut tail, 1, 4)
+    let out: Vec<u8> = []
+    let visits: u64 = EVAL_PLAN_VISIT_LIMIT - 1
+    let text_bytes: u64 = 0
+    let ord_allocs = std.perf.heap_allocs()
+    assert try { let _ = names_check_char_ords(tail.view_of(), 0, 3, mut visits, mut text_bytes, mut out)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == ord_allocs
+    assert out.len() == 0 && visits == EVAL_PLAN_VISIT_LIMIT - 1 && text_bytes == 0
+}
+
+test "names scoped locals accept only canonical within-scope levels" {
+    let scope: Vec<str> = ["alpha", "beta"]
+    let text_bytes: u64 = 0
+    assert apply_scoped_local(scope, "v0", 'v', "local", mut text_bytes)? == "alpha"
+    assert apply_scoped_local(scope, "v1", 'v', "local", mut text_bytes)? == "beta"
+    assert apply_scoped_local(scope, "q0", 'q', "quoted local", mut text_bytes)? == "alpha"
+    assert try { let _ = apply_scoped_local(scope, "v00", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: local index v00" }
+    assert try { let _ = apply_scoped_local(scope, "v01", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: local index v01" }
+    assert try { let _ = apply_scoped_local(scope, "q01", 'q', "quoted local", mut text_bytes)?; false } catch { Gap { what } => what == "names: quoted local index q01" }
+    assert try { let _ = apply_scoped_local(scope, "x0", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: noncanonical local x0" }
+    assert try { let _ = apply_scoped_local(scope, "", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: noncanonical local " }
+    assert try { let _ = apply_scoped_local(scope, "v", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: local index v" }
+    let oversized = "v999999999999"
+    assert try { let _ = apply_scoped_local(scope, oversized, 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: local index $oversized" }
+    assert try { let _ = apply_scoped_local(scope, "v2", 'v', "local", mut text_bytes)?; false } catch { Gap { what } => what == "names: local v2 outside scope" }
+}
+
+test "names apply and encode reject binder text past VM_MAX_BYTES before cloning or writing" {
+    let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789__"
+    let scope: Vec<str> = [long.clone()]
+    let budget: u64 = VM_MAX_BYTES - 10
+    let allocs = std.perf.heap_allocs()
+    assert try { let _ = apply_scoped_local(scope, "v0", 'v', "local", mut budget)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == allocs
+    assert budget == VM_MAX_BYTES - 10
+
+    let r = NamesReader {
+        scope: [long],
+        text_bytes: VM_MAX_BYTES - 10
+    }
+    let apply_allocs = std.perf.heap_allocs()
+    assert try { let _ = apply_local(mut r, "v0")?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == apply_allocs
+
+    let w = NamesEncoder {
+        text_bytes: VM_MAX_BYTES - 2
+    }
+    let encode_allocs = std.perf.heap_allocs()
+    assert try { encode_bind(mut w, "binder")?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == encode_allocs && w.out.len() == 0 && w.bound == 0
+
+    let w_text = NamesEncoder {
+        text_bytes: VM_MAX_BYTES - 8
+    }
+    let text_allocs = std.perf.heap_allocs()
+    assert try { encode_put_text(mut w_text, "binder")?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == text_allocs && w_text.out.len() == 0
+}
+
+test "names byte budgets leave reader and encoder buffers unchanged" {
+    let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789__"
+    let blob: Vec<u8> = []
+    blood.codec.put_le(mut blob, long.len(), 4)
+    for i in 0..long.len() { blob.push(long.byte(i)) }
+
+    let r_text = NamesReader { text_bytes: VM_MAX_BYTES - 10 }
+    let text_allocs = std.perf.heap_allocs()
+    assert try { let _ = apply_text(blob.view_of(), mut r_text)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == text_allocs
+    assert r_text.at == 0 && r_text.text_bytes == VM_MAX_BYTES - 10 && r_text.extra.len() == 0
+
+    let sentinel: Vec<u8> = [1, 2, 3]
+    let r_extra = NamesReader { text_bytes: VM_MAX_BYTES - (long.len() * 2 + 3), extra: sentinel.clone() }
+    let extra_allocs = std.perf.heap_allocs()
+    assert try { let _ = apply_extra_text(blob.view_of(), mut r_extra)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == extra_allocs
+    assert r_extra.at == 0 && r_extra.text_bytes == VM_MAX_BYTES - (long.len() * 2 + 3) && r_extra.extra == sentinel
+
+    let ord_blob: Vec<u8> = [7, 0, 0, 0]
+    let r_ord = NamesReader { text_bytes: VM_MAX_BYTES - 2, extra: sentinel.clone() }
+    let ord_allocs = std.perf.heap_allocs()
+    assert try { let _ = apply_ordinal(ord_blob.view_of(), mut r_ord)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == ord_allocs
+    assert r_ord.at == 0 && r_ord.text_bytes == VM_MAX_BYTES - 2 && r_ord.extra == sentinel
+
+    let out: Vec<u8> = [9]
+    let tail: Vec<u8> = []
+    blood.codec.put_le(mut tail, 1, 4)
+    blood.codec.put_le(mut tail, 0, 4)
+    let visits: u64 = 0
+    let ord_bytes: u64 = VM_MAX_BYTES - 4
+    let tail_allocs = std.perf.heap_allocs()
+    assert try { let _ = names_check_char_ords(tail.view_of(), 0, 1, mut visits, mut ord_bytes, mut out)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == tail_allocs
+    assert out == [9] && visits == 0 && ord_bytes == VM_MAX_BYTES - 4
+
+    let empty_tail: Vec<u8> = []
+    blood.codec.put_le(mut empty_tail, 0, 4)
+    assert try { let _ = names_check_char_ords(empty_tail.view_of(), 0, 1, mut visits, mut ord_bytes, mut out)?; false } catch { Gap { what } => what == "names: empty character ordinal tail" }
+    assert out == [9] && visits == 0 && ord_bytes == VM_MAX_BYTES - 4
+
+    let short_tail: Vec<u8> = []
+    blood.codec.put_le(mut short_tail, 2, 4)
+    blood.codec.put_le(mut short_tail, 0, 4)
+    assert try { let _ = names_check_char_ords(short_tail.view_of(), 0, 1, mut visits, mut ord_bytes, mut out)?; false } catch { Gap { what } => what == "names: truncated character ordinal tail" }
+    assert out == [9] && visits == 0 && ord_bytes == VM_MAX_BYTES - 4
+
+    let bad_tail: Vec<u8> = []
+    blood.codec.put_le(mut bad_tail, 2, 4)
+    blood.codec.put_le(mut bad_tail, 0, 4)
+    blood.codec.put_le(mut bad_tail, 1, 4)
+    let bad_visits: u64 = 0
+    let bad_bytes: u64 = 0
+    let bad_out: Vec<u8> = [9]
+    let bad_allocs = std.perf.heap_allocs()
+    assert try { let _ = names_check_char_ords(bad_tail.view_of(), 0, 1, mut bad_visits, mut bad_bytes, mut bad_out)?; false } catch { Gap { what } => what == "names: character ordinal outside literals" }
+    assert std.perf.heap_allocs() == bad_allocs
+    assert bad_out == [9] && bad_visits == 0 && bad_bytes == 0
+}
+
+test "names initializer order slot rejects past visit and byte limits without allocating" {
+    let ty = std.meta.Def { id: 0 }
+    let d = blood.codec.empty_def()
+    d.kind = .Test { params: [], body: std.meta.Expr { id: 0 } }
+    d.exprs = [
+        .StructInit {
+            ty,
+            type_args: [],
+            fields: [
+                std.meta.FieldInit { name: "b", value: std.meta.Expr { id: 1 } }
+                std.meta.FieldInit { name: "a", value: std.meta.Expr { id: 1 } }
+            ],
+        }
+        .Lit { lit: .Unit }
+    ]
+    let cache = NamesInitOrderCache {}
+    let visits: u64 = EVAL_PLAN_VISIT_LIMIT - 1
+    let bytes: u64 = 0
+    let allocs = std.perf.heap_allocs()
+    assert try { let _ = names_init_order_slot(d, mut cache, mut visits, mut bytes, 0, 2)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == allocs
+    assert visits == EVAL_PLAN_VISIT_LIMIT - 1 && bytes == 0 && cache.orders.len() == 0
+
+    let cache_bytes = NamesInitOrderCache {}
+    let visits_bytes: u64 = 0
+    let bytes_bytes: u64 = VM_MAX_BYTES - 1
+    let allocs_bytes = std.perf.heap_allocs()
+    assert try { let _ = names_init_order_slot(d, mut cache_bytes, mut visits_bytes, mut bytes_bytes, 0, 2)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == allocs_bytes
+    assert visits_bytes == 0 && bytes_bytes == VM_MAX_BYTES - 1 && cache_bytes.orders.len() == 0
+
+    let d_row = blood.codec.empty_def()
+    d_row.init_orders = [blood.InitOrder { expr: 0, positions: [] }]
+    let row_cache: Option<blood.InitOrderIndex> = .None
+    let row_visits: u64 = EVAL_PLAN_VISIT_LIMIT
+    let row_bytes: u64 = 0
+    let row_allocs = std.perf.heap_allocs()
+    assert try { let _ = names_init_order_row(d_row, mut row_cache, mut row_visits, mut row_bytes, 0)?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == row_allocs
+    assert row_visits == EVAL_PLAN_VISIT_LIMIT && row_bytes == 0 && row_cache is .None
+}
+
+test "names bind pattern rejection leaves wire output and bound names unchanged" {
+    let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789__"
+    let long_len = long.len()
+    let w = NamesEncoder {
+        locals: [long],
+        text_bytes: VM_MAX_BYTES - (long_len * 2 + 3)
+    }
+    let allocs = std.perf.heap_allocs()
+    assert try { encode_bind_pat(mut w, 0, "fallback")?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == allocs
+    assert w.out.len() == 0 && w.bound_names.len() == 0 && w.bound == 0 && w.scope_len == 0 && w.text_bytes == VM_MAX_BYTES - (long_len * 2 + 3)
+}
+
+test "names quote binder rejection charges before cloning the name" {
+    let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789__"
+    let tree: std.meta.QuoteTree = .Let {
+        name: long,
+        ty: std.meta.Expr { id: 0 },
+        value: .Lit { literal: .Unit },
+        body: .Lit { literal: .Unit },
+    }
+    let path: Vec<u8> = []
+    let text_bytes: u64 = VM_MAX_BYTES - 10
+    let allocs = std.perf.heap_allocs()
+    assert try { let _ = names_quote_at(tree, path, 0, mut text_bytes)?; false } catch { Gap { what } => what == "names: text byte limit" }
+    assert std.perf.heap_allocs() == allocs
+    assert text_bytes == VM_MAX_BYTES - 10
+}
+
+test "names encode rejects oversized supplied name lists before cloning" {
+    let d = blood.codec.empty_def()
+    d.kind = .Const { origin: [0; 16], ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 0 } }
+    d.exprs = [.Lit { lit: .Unit }]
+    let locals: Vec<str> = Vec.filled(EVAL_PLAN_VISIT_LIMIT + 1, "")
+    let allocs = std.perf.heap_allocs()
+    assert try { let _ = names_encode(Shown { label: .None, def: d, params: [], rest: [], locals })?; false } catch { Gap { what } => what == "names: walk visit limit" }
+    assert std.perf.heap_allocs() == allocs
+}

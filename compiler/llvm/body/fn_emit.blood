@@ -133,6 +133,11 @@ pub struct FnEmitter {
     frame: ValueFrame
     divisions: Vec<DivisionSite> = []
     cycles: BlockCycles = BlockCycles { ids: BlockIdMap.Identity { len: 0 }, on_cycle: std.buf.new() }
+    /// Block IDs owned exclusively by arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases)
+    /// and small eligible callee defs whose direct calls in those blocks receive call-site
+    /// `alwaysinline` in optimized builds (issue #1308). Empty outside large switches.
+    switch_inline_blocks: Set<u32> = Set.new()
+    switch_inline_callees: Set<u32> = Set.new()
     at: Option<InstPosition>
     key: SymbolHash
     bounds: BoundsPolicy = BoundsPolicy.Checked
@@ -170,6 +175,7 @@ pub struct FnEmitter {
     union_fn_slot_caps: Vec<UnionCapRef> = Vec.new()
     ptr_width: PtrWidth = PtrWidth.B64
     target: LlvmTarget = LlvmTarget.X86_64Linux
+    pub rt_mode: RtMode = .Program
     simd_isa: SimdIsa = SimdIsa.Generic
     target_attrs: TargetCpuAttrs = TargetCpuAttrs {}
     source: Option<UnitSource> = Option<UnitSource>.None
@@ -237,7 +243,7 @@ pub fn tls_local(mut out: str, mut fe: FnEmitter, name: str) -> str {
     add_rt_sym(mut fe.tls_refs, gsym)
     fe.tls = fe.tls + 1
     let local = "%__tls.$name.${fe.tls}"
-    inst_ir2(mut out, fe, "  ~0 = call ptr @llvm.threadlocal.address.p0(ptr ~1)", local, gsym)
+    inst_ir2(mut out, fe, "  ~0 = ~1", local, rt_tls_addr_call(fe.rt_mode, fe.target, gsym))
     local
 }
 

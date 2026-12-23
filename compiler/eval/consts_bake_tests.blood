@@ -1426,6 +1426,24 @@ test "const bake charges every walk entry and bounds a deep generic record diamo
         catch { Gap { what } => what == "const bake visit limit" }
 }
 
+test "only a root byte array skips recursive child visits" {
+    let ty = const_bake_tree([
+        .Int { signed: false, bits: 8 }
+        .Array { elem: blood.Ordinal.of(0), len: 1 }
+    ])
+    let h = heap_new()
+    let bytes = heap_put(mut h, .Record([.Bits(42)]))
+    let out = ConstBake { bake_visits: EVAL_PLAN_VISIT_LIMIT }
+    let active: Vec<u32> = []
+    let node = const_bake_cell_at(empty_world(), const_bake_hash(), mut ty.types, ty.root, .None, bytes, h, mut active, mut out)?
+    assert node is .Array(items) && items.len() == 1
+    active.push(1)
+    assert try {
+        let _ = const_bake_cell_at(empty_world(), const_bake_hash(), mut ty.types, ty.root, .None, bytes, h, mut active, mut out)?
+        false
+    } catch { Gap { what } => what == "const bake visit limit" }
+}
+
 test "const bake charges a wide repeated child tuple against the visit limit" {
     let count = EVAL_PLAN_VISIT_LIMIT + 1u64
     let items: Vec<blood.TyId> = []

@@ -398,6 +398,19 @@ test "static: MemFs serving, MIME sniffing, percent-decoding, methods, and heade
             assert r.header("X-Evil") is .None
         }
 
+        // OWS-only cache_control is omitted; clean_header_value rejects empty/OWS-only values.
+        for ows_cc in ["   ", "\t  \t"] {
+            let r: Response = http.serve_file(root, "/hello.txt", st_get(), FileOptions { cache_control: .Some(ows_cc.clone()) })
+            assert r.status == 200u16
+            assert r.header("Cache-Control") is .None
+        }
+        assert clean_header_value(.Some("")) is .None
+        assert clean_header_value(.Some("   ")) is .None
+        assert clean_header_value(.Some("\t")) is .None
+        assert clean_header_value(.Some("max-age=60")) == .Some("max-age=60")
+        assert clean_header_value(.Some(" max-age=60 ")) == .Some(" max-age=60 ")
+        assert clean_header_value(.None) is .None
+
         // Methods.
         let post_res: Response = http.serve_file(root, "/hello.txt", st_req("POST /hello.txt HTTP/1.1\r\nHost: x\r\n\r\n"))
         assert post_res.status == 405u16
@@ -418,12 +431,42 @@ test "static: traversal rejection, directories, open-redirect guard, and bad ind
             st_write("/www/sub/index.html", "sub-index")?
             st_write("/www/evil.com/index.html", "evil-dir")?
             st_write("/www/my dir/index.html", "space-dir")?
+            // Seed paths that rejected traversal, encoding, and index inputs would hit if
+            // path or index validation were bypassed, so rejections cannot pass via ENOENT.
+            // MemFs folds `\` to `/` (so /www/a/b, /www/sub/a/b, and /www/C:/win already back
+            // backslash inputs) and rejects NUL bytes.
+            std.sys.Fs.make_dir_all("/www/a")?
+            std.sys.Fs.make_dir_all("/www/sub/a")?
+            std.sys.Fs.make_dir_all("/www/C:")?
+            st_write("/www/secret.txt", "TOP-SECRET")?
+            st_write("/www/a/b", "a-b")?
+            st_write("/www/sub/a/b", "sub-a-b")?
+            st_write("/www/C:foo", "c-foo")?
+            st_write("/www/C:/win", "c-slash-win")?
+            st_write("/www/C:x", "c-x")?
+            st_write("/www/sub/C:x", "sub-c-x")?
+            st_write("/www/hello", "hello")?
+            st_write("/www/hello%00.txt", "hello-pct00")?
+            st_write("/www/hello\n.txt", "hello-nl")?
+            st_write("/www/%ZZ", "pct-zz")?
+            st_write("/www/idx\r\n", "idx-crlf")?
+            st_write("/www/sub/idx\r\n", "sub-idx-crlf")?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
         assert ok
         let root = st_root("/www")
+        let posix = std.path.PathFlavor.Posix
+        let win = std.path.PathFlavor.Windows
+
+        // Positive controls: valid backed targets pass both the validator and serve_file.
+        assert parse_rel_segments_in("/index.html", posix) is .Some(_)
+        assert parse_rel_segments_in("/index.html", win) is .Some(_)
+        assert parse_rel_segments_in("/a/b", posix) is .Some(_)
+        assert parse_rel_segments_in("/a/b", win) is .Some(_)
+        assert http.serve_file(root, "/a/b", st_get()).status == 200u16
+        assert http.serve_file(root, "/secret.txt", st_get()).status == 200u16
 
         let bad_paths: [str; 17] = [
             "..", "../secret.txt", "/a/../secret.txt", "/sub/../../secret.txt",
@@ -432,9 +475,15 @@ test "static: traversal rejection, directories, open-redirect guard, and bad ind
             "hello%00.txt", "hello%0a.txt", "C:\\win", "C:foo", "%ZZ",
         ]
         for bp in bad_paths {
+            assert parse_rel_segments_in(bp, posix) is .None
+            assert parse_rel_segments_in(bp, win) is .None
             assert http.serve_file(root, bp, st_get()).status == 404u16
         }
+        assert parse_rel_segments_in("/index.html?x=1", posix) is .None
+        assert parse_rel_segments_in("/index.html?x=1", win) is .None
         assert http.serve_file(root, "/index.html?x=1", st_get()).status == 404u16
+        assert parse_rel_segments_in("/index.html#frag", posix) is .None
+        assert parse_rel_segments_in("/index.html#frag", win) is .None
         assert http.serve_file(root, "/index.html#frag", st_get()).status == 404u16
         assert http.serve_file(st_root(""), "/index.html", st_get()).status == 404u16
         assert http.serve_file(std.path.OsPath.from_bytes(b"/www\x00x"), "/index.html", st_get()).status == 404u16
@@ -482,6 +531,30 @@ test "static: traversal rejection, directories, open-redirect guard, and bad ind
         // Verbatim Windows drive root keeps its trailing backslash.
         assert trim_root_os_in(st_root("\\\\?\\C:\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\")
         assert trim_root_os_in(st_root("\\\\?\\C:\\www\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\www")
+        // Verbatim volume and UNC roots keep their root floor; non-verbatim UNC and drive roots trim to it.
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\")
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\")
+        assert trim_root_os_in(st_root("\\\\?\\Volume{01234567}\\www\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\Volume{01234567}\\www")
+        assert trim_root_os_in(st_root("\\\\?\\UNC\\srv\\sh\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\UNC\\srv\\sh\\")
+        assert trim_root_os_in(st_root("\\\\?\\UNC\\srv\\sh\\\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\UNC\\srv\\sh\\")
+        assert trim_root_os_in(st_root("\\\\srv\\sh\\"), std.path.PathFlavor.Windows) == st_root("\\\\srv\\sh\\")
+        assert trim_root_os_in(st_root("//srv/sh/"), std.path.PathFlavor.Windows) == st_root("//srv/sh/")
+        assert trim_root_os_in(st_root("//srv/sh/www/"), std.path.PathFlavor.Windows) == st_root("//srv/sh/www")
+        // Win32 verbatim paths keep a literal `.` segment; non-verbatim paths still strip it.
+        assert trim_root_os_in(st_root("\\\\?\\C:\\dir\\."), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\dir\\.")
+        assert trim_root_os_in(st_root("\\\\?\\C:\\dir\\.\\"), std.path.PathFlavor.Windows) == st_root("\\\\?\\C:\\dir\\.")
+        assert trim_root_os_in(st_root("C:\\dir\\."), std.path.PathFlavor.Windows) == st_root("C:\\dir")
+        assert trim_root_os_in(st_root("C:\\."), std.path.PathFlavor.Windows) == st_root("C:\\")
+        let vol_root: str = "\\\\?\\Volume{01234567}\\"
+        assert win_trimmed_prefix_len(vol_root) == (true, vol_root.len())
+        let unc_verb_root: str = "\\\\?\\UNC\\srv\\sh\\"
+        assert win_trimmed_prefix_len(unc_verb_root) == (true, unc_verb_root.len())
+        let unc_root: str = "\\\\srv\\sh\\"
+        assert win_trimmed_prefix_len(unc_root) == (false, unc_root.len())
+        let unc_fwd_root: str = "//srv/sh/"
+        assert win_trimmed_prefix_len(unc_fwd_root) == (false, unc_fwd_root.len())
+        let drv_www: str = "C:\\www\\"
+        assert win_trimmed_prefix_len(drv_www) == (false, "C:\\www".len())
         let no_red: Response = http.serve_file(root, "/sub", st_get(), FileOptions { redirect_trailing_slash: false })
         assert no_red.status == 200u16
         assert st_body_str(no_red) == "sub-index"
@@ -493,7 +566,11 @@ test "static: traversal rejection, directories, open-redirect guard, and bad ind
         assert http.serve_file(root, "/sub", st_get(), FileOptions { index: .None }).status == 404u16
 
         // Malformed options.index rejected.
-        for bad_idx in ["", ".", "..", "../secret.txt", "a/b", "a\\b", "C:x", "idx\r\n"] {
+        assert valid_single_segment_in("index.html", true, posix)
+        assert valid_single_segment_in("index.html", true, win)
+        for bad_idx in ["", ".", "..", "../index.html", "../secret.txt", "a/b", "a\\b", "C:x", "idx\r\n", "idx\x00"] {
+            assert !valid_single_segment_in(bad_idx, true, posix)
+            assert !valid_single_segment_in(bad_idx, true, win)
             assert http.serve_file(root, "/sub/", st_get(), FileOptions { index: .Some(bad_idx.clone()) }).status == 404u16
             assert http.serve_file(root, "/", st_get(), FileOptions { index: .Some(bad_idx.clone()) }).status == 404u16
         }
@@ -589,7 +666,8 @@ test "static: 304, 412, 206, 416, If-Range, 413, HEAD, write_head, and mid-read 
 
         // 412 Precondition Failed (weak file_etag fails strong If-Match; * succeeds).
         assert etag.starts_with("W/\"")
-        assert http.serve_file(root, "/data.txt", st_get("If-Match: \"nope\"\r\n"), opts).status == 412u16
+        let r412: Response = http.serve_file(root, "/data.txt", st_get("If-Match: \"nope\"\r\n"), opts)
+        assert r412.status == 412u16 && st_body_str(r412) == "Precondition Failed\n"
         assert http.serve_file(root, "/data.txt", st_get("If-Match: ${etag}\r\n"), opts).status == 412u16
         assert http.serve_file(root, "/data.txt", st_get("If-Match: *\r\n"), opts).status == 200u16
 
@@ -604,6 +682,7 @@ test "static: 304, 412, 206, 416, If-Range, 413, HEAD, write_head, and mid-read 
         let r416: Response = http.serve_file(root, "/data.txt", st_get("Range: bytes=50-\r\n"), opts)
         assert r416.status == 416u16
         assert r416.header("Content-Range") == .Some("bytes */10")
+        assert st_body_str(r416) == "Range Not Satisfiable\n"
 
         // Multi-range and duplicate Range lines -> 200 OK full body.
         assert http.serve_file(root, "/data.txt", st_get("Range: bytes=0-1, 2-3\r\n")).status == 200u16
@@ -705,6 +784,43 @@ test "static: 304, 412, 206, 416, If-Range, 413, HEAD, write_head, and mid-read 
         assert !bad_wire.contains("X-Inject")
         assert bad_wire.contains("Content-Type: application/octet-stream\r\n")
         assert bad_wire.contains("Content-Length: 10\r\n")
+        assert !bad_wire.contains("Cache-Control:")
+
+        // Empty, OWS-only, or invalid content_type/cache_control fail closed on both paths.
+        let ows_head = FileHead {
+            status: 200u16,
+            content_type: "   \t  ",
+            etag: "\"ok\"",
+            last_modified: "",
+            total_len: 10u64,
+            range: .None,
+            cache_control: .Some(" \t "),
+            nosniff: false,
+            is_head: false,
+        }
+        let tx_ows: std.bytes.Bytes = std.bytes.Bytes.new()
+        StaticReply.write_head(ows_head, mut tx_ows, b"Date: ok\r\n", false)
+        let ows_wire: str = std.bytes.Bytes.into_str_lossy(move tx_ows)
+        assert ows_wire.contains("Content-Type: application/octet-stream\r\n")
+        assert !ows_wire.contains("Cache-Control:")
+        let ows_res: Response = build_file_response(ows_head, Body.Empty)
+        assert ows_res.content_type == "application/octet-stream"
+        assert ows_res.header("Cache-Control") is .None
+        let poison_head = FileHead {
+            status: 200u16,
+            content_type: "text/plain\r\nX-Inject: 1",
+            etag: "\"ok\"",
+            last_modified: "",
+            total_len: 10u64,
+            range: .None,
+            cache_control: .Some("no-cache\r\nX-Inject: 1"),
+            nosniff: false,
+            is_head: false,
+        }
+        let poison_res: Response = build_file_response(poison_head, Body.Empty)
+        assert poison_res.content_type == "application/octet-stream"
+        assert poison_res.header("Cache-Control") is .None
+        assert poison_res.header("X-Inject") is .None
 
         let inv_head = FileHead {
             status: 206u16,
@@ -1061,9 +1177,13 @@ test "static: HEAD parity, Body.SizedEmpty fail-closed guard, and 304 Content-Ty
         assert st_wire(move h412, b"", false, BodyMode.HeadOnly) == st_wire(move g412, b"", false, BodyMode.HeadOnly)
 
         // head_sized_copy preserves Content-Range on 416 and matches 500.
-        let r416_h: Response = head_sized_copy(Response.text(416u16, "Range Not Satisfiable\n").with_header("Content-Range", "bytes */10"))
+        let r416_h: Response = head_sized_copy(Response.status(416u16).with_header("Content-Range", "bytes */10"))
         assert r416_h.status == 416u16 && r416_h.header("Content-Range") == .Some("bytes */10")
         assert r416_h.body == Body.SizedEmpty(22u64)
+        assert st_body_str(Response.status(412u16)) == "Precondition Failed\n"
+        assert st_body_str(Response.status(416u16)) == "Range Not Satisfiable\n"
+        assert st_wire(Response.status(412u16), b"", false, .HeadOnly).starts_with("HTTP/1.1 412 Precondition Failed\r\n")
+        assert st_wire(Response.status(416u16), b"", false, .HeadOnly).starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n")
 
         // Contradictory HEAD StaticReply.File yields 500 with SizedEmpty matching GET 500.
         let g500: Response = Response.status(500u16)

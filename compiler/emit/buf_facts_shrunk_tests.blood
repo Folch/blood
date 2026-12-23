@@ -286,71 +286,95 @@ test "emit_buf_unit_seedable and emit_sort_buf_masks preserve exact predicate an
     assert emit_sort_buf_map(m) == want
 }
 
-test "emit_buf_collect_ns_sites and emit_buf_ns_init_range match serial across hoisted span maps" {
-    let seed_a = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9701u64, b: 0u64, c: 0u64, d: 0u64 })
-    let seed_b = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9702u64, b: 0u64, c: 0u64, d: 0u64 })
-    let seed_z = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9703u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u0 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9710u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u1 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9711u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u2 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9712u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u3 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9713u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u4 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9714u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u5 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9715u64, b: 0u64, c: 0u64, d: 0u64 })
-    let u6 = blood.link.unit_id_symbol(compiler.SymbolHash { a: 9716u64, b: 0u64, c: 0u64, d: 0u64 })
+test "emit_buf_collect_ns_sites_dense and emit_buf_ns_init_range_dense match serial across hoisted span maps" {
+    let seed_a = bfst_uid(9701)
+    let seed_b = bfst_uid(9702)
+    let seed_z = bfst_uid(9703)
+    let u0 = bfst_uid(9710)
+    let u1 = bfst_uid(9711)
+    let u2 = bfst_uid(9712)
+    let u3 = bfst_uid(9713)
+    let u4 = bfst_uid(9714)
+    let u5 = bfst_uid(9715)
+    let u6 = bfst_uid(9716)
 
-    let idle_fn = ed_buf_fn([], [], [2u32], 2u32, [
-        compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Unit },
-    ], 0u32)
-    let fnval_fn = ed_buf_fn([], [], [1u32, 2u32], 2u32, [
-        compiler.BirOp.MakeFn { dst: 0u32, code: 1u32, captures: [] },
-        compiler.BirOp.Const { dst: 1u32, value: compiler.BirLiteral.Unit },
-    ], 1u32)
+    let idle_fn = ed_buf_fn([], [], [2], 2, [
+        .Const { dst: 0, value: .Unit },
+    ], 0)
+    let fnval_fn = ed_buf_fn([], [], [1, 2], 2, [
+        .MakeFn { dst: 0, code: 1, captures: [] },
+        .Const { dst: 1, value: .Unit },
+    ], 1)
     let decs: Vec<blood.link.DecodedClosed> = [
         // u0: no seeded refs -> skipped without touching the hoisted map.
-        blood.link.DecodedClosed { function: idle_fn, types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u0 })], process: blood.link.ProcessUse.Absent },
+        bfst_dec(idle_fn.clone(), u0, .None),
         // u1 + u2: fresh (1) and static (0) calls to seed_a in the same span -> ANDs to 0, keeping key.
-        blood.link.DecodedClosed { function: ed_buf_caller_fn(false), types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u1 }), Option.Some(blood.link.DefRef.Unit { id: seed_a })], process: blood.link.ProcessUse.Absent },
-        blood.link.DecodedClosed { function: ed_buf_caller_fn(true), types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u2 }), Option.Some(blood.link.DefRef.Unit { id: seed_a }), Option.None], process: blood.link.ProcessUse.Absent },
+        bfst_dec(ed_buf_caller_fn(false), u1, .Some(seed_a)),
+        blood.link.DecodedClosed {
+            function: ed_buf_caller_fn(true),
+            types: [],
+            refs: [.Some(.Unit(u2)), .Some(.Unit(seed_a)), .None],
+            process: .Absent,
+        },
         // u3: fresh (1) call to seed_b in span 0.
-        blood.link.DecodedClosed { function: ed_buf_caller_fn(false), types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u3 }), Option.Some(blood.link.DefRef.Unit { id: seed_b })], process: blood.link.ProcessUse.Absent },
-        // u4: names seed_b only as a function value -> returns None without mutating the span map.
-        blood.link.DecodedClosed { function: fnval_fn, types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u4 }), Option.Some(blood.link.DefRef.Unit { id: seed_b })], process: blood.link.ProcessUse.Absent },
+        bfst_dec(ed_buf_caller_fn(false), u3, .Some(seed_b)),
+        // u4: names seed_b only as a function value -> returns false without mutating the span map.
+        bfst_dec(move fnval_fn, u4, .Some(seed_b)),
         // u5: fresh (1) call to seed_b in span 1 -> ANDs across spans to 1.
-        blood.link.DecodedClosed { function: ed_buf_caller_fn(false), types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u5 }), Option.Some(blood.link.DefRef.Unit { id: seed_b })], process: blood.link.ProcessUse.Absent },
-        // u6: calls seed_z (in seed_ns, ns == 0) -> candidate caller, omitted from sites.
-        blood.link.DecodedClosed { function: ed_buf_caller_fn(false), types: [], refs: [Option.Some(blood.link.DefRef.Unit { id: u6 }), Option.Some(blood.link.DefRef.Unit { id: seed_z })], process: blood.link.ProcessUse.Absent },
+        bfst_dec(ed_buf_caller_fn(false), u5, .Some(seed_b)),
+        // u6: calls seed_z (in seed_ns_arr, ns_arr == 0) -> candidate caller, omitted from sites.
+        bfst_dec(ed_buf_caller_fn(false), u6, .Some(seed_z)),
+        // Seeded callee entries (indices 7 through 9) so dense `ref_idxs` resolve them.
+        bfst_dec(idle_fn.clone(), seed_a, .None),
+        bfst_dec(idle_fn.clone(), seed_b, .None),
+        bfst_dec(move idle_fn, seed_z, .None),
     ]
-    let ids: Vec<blood.link.UnitId> = [u0, u1, u2, u3, u4, u5, u6]
-    let seed_ns = Map.new<blood.link.UnitId, u64>()
-    seed_ns.insert(seed_a, 1u64); seed_ns.insert(seed_b, 1u64); seed_ns.insert(seed_z, 1u64)
-    let ns = Map.new<blood.link.UnitId, u64>()
-    ns.insert(seed_a, 1u64); ns.insert(seed_b, 1u64); ns.insert(seed_z, 0u64)
-    let clean = Map.new<blood.link.UnitId, u64>()
-    clean.insert(seed_a, 1u64); clean.insert(seed_b, 1u64); clean.insert(seed_z, 1u64)
-    let order: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    let ids: Vec<blood.link.UnitId> = [u0, u1, u2, u3, u4, u5, u6, seed_a, seed_b, seed_z]
+    let idx_of_id = Map.new<blood.link.UnitId, u64>()
+    for i in 0..ids.len() { idx_of_id.insert(ids[i], i) }
+    let ref_idxs: Vec<Vec<u32>> = []
+    let fresh_defs: Vec<compiler.FreshDefs> = []
+    for dec in decs {
+        let (_, ridx) = emit_buf_unit_facts(dec, false, idx_of_id)
+        ref_idxs.push(move ridx)
+        fresh_defs.push(compiler.buf_fresh_defs(dec.function))
+    }
+    let no_bufs: Vec<Vec<bool>> = [[] for _ in 0..ids.len()]
+    let seed_ns_arr: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
+    let ns_arr: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 0]
+    let clean_arr: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
+    let order: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     let empty_spans: Vec<ChunkSpan> = []
     let spans: Vec<ChunkSpan> = [
-        ChunkSpan { worker: 0u32, start: 0u32, end: 4u32 },
-        ChunkSpan { worker: 1u32, start: 4u32, end: 7u32 },
+        ChunkSpan { worker: 0, start: 0, end: 4 },
+        ChunkSpan { worker: 1, start: 4, end: 10 },
     ]
 
-    let (s0_rows, s0_pairs) = emit_buf_ns_init_range(decs, ids, order, spans[0], seed_ns, ns, clean)
-    assert s0_rows.len() == 3u64 && s0_pairs.len() == 2u64
-    let (s1_rows, s1_pairs) = emit_buf_ns_init_range(decs, ids, order, spans[1], seed_ns, ns, clean)
-    assert s1_rows.len() == 2u64 && s1_pairs.len() == 1u64
+    let (s0_rows, s0_pairs) = emit_buf_ns_init_range_dense(
+        decs, ref_idxs, no_bufs, fresh_defs, order, spans[0],
+        seed_ns_arr.view_of(), ns_arr.view_of(), clean_arr.view_of(),
+    )
+    assert s0_rows.len() == 3 && s0_pairs.len() == 2
+    let (s1_rows, s1_pairs) = emit_buf_ns_init_range_dense(
+        decs, ref_idxs, no_bufs, fresh_defs, order, spans[1],
+        seed_ns_arr.view_of(), ns_arr.view_of(), clean_arr.view_of(),
+    )
+    assert s1_rows.len() == 2 && s1_pairs == [(8, 1)]
 
-    let serial = emit_buf_collect_ns_sites(decs, ids, seed_ns, ns, clean, order, empty_spans)
-    let par = emit_buf_collect_ns_sites(decs, ids, seed_ns, ns, clean, order, spans)
-    let want_cand: Vec<bool> = [false, true, true, true, false, true, true]
+    let dense = BufNsDense { decs, ids, ref_idxs, no_bufs, fresh_defs }
+    let masks = BufNsMasks { ns_arr: ns_arr.view_of(), seed_ns_arr: seed_ns_arr.view_of(), clean_arr: clean_arr.view_of() }
+    let serial = emit_buf_collect_ns_sites_dense(dense, masks, 3, order, empty_spans)
+    let par = emit_buf_collect_ns_sites_dense(dense, masks, 3, order, spans)
+    let want_cand: Vec<bool> = [false, true, true, true, false, true, true, false, false, false]
     assert par.has_cand_call == want_cand && par.has_cand_call == serial.has_cand_call
     assert par.init_own == serial.init_own
     for i in 0..ids.len() { assert par.init_roots[i] == serial.init_roots[i] }
-    assert par.sites.get_cloned(seed_a) == Option.Some(0u64)
-    assert par.sites.get_cloned(seed_b) == Option.Some(1u64)
-    assert par.sites.get_cloned(seed_z) is Option.None
+    assert par.sites.get_cloned(seed_a) == .Some(0)
+    assert par.sites.get_cloned(seed_b) == .Some(1)
+    assert par.sites.get_cloned(seed_z) is .None
     assert par.sites.get_cloned(seed_a) == serial.sites.get_cloned(seed_a)
     assert par.sites.get_cloned(seed_b) == serial.sites.get_cloned(seed_b)
-    assert par.sites.len() == 2u64 && serial.sites.len() == 2u64
+    assert par.sites.len() == 2 && serial.sites.len() == 2
 }
 
 /// Symbol `UnitId` helper keyed by `n` for `emit_direct_never_static` tests.
@@ -689,6 +713,91 @@ test "emit_no_buf_nominals proves plain layouts, rejects unsafe layouts, and inv
     let k_plain = emit_buf_facts_graph_key(plan, inp_plain, empty_all.view_of(), empty_order, empty_bm, empty_rt)
     let k_str = emit_buf_facts_graph_key(plan, inp_str, empty_all.view_of(), empty_order, empty_bm, empty_rt)
     assert !k_plain.eq(k_str)
+}
+test "emit_no_buf_nominals rejects duplicate layouts, synthetic box range, handles tuple DAGs, and rolls back dep mapping" {
+    let lid_dup = blood.link.LayoutId { hash: bfct_hash(9951u64) }
+    let lid_ref_dup = blood.link.LayoutId { hash: bfct_hash(9952u64) }
+    let lid_ok = blood.link.LayoutId { hash: bfct_hash(9953u64) }
+    let lid_synth_box = blood.link.LayoutId { hash: bfct_hash(9954u64) }
+    let lid_dag_ok = blood.link.LayoutId { hash: bfct_hash(9955u64) }
+    let lid_dag_miss = blood.link.LayoutId { hash: bfct_hash(9956u64) }
+    let lid_absent = blood.link.LayoutId { hash: bfct_hash(9957u64) }
+
+    let u64_ty: compiler.BirTypeNode = .Scalar { scalar: .U64 }
+
+    let dag: Vec<compiler.BirTypeNode> = [.Struct { def: 0u32 }]
+    for k in 1u32..17u32 {
+        dag.push(.Tuple { items: [k - 1u32, k - 1u32, k - 1u32, k - 1u32] })
+    }
+
+    let noms: Vec<blood.link.NominalLayout> = [
+        .Struct {
+            id: lid_dup,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty.clone()], defs: [],
+        },
+        .Struct {
+            id: lid_dup,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty.clone()], defs: [],
+        },
+        .Struct {
+            id: lid_ref_dup,
+            fields: [compiler.BirField { name: "d", ty: 0u32 }],
+            field_ranges: [], types: [.Struct { def: 0u32 }], defs: [lid_dup],
+        },
+        .Struct {
+            id: lid_ok,
+            fields: [compiler.BirField { name: "v", ty: 0u32 }],
+            field_ranges: [], types: [u64_ty], defs: [],
+        },
+        .Struct {
+            id: lid_synth_box,
+            fields: [compiler.BirField { name: "slot", ty: 0u32 }],
+            field_ranges: [.Some(compiler.STD_BOX_FIELD_RANGE)],
+            types: [.Scalar { scalar: .U32 }], defs: [],
+        },
+        .Struct {
+            id: lid_dag_ok,
+            fields: [compiler.BirField { name: "root", ty: 16u32 }],
+            field_ranges: [], types: dag.clone(), defs: [lid_ok],
+        },
+        .Struct {
+            id: lid_dag_miss,
+            fields: [compiler.BirField { name: "root", ty: 16u32 }],
+            field_ranges: [], types: dag, defs: [lid_absent],
+        },
+    ]
+    let nb_slice = emit_no_buf_nominals_slice(noms.view_of())
+    assert nb_slice.contains(lid_ok)
+    assert !nb_slice.contains(lid_dup) && !nb_slice.contains(lid_ref_dup) && !nb_slice.contains(lid_synth_box)
+    assert nb_slice.contains(lid_dag_ok)
+    assert !nb_slice.contains(lid_dag_miss)
+
+    let idx_of_id = Map.new<blood.link.LayoutId, u64>()
+    idx_of_id.insert(lid_ok, 0u64)
+    idx_of_id.insert(lid_dup, std.u64.MAX)
+    let defs: Vec<blood.link.LayoutId> = [lid_ok, lid_absent, lid_dup]
+
+    let raw_missing: Vec<u32> = [0u32, 1u32]
+    let out_missing: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_missing.view_of(), defs.view_of(), idx_of_id, mut out_missing)
+    assert out_missing.len() == 1u64 && out_missing[0] == 99u64
+
+    let raw_dup: Vec<u32> = [0u32, 2u32]
+    let out_dup: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_dup.view_of(), defs.view_of(), idx_of_id, mut out_dup)
+    assert out_dup.len() == 1u64 && out_dup[0] == 99u64
+
+    let raw_oob: Vec<u32> = [0u32, 9u32]
+    let out_oob: Vec<u64> = [99u64]
+    assert !emit_map_no_buf_deps_into(raw_oob.view_of(), defs.view_of(), idx_of_id, mut out_oob)
+    assert out_oob.len() == 1u64 && out_oob[0] == 99u64
+
+    let raw_ok: Vec<u32> = [0u32]
+    let out_ok: Vec<u64> = [99u64]
+    assert emit_map_no_buf_deps_into(raw_ok.view_of(), defs.view_of(), idx_of_id, mut out_ok)
+    assert out_ok.len() == 2u64 && out_ok[0] == 99u64 && out_ok[1] == 0u64
 }
 test "emit_direct_buf_facts propagates BUF_FRESH_RET, clean, and never_static across Alloc.new and StorePlace on Vec<Struct>" {
     let lid_node = blood.link.LayoutId { hash: bfct_hash(9931u64) }

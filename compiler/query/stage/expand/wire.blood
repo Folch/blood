@@ -507,6 +507,15 @@ priv fn eval_staged_const_bake(world: blood.eval.World, module: compiler.BirModu
     }
 }
 
+/// Use the VM when the native result cannot fit through the wire bridge or
+/// the initializer needs a constant that has not been baked yet.
+priv fn const_needs_vm(module: compiler.BirModule, k: u64) -> bool {
+    let ty = module.consts[k].ty.to_u64()
+    if ty < module.types.len() && module.types[ty] is .Array { len, .. }
+        && len.to_u64() > blood.comptime.WIRE_MAX_ARRAY_ITEMS { return true }
+    blood.comptime.comptime_loads_consts(module, .ConstInit(k))
+}
+
 priv fn eval_staged_consts_native(world: blood.eval.World, module: compiler.BirModule, reqs: Vec<ConstEvalRequest>, std_defs: Set<u32>, fold: bool, allow_build: bool) -> Option<Vec<blood.Baked>> fails { ExpandFault } {
     if blood.comptime.comptime_has_host_stubs(module) { return Option.None }
     if reqs.len() == 0u64 { return Option.Some([]) }
@@ -528,7 +537,7 @@ priv fn eval_staged_consts_native(world: blood.eval.World, module: compiler.BirM
             std_defs: Set.new<u32>(),
         }
         if folded is Option.None {
-            if blood.comptime.comptime_loads_consts(module, blood.comptime.Entry.ConstInit { const_index: k }) { return Option.None }
+            if const_needs_vm(module, k) { return .None }
             if !blood.comptime.comptime_has_rt_glue(module) { return Option.None }
             run.std_defs = std_defs.clone()
         }
@@ -538,7 +547,7 @@ priv fn eval_staged_consts_native(world: blood.eval.World, module: compiler.BirM
     let rows = Vec.with_capacity<u64>(reqs.len())
     for req in reqs {
         let k = const_named_row(module, req.name) ?? fail ExpandFault { item: req.name.clone(), why: ExpandWhy.EvalGap { what: "missing initializer ${req.name}" } }
-        if blood.comptime.comptime_loads_consts(module, blood.comptime.Entry.ConstInit { const_index: k }) { return Option.None }
+        if const_needs_vm(module, k) { return .None }
         rows.push(k)
     }
     let out = Vec.with_capacity<blood.Baked>(reqs.len())

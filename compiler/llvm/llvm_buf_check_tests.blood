@@ -3228,6 +3228,100 @@ test "buf_module_no_buf proves buffer-free nominals and rejects buffers, pointer
     assert !buf_type_no_buf(types.view_of(), nb.view_of(), 999u32)
 }
 
+test "buf_no_buf helpers enforce fail-closed CSR, rollback atomicity, synthetic box range, and tuple DAG memoization" {
+    let empty_valid: Vec<bool> = []
+    let empty_off: Vec<u64> = []
+    let empty_deps: Vec<u64> = []
+    let sol_empty = buf_solve_no_buf(empty_valid.view_of(), empty_off.view_of(), empty_deps.view_of())
+    assert sol_empty.len() == 0u64
+
+    let mal_valid: Vec<bool> = [true, true]
+    let short_off: Vec<u64> = [0u64, 0u64]
+    let sol_short = buf_solve_no_buf(mal_valid.view_of(), short_off.view_of(), empty_deps.view_of())
+    assert sol_short.len() == 2u64 && !sol_short[0] && !sol_short[1]
+    let long_off: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let sol_long = buf_solve_no_buf(mal_valid.view_of(), long_off.view_of(), empty_deps.view_of())
+    assert sol_long.len() == 2u64 && !sol_long[0] && !sol_long[1]
+
+    let inv_off: Vec<u64> = [1u64, 0u64, 0u64]
+    let one_dep: Vec<u64> = [1u64]
+    let sol_inv = buf_solve_no_buf(mal_valid.view_of(), inv_off.view_of(), one_dep.view_of())
+    assert sol_inv.len() == 2u64 && !sol_inv[0] && sol_inv[1]
+
+    let hi_off: Vec<u64> = [0u64, 0u64, 2u64]
+    let sol_hi = buf_solve_no_buf(mal_valid.view_of(), hi_off.view_of(), one_dep.view_of())
+    assert sol_hi.len() == 2u64 && sol_hi[0] && !sol_hi[1]
+
+    let oob_off: Vec<u64> = [0u64, 1u64, 1u64]
+    let oob_deps: Vec<u64> = [2u64]
+    let sol_oob = buf_solve_no_buf(mal_valid.view_of(), oob_off.view_of(), oob_deps.view_of())
+    assert sol_oob.len() == 2u64 && !sol_oob[0] && sol_oob[1]
+
+    let types: Vec<BirTypeNode> = [ty_scalar(.U32), ty_buf(0u32), .Struct { def: 3u32 }, .Enum { def: 4u32 }]
+    let ranges: Vec<Option<WrappingRange>> = no_ranges()
+
+    let s_ok_fields: Vec<BirField> = [BirField { name: "f0", ty: 2u32 }, BirField { name: "f1", ty: 3u32 }]
+    let out_s1: Vec<u32> = [77u32]
+    assert buf_struct_no_buf_deps_into(types.view_of(), .Default, false, s_ok_fields.view_of(), ranges.view_of(), mut out_s1)
+    assert out_s1.len() == 3u64 && out_s1[0] == 77u32 && out_s1[1] == 3u32 && out_s1[2] == 4u32
+
+    let s_bad_fields: Vec<BirField> = [BirField { name: "f0", ty: 2u32 }, BirField { name: "f1", ty: 1u32 }]
+    let out_s2: Vec<u32> = [77u32]
+    assert !buf_struct_no_buf_deps_into(types.view_of(), .Default, false, s_bad_fields.view_of(), ranges.view_of(), mut out_s2)
+    assert out_s2.len() == 1u64 && out_s2[0] == 77u32
+
+    let e_ok_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "A", fields: [BirField { name: "a", ty: 2u32 }], field_ranges: [] },
+        BirVariantDef { name: "B", fields: [BirField { name: "b", ty: 3u32 }], field_ranges: [] },
+    ]
+    let out_e1: Vec<u32> = [77u32]
+    assert buf_enum_no_buf_deps_into(types.view_of(), .Default, false, e_ok_variants.view_of(), mut out_e1)
+    assert out_e1.len() == 3u64 && out_e1[0] == 77u32 && out_e1[1] == 3u32 && out_e1[2] == 4u32
+
+    let e_bad_variants: Vec<BirVariantDef> = [
+        BirVariantDef { name: "A", fields: [BirField { name: "a", ty: 2u32 }], field_ranges: [] },
+        BirVariantDef { name: "B", fields: [BirField { name: "b", ty: 1u32 }], field_ranges: [] },
+    ]
+    let out_e2: Vec<u32> = [77u32]
+    assert !buf_enum_no_buf_deps_into(types.view_of(), .Default, false, e_bad_variants.view_of(), mut out_e2)
+    assert out_e2.len() == 1u64 && out_e2[0] == 77u32
+
+    let box_ranges: Vec<Option<WrappingRange>> = [.Some(STD_BOX_FIELD_RANGE)]
+    let synth_fields: Vec<BirField> = [BirField { name: "slot", ty: 0u32 }]
+    let out_box: Vec<u32> = [77u32]
+    assert !buf_struct_no_buf_deps_into(types.view_of(), .Default, false, synth_fields.view_of(), box_ranges.view_of(), mut out_box)
+    assert out_box.len() == 1u64 && out_box[0] == 77u32
+    let out_box_ok: Vec<u32> = [77u32]
+    assert buf_struct_no_buf_deps_into(types.view_of(), .Default, false, synth_fields.view_of(), ranges.view_of(), mut out_box_ok)
+    assert out_box_ok.len() == 1u64 && out_box_ok[0] == 77u32
+
+    let dag: Vec<BirTypeNode> = [.Struct { def: 5u32 }]
+    for k in 1u32..18u32 {
+        dag.push(.Tuple { items: [k - 1u32, k - 1u32, k - 1u32, k - 1u32] })
+    }
+    dag.push(.Array { elem: 16u32, len: 1u32 })
+
+    let fields_d16: Vec<BirField> = [BirField { name: "f", ty: 16u32 }]
+    let out_d16: Vec<u32> = []
+    assert buf_struct_no_buf_deps_into(dag.view_of(), .Default, false, fields_d16.view_of(), ranges.view_of(), mut out_d16)
+    assert out_d16.len() == 1u64 && out_d16[0] == 5u32
+
+    let fields_d17: Vec<BirField> = [BirField { name: "f", ty: 17u32 }]
+    let out_d17: Vec<u32> = [77u32]
+    assert !buf_struct_no_buf_deps_into(dag.view_of(), .Default, false, fields_d17.view_of(), ranges.view_of(), mut out_d17)
+    assert out_d17.len() == 1u64 && out_d17[0] == 77u32
+
+    let fields_shallow: Vec<BirField> = [BirField { name: "a", ty: 1u32 }, BirField { name: "b", ty: 18u32 }]
+    let out_shallow: Vec<u32> = [77u32]
+    assert !buf_struct_no_buf_deps_into(dag.view_of(), .Default, false, fields_shallow.view_of(), ranges.view_of(), mut out_shallow)
+    assert out_shallow.len() == 1u64 && out_shallow[0] == 77u32
+
+    let fields_deep: Vec<BirField> = [BirField { name: "a", ty: 16u32 }, BirField { name: "b", ty: 1u32 }]
+    let out_deep: Vec<u32> = []
+    assert buf_struct_no_buf_deps_into(dag.view_of(), .Default, false, fields_deep.view_of(), ranges.view_of(), mut out_deep)
+    assert out_deep.len() == 1u64 && out_deep[0] == 5u32
+}
+
 test "typed StorePlace on indexed Vec<Struct> and buffer-free fields preserves never_static and omits COW in IR while unsafe projections and static writes kill" {
     let m = ns986_module()
     let nb = buf_module_no_buf(m.types.view_of(), m.structs.view_of(), m.enums.view_of())
@@ -3476,7 +3570,7 @@ test "MakeArrayRepeat and buffer-free fields keep BUF_FRESH_RET on constructors 
     }
     assert (buf_clean_param_mask(f_str_param, m.types.view_of(), nb.view_of(), no_clean()) & BUF_FRESH_RET) == 0u64
 
-    // Negative control: `BufGet` returning a `Vec<u32>` (non-buffer-free) MUST NOT get `BUF_FRESH_RET`.
+    // Negative control: `BufGet` returning a `Holder` (non-buffer-free) MUST NOT get `BUF_FRESH_RET`.
     let f_bufget_vec = BirFunction {
         def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
         params: [BirParam { name: "xs", slot: 0u32, ty: 16u32, convention: ParamConvention.Read }],

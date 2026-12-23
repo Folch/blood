@@ -216,16 +216,8 @@ priv fn suggest_long_in(s: cli.Spec, cmd: cli.CmdId, name: str, allow_exact: boo
     if !allow_exact && near.cap == 0 { return .None }
     let target: u64 = cmd.id.to_u64()
     let scoped: Set<u64> = Set.new()
-    let up: u64 = target
-    loop {
-        if !scoped.insert(up) || up == 0 { break }
-        up = s.cmds[up].parent
-    }
-    let down: u64 = target
-    loop {
-        let next: u64 = default_child(s, down)
-        if next == down || !scoped.insert(next) { break }
-        down = next
+    for scope in cmd_option_scopes(s, target) {
+        let _ = scoped.insert(scope)
     }
     for i in 0..s.args.len() {
         if !scoped.contains(s.args[i].cmd) { continue }
@@ -278,14 +270,15 @@ priv fn bare_name(flag: str) -> str {
     flag[i..n].clone()
 }
 
-/// Whether `--` would turn a hyphen-leading token into an operand here: the command, or the
-/// default action it holds, has a positional to take it.
+/// Whether `--` would turn a hyphen-leading token into an operand here: the command, or any
+/// default action in its `default_child` chain, has a positional to take it.
 priv fn has_operands(s: cli.Spec, cmd: cli.CmdId) -> bool {
-    let base: u64 = cmd.id.to_u64()
-    let def: u64 = default_child(s, base)
-    let owns: bool = positionals(s, base).len() > 0
-    let def_owns: bool = def != base && positionals(s, def).len() > 0
-    owns || def_owns
+    for scope in cmd_default_chain(s, cmd.id.to_u64()) {
+        if positionals(s, scope).len() > 0 {
+            return true
+        }
+    }
+    false
 }
 
 /// The error for `flag` (`--name` or `-s`), a token that names no option of `cmd`: the exact
@@ -352,9 +345,10 @@ priv fn head_clap(err: cli.ParseError, s: cli.Spec) -> str {
         cli.ParseError.Duplicate { arg, .. } => {
             "the argument '${display(s.args[arg.id.to_u64()])}' cannot be used multiple times"
         },
-        cli.ParseError.MissingRequired { args, .. } => {
+        .MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
             let out: str = "the following required arguments were not provided:"
-            for a in args { out.push("\n  ${display(s.args[a.id.to_u64()])}") }
+            for a in args { out.push("\n  ${required_arg_display(s, path, a)}") }
             out
         },
         cli.ParseError.MissingSubcommand { cmd } => {
@@ -404,14 +398,15 @@ priv fn head_compact(err: cli.ParseError, s: cli.Spec, prefix: str) -> str {
             "${open}error parsing flag $flag: $why"
         },
         cli.ParseError.Duplicate { flag, .. } => "${open}flag '$flag' given more than once",
-        cli.ParseError.MissingRequired { args, .. } => {
+        .MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
             let out: str = "${open}missing required arguments"
             if args.len() > 0 {
                 out.push(": ")
                 let k: u64 = 0
                 for a in args {
                     if k > 0 { out.push(", ") }
-                    out.push(display(s.args[a.id.to_u64()]))
+                    out.push(required_arg_display(s, path, a))
                     k += 1
                 }
             }
@@ -457,15 +452,23 @@ priv fn json_n(mut out: str, key: str, value: u64) {
     out.push_u64(value)
 }
 
-/// Appends `,"key":[<json strings>]` for each display form in `args`.
-priv fn json_args(mut out: str, s: cli.Spec, args: Vec<cli.ArgId>) {
+/// Effective positive spelling of required `arg` on `path`, falling back to its declared
+/// `display` when every positive spelling is shadowed.
+priv fn required_arg_display(s: cli.Spec, path: Vec<u64>, arg: cli.ArgId) -> str {
+    let ai: u64 = arg.id.to_u64()
+    effective_positive_display(s, path, ai) ?? display(s.args[ai])
+}
+
+/// Appends `,"args":[<json strings>]` for each display form in `args`.
+priv fn json_args(mut out: str, s: cli.Spec, cmd: cli.CmdId, args: Vec<cli.ArgId>) {
+    let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
     out.push(",")
     out.push(std.json.encode("args"))
     out.push(":[")
     let k: u64 = 0
     for a in args {
         if k > 0 { out.push(",") }
-        out.push(std.json.encode(display(s.args[a.id.to_u64()])))
+        out.push(std.json.encode(required_arg_display(s, path, a)))
         k += 1
     }
     out.push("]")
@@ -529,7 +532,7 @@ priv fn head_json(err: cli.ParseError, s: cli.Spec) -> str {
         cli.ParseError.MissingRequired { cmd, args } => {
             json_kind(mut out, "missing_required")
             json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
-            json_args(mut out, s, args)
+            json_args(mut out, s, cmd, args)
         },
         cli.ParseError.MissingSubcommand { cmd } => {
             json_kind(mut out, "missing_subcommand")

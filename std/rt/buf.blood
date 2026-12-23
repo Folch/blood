@@ -570,6 +570,87 @@ priv fn cache_give_ext(k: u64, addr: u64) {
 /// Number of blocks drained from a full (256-deep) small-class TLS free list on overflow.
 priv const CACHE_DRAIN_SMALL: u64 = 128u64;
 
+/// Drains `popped[0..count]` for slab class `k < SLAB_ALL_CLASSES` (with the caller's
+/// `TLS_BUF_EXT` `table`) via the two-phase Dekker sequence shared by [[cache_drain_and_push_small]]
+/// and [[box_drain_and_push_16]]. Traps `TRAP_BOUNDS_CHECK` if `count > popped.len()`.
+/// Phase 1 validates and marks every owned-slab block in `SLAB_BITS` before the shared fence,
+/// overwriting `popped[0..own_n]` in place as scratch (`own_n <= i`). Every popped block stays
+/// live until processed, so chunk membership and ownership stay stable across host/guard frees;
+/// foreign `slab_give` conservatively resets both unaligned (`1u64`) memo sentinels. After one
+/// `SeqCst` Dekker fence pairing with remote `slab_give`, Phase 2 verifies `SLAB_RFREED` and
+/// coalesces contiguous same-slab links/metadata updates.
+@cold
+@overflow(trap)
+priv fn cache_drain_batch_small(k: u64, table: u64, mut popped: [u64], count: u64) {
+    if count > popped.len() { rt_trap(TRAP_BOUNDS_CHECK, 0u64) }
+    let own_n: u64 = 0u64
+    let last_chunk: u64 = 1u64
+    let last_chunk_held: bool = false
+    let last_slab: u64 = 1u64
+    let last_slab_ok: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        let blk: u64 = popped[i]
+        i += 1u64
+        if rt_guard_holds(blk) { rt_guard_free(blk); continue }
+        let ch: u64 = blk & SLAB_CHUNK_MASK
+        let held: bool = if ch == last_chunk {
+            last_chunk_held
+        } else {
+            let h: bool = slab_holds(blk)
+            last_chunk = ch
+            last_chunk_held = h
+            h
+        }
+        if !held { rt_host_free(blk); continue }
+        let s: u64 = slab_of(blk)
+        let ok: bool = if s == last_slab {
+            last_slab_ok
+        } else {
+            let o = slab_owned(s, table)
+            last_slab = s
+            last_slab_ok = o
+            o
+        }
+        if !ok || slab_foreign(s, blk, k) {
+            last_chunk = 1u64
+            last_slab = 1u64
+            slab_give(k, blk, false)
+            continue
+        }
+        if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
+            rt_trap(TRAP_DOUBLE_FREE, 0u64)
+        }
+        slab_mark(s, blk, k, true)
+        popped[own_n] = blk
+        own_n += 1u64
+    }
+    if own_n == 0u64 { return () }
+    // Single Dekker fence pairing with remote `slab_give`: every `SLAB_BITS` store above is ordered
+    // before every `SLAB_RFREED` load below (including against C-spawned threads).
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let cur_s: u64 = 0u64
+    let cur_free: u64 = 0u64
+    let cur_cnt: u64 = 0u64
+    let j: u64 = 0u64
+    while j < own_n {
+        let blk: u64 = popped[j]
+        j += 1u64
+        let s: u64 = slab_of(blk)
+        if slab_remote_freed(s, blk, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        if s != cur_s {
+            if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+            cur_s = s
+            cur_free = rt_load_u64(s, SLAB_FREE)
+            cur_cnt = 0u64
+        }
+        rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
+        cur_free = blk
+        cur_cnt += 1u64
+    }
+    if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+}
+
 /// Cold overflow path for class `k < SLAB_CLASSES` when its TLS free list reaches depth 256.
 /// Pops up to [[CACHE_DRAIN_SMALL]] blocks from the top of the list (leaving `new_head`'s cached
 /// depth intact) while trapping on any intersection with `addr` or non-decreasing depth before
@@ -611,77 +692,7 @@ priv fn cache_drain_and_push_small(k: u64, addr: u64, head: u64, table: u64, che
         if k == 0u64 { tls_set(TLS_BUF_HEAD_0, cur) } else { tls_set(TLS_BUF_HEAD_1, cur) }
         block_release(k, addr, bytes, false)
     }
-    // Phase 1: validate and mark every owned-slab block in `SLAB_BITS` before the shared fence,
-    // compacting owned pointers in place into `popped` (`own_n <= i`). Every popped block stays
-    // live until processed, so chunk membership and ownership stay stable across host/guard frees;
-    // foreign `slab_give` conservatively resets both unaligned (`1u64`) memo sentinels.
-    let own_n: u64 = 0u64
-    let last_chunk: u64 = 1u64
-    let last_chunk_held: bool = false
-    let last_slab: u64 = 1u64
-    let last_slab_ok: bool = false
-    let i: u64 = 0u64
-    while i < pop_n {
-        let blk: u64 = popped[i]
-        i += 1u64
-        if rt_guard_holds(blk) { rt_guard_free(blk); continue }
-        let ch: u64 = blk & SLAB_CHUNK_MASK
-        let held: bool = if ch == last_chunk {
-            last_chunk_held
-        } else {
-            let h: bool = slab_holds(blk)
-            last_chunk = ch
-            last_chunk_held = h
-            h
-        }
-        if !held { rt_host_free(blk); continue }
-        let s: u64 = slab_of(blk)
-        let ok: bool = if s == last_slab {
-            last_slab_ok
-        } else {
-            let o: bool = table >= 8u64 && slab_owned(s, table)
-            last_slab = s
-            last_slab_ok = o
-            o
-        }
-        if !ok || slab_foreign(s, blk, k) {
-            last_chunk = 1u64
-            last_slab = 1u64
-            slab_give(k, blk, false)
-            continue
-        }
-        if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
-            rt_trap(TRAP_DOUBLE_FREE, 0u64)
-        }
-        slab_mark(s, blk, k, true)
-        popped[own_n] = blk
-        own_n += 1u64
-    }
-    if own_n == 0u64 { return () }
-    // Single Dekker fence pairing with remote `slab_give`: every `SLAB_BITS` store above is ordered
-    // before every `SLAB_RFREED` load below (including against C-spawned threads).
-    std.sync.fence(std.sync.Ordering.SeqCst)
-    // Phase 2: verify `SLAB_RFREED` and coalesce contiguous same-slab links/metadata updates.
-    let cur_s: u64 = 0u64
-    let cur_free: u64 = 0u64
-    let cur_cnt: u64 = 0u64
-    let j: u64 = 0u64
-    while j < own_n {
-        let blk: u64 = popped[j]
-        j += 1u64
-        let s: u64 = slab_of(blk)
-        if slab_remote_freed(s, blk, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-        if s != cur_s {
-            if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
-            cur_s = s
-            cur_free = rt_load_u64(s, SLAB_FREE)
-            cur_cnt = 0u64
-        }
-        rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
-        cur_free = blk
-        cur_cnt += 1u64
-    }
-    if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+    cache_drain_batch_small(k, table, mut popped, pop_n)
 }
 /// Tail-callable `TRAP_DOUBLE_FREE` sink so hot free paths emit a `jmp` instead of a non-tail
 /// `call __blood_rt_trap` (which prevents LLVM from shrink-wrapping `push %rbp` when multiple
@@ -766,9 +777,6 @@ priv shareable extern service RtMallocOpt {
     @target(os: "macos") priv fn pthread_is_threaded() -> i32 = "pthread_is_threaded_np";
 }
 
-/// Darwin `RTLD_DEFAULT` (`(void *)-2`); Linux glibc/musl use `(void *)0`.
-priv const DARWIN_RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffeu64;
-
 priv const GLIBC_M_TRIM_THRESHOLD: i32 = -1i32;
 priv const GLIBC_M_MMAP_THRESHOLD: i32 = -3i32;
 /// Trigger size (128 KiB, matching glibc's default `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`) for
@@ -840,7 +848,7 @@ priv fn tune_glibc_mmap(total: u64) {
     if host_multi_threaded() { return () }
     if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
     if env_has_malloc_override(rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())) { return () }
-    let fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "mallopt") };
+    let fp = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "mallopt")
     if fp != 0u64 {
         provide { RtMallocOpt } {
             let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_MMAP_THRESHOLD, GLIBC_MMAP_CAP_I32);
@@ -1366,7 +1374,7 @@ priv fn host_multi_threaded() -> bool {
     if std.os.target_os() == 3u8 { return false }
     if std.os.target_os() == 2u8 { return pool_state() != POOL_IDLE }
     if std.os.linux() {
-        linux_sym_multi_threaded(provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "__libc_single_threaded") })
+        linux_sym_multi_threaded(rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__libc_single_threaded"))
     } else {
         provide { RtMallocOpt } { RtMallocOpt.pthread_is_threaded() != 0i32 }
     }
@@ -1383,11 +1391,8 @@ priv fn host_multi_threaded() -> bool {
 priv fn asan_nocache_flag() -> u64 {
     if std.os.target_os() >= 2u8 { return 0u64 }
     let rtld: u64 = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT };
-    provide { std.rt.RtSys } {
-        if std.rt.RtSys.dlsym(rtld, "__asan_init") != 0u64 { return CACHE_NOCACHE_ON }
-        let _ = std.rt.RtSys.dlerror();
-        0u64
-    }
+    if rt_dlsym_optional(rtld, "__asan_init") != 0 { return CACHE_NOCACHE_ON }
+    0
 }
 
 @cold
@@ -1518,7 +1523,7 @@ priv fn rt_sanitize_init() -> u64 {
     let prof_sites: bool = prof_on && (prof_ctl & PROF_CTL_SITES) != 0u64;
     let prof_live: bool = prof_on && (prof_ctl & PROF_CTL_LIVE) != 0u64;
     let prof_bit: u64 = (if prof_sites || prof_live { CACHE_PROF_SITES_ON } else { 0u64 }) | (if prof_live { CACHE_PROF_LIVE_ON } else { 0u64 });
-    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK)) | san | prof_bit;
+    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE)) | san | prof_bit;
     if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64 || prof_on { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) };
     flags
 }
@@ -1889,70 +1894,7 @@ priv fn box_drain_and_push_16(addr: u64, head: u64, cur_depth: u64, table: u64, 
             batch_n += 1u64
         }
         rem -= batch_n
-        let own_n: u64 = 0u64
-        let last_chunk: u64 = 1u64
-        let last_chunk_held: bool = false
-        let last_slab: u64 = 1u64
-        let last_slab_ok: bool = false
-        let i: u64 = 0u64
-        while i < batch_n {
-            let blk: u64 = popped[i]
-            i += 1u64
-            if rt_guard_holds(blk) { rt_guard_free(blk); continue }
-            let ch: u64 = blk & SLAB_CHUNK_MASK
-            let held: bool = if ch == last_chunk {
-                last_chunk_held
-            } else {
-                let h: bool = slab_holds(blk)
-                last_chunk = ch
-                last_chunk_held = h
-                h
-            }
-            if !held { rt_host_free(blk); continue }
-            let s: u64 = slab_of(blk)
-            let ok: bool = if s == last_slab {
-                last_slab_ok
-            } else {
-                let o: bool = table >= 8u64 && slab_owned(s, table)
-                last_slab = s
-                last_slab_ok = o
-                o
-            }
-            if !ok || slab_foreign(s, blk, SLAB_CLASS_BOX16) {
-                last_chunk = 1u64
-                last_slab = 1u64
-                slab_give(SLAB_CLASS_BOX16, blk, false)
-                continue
-            }
-            if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
-                rt_trap(TRAP_DOUBLE_FREE, 0u64)
-            }
-            slab_mark(s, blk, SLAB_CLASS_BOX16, true)
-            popped[own_n] = blk
-            own_n += 1u64
-        }
-        if own_n == 0u64 { continue }
-        std.sync.fence(std.sync.Ordering.SeqCst)
-        let cur_s: u64 = 0u64
-        let cur_free: u64 = 0u64
-        let cur_cnt: u64 = 0u64
-        let j: u64 = 0u64
-        while j < own_n {
-            let blk: u64 = popped[j]
-            j += 1u64
-            let s: u64 = slab_of(blk)
-            if slab_remote_freed(s, blk, SLAB_CLASS_BOX16) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-            if s != cur_s {
-                if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
-                cur_s = s
-                cur_free = rt_load_u64(s, SLAB_FREE)
-                cur_cnt = 0u64
-            }
-            rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
-            cur_free = blk
-            cur_cnt += 1u64
-        }
-        if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
+        cache_drain_batch_small(SLAB_CLASS_BOX16, table, mut popped, batch_n)
     }
 }
 
@@ -3317,10 +3259,13 @@ priv fn buf_regrow_u8_val_slow(data: u64, old_len: u64, old_cap: u64, used_or_el
 /// for the caller to store into its own slot: the old pointer is never freed and the slot's
 /// address never crosses the call. [[buf_class_span_flags]] rounds a cached size up to its full
 /// size class, while uncached and guarded allocations keep the exact count without a power-of-two
-/// pre-round.
+/// pre-round. Live `Box` sentinel clones charge [[buf_copy_charge]] before allocating only when
+/// `site != 0 && copy_len != 0` so a copy-budget trap leaks no block, while `site == 0` and
+/// `copy_len == 0` (the `Box.new` fallback and empty-box retain) stay uncharged.
 @overflow(trap)
 pub fn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) {
     if alloc_len >= BUF_CAP_LIMIT && (alloc_len == BOX_FREE_16_CAP || alloc_len == BOX_FREE_CAP) {
+        if site != 0u64 && copy_len != 0u64 { buf_copy_charge(site) }
         let fresh: u64 = if alloc_len == BOX_FREE_16_CAP { box_alloc_16(site) } else { box_alloc(elem_size, elem_align, site) };
         let kept: u64 = if copy_len == 0u64 || (old_data == 0u64 && elem_size != 0u64) { 0u64 } else { 1u64 };
         if kept > 0u64 && elem_size > 0u64 && old_data != 0u64 {
@@ -3401,12 +3346,13 @@ priv const PROF_PID_MAX: u64 = 0x7FFF_FFFFu64;
 priv const PROF_SITE_SLOTS: u64 = 512u64;
 priv const PROF_SITE_MASK: u64 = 511u64;
 priv const PROF_SITE_OV_OFF: u64 = 16384u64;
-priv const PROF_SITE_TBL_BYTES: u64 = 16400u64;
 /// Parallel per-slot caller-PC region appended after the 16-byte overflow bucket (6 `u64`s = 48 B/slot).
-/// Keeping `PROF_SITE_TBL_BYTES` (16400) intact preserves existing `prof_table_insert` callers/tests.
 priv const PROF_SITE_CALLERS_OFF: u64 = 16400u64;
 priv const PROF_SITE_CALLER_STRIDE: u64 = 48u64;
-priv const PROF_SITE_TBL_FULL_BYTES: u64 = 40976u64;
+priv const PROF_SITE_TBL_BYTES: u64 = PROF_SITE_CALLERS_OFF + PROF_SITE_SLOTS * PROF_SITE_CALLER_STRIDE;
+/// What the rows of a table leave free: 64 bytes for the `overflow` or `live_overflow` line and 16 for
+/// an `incomplete` line at the end of the record.
+priv const PROF_OVERFLOW_ROOM: u64 = 64u64 + 16u64;
 /// Max distance above `image_base` treated as an in-image return address (1 GiB; skips libc / dyld shared cache).
 priv const PROF_IMAGE_MAX_SPAN: u64 = 0x4000_0000u64;
 priv const PROF_OUT_CAP: u64 = 4096u64;
@@ -3730,37 +3676,6 @@ pub fn rt_prof_job_leave() {
     );
 }
 
-/// Inserts `(site, elem_size, add_count, add_bytes)` into a 512-slot open-addressed table at
-/// `tbl` (`count == 0` is the empty sentinel so `site == 0` and `elem_size == 0` stay valid).
-/// When all 512 slots are occupied by other keys, folds into the trailing overflow bucket.
-@overflow(wrap)
-pub fn prof_table_insert(tbl: u64, site: u64, elem_size: u64, add_count: u64, add_bytes: u64) {
-    if tbl == 0u64 || add_count == 0u64 { return () }
-    let h0: u64 = (site * 0x9E37_79B9_7F4A_7C15u64) ^ (elem_size * 0xBF58_476D_1CE4_E5B9u64);
-    let start: u64 = (h0 ^ (h0 >> 30u64)) & PROF_SITE_MASK;
-    let step: u64 = 0u64;
-    while step < PROF_SITE_SLOTS {
-        let idx: u64 = (start + step) & PROF_SITE_MASK;
-        let off: u64 = idx << 5u64;
-        let c: u64 = rt_load_u64(tbl, off + 16u64);
-        if c == 0u64 {
-            rt_store_u64(tbl, off, site);
-            rt_store_u64(tbl, off + 8u64, elem_size);
-            rt_store_u64(tbl, off + 16u64, add_count);
-            rt_store_u64(tbl, off + 24u64, add_bytes);
-            return ()
-        }
-        if rt_load_u64(tbl, off) == site && rt_load_u64(tbl, off + 8u64) == elem_size {
-            rt_store_u64(tbl, off + 16u64, c + add_count);
-            rt_store_u64(tbl, off + 24u64, rt_load_u64(tbl, off + 24u64) + add_bytes);
-            return ()
-        }
-        step = step + 1u64;
-    }
-    rt_store_u64(tbl, PROF_SITE_OV_OFF, rt_load_u64(tbl, PROF_SITE_OV_OFF) + add_count);
-    rt_store_u64(tbl, PROF_SITE_OV_OFF + 8u64, rt_load_u64(tbl, PROF_SITE_OV_OFF + 8u64) + add_bytes);
-}
-
 /// Allocates the 144-byte process-wide `ProfRetain` counter block once when profiling starts
 /// (also resolving Darwin's `proc_pid_rusage` pointer outside exit so exit stays heap/lock-free)
 /// and publishes its pointer in `ROOT_PROF_RETAIN_{LO,HI}` before setting `PROF_CTL_RETAIN`.
@@ -3778,20 +3693,20 @@ priv fn rt_prof_init_retain_with(want_sites: bool, want_live: bool) {
     }
     zero_bytes(ptr, PROF_RETAIN_BYTES);
     if std.os.target_os() < 2u8 {
-        let rtld: u64 = if std.os.target() is .MacOs { 0xffff_ffff_ffff_fffeu64 } else { 0u64 };
+        let rtld = if std.os.target() is .MacOs { DARWIN_RTLD_DEFAULT } else { LINUX_RTLD_DEFAULT }
         if std.os.target() is .MacOs {
-            let fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "proc_pid_rusage") };
+            let fp = rt_dlsym_optional(rtld, "proc_pid_rusage")
             rt_store_u64(ptr, PROF_RET_DARWIN_RUSAGE_FP, fp);
         }
         if want_sites {
-            let bt_fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "backtrace") };
+            let bt_fp = rt_dlsym_optional(rtld, "backtrace")
             if bt_fp != 0u64 {
                 // Warm up once outside allocation paths so glibc loads libgcc_s eagerly.
                 let warm = ProfBtWarm { pcs: [0u64; 1] };
                 let _ = provide { RtProfBacktrace } { RtProfBacktrace.call_backtrace_warm(bt_fp, mut warm, 1i32) };
                 rt_store_u64(ptr, PROF_RET_BACKTRACE_FP, bt_fp);
             }
-            let dl_fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "dladdr") };
+            let dl_fp = rt_dlsym_optional(rtld, "dladdr")
             if dl_fp != 0u64 {
                 if false { blood_rt_profile_exit() }
                 let sym: std.ffi.CFn<u64> = provide { RtProfExitSym } { RtProfExitSym.entry() };
@@ -3927,10 +3842,13 @@ priv fn prof_sample_darwin_pmu(ctl: u64) -> (u64, u64) {
     (info.words[31], info.words[32])
 }
 
-/// Inserts into a full 40,976-byte site table keyed by `(site, elem_size, c0..c5)`, preserving up
-/// to 6 in-image caller PCs so distinct outer callers are never collapsed into the first seen.
+/// Adds `(add_count, add_bytes)` to the row of `(site, elem_size, c0..c5)` in the open-addressed table
+/// at `tbl` (`PROF_SITE_TBL_BYTES` bytes that started as zeros; `count == 0` is the empty sentinel so
+/// `site == 0` and `elem_size == 0` stay valid), preserving up to 6 in-image caller PCs so distinct
+/// outer callers are never collapsed into the first seen (all 0 when nobody recorded them). When all 512
+/// slots hold other keys, folds into the overflow bucket.
 @overflow(wrap)
-priv fn prof_table_insert_callers(
+priv fn prof_table_insert(
     tbl: u64, site: u64, elem_size: u64, add_count: u64, add_bytes: u64,
     c0: u64, c1: u64, c2: u64, c3: u64, c4: u64, c5: u64,
 ) {
@@ -4257,17 +4175,17 @@ pub fn rt_prof_record_site(site: u64, elem_size: u64, bytes: u64) {
     if (std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire) & PROF_CTL_SITES) == 0u64 { return () }
     let tbl: u64 = tls_get(TLS_PROF_SITES);
     if tbl == 0u64 {
-        let fresh: u64 = rt_alloc_host(PROF_SITE_TBL_FULL_BYTES);
+        let fresh: u64 = rt_alloc_host(PROF_SITE_TBL_BYTES);
         if fresh == 0u64 {
             prof_mark_incomplete();
             return ()
         }
-        zero_bytes(fresh, PROF_SITE_TBL_FULL_BYTES);
+        zero_bytes(fresh, PROF_SITE_TBL_BYTES);
         tls_set(TLS_PROF_SITES, fresh);
         tbl = fresh;
     }
     let (c0, c1, c2, c3, c4, c5): (u64, u64, u64, u64, u64, u64) = prof_capture_callers();
-    prof_table_insert_callers(tbl, site, elem_size, 1u64, bytes, c0, c1, c2, c3, c4, c5);
+    prof_table_insert(tbl, site, elem_size, 1u64, bytes, c0, c1, c2, c3, c4, c5);
 }
 
 @overflow(trap)
@@ -4275,9 +4193,9 @@ priv fn rt_prof_global_table() -> u64 {
     let slot: u64 = root_at(ROOT_PROF_SITES);
     let cur: u64 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire);
     if cur != 0u64 { return cur }
-    let fresh: u64 = rt_alloc_host(PROF_SITE_TBL_FULL_BYTES);
+    let fresh: u64 = rt_alloc_host(PROF_SITE_TBL_BYTES);
     if fresh == 0u64 { return 0u64 }
-    zero_bytes(fresh, PROF_SITE_TBL_FULL_BYTES);
+    zero_bytes(fresh, PROF_SITE_TBL_BYTES);
     let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
         slot, 0u64, fresh, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
     );
@@ -4351,7 +4269,7 @@ priv fn rt_prof_merge_table(dst: u64, src: u64, clear_src: bool) {
             let es: u64 = rt_load_u64(src, off + 8u64);
             let by: u64 = rt_load_u64(src, off + 24u64);
             let coff: u64 = PROF_SITE_CALLERS_OFF + i * PROF_SITE_CALLER_STRIDE;
-            prof_table_insert_callers(
+            prof_table_insert(
                 dst, s, es, cnt, by,
                 rt_load_u64(src, coff), rt_load_u64(src, coff + 8u64), rt_load_u64(src, coff + 16u64),
                 rt_load_u64(src, coff + 24u64), rt_load_u64(src, coff + 32u64), rt_load_u64(src, coff + 40u64),
@@ -4644,10 +4562,27 @@ priv fn prof_site_decode(site: u64) -> (u64, u64, u64, u64, i32) {
     }
 }
 
-/// Emits up to 512 sites sorted by `bytes` desc from `tbl` (destructively clearing consumed slots),
-/// folding overflow and 64 KiB-cap-truncated sites into a trailing `overflow` line.
+/// Which blocks a table of sites counts: all that were allocated, or those that still are.
+@derive(Copy) priv enum ProfRows { Allocated, Live }
+
+/// Writes what no row holds, as `overflow` or `live_overflow`.
 @overflow(wrap)
-priv fn prof_emit_table(mut w: ProfWriter, tbl: u64) {
+priv fn prof_emit_overflow(mut w: ProfWriter, rows: ProfRows, count: u64, bytes: u64, budget: u64) {
+    if !w.ok || (count == 0u64 && bytes == 0u64) || w.total + PROF_OVERFLOW_ROOM > budget { return () }
+    if rows is .Live { prof_w_str(mut w, "live_") }
+    prof_w_str(mut w, "overflow\t");
+    prof_w_u64(mut w, count);
+    prof_w_byte(mut w, 9u8);
+    prof_w_u64(mut w, bytes);
+    prof_w_byte(mut w, 10u8);
+}
+
+/// Emits up to 512 sites sorted by `bytes`, then `count`, both desc from `tbl` (destructively clearing
+/// consumed slots) while the record stays within `budget` bytes, folding overflow and truncated sites
+/// into a trailing line ([[prof_emit_overflow]]). Rows start with `live`, or with `site` (`sitec` when
+/// callers follow).
+@overflow(wrap)
+priv fn prof_emit_table(mut w: ProfWriter, tbl: u64, rows: ProfRows, budget: u64) {
     let ov_c: u64 = rt_load_u64(tbl, PROF_SITE_OV_OFF);
     let ov_b: u64 = rt_load_u64(tbl, PROF_SITE_OV_OFF + 8u64);
     let emitted: u64 = 0u64;
@@ -4678,10 +4613,10 @@ priv fn prof_emit_table(mut w: ProfWriter, tbl: u64) {
         let eff_ll: u64 = if ll > 0u64 { ll } else if eid > 0i32 { 16u64 } else { 1u64 };
         let best_idx: u64 = best_off >> 5u64;
         let coff: u64 = PROF_SITE_CALLERS_OFF + best_idx * PROF_SITE_CALLER_STRIDE;
-        let c0: u64 = rt_load_u64(tbl, coff);
-        let est: u64 = (if c0 != 0u64 { 200u64 } else { 72u64 }) + eff_fl + eff_ll;
-        if w.ok && w.total + est <= PROF_MAX_TOTAL_BYTES - 80u64 {
-            if c0 != 0u64 { prof_w_str(mut w, "sitec\t"); } else { prof_w_str(mut w, "site\t"); }
+        let has_callers: bool = rows is .Allocated && rt_load_u64(tbl, coff) != 0u64;
+        let est: u64 = (if has_callers { 200u64 } else { 72u64 }) + eff_fl + eff_ll;
+        if w.ok && w.total + est + PROF_OVERFLOW_ROOM <= budget {
+            prof_w_str(mut w, if rows is .Live { "live\t" } else if has_callers { "sitec\t" } else { "site\t" });
             prof_w_u64(mut w, best_c);
             prof_w_byte(mut w, 9u8);
             prof_w_u64(mut w, best_b);
@@ -4698,7 +4633,7 @@ priv fn prof_emit_table(mut w: ProfWriter, tbl: u64) {
             } else {
                 prof_w_byte(mut w, 45u8);
             }
-            if c0 != 0u64 {
+            if has_callers {
                 prof_w_byte(mut w, 9u8);
                 let ci: u64 = 0u64;
                 while ci < 6u64 {
@@ -4716,18 +4651,13 @@ priv fn prof_emit_table(mut w: ProfWriter, tbl: u64) {
         }
         emitted = emitted + 1u64;
     }
-    if w.ok && (ov_c != 0u64 || ov_b != 0u64) && w.total + 60u64 <= PROF_MAX_TOTAL_BYTES - 16u64 {
-        prof_w_str(mut w, "overflow\t");
-        prof_w_u64(mut w, ov_c);
-        prof_w_byte(mut w, 9u8);
-        prof_w_u64(mut w, ov_b);
-        prof_w_byte(mut w, 10u8);
-    }
+    prof_emit_overflow(mut w, rows, ov_c, ov_b, budget)
 }
 
 /// Strictly heap-free emission of `live_total`, `live`, and `live_overflow` rows using the
-/// pre-allocated 16,400-byte `PROF_RET_LIVE_AGG` table. Freezes `PROF_RET_LIVE_LOCK` to `2u32`.
-/// Returns `true` if the live lock timed out (caller marks the record incomplete).
+/// pre-allocated `PROF_RET_LIVE_AGG` table. Freezes `PROF_RET_LIVE_LOCK` to `2u32`.
+/// Returns `true` when the caller must mark the record incomplete: the live lock timed out, or the
+/// `ProfRetain` block or the table for the rows could not be allocated.
 @overflow(wrap)
 priv fn prof_emit_live_section(mut w: ProfWriter, max_spins: u64, budget: u64) -> bool {
     let ptr: u64 = rt_prof_retain_ptr();
@@ -4751,11 +4681,7 @@ priv fn prof_emit_live_section(mut w: ProfWriter, max_spins: u64, budget: u64) -
     let agg_missing: bool = false;
     if tbl != 0u64 && cap != 0u64 && agg == 0u64 && live_c > 0u64 {
         agg_missing = true;
-        if w.ok && budget >= 16u64 && w.total + 64u64 <= budget - 16u64 {
-            prof_w_str(mut w, "live_overflow\t");
-            prof_w_u64(mut w, live_c); prof_w_byte(mut w, 9u8);
-            prof_w_u64(mut w, live_b); prof_w_byte(mut w, 10u8);
-        }
+        prof_emit_overflow(mut w, .Live, live_c, live_b, budget)
     } else if tbl != 0u64 && cap != 0u64 && agg != 0u64 && live_c > 0u64 && w.ok {
         zero_bytes(agg, PROF_SITE_TBL_BYTES);
         let i: u64 = 0u64;
@@ -4769,66 +4695,12 @@ priv fn prof_emit_live_section(mut w: ProfWriter, max_spins: u64, budget: u64) -
                     rt_load_u64(tbl, off + 16u64),
                     1u64,
                     rt_load_u64(tbl, off + 24u64),
+                    0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
                 );
             }
             i = i + 1u64;
         }
-        let ov_c: u64 = rt_load_u64(agg, PROF_SITE_OV_OFF);
-        let ov_b: u64 = rt_load_u64(agg, PROF_SITE_OV_OFF + 8u64);
-        let emitted: u64 = 0u64;
-        while emitted < PROF_SITE_SLOTS {
-            let best_off: u64 = PROF_SITE_OV_OFF;
-            let best_c: u64 = 0u64;
-            let best_b: u64 = 0u64;
-            let j: u64 = 0u64;
-            while j < PROF_SITE_SLOTS {
-                let soff: u64 = j << 5u64;
-                let c: u64 = rt_load_u64(agg, soff + 16u64);
-                if c != 0u64 {
-                    let b: u64 = rt_load_u64(agg, soff + 24u64);
-                    if best_c == 0u64 || b > best_b || (b == best_b && c > best_c) {
-                        best_off = soff;
-                        best_c = c;
-                        best_b = b;
-                    }
-                }
-                j = j + 1u64;
-            }
-            if best_c == 0u64 { break }
-            let site: u64 = rt_load_u64(agg, best_off);
-            let es: u64 = rt_load_u64(agg, best_off + 8u64);
-            rt_store_u64(agg, best_off + 16u64, 0u64);
-            let (fp, fl, lp, ll, eid): (u64, u64, u64, u64, i32) = prof_site_decode(site);
-            let eff_fl: u64 = if fl > 0u64 { fl } else { 8u64 };
-            let eff_ll: u64 = if ll > 0u64 { ll } else if eid > 0i32 { 16u64 } else { 1u64 };
-            let est: u64 = 72u64 + eff_fl + eff_ll;
-            if w.ok && budget >= 80u64 && w.total + est <= budget - 80u64 {
-                prof_w_str(mut w, "live\t");
-                prof_w_u64(mut w, best_c); prof_w_byte(mut w, 9u8);
-                prof_w_u64(mut w, best_b); prof_w_byte(mut w, 9u8);
-                prof_w_u64(mut w, es); prof_w_byte(mut w, 9u8);
-                if fl > 0u64 { prof_w_sanitized(mut w, fp, fl) } else { prof_w_str(mut w, "<std.rt>") }
-                prof_w_byte(mut w, 9u8);
-                if ll > 0u64 {
-                    prof_w_sanitized(mut w, lp, ll);
-                } else if eid > 0i32 {
-                    prof_w_str(mut w, "expr:");
-                    prof_w_u64(mut w, eid.to_u64());
-                } else {
-                    prof_w_byte(mut w, 45u8);
-                }
-                prof_w_byte(mut w, 10u8);
-            } else {
-                ov_c = ov_c + best_c;
-                ov_b = ov_b + best_b;
-            }
-            emitted = emitted + 1u64;
-        }
-        if w.ok && (ov_c != 0u64 || ov_b != 0u64) && budget >= 16u64 && w.total + 64u64 <= budget - 16u64 {
-            prof_w_str(mut w, "live_overflow\t");
-            prof_w_u64(mut w, ov_c); prof_w_byte(mut w, 9u8);
-            prof_w_u64(mut w, ov_b); prof_w_byte(mut w, 10u8);
-        }
+        prof_emit_table(mut w, agg, .Live, budget)
     }
     prof_live_unlock(ptr, 2u32);
     agg_missing
@@ -4889,14 +4761,14 @@ priv fn prof_emit_exit_to_fd(fd: i32, ctl: u64, max_spins: u64) {
             if gtbl == 0u64 {
                 if ltbl != 0u64 {
                     tls_set(TLS_PROF_SITES, 0u64);
-                    prof_emit_table(mut w, ltbl);
+                    prof_emit_table(mut w, ltbl, .Allocated, PROF_MAX_TOTAL_BYTES);
                 }
             } else {
                 if ltbl != 0u64 {
                     rt_prof_merge_table(gtbl, ltbl, false);
                     tls_set(TLS_PROF_SITES, 0u64);
                 }
-                prof_emit_table(mut w, gtbl);
+                prof_emit_table(mut w, gtbl, .Allocated, PROF_MAX_TOTAL_BYTES);
             }
         }
         let tls_st: u64 = tls_get(TLS_PROF_STATE);

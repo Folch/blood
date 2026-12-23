@@ -204,6 +204,8 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
     }
     sites.steps = eff_steps
     sites.recoverable = uin.recoverable_handles
+    sites.spin_loop_hint = compiler.unit_name_is_spin_loop_hint(uin.self_sym.unit_name)
+    if uin.steps is .Off { sites.spin_hint_def = compiler.unit_spin_loop_hint_def(uin.callees) }
     if !uncounted && uin.function.budget is .Some(budget) && budget.max_steps is .Some(limit) && !(eff_steps is .Own) {
         fail DevGap { reason: "missing shared step plan for limit $limit" }
     }
