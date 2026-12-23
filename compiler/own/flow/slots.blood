@@ -824,9 +824,9 @@ priv fn flow_sigma(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: C
             let is_frame = path_is_scope_frame(d, path)
             let parents = if is_frame { flow_frame_alias_parents(g, d, loans, cur.origins, path) } else { out.clone() }
             // A concrete `Storage` argument that can hold no reference, open generic, scope frame,
-            // task, closure, or borrowed fd (e.g. `o.v.items: buf<u64>`) can only inherit a
-            // `BlockEntry` `Entry` loan from a catch-all ancestor (`o`), never from a descendant
-            // handle inside `arg`.
+            // task, closure, or borrowed fd (e.g. `o.v.items: buf<u64>`) has no descendant handle
+            // to preserve; `flow_push_parent_edge` filters only same-parameter `MoveParamStorage`
+            // edges and leaves `External` edges (such as a borrowed `buf` or slice projection) untouched.
             let edge: ParentEdge = if !is_frame && !held && !flow_elem_ty_can_hold(d, arg_ty) { .Storage } else { .Direct }
             let minted = Vec.filled(w, 0u64)
             for lid in loans.op_loans[blood.Ordinal.index(id)] {

@@ -521,8 +521,8 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut c
                 if whole_lid is Option.Some(wl) {
                     flow_push_parent_edge(mut cur, loans, wl, inherited, .Direct)
                     let whole_bits = flow_single(wl, w)
-                    if left_lid is Option.Some(ll) { flow_push_parent_edge(mut cur, loans, ll, whole_bits, .Direct) }
-                    if right_lid is Option.Some(rl) { flow_push_parent_edge(mut cur, loans, rl, whole_bits, .Direct) }
+                    if left_lid is .Some(ll) { flow_push_parent_edge(mut cur, loans, ll, whole_bits, .Direct) }
+                    if right_lid is .Some(rl) { flow_push_parent_edge(mut cur, loans, rl, whole_bits, .Direct) }
                 }
             }
             let bounds = Vec.filled(w, 0u64)

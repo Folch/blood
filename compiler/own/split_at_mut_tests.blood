@@ -903,6 +903,22 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     cut_sub.push(", sub: SubO }\nstruct PairO { x: [Outer], y: [u64] }\nfn see_s(s: SubO) -> [u64] from { s } { std.buf.slice<u64>(s.xs[0].items.items, 0, 1) }\nfn clobber(mut p: PairO) -> u64 { p.x[0].items = std.Vec.new<u64>(); p.y[0] }\n")
     let bad_cut_sub_from_root_pkg = sp("${cut_sub}fn probe(move o: CutS) -> u64 { let p = PairO { x: o.sub.xs, y: see_s(o.sub) }; clobber(mut p) }", ".probe")?
     if bad_cut_sub_from_root_pkg != "live_view" { errs.push("bad_cut_sub_from_root_pkg=${bad_cut_sub_from_root_pkg}") }
+    let bad_arr2_alias = sp("fn probe(move p: [[[u64]; 1]; 1]) { let x = p[0][0]; let y = p[0][0]; take_mv(mut x, y) }", ".probe")?
+    if bad_arr2_alias != "aliased_call_arguments" { errs.push("bad_arr2_alias=${bad_arr2_alias}") }
+    let bad_vec2_alias = sp("fn probe(move p: std.Vec<std.Vec<[u64]>>) { let x = std.buf_get<[u64]>(std.buf_get<std.Vec<[u64]>>(p.items, 0).items, 0); let y = std.buf_get<[u64]>(std.buf_get<std.Vec<[u64]>>(p.items, 0).items, 0); take_mv(mut x, y) }", ".probe")?
+    if bad_vec2_alias != "aliased_call_arguments" { errs.push("bad_vec2_alias=${bad_vec2_alias}") }
+    let bad_arr_vec_alias = sp("fn probe(move p: [std.Vec<[u64]>; 1]) { let x = p[0][0]; let y = p[0][0]; take_mv(mut x, y) }", ".probe")?
+    if bad_arr_vec_alias != "aliased_call_arguments" { errs.push("bad_arr_vec_alias=${bad_arr_vec_alias}") }
+    let bad_vec_arr_alias = sp("fn probe(move p: std.Vec<[[u64]; 1]>) { let x = p[0][0]; let y = p[0][0]; take_mv(mut x, y) }", ".probe")?
+    if bad_vec_arr_alias != "aliased_call_arguments" { errs.push("bad_vec_arr_alias=${bad_vec_arr_alias}") }
+    let bad_arr2_struct_alias = sp("struct H { xs: [u64] }\nfn probe(move p: [[H; 1]; 1]) { let x = p[0][0].xs; let y = p[0][0].xs; take_mv(mut x, y) }", ".probe")?
+    if bad_arr2_struct_alias != "aliased_call_arguments" { errs.push("bad_arr2_struct_alias=${bad_arr2_struct_alias}") }
+    let ok_arr2_ro = sp("fn rd(move p: [[[u64]; 1]; 1]) -> u64 { let x = p[0][0]; x[0] }\nconst RO: [u64] = [1, 2]\nfn probe() -> u64 { rd(move [[RO]]) }", ".probe")?
+    if ok_arr2_ro != "accepted" { errs.push("ok_arr2_ro=${ok_arr2_ro}") }
+    let bad_arr2_ro_write = sp("fn wr(move p: [[[u64]; 1]; 1]) { let x = p[0][0]; x[0] = 9 }\nconst RO: [u64] = [1, 2]\nfn probe() { wr(move [[RO]]) }", ".probe")?
+    if bad_arr2_ro_write != "cannot_mutate_immutable_borrow" { errs.push("bad_arr2_ro_write=${bad_arr2_ro_write}") }
+    let ok_arr2_view_ret = sp("fn get_v(move p: [[view [u64]; 1]; 1]) -> view [u64] { p[0][0] }\nfn probe(s: [u64]) -> u64 { let v: view [u64] = s; let r = get_v(move [[v]]); r[0] + s[0] }", ".probe")?
+    if ok_arr2_view_ret != "accepted" { errs.push("ok_arr2_view_ret=${ok_arr2_view_ret}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
 
