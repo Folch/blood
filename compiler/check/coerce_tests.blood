@@ -578,7 +578,7 @@ test "check_index_offset isolates deferred bare literal block tails from v_quiet
         _ => false
     }
     elab_finalize(env, mut s)?
-    let word = index_ty(mut s, blood.Site.Whole)?
+    let word = index_ty(mut s, .Whole)?
     assert v_ty(s, out).eq(word)
     assert v_quiet(s, lit_node)
     assert !v_quiet(s, out)
