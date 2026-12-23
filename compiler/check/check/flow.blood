@@ -71,6 +71,115 @@ pub fn flow_tail_is_local(env: Env, body: std.meta.Expr, name: str) -> bool {
     }
 }
 
+/// Anchor strength for ordering sibling branches under `Mode.Synth` (stronger checks first).
+@derive(Copy, Eq, Ord)
+pub enum BranchAnchor { None, Default, Explicit }
+
+/// How an expression's non-diverging result positions depend on a sibling branch under `Mode.Synth`.
+@derive(Copy)
+pub enum BranchKind {
+    /// Every path diverges (`return`, `break`, `continue`, `fail`, or an empty `match`),
+    /// or the walk exhausted its budget / hit an out-of-range id.
+    Diverge
+    /// All non-diverging leaves need a hint, and at least one omits its nominal owner.
+    NeedOwner
+    /// All non-diverging leaves need a hint, and none omit a nominal owner.
+    NeedHint
+    /// Mixes at least one fully-defaulted generic unit variant with a `.NeedOwner` leaf: anchors
+    /// weaker siblings via defaults under `.Synth`, but stays in `.Synth` for `try` bodies because
+    /// checking under an open `Infer` prevents flipping or deferring its inner `.NeedOwner` branch.
+    DefaultedWithOwnerless
+    /// All non-diverging leaves are `.NeedHint` or fully-defaulted generic unit variants
+    /// (at least one defaulted, none `.NeedOwner` or `.SelfTyped`).
+    Defaulted
+    /// At least one non-diverging leaf synthesizes a concrete type without defaults.
+    SelfTyped
+}
+
+/// Whether a branch of this kind accepts an expected type supplied by a sibling branch.
+/// Under `.Discard`, fully-defaulted kinds decline so unlike discarded arms keep defaulting independently.
+pub fn BranchKind.needs_hint(k: BranchKind, value_use: ValueUse) -> bool {
+    match k {
+        .NeedOwner | .NeedHint => true
+        .Defaulted | .DefaultedWithOwnerless => !(value_use is .Discard)
+        .Diverge | .SelfTyped => false
+    }
+}
+
+/// Anchor strength this branch provides to weaker siblings under `.Synth`.
+pub fn BranchKind.anchor(k: BranchKind, value_use: ValueUse) -> BranchAnchor {
+    match k {
+        .Diverge | .NeedOwner | .NeedHint => .None
+        .Defaulted | .DefaultedWithOwnerless => if value_use is .Discard { .Explicit } else { .Default }
+        .SelfTyped => .Explicit
+    }
+}
+
+/// Whether checking a `try` body of this kind against a fresh open `Infer` preserves diagnostics
+/// and inner branch ordering while letting generic unit variants defer via `PendingInit`.
+pub fn BranchKind.can_defer_open(k: BranchKind) -> bool {
+    k is .NeedHint | .Defaulted
+}
+
+priv fn BranchKind.with_ownerless(k: BranchKind) -> BranchKind {
+    match k { .Defaulted | .DefaultedWithOwnerless => .DefaultedWithOwnerless, _ => .NeedOwner }
+}
+
+/// Classify `e`'s non-diverging result expressions via `blood.resolve.expr_result_step`.
+/// Leaf checks read `env.open` (`open_implicit` / `has_open_dot`), matching `agg_owner` and `call`
+/// (`blood.resolve.expr_result_open_dot` checks raw `d.refs` because `OpenSet` lives in `check`).
+pub fn branch_kind(env: Env, e: std.meta.Expr) -> BranchKind {
+    let n = env.d.exprs.len()
+    let work: Vec<u64> = []
+    let acc: BranchKind = .Diverge
+    loop (cur: u64 = e.id, left: u64 = n) {
+        if left == 0 || cur >= n { break .Diverge }
+        match blood.resolve.expr_result_step(env.d, cur, mut work) {
+            .Next { next } => continue(next, left - 1)
+            .Diverge | .Pushed => ()
+            .Leaf => if scalar_bare(env, std.meta.Expr { id: cur }) {
+                if acc is .Diverge { acc = .NeedHint }
+            } else {
+                let id = cur.to_u32()
+                match env.d.exprs[cur] {
+                    .List { items, clause } if items.len() == 0 && clause is .None => if acc is .Diverge { acc = .NeedHint }
+                    .EnumInit { ty, type_args, fields, variant } => {
+                        if open_implicit(env.open, id) {
+                            acc = acc.with_ownerless()
+                        } else if type_args.len() == 0 && fields.len() == 0
+                            && enum_variant_info(env, ty, variant) is .Some(info)
+                            && info.generics_len != 0 && info.fields_len == 0 {
+                            if info.all_defaulted {
+                                acc = match acc { .NeedOwner | .DefaultedWithOwnerless => .DefaultedWithOwnerless, _ => .Defaulted }
+                            } else if acc is .Diverge { acc = .NeedHint }
+                        } else { break .SelfTyped }
+                    }
+                    .StructInit { .. } | .StructUpdate { .. } if open_implicit(env.open, id) => {
+                        acc = acc.with_ownerless()
+                    }
+                    .Call { has_member: true, .. } if has_open_dot(env.open, id) => {
+                        acc = acc.with_ownerless()
+                    }
+                    _ => break .SelfTyped
+                }
+            }
+        }
+        let next = work.pop() ?? break acc
+        continue(next, left - 1)
+    }
+}
+
+/// Strongest anchor among `arms` for choosing which arm checks first under `.Synth`.
+pub fn max_arm_anchor(env: Env, arms: Vec<std.meta.MatchArm>, value_use: ValueUse) -> BranchAnchor {
+    let best: BranchAnchor = .None
+    for arm in arms {
+        let a = branch_kind(env, arm.body).anchor(value_use)
+        if a > best { best = a }
+        if best is .Explicit { break }
+    }
+    best
+}
+
 /// One `let` in a chained `Let.body` chain walked iteratively by `flow_let` (b1770).
 @derive(Copy)
 pub struct LetFrame { expr: std.meta.Expr, scope: u64, dead: bool, value_ty: Option<blood.TyId> }

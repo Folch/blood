@@ -330,7 +330,7 @@ pub fn catch_arm(env: Env, mut s: State, r: Request, arm: std.meta.MatchArm, bra
                 let arm_mode: Mode = match r.ctx.elab {
                     Mode.Synth => {
                         let j = (elab_try_zonk(mut s, join)?) ?? join
-                        if !ty_is_never(s.b.g.types, j) && (ty_open(mut s, j) || sibling_typed(env, arm.body, .Read) || blood.resolve.expr_result_has_open_dot(env.d, arm.body)) {
+                        if !ty_is_never(s.b.g.types, j) && (ty_open(mut s, j) || branch_kind(env, arm.body).needs_hint(.Read) || blood.resolve.expr_result_has_open_dot(env.d, arm.body)) {
                             .Check { expected: j, origin: .Branch { site: a } }
                         } else { .Synth }
                     }
@@ -690,12 +690,13 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             if env.own.node is blood.SigNode.Const { fail reject(at, blood.Code.InvalidConstExpression, []) }
             let tail = if pass_on { CatchTail.PassOn } else { CatchTail.Exhaustive }
             let defer_body = r.ctx.elab is .Synth && arms.len() != 0
-            // Check `.NeedHint` bodies under a fresh open variable (allocated before raising
-            // `in_open_let` or opening the handler) so generic unit variants defer via
-            // `PendingInit` and close from a self-typed catch arm; `.NeedOwner` bodies stay in
-            // `.Synth` to preserve their missing-owner diagnostics. `try`/`catch` always joins arm
-            // types, so it passes `.Read` regardless of enclosing `ValueUse`.
-            let body_mode: Mode = if defer_body && branch_kind(env, body, .Read) is .NeedHint && any_arm_self_typed(env, arms, .Read) {
+            let body_kind: BranchKind = if defer_body { branch_kind(env, body) } else { .SelfTyped }
+            // Check `.NeedHint` / `.Defaulted` bodies under a fresh open variable (allocated
+            // before raising `in_open_let` or opening the handler) when a catch arm provides a
+            // stronger anchor, so generic unit variants defer via `PendingInit`. Ownerless and
+            // `.DefaultedWithOwnerless` bodies stay in `.Synth` so missing-owner diagnostics and
+            // inner branch flips stay intact. `try`/`catch` always joins arms, so it uses `.Read`.
+            let body_mode: Mode = if defer_body && body_kind.can_defer_open() && body_kind.anchor(.Read) < max_arm_anchor(env, arms, .Read) {
                 let (_, tv) = elab_fresh(mut s, .Branch { site: site(body) }, .General)?
                 .Check { expected: tv, origin: .Branch { site: site(body) } }
             } else { r.ctx.elab }

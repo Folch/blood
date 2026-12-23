@@ -88,7 +88,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let join = ty(mut s, blood.TyNode.Never, at)?
             let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
             let discard_all = false
-            let some_typed = r.ctx.elab is .Synth && any_arm_self_typed(env, arms, r.ctx.value)
+            let anchor: BranchAnchor = if r.ctx.elab is .Synth { max_arm_anchor(env, arms, r.ctx.value) } else { .None }
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
             for arm in arms {
                 let plan = pat_walk_cols(env, mut s, arm.pat, place, subject.columns, at, PatTrail { ids: [] })?
@@ -102,12 +102,13 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 let guard: Option<ArmGuard> = if arm.has_guard { .Some(pat_arm_guard(env, mut s, r, plan, arm.guard)?) } else { .None }
                 let defers_from = s.b.defers.len()
                 let live_ty = join_live_ty(mut s, join)?
-                let bare = r.ctx.elab is .Synth && sibling_typed(env, arm.body, r.ctx.value)
-                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && some_typed {
-                    (Option<VArmEnd>.None, scope)
+                let arm_kind: BranchKind = if r.ctx.elab is .Synth { branch_kind(env, arm.body) } else { .SelfTyped }
+                let bare = arm_kind.needs_hint(r.ctx.value)
+                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && arm_kind.anchor(r.ctx.value) < anchor {
+                    (.None, scope)
                 } else {
                     let arm_mode: Mode = if bare && live_ty is .Some(lt) {
-                        Mode.Check { expected: lt, origin: ExpectOrigin.Branch { site: site(arm.body) } }
+                        .Check { expected: lt, origin: .Branch { site: site(arm.body) } }
                     } else { r.ctx.elab }
                     s.b.at = Option.Some(block)
                     let req = child_scoped(r, arm.body, move scope, arm_mode)

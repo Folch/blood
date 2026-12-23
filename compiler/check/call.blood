@@ -268,11 +268,11 @@ pub fn sig_has_variant(sig: blood.Sig, name: str) -> bool {
     sig_variant_fields_len(sig, name) is .Some(_)
 }
 
-/// Generic and field counts, and whether every generic has a default, when `d` resolves to an enum declaring `name`.
-pub fn enum_variant_info(env: Env, d: std.meta.Def, name: str) -> Option<EnumVariantInfo> {
-    if d.id >= env.d.refs.len() || env.d.refs[d.id] is .Open { return .None }
+/// Generic and field counts, and whether every generic has a default, when `owner` resolves to an enum declaring `name`.
+pub fn enum_variant_info(env: Env, owner: std.meta.Def, name: str) -> Option<EnumVariantInfo> {
+    if owner.id >= env.d.refs.len() || env.d.refs[owner.id] is .Open { return .None }
     try {
-        let path = target_path_only(env, d, .Whole)?
+        let path = target_path_only(env, owner, .Whole)?
         let sig = nominal_sig_view(env, path, .Whole)?
         match sig_variant_fields_len(sig, name) {
             .Some(fields_len) => {

@@ -204,68 +204,6 @@ pub fn scalar_untyped(env: Env, e: std.meta.Expr) -> bool {
     }
 }
 
-/// How an expression's non-diverging result positions depend on a sibling branch under `Mode.Synth`.
-@derive(Copy)
-pub enum BranchKind {
-    /// Every path diverges (`return`, `break`, `continue`, `fail`, or an empty `match`), or the walk exhausted its budget.
-    Diverge
-    /// At least one non-diverging result, all needing a sibling hint without omitting a nominal owner.
-    NeedHint
-    /// At least one non-diverging result, all needing a sibling hint, with at least one omitting its owner.
-    NeedOwner
-    /// At least one non-diverging result can synthesize its own type without a sibling hint.
-    SelfTyped
-}
-
-/// Classify `e`'s non-diverging result expressions via `blood.resolve.expr_result_step`.
-/// Under `.Discard`, unit variants whose generic parameters all carry defaults stay `.SelfTyped`
-/// so discarded `if`/`match` arms with unlike types keep defaulting independently.
-pub fn branch_kind(env: Env, e: std.meta.Expr, value_use: ValueUse) -> BranchKind {
-    let n = env.d.exprs.len()
-    let work: Vec<u64> = []
-    let acc: BranchKind = .Diverge
-    loop (cur: u64 = e.id, left: u64 = n) {
-        if left == 0 || cur >= n { break .Diverge }
-        match blood.resolve.expr_result_step(env.d, cur, mut work) {
-            .Next { next } => continue(next, left - 1)
-            .Diverge | .Pushed => ()
-            .Leaf => if scalar_bare(env, std.meta.Expr { id: cur }) {
-                if acc is .Diverge { acc = .NeedHint }
-            } else {
-                let id = cur.to_u32()
-                match env.d.exprs[cur] {
-                    .List { items, clause } if items.len() == 0 && clause is .None => if acc is .Diverge { acc = .NeedHint }
-                    .EnumInit { ty, type_args, fields, variant } => {
-                        if open_implicit(env.open, id) { acc = .NeedOwner }
-                        else if type_args.len() == 0 && fields.len() == 0
-                            && enum_variant_info(env, ty, variant) is .Some(info)
-                            && info.generics_len != 0 && info.fields_len == 0
-                            && !(info.all_defaulted && value_use is .Discard) {
-                            if acc is .Diverge { acc = .NeedHint }
-                        } else { break .SelfTyped }
-                    }
-                    .StructInit { .. } | .StructUpdate { .. } if open_implicit(env.open, id) => acc = .NeedOwner
-                    .Call { callee, has_member: true, .. }
-                        if has_open_dot(env.open, id) && callee.id < env.d.refs.len() && env.d.refs[callee.id] is .Open => acc = .NeedOwner
-                    _ => break .SelfTyped
-                }
-            }
-        }
-        let next = work.pop() ?? break acc
-        continue(next, left - 1)
-    }
-}
-
-/// Whether `e` has at least one non-diverging result expression and every one needs a sibling hint.
-pub fn sibling_typed(env: Env, e: std.meta.Expr, value_use: ValueUse) -> bool {
-    branch_kind(env, e, value_use) is .NeedHint | .NeedOwner
-}
-
-/// Whether at least one arm body has a non-diverging result that can synthesize its own type without a sibling hint.
-pub fn any_arm_self_typed(env: Env, arms: Vec<std.meta.MatchArm>, value_use: ValueUse) -> bool {
-    for arm in arms { if branch_kind(env, arm.body, value_use) is .SelfTyped { break true } } else { false }
-}
-
 pub fn scalar_lane(types: blood.Types, t: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
     if blood.Ordinal.index(t) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
     if types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Simd { lane, .. } { Option.Some(lane) } else { Option.None }

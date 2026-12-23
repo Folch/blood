@@ -234,12 +234,12 @@ priv fn call_open_enum_var(env: Env, sig: blood.Sig, inf: Infer, pty: blood.TyId
     if k >= inf.binds.len() { return Option.None }
     let Bind.Var { var } = inf.binds[k] else { return Option.None }
     match env.d.exprs[e.id] {
-        std.meta.ExprNode.EnumInit { ty, type_args, .. } if type_args.len() == 0 && ty.id < env.d.refs.len() && !(env.d.refs[ty.id] is blood.DefRef.Open) => Option.Some(var)
+        .EnumInit { ty, type_args, .. } if type_args.len() == 0 && ty.id < env.d.refs.len() && !(env.d.refs[ty.id] is .Open) => .Some(var)
         .Call { callee, type_args, has_member: true, member, .. } if type_args.len() == 0 => {
             if open_dot(env.open, e.id.to_u32()) is .Some(_) { return .None }
             if enum_variant_info(env, callee, member) is .Some(_) { .Some(var) } else { .None }
         }
-        _ => Option.None
+        _ => .None
     }
 }
 
