@@ -35,7 +35,7 @@ pub struct PgoWorkloadRecord {
     name: str,
     exit_code: u8,
     expected_exit_codes: Vec<u8> = [0u8],
-    profraw_count: Option<u64> = Option.None,
+    profraw_count: Option<u64> = .None,
 }
 
 /// Exclusive operational mode of `blood profile`. Replaces the 12 overlapping mode flags so
@@ -57,7 +57,7 @@ pub enum ProfileMode {
     /// Inspect-only `.profdata` / `.profraw` summary (`--profdata PATH`).
     Profdata { path: str },
     /// Merge `.profraw` / `.profdata` inputs and write a sealed `.profdata.k2p` sidecar (`profile merge`).
-    Merge { out: str, bin: Option<str> = Option.None, inputs: Vec<str>, workloads: Vec<PgoWorkloadRecord> = [] },
+    Merge { out: str, bin: Option<str> = .None, inputs: Vec<str>, workloads: Vec<PgoWorkloadRecord> = [] },
 }
 
 /// Which default-carrying CLI flags were explicitly supplied, so passing a flag equal to its

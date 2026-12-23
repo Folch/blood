@@ -342,7 +342,7 @@ priv fn build_product_base_with_fp(disk: blood.drive_core.Disk, inv: CliInvocati
         }
         bind.Pack.pack(blood.drive_core.env_text(knob), mut raw.items)
     }
-    let sidecar_fp: Option<blood.Hash> = Option.None
+    let sidecar_fp: Option<blood.Hash> = .None
     if !dev && disk.is_system() && blood.drive_core.link_is_image(kind) {
         let cc_path = (try blood.drive_core.cc_program_for_link(parsed_t, kind, sanitizer)).ok() ?? return .None
         if blood.emit.cc_pgo_policy_with(cc_path, triple, .Release, kind, pgo) is blood.drive_core.PgoMode.Use { profdata } {

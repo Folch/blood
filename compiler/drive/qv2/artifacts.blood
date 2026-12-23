@@ -412,34 +412,34 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let locate: compiler.LocateMode = if strip_blame { .Strip } else if symbols && blood.emit.build_line_tables_target(prog.target) { .Lines } else { .Off }
     let prog_target = prog.target.clone()
     let eff_pgo = blood.emit.cc_pgo_policy_with(cc_path, prog_target, purpose, kind, pgo)
-    if pgo_max_stale is Option.Some { .. } && !(eff_pgo is blood.drive_core.PgoMode.Use { .. }) {
+    if pgo_max_stale is .Some(_) && !(eff_pgo is blood.drive_core.PgoMode.Use { .. }) {
         fail HostRefusal { text: "--pgo-max-stale requires --pgo=use=PATH or BLOOD_PGO_USE on a release clang image build" }
     }
     let orig_pgo_use: Option<str> = match eff_pgo {
-        blood.drive_core.PgoMode.Use { profdata } => Option.Some(profdata.clone())
+        blood.drive_core.PgoMode.Use { profdata } => .Some(profdata.clone())
         _ => Option<str>.None
     }
     let is_pgo_gen = eff_pgo is blood.drive_core.PgoMode.Generate { .. }
     let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
     let gen_program_digest = if is_pgo_gen { pgo_program_digest(prog) } else { blood.zero_hash() }
     let want_stage = purpose is .Release && !blood.drive_core.link_is_embedded_library(kind)
-    let pre_cc: Option<blood.emit.CcIdentity> = if want_stage || orig_pgo_use is Option.Some { .. } {
+    let pre_cc: Option<blood.emit.CcIdentity> = if want_stage || orig_pgo_use is .Some(_) {
         let info = try { blood.emit.emit_cc_digest_for_build(cc_path, prog_target, purpose, kind, sanitizer, knobs)? } catch {
             why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
         }
-        Option.Some { value: blood.emit.cc_identity_from_digest(info) }
+        .Some { value: blood.emit.cc_identity_from_digest(info) }
     } else {
         Option<blood.emit.CcIdentity>.None
     }
     let pre_pgo_warning = ""
     let pre_snap_path = ""
     let loaded_sidecar_path = ""
-    let pre_emit_parent_fid: Option<std.sys.FileId> = Option.None
+    let pre_emit_parent_fid: Option<std.sys.FileId> = .None
     let sidecar_load = PgoSidecarLoad.Missing
-    let sidecar_loaded_fp: Option<blood.Hash> = Option.None
-    let cur_vintage: Option<blood.emit.PgoVintageInfo> = Option.None
+    let sidecar_loaded_fp: Option<blood.Hash> = .None
+    let cur_vintage: Option<blood.emit.PgoVintageInfo> = .None
     let live_blood_syms = Set.new<blood.Hash>()
-    if orig_pgo_use is Option.Some(orig_path) && pre_cc is Option.Some(pcc) {
+    if orig_pgo_use is .Some(orig_path) && pre_cc is .Some(pcc) {
         pre_snap_path = blood.emit.cc_pgo_use_path(pcc) ?? ""
         if pre_snap_path == "" {
             fail HostRefusal { text: "PGO profile is not active in compiler identity ($orig_path)" }
@@ -450,8 +450,8 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
             PgoSidecarLoad.Missing => ""
         }
         let hdr_opt: Option<str> = match header {
-            Option.Some { value: (hp, _) } => Option.Some(hp.clone())
-            Option.None => Option.None
+            .Some { value: (hp, _) } => .Some(hp.clone())
+            .None => .None
         }
         qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
         if dest != "" {
@@ -514,8 +514,8 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     // the same text on the finished-build receipt so warm hits replay it without recompiling.
     let pgo_combined = blood.emit.emit_pgo_report_merge(result.pgo, stage_pgo)
     let saved_pgo_report = ""
-    if orig_pgo_use is Option.Some(orig_path) {
-        let pre_cc_ok = pre_cc is Option.Some(pcc) && cc == pcc
+    if orig_pgo_use is .Some(orig_path) {
+        let pre_cc_ok = pre_cc is .Some(pcc) && cc == pcc
         let post_snap = blood.emit.cc_pgo_use_path(cc) ?? ""
         if !pre_cc_ok || post_snap == "" || post_snap != pre_snap_path {
             fail HostRefusal { text: "compiler identity or PGO profile changed during build ($orig_path); retry the build" }
@@ -524,8 +524,8 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         let pgo_eval = pgo_evaluate_report(pgo_combined, sidecar_load, live_blood_syms, cur_vintage, blood.BLOOD_VERSION)
         let pgo_report = pgo_format_evaluated_report(pgo_combined, pgo_eval)
         if pgo_report != "" { std.os.eprint(pgo_report) ?? () }
-        if pgo_max_stale is Option.Some(max_bps) {
-            if pgo_check_max_stale(pgo_eval, max_bps) is Option.Some(why) { fail HostRefusal { text: why } }
+        if pgo_max_stale is .Some(max_bps) {
+            if pgo_check_max_stale(pgo_eval, max_bps) is .Some(why) { fail HostRefusal { text: why } }
         }
         saved_pgo_report = "${pre_pgo_warning}${pgo_report}"
     } else {
@@ -553,17 +553,17 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     // and Wasm stay per-DB (ld64 would prune its shared directory unsynchronized).
     let (shared_thinlto, used_host_thinlto) = qv2_plan_thinlto_cache_dir(purpose, kind, target, cc, dir, host_cache.clone(), host_cache_access)
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    if header is Option.Some { value: (hp, _) } && dest != "" {
-        if qv2_header_output_collision(pgo_vintage_path(dest), hp) {
-            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${pgo_vintage_path(dest)}" }
+    if header is .Some { value: (hp, _) } && dest != "" {
+        if qv2_header_output_collision(blood.drive_core.pgo_vintage_path(dest), hp) {
+            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(dest)}" }
         }
     }
     let vintage_frame: Option<Vec<u8>> = if is_pgo_gen {
         if !blood.emit.cc_is_pgo_generate(cc) {
-            fail HostRefusal { text: "PGO instrumentation is not active in compiler identity for ${pgo_vintage_path(dest)}" }
+            fail HostRefusal { text: "PGO instrumentation is not active in compiler identity for ${blood.drive_core.pgo_vintage_path(dest)}" }
         }
-        let Option.Some(vinfo) = blood.emit.emit_pgo_vintage(cc_path, prog_target, cc, eff_emitter, purpose) else {
-            fail HostRefusal { text: "could not determine compiler vintage for PGO stamp ${pgo_vintage_path(dest)}" }
+        let .Some(vinfo) = blood.emit.emit_pgo_vintage(cc_path, prog_target, cc, eff_emitter, purpose) else {
+            fail HostRefusal { text: "could not determine compiler vintage for PGO stamp ${blood.drive_core.pgo_vintage_path(dest)}" }
         }
         let stamp = PgoVintageStamp {
             vintage: vinfo.vintage,
@@ -579,17 +579,17 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         if frame.len() > blood.emit.PGO_VINTAGE_MAX_BYTES {
             fail HostRefusal { text: "PGO vintage stamp exceeds ${blood.emit.PGO_VINTAGE_MAX_BYTES} bytes (${frame.len()} bytes)" }
         }
-        Option.Some(frame)
+        .Some(frame)
     } else {
-        Option.None
+        .None
     }
     let pgo_prot_fids: Vec<std.sys.FileId> = []
     let pgo_prot_anc_fids: Vec<std.sys.FileId> = []
-    let pgo_expected_parent: Option<std.sys.FileId> = Option.None
-    if orig_pgo_use is Option.Some(orig_path) {
+    let pgo_expected_parent: Option<std.sys.FileId> = .None
+    if orig_pgo_use is .Some(orig_path) {
         let hdr_opt2: Option<str> = match header {
-            Option.Some { value: (hp, _) } => Option.Some(hp.clone())
-            Option.None => Option.None
+            .Some { value: (hp, _) } => .Some(hp.clone())
+            .None => .None
         }
         qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt2, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
         if dest != "" {
@@ -602,12 +602,12 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
                 .None => pre_emit_parent_fid
             }
         }
-        qv2_collect_pgo_protected_fids(orig_path, pre_snap_path, loaded_sidecar_path, mut pgo_prot_fids, mut pgo_prot_anc_fids)
+        qv2_collect_pgo_protected_fids(orig_path, pre_snap_path, loaded_sidecar_path, mut pgo_prot_fids, mut pgo_prot_anc_fids)?
     }
     let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, pgo_vintage: vintage_frame.clone(), protected_fids: pgo_prot_fids, protected_ancestor_fids: pgo_prot_anc_fids, expected_parent_fid: pgo_expected_parent }
     build_product_link(mut product, root, plan, dir, cc_path, cc, mut disk)?
     build_product_pgo_report(mut product, saved_pgo_report)
-    if vintage_frame is Option.Some(vf) {
+    if vintage_frame is .Some(vf) {
         build_product_pgo_vintage(mut product, dest, vf.view_of(), mut disk)
     }
     if symbols && target.is_apple() && blood.drive_core.link_is_image(kind) {
@@ -619,10 +619,10 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         if qv2_header_output_collision(dest, hp) {
             fail HostRefusal { text: QV2_HEADER_OUTPUT_COLLISION_MSG }
         }
-        if dest != "" && qv2_header_output_collision(pgo_vintage_path(dest), hp) {
-            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${pgo_vintage_path(dest)}" }
+        if dest != "" && qv2_header_output_collision(blood.drive_core.pgo_vintage_path(dest), hp) {
+            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(dest)}" }
         }
-        if orig_pgo_use is Option.Some(orig_path) {
+        if orig_pgo_use is .Some(orig_path) {
             qv2_check_pgo_use_output_collision("--emit-header", hp, orig_path, pre_snap_path, loaded_sidecar_path)?
         }
         if !qv2_write_header(hp, hbody) { fail HostRefusal { text: "could not write C header $hp" } }
@@ -647,12 +647,15 @@ priv fn qv2_path_is_strict_child(parent: str, child: str) -> bool {
     sep == '/' || (std.os.windows() && sep == '\\')
 }
 
-priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } {
+priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } fails { HostRefusal } {
+    if path == "" { return }
     qv2_pgo_push_unique_path(mut out, label, path.clone())
     // Walk through `std.path.ResolveWalk` so symlink targets (including `..`, relative, and
     // Windows drive-rooted targets) expand left-to-right before `..` folds, keeping intermediate
     // links and `..`-traversed directories (e.g. `input -> hop/../p`, `hop -> app.dSYM/sub`)
-    // in the protected set without recording every plain ancestor of a deep path.
+    // in the protected set without recording every plain ancestor of a deep path. Use no-follow
+    // `stat` to distinguish symlinks from ordinary/missing components so undecodable or cyclic
+    // symlink chains fail closed instead of silently skipping a protected directory.
     let flavor = std.path.host_flavor()
     let base = if std.sys.resolve_needs_cwd_in(flavor, path) {
         (try std.sys.Fs.resolve(".")).ok() ?? ""
@@ -666,12 +669,28 @@ priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: s
         if prev_cand != "" && !qv2_path_is_strict_child(prev_cand, cand) {
             qv2_pgo_push_unique_path(mut out, label, prev_cand.clone())
         }
-        if (try std.sys.Fs.read_link(cand)).ok() is .Some(target) {
-            qv2_pgo_push_unique_path(mut out, label, cand.clone())
-            prev_cand = ""
-            if (try std.path.resolve_link(mut w, target, path)).is_err() { break }
-        } else {
-            prev_cand = cand
+        match (try std.sys.Fs.stat(cand)) {
+            .Ok(st) => if st.kind is .Symlink {
+                qv2_pgo_push_unique_path(mut out, label, cand.clone())
+                prev_cand = ""
+                let target = try {
+                    std.sys.Fs.read_link(cand)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot read symlink target for ${label} component ${cand}: ${kind.message()}" }
+                }
+                try {
+                    std.path.resolve_link(mut w, target, path)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot expand symlink chain for ${label} path ${path}: ${kind.message()}" }
+                }
+            } else {
+                prev_cand = cand
+            }
+            .Err(e) => if e.kind is .NotFound | .NotDir {
+                prev_cand = cand
+            } else {
+                fail HostRefusal { text: "cannot inspect ${label} component ${cand}: ${e.kind.message()}" }
+            }
         }
     }
     if prev_cand != "" {
@@ -686,14 +705,14 @@ priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: s
     }
 }
 
-priv fn qv2_pgo_protected_paths(orig_path: str, snap_path: str, loaded_sidecar: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+priv fn qv2_pgo_protected_paths(orig_path: str, snap_path: str, loaded_sidecar: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { HostRefusal } {
     let out: Vec<(str, str)> = []
-    qv2_pgo_push_with_resolved(mut out, "PGO profile", orig_path)
-    qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(orig_path))
-    if snap_path != "" { qv2_pgo_push_with_resolved(mut out, "PGO profile snapshot", snap_path) }
-    if loaded_sidecar != "" { qv2_pgo_push_with_resolved(mut out, "PGO sidecar", loaded_sidecar) }
+    qv2_pgo_push_with_resolved(mut out, "PGO profile", orig_path)?
+    qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(orig_path))?
+    if snap_path != "" { qv2_pgo_push_with_resolved(mut out, "PGO profile snapshot", snap_path)? }
+    if loaded_sidecar != "" { qv2_pgo_push_with_resolved(mut out, "PGO sidecar", loaded_sidecar)? }
     if (try std.sys.Fs.resolve(orig_path)).ok() is .Some(resolved) && resolved != orig_path {
-        qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(resolved))
+        qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(resolved))?
     }
     out
 }
@@ -732,7 +751,7 @@ priv fn qv2_check_pgo_use_output_collision(
     loaded_sidecar: str,
 ) needs { std.sys.Fs } fails { HostRefusal } {
     if out_path == "" { return }
-    for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar) {
+    for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar)? {
         let (kind_lbl, prot) = pair
         if qv2_pgo_dir_contains_path(out_path, prot) {
             fail HostRefusal { text: "${out_label} path must not alias or contain the ${kind_lbl} path ${prot}" }
@@ -758,7 +777,7 @@ priv fn qv2_check_pgo_use_build_collisions(
     if dest != "" {
         qv2_check_pgo_use_output_collision("-o output", dest, orig_path, snap_path, loaded_sidecar)?
         qv2_check_pgo_use_output_collision("state-abi companion", "${dest}.state-abi.json", orig_path, snap_path, loaded_sidecar)?
-        qv2_check_pgo_use_output_collision("PGO vintage companion", pgo_vintage_path(dest), orig_path, snap_path, loaded_sidecar)?
+        qv2_check_pgo_use_output_collision("PGO vintage companion", blood.drive_core.pgo_vintage_path(dest), orig_path, snap_path, loaded_sidecar)?
         if target.is_apple() && blood.drive_core.link_is_image(kind) {
             qv2_check_pgo_use_output_collision("dSYM companion", "${dest}.dSYM", orig_path, snap_path, loaded_sidecar)?
         }
@@ -779,7 +798,7 @@ priv fn qv2_check_pgo_use_build_collisions(
             }
         }
     }
-    if header_path is Option.Some(hp) {
+    if header_path is .Some(hp) {
         qv2_check_pgo_use_output_collision("--emit-header", hp, orig_path, snap_path, loaded_sidecar)?
     }
 }
@@ -802,8 +821,8 @@ priv fn qv2_collect_pgo_protected_fids(
     loaded_sidecar: str,
     mut fids: Vec<std.sys.FileId>,
     mut anc_fids: Vec<std.sys.FileId>,
-) needs { std.os.Libc, std.sys.Fs } {
-    for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar) {
+) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar)? {
         let (_, prot) = pair
         let lst = std.sys.zero_stat()
         if std.os.lstat_code(prot, mut lst) == 0 {
@@ -1264,14 +1283,14 @@ fn qv2_artifacts(
                 match published.primary_digest {
                     .Some(pd) => match blood.emit.retire_output_pgo_vintage_if_primary(out, pd, .None, mut disk) {
                         .Retired => {}
-                        .PrimaryChanged => fail HostRefusal { text: "output binary changed before retiring stale PGO vintage stamp ${pgo_vintage_path(out)}; retry the build" }
-                        .Failed { code } => fail HostRefusal { text: "cannot retire stale PGO vintage stamp ${pgo_vintage_path(out)} (errno $code)" }
+                        .PrimaryChanged => fail HostRefusal { text: "output binary changed before retiring stale PGO vintage stamp ${blood.drive_core.pgo_vintage_path(out)}; retry the build" }
+                        .Failed { code } => fail HostRefusal { text: "cannot retire stale PGO vintage stamp ${blood.drive_core.pgo_vintage_path(out)} (errno $code)" }
                     }
                     .None => if out != "" && disk.is_system() {
-                        match blood.drive_core.link_inspect_pgo_vintage(pgo_vintage_path(out)) {
+                        match blood.drive_core.link_inspect_pgo_vintage(blood.drive_core.pgo_vintage_path(out)) {
                             .Absent | .Unowned => {}
-                            .Owned => fail HostRefusal { text: "cannot verify published output before retiring stale PGO vintage stamp ${pgo_vintage_path(out)}; retry the build" }
-                            .Error { code } => fail HostRefusal { text: "cannot inspect stale PGO vintage stamp ${pgo_vintage_path(out)} (errno $code)" }
+                            .Owned => fail HostRefusal { text: "cannot verify published output before retiring stale PGO vintage stamp ${blood.drive_core.pgo_vintage_path(out)}; retry the build" }
+                            .Error { code } => fail HostRefusal { text: "cannot inspect stale PGO vintage stamp ${blood.drive_core.pgo_vintage_path(out)} (errno $code)" }
                         }
                     }
                 }

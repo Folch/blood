@@ -2377,7 +2377,9 @@ test "win_rename_at and win_unlink_at_file_id: handle-relative replace, collisio
             let pdfd = std.os.DirFd.open_dir(root)?
             defer { std.os.DirFd.close_quiet(move pdfd) }
             assert link_win_rename_noreplace_at(pdfd, "a", "b") == .Some(std.os.ENOSYS)
+            let dummy_fid = std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 }
             assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace, .Some(dummy_fid))) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
             assert match (try std.rt.win_unlink_at_file_id(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
             return
         }
@@ -2427,7 +2429,13 @@ test "win_rename_at and win_unlink_at_file_id: handle-relative replace, collisio
             std.os.rename(src_dir.clone(), src_moved.clone())?
             std.sys.Fs.make_dir_all(src_dir.clone())?
             write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "decoy")?
-            std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace)?
+            let .Some(pin_fid) = std.sys.stat_meta(sfd.fstatat("pin", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
+            let pin_wrong_fid = std.sys.FileId { dev: pin_fid.dev, low: pin_fid.low ^ 1u64, high: pin_fid.high }
+            assert match (try std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace, .Some(pin_wrong_fid))) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert match (try std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .NoReplace, .Some(pin_wrong_fid))) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "pin_out")) ?? true)
+            assert std.sys.Fs.exists(std.path.join_in(.Windows, src_moved, "pin")) ?? false
+            std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace, .Some(pin_fid))?
             assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "pin_out")) ?? "") == "pinned-body"
             assert (std.sys.Fs.read_text(std.path.join_in(.Windows, src_dir, "pin")) ?? "") == "decoy"
             assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_moved, "pin")) ?? true)
@@ -2464,18 +2472,53 @@ test "BorrowedDirFd.rename_at_noreplace: success, EEXIST, embedded NUL, and ENOS
 }
 
 test "publish companion paths and explicit cwd lock keys match host-aware split" {
-    assert link_publish_lock_key_for("../../b", .Some("C:\\work"), .Windows) == "c:/b"
-    assert link_publish_lock_key_for("C:../../b", .Some("C:\\work"), .Windows) == "c:/b"
-    assert link_publish_lock_key_for("/sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
-    let out = if std.os.windows() { "D:app.dll" } else { "a\\b.dll" }
-    let st = windows_pe_stage(out, .CDylib, 7i32, 3u64, .Managed)
-    assert st.pdb_tmp == windows_pdb_path(out, st.pe_tmp, .CDylib)
-    assert st.pdb_out == windows_pdb_path(out, out, .CDylib)
-    assert st.implib_tmp == .Some(windows_implib_path(out, st.pe_tmp))
-    assert st.implib_out == .Some(windows_implib_path(out, out))
-    if std.os.windows() {
-        assert st.pdb_out == "D:app.pdb" && st.implib_out == .Some("D:app.lib")
-    } else {
-        assert st.pdb_out == "a\\b.pdb" && st.implib_out == .Some("a\\b.lib")
+    provide { std.os.Libc, std.sys.SystemFs } {
+        assert link_publish_lock_key_for("../../b", .Some("C:\\work"), .Windows) == "c:/b"
+        assert link_publish_lock_key_for("C:../../b", .Some("C:\\work"), .Windows) == "c:/b"
+        assert link_publish_lock_key_for("/sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
+        assert link_publish_lock_key_for("app.exe", .Some(""), .Windows) == "app.exe"
+        assert link_publish_lock_key_for("app", .Some(""), .Linux) == "app"
+        if std.os.windows() {
+            let cur = std.sys.Fs.resolve(".")?
+            if cur.len() >= 3u64 && cur.byte(1u64) == ':' {
+                let drv = cur[0u64..2u64].clone()
+                assert std.sys.Fs.resolve("${drv}.")? == cur
+                let other = if cur.byte(0u64) == 'C' || cur.byte(0u64) == 'c' { "Z:\\other" } else { "C:\\other" }
+                let want = link_publish_lock_key_for("${cur}\\app.exe", .None, .Windows)
+                assert link_publish_lock_key_for("${drv}app.exe", .Some(other), .Windows) == want
+                assert link_publish_lock_key_for("${drv}app.exe", .None, .Windows) == want
+                assert link_publish_lock_key_for("${drv}app.exe", .Some(drv.clone()), .Windows) == want
+                assert link_publish_lock_key_for("app.exe", .Some(drv.clone()), .Windows) == want
+                if cur.len() > 3u64 {
+                    assert want != link_publish_lock_key_for("${drv}\\app.exe", .None, .Windows)
+                }
+            }
+        } else {
+            assert link_publish_lock_key_for("C:app.exe", .Some("C:"), .Windows) == "c:app.exe"
+            assert link_publish_lock_key_for("app.exe", .Some("C:"), .Windows) == "c:app.exe"
+            assert link_publish_lock_key_for("C:rel\\app.exe", .None, .Windows) == "c:rel/app.exe"
+            let root = scratch_work_dir("lock-cwd-sym")?
+            defer { std.os.remove_all(root) ?? () }
+            let real_dir = std.path.join_in(.Posix, root, "real")
+            let real_sub = std.path.join_in(.Posix, real_dir, "sub")
+            let alt_cwd = std.path.join_in(.Posix, root, "alt")
+            std.sys.Fs.make_dir_all(real_sub.clone())?
+            std.sys.Fs.make_dir_all(alt_cwd.clone())?
+            std.os.symlink(real_sub, std.path.join_in(.Posix, alt_cwd, "hop"))?
+            let got = link_publish_lock_key_for("hop/../app", .Some(alt_cwd), std.os.target())
+            let want = link_publish_lock_key_for(std.path.join_in(.Posix, real_dir, "app"), .None, std.os.target())
+            assert got == want
+        }
+        let out = if std.os.windows() { "D:app.dll" } else { "a\\b.dll" }
+        let st = windows_pe_stage(out, .CDylib, 7i32, 3u64, .Managed)
+        assert st.pdb_tmp == windows_pdb_path(out, st.pe_tmp, .CDylib)
+        assert st.pdb_out == windows_pdb_path(out, out, .CDylib)
+        assert st.implib_tmp == .Some(windows_implib_path(out, st.pe_tmp))
+        assert st.implib_out == .Some(windows_implib_path(out, out))
+        if std.os.windows() {
+            assert st.pdb_out == "D:app.pdb" && st.implib_out == .Some("D:app.lib")
+        } else {
+            assert st.pdb_out == "a\\b.pdb" && st.implib_out == .Some("a\\b.lib")
+        }
     }
 }

@@ -3316,18 +3316,18 @@ test "cli_parse: build --pgo-max-stale parses percentage basis points and refuse
     for (raw, want) in pct_cases {
         let sep: Vec<str> = ["build", "app.main", "-o", "out", "--pgo=use=a.profdata", "--pgo-max-stale", raw.clone()]
         match pa(sep)?.cmd {
-            Command.Build { pgo_max_stale, .. } => assert pgo_max_stale == Option.Some(want)
+            Command.Build { pgo_max_stale, .. } => assert pgo_max_stale == .Some(want)
             _ => assert false
         }
         let inline: Vec<str> = ["build", "app.main", "-o", "out", "--pgo=use=a.profdata", "--pgo-max-stale=${raw}"]
         match pa(inline)?.cmd {
-            Command.Build { pgo_max_stale, .. } => assert pgo_max_stale == Option.Some(want)
+            Command.Build { pgo_max_stale, .. } => assert pgo_max_stale == .Some(want)
             _ => assert false
         }
     }
     // Omitted --pgo accepts the gate (e.g. selecting use-mode from BLOOD_PGO_USE).
     match pa(["build", "app.main", "-o", "out", "--pgo-max-stale", "5"])?.cmd {
-        Command.Build { pgo_max_stale, pgo, .. } => assert pgo_max_stale == Option.Some(500u32) && pgo is Option.None
+        Command.Build { pgo_max_stale, pgo, .. } => assert pgo_max_stale == .Some(500u32) && pgo is .None
         _ => assert false
     }
     let bad_values: Vec<str> = ["", "%", "-1", "+1", "1.", ".5", "5.001", "100.01", "101", "5%%", "abc"]
@@ -3358,11 +3358,11 @@ test "cli_parse: blood profile merge parses -o, optional --bin, repeatable workl
     match inv.cmd {
         Command.Profile { req } => {
             assert req.entry == ""
-            assert req.bin is Option.None
+            assert req.bin is .None
             match req.mode {
                 ProfileMode.Merge { out, bin, inputs, workloads } => {
                     assert out == "out.profdata"
-                    assert bin is Option.None
+                    assert bin is .None
                     assert inputs == ["a.profraw", "b.profraw", "c.profdata"]
                     assert workloads.len() == 3u64
                 }
@@ -3374,7 +3374,7 @@ test "cli_parse: blood profile merge parses -o, optional --bin, repeatable workl
     let inv2 = pa(argv)?
     assert query_v2_validate(inv2) is QueryAdmission.Admitted
     match pa(["profile", "merge", "-o", "out.profdata", "--bin", "./app", "a.profraw"])?.cmd {
-        Command.Profile { req } => assert req.bin is Option.None && req.mode is ProfileMode.Merge { out: "out.profdata", bin: Option.Some("./app"), .. }
+        Command.Profile { req } => assert req.bin is .None && req.mode is ProfileMode.Merge { out: "out.profdata", bin: .Some("./app"), .. }
         _ => assert false
     }
     assert try { let _ = pa(["profile", "merge", "-o", "out.profdata"])?; false } catch {

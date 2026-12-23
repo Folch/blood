@@ -3979,12 +3979,12 @@ test "build_product and qv2 manage .pgo-vintage lifecycle" {
         let cmd_gen = Command.Build { entry: "app.main", out: out.clone(), dev: false, lto: .Some(.Off), pgo: .Some(.Generate { dir: "" }) }
         let (r_gen, _) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd_gen.clone(), "$dir/e_gen.txt")?
         assert r_gen.code == 0u8
-        let vp = pgo_vintage_path(out.clone())
+        let vp = blood.drive_core.pgo_vintage_path(out.clone())
         let .Some(stamp) = pgo_vintage_read(vp.clone()) else { assert false; return }
         assert stamp.entry == "app.main" && stamp.blood_version == blood.BLOOD_VERSION
         std.os.unlink_quiet(vp.clone())
         let (r_gen2, _) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd_gen, "$dir/e_gen2.txt")?
-        assert r_gen2.code == 0u8 && pgo_vintage_read(vp.clone()) is Option.Some
+        assert r_gen2.code == 0u8 && pgo_vintage_read(vp.clone()) is .Some(_)
 
         // --pgo=off rebuild removes stale <out>.pgo-vintage, including on a warm build-product hit,
         // while keeping unrelated user files untouched and refusing colliding --emit-header.
@@ -3999,7 +3999,7 @@ test "build_product and qv2 manage .pgo-vintage lifecycle" {
         let (r_off_keep, _) = bp_capture_run(db, root.clone(), .Compact, false, cmd_off, "$dir/e_off3.txt")?
         assert r_off_keep.code == 0u8 && (std.sys.Fs.read_text(vp.clone()) ?? "") == "/* keep */\n"
         let cmd_clash = Command.Build { entry: "app.main", out: out.clone(), kind: .CDylib, emit_header: .Some(vp) }
-        assert cli_resolve_build_cmd(mut disk, cmd_clash, root) is Result.Err
+        assert cli_resolve_build_cmd(mut disk, cmd_clash, root) is .Err(_)
     }
 }
 
@@ -4055,7 +4055,7 @@ test "qv2 gates --pgo-max-stale before linking on missing, stale, and mismatched
         let cmd_gen = Command.Build { entry: "app.main", out: out_gen.clone(), dev: false, lto: .Some(.Off), pgo: .Some(.Generate { dir: "" }) }
         let (r_gen, _) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd_gen, "$dir/e_gen.txt")?
         assert r_gen.code == 0u8
-        let .Some(stamp) = pgo_vintage_read(pgo_vintage_path(out_gen)) else { assert false; return }
+        let .Some(stamp) = pgo_vintage_read(blood.drive_core.pgo_vintage_path(out_gen)) else { assert false; return }
 
         let prof_real = "$dir/real.profdata"
         bp_write(prof_real.clone(), "profdata-payload")?
@@ -4103,7 +4103,7 @@ test "build_product_verify_pgo_sidecar_fp and build_product_pgo_vintage reject m
         let dir = std.os.temp_dir(sse_tmp(), "b2-bp-pgo-vp-unit")?
         defer { std.os.remove_all(dir.clone()) ?? () }
         let bin = "$dir/app"
-        let vp = pgo_vintage_path(bin.clone())
+        let vp = blood.drive_core.pgo_vintage_path(bin.clone())
         let d = blood_core.digest("t", [])
         let base_inst = BuildInstalled {
             name: "app.main",
@@ -4121,11 +4121,11 @@ test "build_product_verify_pgo_sidecar_fp and build_product_pgo_vintage reject m
         // Uncaptured fingerprint keeps product.installed.
         let p0 = BuildProduct { key: .Some(d), base: .Some(d), installed: .Some(base_inst.clone()) }
         build_product_verify_pgo_sidecar_fp(mut p0, .Some(h1))
-        assert p0.installed is .Some && p0.key is .Some
+        assert p0.installed is .Some(_) && p0.key is .Some(_)
         // Matching captured fingerprint keeps product.installed; mismatch drops installed, key, and base.
         let p1 = BuildProduct { key: .Some(d), base: .Some(d), pgo_sidecar_fp_set: true, pgo_sidecar_fp: .Some(h1), installed: .Some(base_inst.clone()) }
         build_product_verify_pgo_sidecar_fp(mut p1, .Some(h1))
-        assert p1.installed is .Some
+        assert p1.installed is .Some(_)
         build_product_verify_pgo_sidecar_fp(mut p1, .Some(h2))
         assert p1.installed is .None && p1.key is .None && p1.base is .None
         // Read-back verification drops installed when on-disk bytes differ from expected, and accepts exact bytes.

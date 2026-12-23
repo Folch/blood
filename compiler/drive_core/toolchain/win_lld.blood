@@ -126,13 +126,14 @@ priv fn windows_pe_stem(basename: str, kind: LinkKind) -> str {
     }
 }
 
-/// Import library path passed to `-Xlinker /IMPLIB:...` inside the staged DLL's directory.
+/// Companion path (`<dir>/<stem><ext>`, e.g. `.lib` or `.pdb`) inside `staged_pe`'s directory
+/// using `out_path`'s final stem and host-aware splitting/joining.
 priv fn windows_companion_path(out_path: str, staged_pe: str, kind: LinkKind, ext: str) -> str {
     let (dir, staged_base) = link_split_stage_parent_leaf(staged_pe)
     let (_, raw_base) = link_split_stage_parent_leaf(out_path)
     let eff_base = if raw_base != "" { raw_base } else { staged_base }
     let stem = windows_pe_stem(eff_base, kind)
-    if dir == "" { "${stem}${ext}" } else { link_join_parent_leaf(dir, "${stem}${ext}") }
+    link_join_parent_leaf(dir, "${stem}${ext}")
 }
 
 /// Import-library path inside `staged_dll`'s directory using `out_path`'s final stem (`<dir>/<stem>.lib`).

@@ -24,7 +24,7 @@ pub const PGO_VINTAGE_MAX_BYTES: u64 = blood.drive_core.PGO_VINTAGE_MAX_BYTES
 /// Largest PGO sidecar frame read or written.
 pub const PGO_SIDECAR_MAX_BYTES: u64 = OBJ_RECEIPT_MAX_BYTES
 /// Fixed digest head bytes on a sealed PGO frame.
-pub const PGO_FRAME_HEAD_BYTES: u64 = OBJ_RECEIPT_HEAD_BYTES
+pub const PGO_FRAME_HEAD_BYTES: u64 = blood.drive_core.PGO_VINTAGE_HEAD_BYTES
 
 priv const PGO_MISMATCH_MARK: str = "function control flow change detected (hash mismatch) "
 priv const PGO_MISSING_MARK: str = "no profile data available for function "
@@ -622,20 +622,20 @@ pub fn emit_pgo_vintage_digest_and_policy(emitter: compiler.UnitEmitterId, raw_c
 /// version string reproduces `cc.version` under `cc_identity_digest`, failing closed if the
 /// compiler binary or flags drifted between probes.
 pub fn emit_pgo_vintage(cc_path: str, target: str, cc: CcIdentity, emitter: compiler.UnitEmitterId, purpose: blood.drive_core.EmitPurpose) -> Option<PgoVintageInfo> needs { std.os.Libc } {
-    if !(cc.backend is CcBackend.Clang) { return Option.None }
-    if cc.target != cc_target_normalized(target) { return Option.None }
-    let raw_ver = cc_pgo_clang_version_raw(cc_path, target) ?? return Option.None
+    if !(cc.backend is CcBackend.Clang) { return .None }
+    if cc.target != cc_target_normalized(target) { return .None }
+    let raw_ver = cc_pgo_clang_version_raw(cc_path, target) ?? return .None
     let raw_cc = CcIdentity {
         version: raw_ver.clone(),
         target: cc.target.clone(),
         flags: cc.flags.clone(),
         backend: cc.backend,
     }
-    if blood.Hash.hex(cc_identity_digest(raw_cc)) != cc.version { return Option.None }
+    if blood.Hash.hex(cc_identity_digest(raw_cc)) != cc.version { return .None }
     let nl = std.text.find_byte_in(raw_ver, 0u64, raw_ver.len(), '\n')
     let first_line = std.text.trim(raw_ver[0u64..nl])
     let (vintage, leaf_policy) = emit_pgo_vintage_digest_and_policy(emitter, raw_ver, cc.target.clone(), cc.backend, cc.flags, purpose)
-    Option.Some { value: PgoVintageInfo { vintage, clang_version: first_line, leaf_policy } }
+    .Some { value: PgoVintageInfo { vintage, clang_version: first_line, leaf_policy } }
 }
 
 /// Format `report` as the one compact multi-line PGO summary for a build (empty when clean

@@ -117,7 +117,7 @@ fn build_product_header(mut product: BuildProduct, path: str, text: str, mut dis
 /// across the read (matching [[build_product_header]]).
 priv fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expected: [u8], mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
     let .Some(installed) = std.mem.take(mut product.installed) else { return }
-    let vp = pgo_vintage_path(bin_path)
+    let vp = blood.drive_core.pgo_vintage_path(bin_path)
     let want_digest = blood.digest(blood.emit.dev_output_file_domain(), expected)
     if installed.output.companions.any(|c| c.path == vp && c.digest.eq(want_digest)) {
         product.installed = .Some(installed)
@@ -280,7 +280,7 @@ priv fn build_product_link_apple_dsym(
     let staged_plan = blood.drive_core.LinkPlan {
         out_path: staged_out.clone(),
         debug_symbols: false,
-        expected_parent_fid: Option.None,
+        expected_parent_fid: .None,
         ..plan.clone()
     }
     let (raw_output, compiled) = build_link_run(staged_plan, spec, proof, true, name, dir, cc_path, cc, mut disk)?
@@ -293,8 +293,8 @@ priv fn build_product_link_apple_dsym(
         .None => .None
     }
     let has_vp = plan.pgo_vintage is .Some(_)
-    let staged_vp = "${staged_out}.pgo-vintage"
-    let out_vp = "${out}.pgo-vintage"
+    let staged_vp = blood.drive_core.pgo_vintage_path(staged_out)
+    let out_vp = blood.drive_core.pgo_vintage_path(out)
     let final_output: Option<blood.emit.OutputReceipt> = match raw_output {
         .Some(rec) => match dsym_stamps {
             .Some((plist, dwarf)) => {

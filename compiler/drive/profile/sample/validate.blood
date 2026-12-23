@@ -634,10 +634,10 @@ priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os
             if profdata_validate_workloads(workloads.view_of()) is .Some(why) {
                 return .Some(("--workload", why))
             }
-            if req.entry != "" || req.release_only || req.alloc || has_exec_flags || req.save is Option.Some || has_fn || has_limit || req.target != "" || req.args.len() > 0u64 {
+            if req.entry != "" || req.release_only || req.alloc || has_exec_flags || req.save is .Some(_) || has_fn || has_limit || req.target != "" || req.args.len() > 0u64 {
                 return .Some(("merge", "profile merge only accepts -o, --bin, and --workload"))
             }
-            Option.None
+            .None
         }
         ProfileMode.Run => profile_validate_run_common(req)
     }

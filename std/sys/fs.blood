@@ -597,6 +597,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
             fail std.sys.io(std.sys.IoKind.Invalid, path)
         };
         let flavor: std.path.PathFlavor = std.path.host_flavor();
+        let walk_path: str = path.clone();
         let base: str = if std.sys.resolve_needs_cwd_in(flavor, path) {
             provide { std.sys.FsSys } { std.sys.cwd()? }
         } else {
@@ -604,7 +605,16 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         };
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
-        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
+        if std.os.target() is .Windows && base.len == 0u64 {
+            let pp: std.path.WinPrefix = std.path.parse_win_prefix(path[0u64..path.len]);
+            if pp.kind is std.path.WinPrefixKind.DriveRel {
+                if win_drive_cwd(path[0u64..2u64]) is .Some(drive_base) {
+                    base = drive_base;
+                    walk_path = path[pp.root_end..path.len].clone();
+                };
+            };
+        };
+        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, walk_path);
         loop {
             match std.path.resolve_next(mut w) {
                 std.Option.None {} => break std.path.resolve_finish(w),

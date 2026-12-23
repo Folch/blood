@@ -454,3 +454,46 @@ pub fn std.sys.win_lstat(path: str, mut st: std.sys.CStat) needs { std.os.Libc }
 pub fn std.sys.win_stat(path: str, mut st: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
     win_stat_path_mode(path, mut st, true)?
 }
+
+priv fn win_strip_verbatim_final_path(raw: str) -> str {
+    let p: std.path.WinPrefix = std.path.parse_win_prefix(raw[0u64..raw.len])
+    match p.kind {
+        .VerbatimDrive => raw[4u64..raw.len].clone()
+        .VerbatimUnc => "\\\\${raw[8u64..raw.len]}"
+        _ => raw
+    }
+}
+
+/// Resolves the current working directory of Windows drive prefix `drive` (e.g. `"D:"`) by
+/// opening `"D:."` and querying [[win_final_path_wide]] (`GetFinalPathNameByHandleW`).
+/// Returns `None` off Windows or when the drive directory cannot be opened or decoded.
+priv fn win_drive_cwd(drive: str) -> Option<str> {
+    if std.os.target() is .Windows {
+        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul("${drive}.")
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
+                WIN_FILE_READ_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0u64,
+            )
+        }
+        if wide[wide.len() - 1u64] != 0u16 || h == std.os.WIN_INVALID_HANDLE {
+            if h != std.os.WIN_INVALID_HANDLE {
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            }
+            return .None
+        }
+        let final_opt: Option<Vec<u16>> = (try win_final_path_wide(h)).ok()
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        let .Some(units) = final_opt else { return .None }
+        let raw: str = try { std.sys.utf16_to_utf8(units)? } catch { std.sys.Utf16Invalid { .. } => return .None }
+        if raw.len == 0u64 { return .None }
+        .Some(win_strip_verbatim_final_path(raw))
+    } else {
+        .None
+    }
+}

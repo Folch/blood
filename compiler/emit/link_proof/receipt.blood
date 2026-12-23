@@ -112,7 +112,6 @@ pub fn stamp_output_file(path: str, mut disk: blood.drive_core.Disk) -> Option<O
     lp_stamp_regular_file_at(path, path, true, mut disk)
 }
 
-
 priv fn lp_path_absent_on_disk(path: str, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
     if !disk.is_system() {
         return try {
@@ -211,8 +210,8 @@ priv fn lp_plan_output_companions(
         absent.push(dst_abi)
     }
 
-    let src_vp = "${src_out}.pgo-vintage"
-    let dst_vp = "${plan.out_path}.pgo-vintage"
+    let src_vp = blood.drive_core.pgo_vintage_path(src_out)
+    let dst_vp = blood.drive_core.pgo_vintage_path(plan.out_path)
     if plan.pgo_vintage is .Some(vbytes) {
         let want_digest = blood.digest(OUTPUT_FILE_DOMAIN, vbytes.view_of())
         if lp_stamp_regular_file_at(src_vp, dst_vp, false, mut disk) is .Some(vstamp) && vstamp.digest.eq(want_digest) {
@@ -369,7 +368,7 @@ pub fn retire_output_pgo_vintage_if_primary(
     want_mode: Option<u32>,
     mut disk: blood.drive_core.Disk,
 ) -> RetireVintageStatus needs { std.os.Libc } {
-    let vp = "${out_path}.pgo-vintage"
+    let vp = blood.drive_core.pgo_vintage_path(out_path)
     if !disk.is_system() {
         let .Some(raw) = (try blood.drive_core.disk_read(mut disk, vp)).ok() else { return .Retired }
         if !blood.drive_core.link_is_pgo_vintage_frame(raw.view_of()) { return .Retired }

@@ -771,7 +771,6 @@ pub const PGO_VINTAGE_VERSION: u16 = 1u16
 /// Version of the sealed `.profdata.k2p` sidecar body.
 pub const PGO_SIDECAR_VERSION: u16 = 1u16
 /// Companion suffix for the sealed PGO vintage stamp.
-pub const PGO_VINTAGE_SUFFIX: str = ".pgo-vintage"
 /// Companion suffix for the sealed PGO sidecar.
 pub const PGO_SIDECAR_SUFFIX: str = ".k2p"
 /// Domain for canonical PGO symbol hashes joining report mismatches to sidecar inventory.
@@ -876,7 +875,7 @@ pub struct PgoEval {
 }
 
 priv fn pgo_checked_add_u64(a: u64, b: u64) -> Option<u64> {
-    if a > std.u64.MAX - b { Option.None } else { Option.Some { value: a + b } }
+    if a > std.u64.MAX - b { .None } else { .Some { value: a + b } }
 }
 
 /// Structured result of `blood profile merge`.
@@ -901,38 +900,38 @@ pub struct ProfileMergeReport {
 
 /// Parses `--pgo-max-stale` as basis points in `0..=10000` (up to two decimals, optional `%`).
 pub fn pgo_parse_max_stale_bps(raw: str) -> Option<u32> {
-    if raw.len() == 0u64 { return Option.None }
+    if raw.len() == 0u64 { return .None }
     let s: view str = raw
     if raw.len() > 1u64 && raw.byte(raw.len() - 1u64) == '%' {
         s = raw[0u64..(raw.len() - 1u64)]
     }
-    if s.len() == 0u64 { return Option.None }
+    if s.len() == 0u64 { return .None }
     let dots: u64 = 0u64
-    let dot_at: Option<u64> = Option.None
+    let dot_at: Option<u64> = .None
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b == '.' {
             dots += 1u64
-            if dot_at is Option.None { dot_at = Option.Some(i) }
+            if dot_at is .None { dot_at = .Some(i) }
         } else if b < '0' || b > '9' {
-            return Option.None
+            return .None
         }
     }
-    if dots > 1u64 || s.byte(0u64) == '.' || s.byte(s.len() - 1u64) == '.' { return Option.None }
+    if dots > 1u64 || s.byte(0u64) == '.' || s.byte(s.len() - 1u64) == '.' { return .None }
     let whole_end = match dot_at {
-        Option.Some { value: at } => at,
-        Option.None => s.len()
+        .Some { value: at } => at,
+        .None => s.len()
     }
     let whole = match prof_parse_u64_dec(s[0u64..whole_end]) {
-        Option.Some { value } => value,
-        Option.None => return Option.None
+        .Some { value } => value,
+        .None => return .None
     }
-    if whole > 100u64 { return Option.None }
+    if whole > 100u64 { return .None }
     let frac: u64 = 0u64
     match dot_at {
-        Option.Some { value: at } => {
+        .Some { value: at } => {
             let f = s[(at + 1u64)..s.len()]
-            if f.len() == 0u64 || f.len() > 2u64 { return Option.None }
+            if f.len() == 0u64 || f.len() > 2u64 { return .None }
             let d1 = (f.byte(0u64) - 48u8).to_u64()
             if f.len() == 1u64 {
                 frac = d1 * 10u64
@@ -941,11 +940,11 @@ pub fn pgo_parse_max_stale_bps(raw: str) -> Option<u32> {
                 frac = d1 * 10u64 + d2
             }
         }
-        Option.None => {}
+        .None => {}
     }
     let bps = whole * 100u64 + frac
-    if bps > 10000u64 { return Option.None }
-    Option.Some { value: bps.to_u32() }
+    if bps > 10000u64 { return .None }
+    .Some { value: bps.to_u32() }
 }
 
 priv fn pgo_wide_gt(a: std.u64.Wide, b: std.u64.Wide) -> bool {
@@ -996,19 +995,19 @@ priv fn pgo_fmt_pct(part: u64, total: u64) -> str {
 /// Validates the `blood profile merge -o OUT` output path syntax.
 pub fn profdata_out_path_error(raw: str) -> Option<str> {
     if raw == "" || raw.trim_view() == "" {
-        return Option.Some("a non-empty -o path")
+        return .Some("a non-empty -o path")
     }
     if profdata_has_ctrl_byte(raw) {
-        return Option.Some("an -o path without NUL or control characters")
+        return .Some("an -o path without NUL or control characters")
     }
     if raw == "." || raw == ".." {
-        return Option.Some("an -o path other than `.` or `..`")
+        return .Some("an -o path other than `.` or `..`")
     }
     let last = raw.byte(raw.len() - 1u64)
     if last == '/' || (std.os.windows() && last == '\\') {
-        return Option.Some("an -o file path not ending in a directory separator")
+        return .Some("an -o file path not ending in a directory separator")
     }
-    Option.None
+    .None
 }
 
 /// Parses one `--workload NAME=EXIT[:EXPECTED[:COUNT]]` record.
@@ -1017,8 +1016,8 @@ pub fn profdata_parse_workload(raw: str) -> Result<PgoWorkloadRecord, str> {
         return .Err("workload must not contain control characters")
     }
     let eq = match (try std.text.find(raw, "=")).ok() {
-        Option.Some { value: at } => at,
-        Option.None => return .Err("workload must be NAME=EXIT[:EXPECTED[:COUNT]]")
+        .Some { value: at } => at,
+        .None => return .Err("workload must be NAME=EXIT[:EXPECTED[:COUNT]]")
     }
     if eq == 0u64 { return .Err("workload name must be non-empty") }
     let name: str = raw[0u64..eq].clone()
@@ -1034,8 +1033,8 @@ pub fn profdata_parse_workload(raw: str) -> Result<PgoWorkloadRecord, str> {
         return .Err("workload must be NAME=EXIT[:EXPECTED[:COUNT]]")
     }
     let exit_n = match prof_parse_u64_dec(parts[0u64]) {
-        Option.Some { value } => value,
-        Option.None => return .Err("workload exit code must be 0..=255")
+        .Some { value } => value,
+        .None => return .Err("workload exit code must be 0..=255")
     }
     if exit_n > 255u64 { return .Err("workload exit code must be 0..=255") }
     let exit_code = exit_n.to_u8()
@@ -1043,8 +1042,8 @@ pub fn profdata_parse_workload(raw: str) -> Result<PgoWorkloadRecord, str> {
         let exp: Vec<u8> = []
         for item in parts[1u64].split(",") {
             let n = match prof_parse_u64_dec(item) {
-                Option.Some { value } => value,
-                Option.None => return .Err("workload expected exit code must be a comma-separated list of 0..=255 in --workload")
+                .Some { value } => value,
+                .None => return .Err("workload expected exit code must be a comma-separated list of 0..=255 in --workload")
             }
             if n > 255u64 {
                 return .Err("workload expected exit code must be 0..=255 in --workload")
@@ -1060,13 +1059,13 @@ pub fn profdata_parse_workload(raw: str) -> Result<PgoWorkloadRecord, str> {
     }
     let profraw_count: Option<u64> = if parts.len() == 3u64 {
         let n = match prof_parse_u64_dec(parts[2u64]) {
-            Option.Some { value } => value,
-            Option.None => return .Err("workload profraw count must be >= 1")
+            .Some { value } => value,
+            .None => return .Err("workload profraw count must be >= 1")
         }
         if n < 1u64 { return .Err("workload profraw count must be >= 1") }
-        Option.Some { value: n }
+        .Some { value: n }
     } else {
-        Option.None
+        .None
     }
     Result<PgoWorkloadRecord, str>.Ok(PgoWorkloadRecord {
         name,
@@ -1082,21 +1081,21 @@ pub fn profdata_validate_workloads(workloads: [PgoWorkloadRecord]) -> Option<str
     for w in workloads {
         let name: str = w.name.clone()
         if std.text.trim(name) == "" || std.text.trim(name) != name || profdata_has_ctrl_byte(name) || name.contains("=") || name.contains(":") {
-            return Option.Some("workload name must be non-empty, have no leading/trailing whitespace, and must not contain control characters, `=`, or `:`")
+            return .Some("workload name must be non-empty, have no leading/trailing whitespace, and must not contain control characters, `=`, or `:`")
         }
         if !seen.insert(name.clone()) {
-            return Option.Some("duplicate workload name `${name}`")
+            return .Some("duplicate workload name `${name}`")
         }
         if w.expected_exit_codes.len() == 0u64 {
-            return Option.Some("workload `${name}` must allow at least one exit code")
+            return .Some("workload `${name}` must allow at least one exit code")
         }
         if w.profraw_count is .Some { value: n } {
             if n == 0u64 {
-                return Option.Some("workload `${name}` profraw count must be >= 1")
+                return .Some("workload `${name}` profraw count must be >= 1")
             }
         }
     }
-    Option.None
+    .None
 }
 
 priv fn pgo_canonical_symbol(raw: str) -> str {
@@ -1181,15 +1180,15 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
     let in_fn = false
     let saw_hash = false
     let cur_hash: u64 = 0u64
-    let declared_counters: Option<u64> = Option.None
+    let declared_counters: Option<u64> = .None
     let saw_fn_count = false
     let cur_fn_count: u64 = 0u64
     let saw_block_counts = false
     let cur_block_len: u64 = 0u64
     let cur_block_sum: u64 = 0u64
     let raw_fn_count: u64 = 0u64
-    let total_functions: Option<u64> = Option.None
-    let total_count_hdr: Option<u64> = Option.None
+    let total_functions: Option<u64> = .None
+    let total_count_hdr: Option<u64> = .None
 
     for raw_line in stdout.split("\n") {
         let t: view str = raw_line.trim_view()
@@ -1226,7 +1225,7 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
                 in_fn = true
                 saw_hash = false
                 cur_hash = 0u64
-                declared_counters = Option.None
+                declared_counters = .None
                 saw_fn_count = false
                 cur_fn_count = 0u64
                 saw_block_counts = false
@@ -1240,18 +1239,18 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
                         return .Err("invalid `Hash:` value `${rest}`")
                     }
                     let parsed = match prof_sample_parse_hex_u64(rest) {
-                        Option.Some { value } => value,
-                        Option.None => return .Err("invalid `Hash:` value `${rest}`")
+                        .Some { value } => value,
+                        .None => return .Err("invalid `Hash:` value `${rest}`")
                     }
                     cur_hash = parsed
                     saw_hash = true
                 } else if t.starts_with("Counters:") {
-                    if declared_counters is Option.Some { .. } { return .Err("duplicate `Counters:` for function `${cur_sym}`") }
+                    if declared_counters is .Some(_) { return .Err("duplicate `Counters:` for function `${cur_sym}`") }
                     let parsed = match profdata_req_u64("Counters:", t[9u64..t.len()]) {
                         .Ok(value) => value,
                         .Err(why) => return .Err(why)
                     }
-                    declared_counters = Option.Some { value: parsed }
+                    declared_counters = .Some { value: parsed }
                 } else if t.starts_with("Function count:") {
                     if saw_fn_count { return .Err("duplicate `Function count:` for function `${cur_sym}`") }
                     let parsed = match profdata_req_u64("Function count:", t[15u64..t.len()]) {
@@ -1294,14 +1293,14 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
             continue
         }
         if t.starts_with("Total functions:") {
-            if total_functions is Option.Some { .. } { return .Err("duplicate `Total functions:` header") }
-            total_functions = Option.Some { value: match profdata_req_u64("Total functions:", t[16u64..t.len()]) {
+            if total_functions is .Some(_) { return .Err("duplicate `Total functions:` header") }
+            total_functions = .Some { value: match profdata_req_u64("Total functions:", t[16u64..t.len()]) {
                 .Ok(value) => value,
                 .Err(why) => return .Err(why)
             } }
         } else if t.starts_with("Total count:") {
-            if total_count_hdr is Option.Some { .. } { return .Err("duplicate `Total count:` header") }
-            total_count_hdr = Option.Some { value: match profdata_req_u64("Total count:", t[12u64..t.len()]) {
+            if total_count_hdr is .Some(_) { return .Err("duplicate `Total count:` header") }
+            total_count_hdr = .Some { value: match profdata_req_u64("Total count:", t[12u64..t.len()]) {
                 .Ok(value) => value,
                 .Err(why) => return .Err(why)
             } }
@@ -1369,15 +1368,10 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
             .None => return .Err("aggregate profile count overflow")
         }
     }
-    if total_count_hdr is Option.Some { value: hdr } && hdr != inv_sum {
+    if total_count_hdr is .Some { value: hdr } && hdr != inv_sum {
         return .Err("`Total count:` header (${hdr}) disagrees with sum of parsed counts (${inv_sum})")
     }
     Result<(u64, Vec<PgoInventoryEntry>), str>.Ok((inv_sum, merged))
-}
-
-/// Path of the `.pgo-vintage` companion for `bin_path`.
-pub fn pgo_vintage_path(bin_path: str) -> str {
-    "${bin_path}${PGO_VINTAGE_SUFFIX}"
 }
 
 /// Path of the `.profdata.k2p` sidecar companion for `profdata_path`.
@@ -1393,21 +1387,20 @@ pub fn pgo_vintage_seal(stamp: PgoVintageStamp) -> Vec<u8> {
 
 /// Unseals and validates a vintage stamp frame.
 pub fn pgo_vintage_unseal(raw: [u8]) -> Option<PgoVintageStamp> {
-    if !blood.drive_core.link_is_pgo_vintage_frame(raw) { return Option.None }
-    let head = blood.emit.PGO_FRAME_HEAD_BYTES
-    if raw.len() < head { return Option.None }
+    if !blood.drive_core.link_is_pgo_vintage_frame(raw) { return .None }
+    let head = blood.drive_core.PGO_VINTAGE_HEAD_BYTES
     let parsed = try {
         blood.codec.unpack_bytes<PgoVintageStamp>(raw[head..raw.len()])?
     } catch {
-        std.Malformed { .. } => return Option.None
+        std.Malformed { .. } => return .None
     }
-    if parsed.version != PGO_VINTAGE_VERSION || parsed.shard_layout == 0u16 { return Option.None }
-    Option.Some { value: parsed }
+    if parsed.version != PGO_VINTAGE_VERSION || parsed.shard_layout == 0u16 { return .None }
+    .Some(parsed)
 }
 
 /// Reads and validates `path` as a vintage stamp.
 pub fn pgo_vintage_read(path: str) -> Option<PgoVintageStamp> needs { std.os.Libc } {
-    let raw = blood.emit.emit_pgo_read_bounded_nofollow(path, blood.emit.PGO_VINTAGE_MAX_BYTES) ?? return Option.None
+    let raw = blood.emit.emit_pgo_read_bounded_nofollow(path, blood.emit.PGO_VINTAGE_MAX_BYTES) ?? return .None
     pgo_vintage_unseal(raw.view_of())
 }
 
@@ -1419,16 +1412,15 @@ pub fn pgo_sidecar_seal(sidecar: PgoSidecar) -> Vec<u8> {
 
 /// Unseals and validates a sidecar frame.
 pub fn pgo_sidecar_unseal(raw: [u8]) -> Option<PgoSidecar> {
-    if !blood.drive_core.link_is_sealed_frame(raw, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES) { return Option.None }
-    let head = blood.emit.PGO_FRAME_HEAD_BYTES
-    if raw.len() < head { return Option.None }
+    if !blood.drive_core.link_is_sealed_frame(raw, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES) { return .None }
+    let head = blood.drive_core.PGO_VINTAGE_HEAD_BYTES
     let parsed = try {
         blood.codec.unpack_bytes<PgoSidecar>(raw[head..raw.len()])?
     } catch {
-        std.Malformed { .. } => return Option.None
+        std.Malformed { .. } => return .None
     }
-    if parsed.version != PGO_SIDECAR_VERSION || (parsed.has_vintage && parsed.shard_layout == 0u16) { return Option.None }
-    Option.Some { value: parsed }
+    if parsed.version != PGO_SIDECAR_VERSION || (parsed.has_vintage && parsed.shard_layout == 0u16) { return .None }
+    .Some(parsed)
 }
 
 priv fn pgo_sidecar_kind_tag(kind: std.sys.FileKind) -> u8 {
@@ -1448,96 +1440,85 @@ priv fn pgo_sidecar_bad_fp(cand: str, code: i32, kind_tag: u8) -> blood.Hash {
     blood.digest(PGO_SIDECAR_FP_BAD_DOMAIN, bad.view_of())
 }
 
-priv fn pgo_sidecar_read_candidate(path: str) -> (PgoSidecarLoad, Option<blood.Hash>) needs { std.os.Libc } {
+priv enum PgoSidecarObs {
+    Missing,
+    Invalid { path: str, reason: str },
+    Bytes { path: str, raw: Vec<u8> },
+}
+
+priv fn pgo_sidecar_read_candidate(path: str) -> (PgoSidecarObs, Option<blood.Hash>) needs { std.os.Libc } {
     let st = std.sys.zero_stat()
     let code = std.os.lstat_code(path, mut st)
     if code == std.os.ENOENT || code == std.os.ENOTDIR {
-        return (PgoSidecarLoad.Missing, Option.None)
+        return (.Missing, .None)
     }
     if code != 0 {
-        return (PgoSidecarLoad.Invalid { path: path.clone(), reason: "cannot stat sidecar (errno ${code})" }, Option.Some(pgo_sidecar_bad_fp(path, code, 0u8)))
+        return (.Invalid { path: path.clone(), reason: "cannot stat sidecar (errno ${code})" }, .Some(pgo_sidecar_bad_fp(path, code, 0u8)))
     }
     let kind = std.sys.stat_meta(st).kind
     let ktag = pgo_sidecar_kind_tag(kind)
-    if kind is std.sys.FileKind.Symlink {
-        return (PgoSidecarLoad.Invalid { path: path.clone(), reason: "sidecar is a symlink" }, Option.Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
+    if kind is .Symlink {
+        return (.Invalid { path: path.clone(), reason: "sidecar is a symlink" }, .Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
     }
-    if !(kind is std.sys.FileKind.File) {
-        return (PgoSidecarLoad.Invalid { path: path.clone(), reason: "sidecar is not a regular file" }, Option.Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
+    if !(kind is .File) {
+        return (.Invalid { path: path.clone(), reason: "sidecar is not a regular file" }, .Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
     }
-    let raw = match blood.emit.emit_pgo_read_bounded_nofollow(path, blood.emit.PGO_SIDECAR_MAX_BYTES) {
-        Option.Some { value } => value
-        Option.None => return (PgoSidecarLoad.Invalid { path: path.clone(), reason: "cannot read sidecar" }, Option.Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
+    let .Some(raw) = blood.emit.emit_pgo_read_bounded_nofollow(path, blood.emit.PGO_SIDECAR_MAX_BYTES) else {
+        return (.Invalid { path: path.clone(), reason: "cannot read sidecar" }, .Some(pgo_sidecar_bad_fp(path, 0i32, ktag)))
     }
-    let fp = Option.Some(blood.digest(PGO_SIDECAR_FP_DOMAIN, raw.view_of()))
-    match pgo_sidecar_unseal(raw.view_of()) {
-        Option.Some { value: sidecar } => (PgoSidecarLoad.Found { sidecar, path: path.clone() }, fp),
-        Option.None => (PgoSidecarLoad.Invalid { path: path.clone(), reason: "sidecar failed integrity check" }, fp)
-    }
+    let fp: Option<blood.Hash> = .Some(blood.digest(PGO_SIDECAR_FP_DOMAIN, raw.view_of()))
+    (.Bytes { path: path.clone(), raw }, fp)
 }
 
-/// Loads and verifies the sidecar beside `orig_profdata` (falling back to its resolved path),
-/// returning the fingerprint computed from the exact bytes/state observed.
-pub fn pgo_sidecar_load_with_fp(orig_profdata: str, snap_path: str) -> (PgoSidecarLoad, Option<blood.Hash>) needs { std.os.Libc } {
-    let (loaded, fp) = match pgo_sidecar_read_candidate(pgo_sidecar_path(orig_profdata)) {
-        (PgoSidecarLoad.Missing, _) => {
+priv fn pgo_sidecar_locate(orig_profdata: str) -> (PgoSidecarObs, Option<blood.Hash>) needs { std.os.Libc } {
+    match pgo_sidecar_read_candidate(pgo_sidecar_path(orig_profdata)) {
+        (.Missing, _) => {
             let resolved_opt: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(orig_profdata)).ok() }
             match resolved_opt {
-                Option.Some { value: resolved } => if resolved != orig_profdata {
+                .Some(resolved) => if resolved != orig_profdata {
                     pgo_sidecar_read_candidate(pgo_sidecar_path(resolved))
                 } else {
-                    (PgoSidecarLoad.Missing, Option<blood.Hash>.None)
-                },
-                Option.None => (PgoSidecarLoad.Missing, Option<blood.Hash>.None)
+                    (.Missing, .None)
+                }
+                .None => (.Missing, .None)
             }
         }
         other => other
     }
-    match move loaded {
-        PgoSidecarLoad.Found { sidecar, path } => {
+}
+
+/// Loads and verifies the sidecar beside `orig_profdata` (falling back to its resolved path when
+/// absent), returning the fingerprint computed from the exact bytes/state observed.
+pub fn pgo_sidecar_load_with_fp(orig_profdata: str, snap_path: str) -> (PgoSidecarLoad, Option<blood.Hash>) needs { std.os.Libc } {
+    let (obs, fp) = pgo_sidecar_locate(orig_profdata)
+    match move obs {
+        .Bytes { path, raw } => {
+            let .Some(sidecar) = pgo_sidecar_unseal(raw.view_of()) else {
+                return (.Invalid { path, reason: "sidecar failed integrity check" }, fp)
+            }
             let matches = if snap_path != "" {
                 blood.emit.cc_pgo_snapshot_digest_ok(snap_path, sidecar.profile)
             } else {
                 match blood.emit.cc_pgo_profdata_digest(orig_profdata) {
-                    Option.Some { value } => value == sidecar.profile,
-                    Option.None => false
+                    .Some(value) => value == sidecar.profile
+                    .None => false
                 }
             }
             if matches {
-                (PgoSidecarLoad.Found { sidecar, path }, fp)
+                (.Found { sidecar, path }, fp)
             } else {
-                (PgoSidecarLoad.Invalid { path, reason: "sidecar profile digest does not match .profdata snapshot" }, fp)
+                (.Invalid { path, reason: "sidecar profile digest does not match .profdata snapshot" }, fp)
             }
         }
-        PgoSidecarLoad.Missing => (PgoSidecarLoad.Missing, Option.None),
-        PgoSidecarLoad.Invalid { path, reason } => (PgoSidecarLoad.Invalid { path, reason }, fp)
+        .Missing => (.Missing, .None)
+        .Invalid { path, reason } => (.Invalid { path, reason }, fp)
     }
 }
 
-/// Content fingerprint of the sidecar beside `orig_profdata` for build-product keys.
+/// Content fingerprint of the sidecar beside `orig_profdata` for build-product keys, sharing
+/// [[pgo_sidecar_locate]] with [[pgo_sidecar_load_with_fp]] without decoding the payload.
 pub fn pgo_sidecar_fingerprint(orig_profdata: str) -> Option<blood.Hash> needs { std.os.Libc } {
-    let direct = pgo_sidecar_path(orig_profdata)
-    let st0 = std.sys.zero_stat()
-    let direct_code = std.os.lstat_code(direct, mut st0)
-    let cand = direct
-    let cand_code = direct_code
-    let cand_kind: u8 = if direct_code == 0 { pgo_sidecar_kind_tag(std.sys.stat_meta(st0).kind) } else { 0u8 }
-    if direct_code == std.os.ENOENT || direct_code == std.os.ENOTDIR {
-        let resolved_opt: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(orig_profdata)).ok() }
-        let .Some(resolved) = resolved_opt else { return Option.None }
-        if resolved == orig_profdata { return Option.None }
-        let alt = pgo_sidecar_path(resolved)
-        let alt_st = std.sys.zero_stat()
-        let alt_code = std.os.lstat_code(alt, mut alt_st)
-        if alt_code == std.os.ENOENT || alt_code == std.os.ENOTDIR { return Option.None }
-        cand = alt
-        cand_code = alt_code
-        cand_kind = if alt_code == 0 { pgo_sidecar_kind_tag(std.sys.stat_meta(alt_st).kind) } else { 0u8 }
-    }
-    match blood.emit.emit_pgo_read_bounded_nofollow(cand, blood.emit.PGO_SIDECAR_MAX_BYTES) {
-        Option.Some { value: raw } => Option.Some { value: blood.digest(PGO_SIDECAR_FP_DOMAIN, raw.view_of()) },
-        Option.None => Option.Some { value: pgo_sidecar_bad_fp(cand, cand_code, cand_kind) }
-    }
+    pgo_sidecar_locate(orig_profdata).1
 }
 
 /// Content hash of a closed program's units, identifying the exact profile producer.
@@ -1551,16 +1532,20 @@ pub fn pgo_program_digest(prog: blood.query.ClosedBundle) -> blood.Hash {
     blood.digest(PGO_PROGRAM_DOMAIN, buf.view_of())
 }
 
+priv fn pgo_insert_live_blood_sym(mut live: Set<blood.Hash>, sym: compiler.SymbolHash) {
+    let hx = compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)
+    match (prof_sample_parse_hex_u64(hx[0u64..16u64]), prof_sample_parse_hex_u64(hx[16u64..32u64])) {
+        (.Some(hi), .Some(lo)) => { let _ = live.insert(pgo_sym_key(hi, lo)) }
+        _ => {}
+    }
+}
+
 /// Set of Blood function symbol keys live in `prog`.
 pub fn pgo_collect_live_blood_syms(prog: blood.query.ClosedBundle) -> Set<blood.Hash> {
     let live = Set.new<blood.Hash>()
     for cu in prog.units {
         if cu.id is blood.link.UnitId.Symbol { sym } {
-            let hx = compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)
-            match (prof_sample_parse_hex_u64(hx[0u64..16u64]), prof_sample_parse_hex_u64(hx[16u64..32u64])) {
-                (.Some(hi), .Some(lo)) => { let _ = live.insert(pgo_sym_key(hi, lo)) }
-                _ => {}
-            }
+            pgo_insert_live_blood_sym(mut live, sym)
         }
     }
     live
@@ -1570,11 +1555,7 @@ pub fn pgo_collect_live_blood_syms(prog: blood.query.ClosedBundle) -> Set<blood.
 /// twins created during emission) into `live`.
 pub fn pgo_add_live_blood_symbols(mut live: Set<blood.Hash>, syms: [compiler.SymbolHash]) {
     for sym in syms {
-        let hx = compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)
-        match (prof_sample_parse_hex_u64(hx[0u64..16u64]), prof_sample_parse_hex_u64(hx[16u64..32u64])) {
-            (.Some(hi), .Some(lo)) => { let _ = live.insert(pgo_sym_key(hi, lo)) }
-            _ => {}
-        }
+        pgo_insert_live_blood_sym(mut live, sym)
     }
 }
 
@@ -1687,7 +1668,7 @@ pub fn pgo_evaluate_report(
                 let m = report.mismatches[i]
                 let sym_hash = blood.digest(PGO_SYM_HASH_DOMAIN, pgo_canonical_symbol(m.symbol))
                 let any_matched = false
-                if by_sym.get_cloned(sym_hash) is Option.Some { value: (start, rlen) } {
+                if by_sym.get_cloned(sym_hash) is .Some { value: (start, rlen) } {
                     for k in start..(start + rlen) {
                         let j = inv_order[k]
                         if sidecar.inventory[j].cfg_hash != m.cfg_hash {
@@ -1697,7 +1678,7 @@ pub fn pgo_evaluate_report(
                     }
                 }
                 let prev = syms.get_cloned(sym_hash)
-                if prev is Option.Some { value: p } {
+                if prev is .Some { value: p } {
                     let sum_disc = profile_sat_add_u64(p.1, m.discarded_count)
                     let any = p.2 || any_matched
                     let _ = syms.insert(sym_hash, (p.0, sum_disc, any))
@@ -1925,7 +1906,7 @@ pub fn pgo_format_evaluated_report(report: blood.emit.PgoReport, eval: PgoEval) 
 /// Gate for `--pgo-max-stale`; returns the refusal reason in fail-closed order, or None when clean.
 pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
     if !eval.active {
-        return Option.Some("--pgo-max-stale: no PGO profile notes were recorded for this build; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: no PGO profile notes were recorded for this build; cannot evaluate staleness")
     }
     let has_sidecar = eval.has_sidecar
     let invalid_reason = eval.sidecar_invalid_reason.clone()
@@ -1939,9 +1920,9 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
     if !has_sidecar {
         if invalid_reason != "" {
             let san = pgo_sanitized(invalid_reason)
-            return Option.Some("--pgo-max-stale: invalid .profdata.k2p sidecar (${san}): coverage: provenance unknown")
+            return .Some("--pgo-max-stale: invalid .profdata.k2p sidecar (${san}): coverage: provenance unknown")
         }
-        return Option.Some("--pgo-max-stale: missing .profdata.k2p sidecar beside the profile: coverage: provenance unknown")
+        return .Some("--pgo-max-stale: missing .profdata.k2p sidecar beside the profile: coverage: provenance unknown")
     }
     match eval.vintage {
         PgoVintageStatus.Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
@@ -1955,51 +1936,51 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
             out.push_str(", ")
             pgo_push_san(mut out, current_clang)
             out.push_str(")")
-            return Option.Some(std.text.Builder.finish(move out))
+            return .Some(std.text.Builder.finish(move out))
         }
-        PgoVintageStatus.Unknown => return Option.Some("--pgo-max-stale: profile vintage unknown; rebuild with --pgo=generate to stamp the binary"),
+        PgoVintageStatus.Unknown => return .Some("--pgo-max-stale: profile vintage unknown; rebuild with --pgo=generate to stamp the binary"),
         PgoVintageStatus.Ok { .. } => {}
     }
     if stale_unnamed > 0u64 {
-        return Option.Some("--pgo-max-stale: ${stale_unnamed} stale fn(s) are unnamed; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: ${stale_unnamed} stale fn(s) are unnamed; cannot evaluate staleness")
     }
     if counts_overflow {
-        return Option.Some("--pgo-max-stale: sidecar counter sum overflowed u64; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: sidecar counter sum overflowed u64; cannot evaluate staleness")
     }
     if counts_inconsistent {
-        return Option.Some("--pgo-max-stale: sidecar total_count disagrees with inventory sum; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: sidecar total_count disagrees with inventory sum; cannot evaluate staleness")
     }
     if ambiguous_cfg_fns > 0u64 {
-        return Option.Some("--pgo-max-stale: ${ambiguous_cfg_fns} function(s) have multiple CFG hashes in the sidecar; cannot verify which version matched")
+        return .Some("--pgo-max-stale: ${ambiguous_cfg_fns} function(s) have multiple CFG hashes in the sidecar; cannot verify which version matched")
     }
     if stale_unmatched > 0u64 {
-        return Option.Some("--pgo-max-stale: ${stale_unmatched} stale fn(s) have no matching sidecar inventory entry; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: ${stale_unmatched} stale fn(s) have no matching sidecar inventory entry; cannot evaluate staleness")
     }
     if total_count == 0u64 {
-        return Option.Some("--pgo-max-stale: profile has zero total counts; cannot evaluate staleness")
+        return .Some("--pgo-max-stale: profile has zero total counts; cannot evaluate staleness")
     }
     if pgo_exceeds_bps(stale_count, total_count, max_bps) {
-        return Option.Some("--pgo-max-stale exceeded: stale ${stale_count}/${total_count} counts (${pgo_fmt_pct(stale_count, total_count)}) exceeds max stale ${pgo_fmt_bps(max_bps)}")
+        return .Some("--pgo-max-stale exceeded: stale ${stale_count}/${total_count} counts (${pgo_fmt_pct(stale_count, total_count)}) exceeds max stale ${pgo_fmt_bps(max_bps)}")
     }
-    Option.None
+    .None
 }
 
 /// Validate and execute a `ProfileMode.Merge` request, or return `None` for other modes.
 priv fn profile_merge_try_exec(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let ProfileMode.Merge { out, bin, inputs, workloads } = req.mode else { return Option.None }
+    let ProfileMode.Merge { out, bin, inputs, workloads } = req.mode else { return .None }
     if profile_validate_bin_req(req) is .Some((_, why)) {
-        return Option.Some(prof_k2_error("invalid_request", why, fmt))
+        return .Some(prof_k2_error("invalid_request", why, fmt))
     }
     if profile_validate_cdylib_req(req) is .Some((_, why)) {
-        return Option.Some(prof_k2_error("invalid_request", why, fmt))
+        return .Some(prof_k2_error("invalid_request", why, fmt))
     }
     if profile_validate_heap_live_req(req) is .Some((_, why)) {
-        return Option.Some(prof_k2_error("invalid_request", why, fmt))
+        return .Some(prof_k2_error("invalid_request", why, fmt))
     }
     if prof_sample_validate_req_for(req, 0u8, "") is .Some((_, why)) {
-        return Option.Some(prof_k2_error("invalid_request", why, fmt))
+        return .Some(prof_k2_error("invalid_request", why, fmt))
     }
-    Option.Some(profile_merge_standalone(out, bin, inputs, workloads, fmt))
+    .Some(profile_merge_standalone(out, bin, inputs, workloads, fmt))
 }
 
 priv fn pgo_record_path_fids(path: str, mut fids: Vec<std.sys.FileId>) needs { std.os.Libc, std.sys.Fs } {
@@ -2056,19 +2037,19 @@ priv fn pgo_dir_entry_matches_dir(pdir: std.os.DirFd, leaf: str, want: std.sys.C
 
 priv fn pgo_check_merge_alias(label: str, path: str, out: str, side_path: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
     if qv2_header_output_collision(path, out) {
-        return Option.Some(prof_k2_error("invalid_request", "${label} `${path}` aliases output path `${out}`", fmt))
+        return .Some(prof_k2_error("invalid_request", "${label} `${path}` aliases output path `${out}`", fmt))
     }
     if qv2_header_output_collision(path, side_path) {
-        return Option.Some(prof_k2_error("invalid_request", "${label} `${path}` aliases sidecar output path `${side_path}`", fmt))
+        return .Some(prof_k2_error("invalid_request", "${label} `${path}` aliases sidecar output path `${side_path}`", fmt))
     }
-    Option.None
+    .None
 }
 
 priv fn pgo_sidecar_preflight_err(state: blood.drive_core.LinkSealedState, side_path: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> {
     match state {
-        .Absent | .Owned => Option.None
-        .Unowned => Option.Some(prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt))
-        .Error { code } => Option.Some(prof_k2_error("io_error", "cannot inspect sidecar output path `${side_path}` (errno ${code})", fmt))
+        .Absent | .Owned => .None
+        .Unowned => .Some(prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt))
+        .Error { code } => .Some(prof_k2_error("io_error", "cannot inspect sidecar output path `${side_path}` (errno ${code})", fmt))
     }
 }
 
@@ -2082,7 +2063,7 @@ priv fn pgo_unlink_staged_at(dir: std.os.DirFd, leaf: str, fid: Option<std.sys.F
     }
 }
 
-priv fn pgo_write_file_at_excl(dir: std.os.DirFd, leaf: str, bytes: [u8]) -> std.Result<Option<std.sys.FileId>, i32> needs { std.os.Libc } {
+priv fn pgo_write_file_at_excl(dir: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<Option<std.sys.FileId>, i32> needs { std.os.Libc } {
     let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
     let fd: std.os.Fd = try { dir.open_at_bytes(leaf, flags, 438u32)? } catch {
         std.os.Errno { code } => return .Err(code)
@@ -2124,12 +2105,12 @@ priv fn pgo_run_llvm_merge(tool: str, stage_prof: str, merge_files: [str], fmt: 
     let mout = try {
         std.sys.Process.run_status(mcmd)?
     } catch {
-        std.sys.IoError { kind, .. } => return Option.Some(prof_k2_error("tool_failed", profdata_io_err_msg("merge", tool, kind), fmt))
+        std.sys.IoError { kind, .. } => return .Some(prof_k2_error("tool_failed", profdata_io_err_msg("merge", tool, kind), fmt))
     }
     if !(mout.status is std.sys.Exit.Code { code: 0u8 }) {
-        return Option.Some(prof_k2_error("profdata_failed", profdata_exit_err_msg("merge", mout), fmt))
+        return .Some(prof_k2_error("profdata_failed", profdata_exit_err_msg("merge", mout), fmt))
     }
-    Option.None
+    .None
 }
 
 priv fn pgo_run_llvm_show(tool: str, stage_prof: str, fmt: blood.diag.RenderFormat) -> Result<str, blood.diag.Rendered> needs { std.sys.Process } {
@@ -2165,19 +2146,19 @@ pub fn profile_merge_standalone(
     workloads: Vec<PgoWorkloadRecord>,
     fmt: blood.diag.RenderFormat,
 ) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    if profdata_out_path_error(out) is Option.Some { value: want } {
+    if profdata_out_path_error(out) is .Some { value: want } {
         return prof_k2_error("invalid_request", "invalid -o: expected ${want}", fmt)
     }
     if inputs.len() == 0u64 {
         return prof_k2_error("invalid_request", "profile merge requires at least one .profraw, .profdata, or directory input", fmt)
     }
     for inp in inputs.view_of() {
-        if profdata_path_error(inp) is Option.Some { value: want } {
+        if profdata_path_error(inp) is .Some { value: want } {
             let msg = want.replace("--profdata", "input")
             return prof_k2_error("invalid_request", "invalid input: expected ${msg}", fmt)
         }
     }
-    if profdata_validate_workloads(workloads.view_of()) is Option.Some { value: why } {
+    if profdata_validate_workloads(workloads.view_of()) is .Some { value: why } {
         return prof_k2_error("invalid_request", why, fmt)
     }
     for w in workloads.view_of() {
@@ -2206,21 +2187,21 @@ pub fn profile_merge_standalone(
     let stamp_shard: u16 = 0u16
     let stamp_leaf: u8 = 0u8
     let input_fids: Vec<std.sys.FileId> = []
-    if bin is Option.Some { value: bp } {
-        if profile_bin_path_error(bp) is Option.Some { value: want } {
+    if bin is .Some { value: bp } {
+        if profile_bin_path_error(bp) is .Some { value: want } {
             return prof_k2_error("invalid_request", "invalid --bin: expected ${want}", fmt)
         }
         if pgo_check_merge_alias("--bin", bp, out, side_path, fmt) is .Some(err) { return err }
         pgo_record_path_fids(bp, mut input_fids)
-        let vpath = pgo_vintage_path(bp)
+        let vpath = blood.drive_core.pgo_vintage_path(bp)
         if pgo_check_merge_alias("vintage stamp", vpath, out, side_path, fmt) is .Some(err) { return err }
         pgo_record_path_fids(vpath, mut input_fids)
         let vst = std.sys.zero_stat()
         let vcode = std.os.lstat_code(vpath, mut vst)
         let stamp_opt = if vcode == std.os.ENOENT || vcode == std.os.ENOTDIR {
             match (try std.sys.Fs.resolve(bp)).ok() {
-                Option.Some { value: resolved } if resolved != bp => {
-                    let rvp = pgo_vintage_path(resolved)
+                .Some { value: resolved } if resolved != bp => {
+                    let rvp = blood.drive_core.pgo_vintage_path(resolved)
                     if pgo_check_merge_alias("--bin", resolved, out, side_path, fmt) is .Some(err) { return err }
                     if pgo_check_merge_alias("vintage stamp", rvp, out, side_path, fmt) is .Some(err) { return err }
                     pgo_record_path_fids(resolved, mut input_fids)
@@ -2233,7 +2214,7 @@ pub fn profile_merge_standalone(
             pgo_vintage_read(vpath)
         }
         match stamp_opt {
-            Option.Some { value: s } => {
+            .Some { value: s } => {
                 has_vintage = true
                 stamp_vintage = s.vintage
                 stamp_program = s.program
@@ -2244,7 +2225,7 @@ pub fn profile_merge_standalone(
                 stamp_shard = s.shard_layout
                 stamp_leaf = s.leaf_policy
             }
-            Option.None => return prof_k2_error("vintage_missing", "missing or invalid PGO vintage stamp `${vpath}`; rebuild with --pgo=generate", fmt)
+            .None => return prof_k2_error("vintage_missing", "missing or invalid PGO vintage stamp `${vpath}`; rebuild with --pgo=generate", fmt)
         }
     }
 
@@ -2397,7 +2378,13 @@ pub fn profile_merge_standalone(
                 return prof_k2_error("io_error", "cannot stat staged merged profile (errno ${e.code})", fmt)
             }
         }
-        if std.os.windows() { win_merged_fid = std.sys.stat_meta(mst).file_id() }
+        if std.os.windows() {
+            let .Some(mf) = std.sys.stat_meta(mst).file_id() else {
+                std.os.close_quiet(move mfd)
+                return prof_k2_error("io_error", "cannot verify file identity of staged merged profile", fmt)
+            }
+            win_merged_fid = .Some(mf)
+        }
         let hashed = blood.emit.cc_pgo_profdata_digest_fd(mfd)
         std.os.close_quiet(move mfd)
         profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
@@ -2489,8 +2476,8 @@ pub fn profile_merge_standalone(
             let q_err: Option<i32> = if is_win {
                 blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-prev", mut win_prev_leaf)
             } else {
-                try { pdir.rename_at_bytes(side_leaf, sdir, "prev.profdata.k2p")?; Option.None } catch {
-                    std.os.Errno { code } => Option.Some(code)
+                try { pdir.rename_at_bytes(side_leaf, sdir, "prev.profdata.k2p")?; .None } catch {
+                    std.os.Errno { code } => .Some(code)
                 }
             }
             match q_err {
@@ -2514,9 +2501,9 @@ pub fn profile_merge_standalone(
                 }
                 if qst_opt is .Some(qst) && std.sys.stat_meta(qst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
                     let rb_err: Option<i32> = if is_win {
-                        blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                        blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, .Some(fid))
                     } else {
-                        try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+                        try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code } => .Some(code) }
                     }
                     if rb_err is .Some(rc) {
                         if is_win { keep_win_prev = true } else { keep_stage = true }
@@ -2536,7 +2523,7 @@ pub fn profile_merge_standalone(
                             match q_fid {
                                 .Some(pf) => {
                                     if pgo_fids_contain(input_fids.view_of(), pf) {
-                                        let rb_err = blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                                        let rb_err = blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, .Some(pf))
                                         if rb_err is .Some(rc) {
                                             keep_win_prev = true
                                             return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
@@ -2560,10 +2547,10 @@ pub fn profile_merge_standalone(
                     .Absent => { side_existed = false; if is_win { win_prev_leaf = ""; win_prev_fid = .None } }
                     .Unowned => {
                         let rb_err: Option<i32> = if is_win {
-                            blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                            blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, q_fid)
                         } else {
-                            try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; Option.None } catch {
-                                std.os.Errno { code } => Option.Some(code)
+                            try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; .None } catch {
+                                std.os.Errno { code } => .Some(code)
                             }
                         }
                         if rb_err is .Some(rc) {
@@ -2575,10 +2562,10 @@ pub fn profile_merge_standalone(
                     }
                     .Error { code } => {
                         let rb_err: Option<i32> = if is_win {
-                            blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                            blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, q_fid)
                         } else {
-                            try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; Option.None } catch {
-                                std.os.Errno { code: rc } => Option.Some(rc)
+                            try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; .None } catch {
+                                std.os.Errno { code: rc } => .Some(rc)
                             }
                         }
                         let note = match rb_err {
@@ -2599,13 +2586,22 @@ pub fn profile_merge_standalone(
         // Install `side_leaf` first via handle-relative non-clobbering install (`linkat` on POSIX,
         // `win_rename_at(..., .NoReplace)` on Windows) so a sidecar failure leaves `out_leaf`
         // untouched; then rename `merged.profdata` through pinned handles.
-        let side_ln_err = blood.drive_core.link_install_noreplace_at(sdir, "merged.profdata.k2p", pdir, side_leaf)
+        let side_ln_err: Option<i32> = if is_win {
+            try {
+                std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata.k2p", pdir.raw_fd(), side_leaf[0u64..side_leaf.len()], .NoReplace, .Some(new_side_fid))?
+                .None
+            } catch {
+                std.os.Errno { code } => .Some(code)
+            }
+        } else {
+            blood.drive_core.link_install_noreplace_at(sdir, "merged.profdata.k2p", pdir, side_leaf)
+        }
         if side_ln_err is .Some(code) {
             let note = if side_existed {
                 let rb_err: Option<i32> = if is_win {
-                    blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                    blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, win_prev_fid)
                 } else {
-                    try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; Option.None } catch { std.os.Errno { code: rc } => Option.Some(rc) }
+                    try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
                 }
                 match rb_err {
                     .Some(rc) => {
@@ -2619,7 +2615,12 @@ pub fn profile_merge_standalone(
         }
         if is_win { win_side_fid = .None }
         let out_mv_err: Option<i32> = try {
-            blood.drive_core.link_rename_at(sdir, "merged.profdata", pdir, out_leaf)?
+            if is_win {
+                let .Some(mf) = win_merged_fid else { fail std.os.Errno { code: std.os.EEXIST } }
+                std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata", pdir.raw_fd(), out_leaf[0u64..out_leaf.len()], .Replace, .Some(mf))?
+            } else {
+                blood.drive_core.link_rename_at(sdir, "merged.profdata", pdir, out_leaf)?
+            }
             .None
         } catch {
             std.os.Errno { code } => .Some(code)
@@ -2645,10 +2646,10 @@ pub fn profile_merge_standalone(
             } else {
                 let win_rb_leaf = ""
                 let q_rb_err: Option<i32> = if is_win {
-                    blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-rb", mut win_rb_leaf)
+                    blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-rb", mut win_rb_leaf, .Some(new_side_fid))
                 } else {
-                    try { pdir.rename_at_bytes(side_leaf, sdir, "rollback.cur")?; Option.None } catch {
-                        std.os.Errno { code: rc } => Option.Some(rc)
+                    try { pdir.rename_at_bytes(side_leaf, sdir, "rollback.cur")?; .None } catch {
+                        std.os.Errno { code: rc } => .Some(rc)
                     }
                 }
                 match q_rb_err {
@@ -2673,20 +2674,21 @@ pub fn profile_merge_standalone(
                         } else {
                             try sdir.fstatat("rollback.cur", std.os.AT_SYMLINK_NOFOLLOW)
                         }
-                        let cur_fid: Option<std.sys.FileId> = match rb_st_res {
+                        let (cur_fid, raw_rb_fid): (Option<std.sys.FileId>, Option<std.sys.FileId>) = match rb_st_res {
                             .Ok(st) => {
                                 let m = std.sys.stat_meta(st)
-                                if m.kind is std.sys.FileKind.File { m.file_id() } else { .None }
+                                let rf = m.file_id()
+                                (if m.kind is .File { rf } else { .None }, rf)
                             }
-                            .Err(_) => .None
+                            .Err(_) => (.None, .None)
                         }
                         let same_side = cur_fid == .Some(new_side_fid)
                         if !same_side {
                             let rb_loc = if is_win { std.path.join_in(flavor, parent_dir, win_rb_leaf) } else { stage_dir.clone() }
                             let res_err: Option<i32> = if is_win {
-                                blood.drive_core.link_win_rename_noreplace_at(pdir, win_rb_leaf, side_leaf)
+                                blood.drive_core.link_win_rename_noreplace_at(pdir, win_rb_leaf, side_leaf, raw_rb_fid)
                             } else {
-                                try { sdir.link_at_bytes("rollback.cur", pdir, side_leaf, 0)?; Option.None } catch { std.os.Errno { code: rc } => Option.Some(rc) }
+                                try { sdir.link_at_bytes("rollback.cur", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
                             }
                             match res_err {
                                 .None => {
@@ -2715,9 +2717,9 @@ pub fn profile_merge_standalone(
                             }
                             if side_existed {
                                 let res_err: Option<i32> = if is_win {
-                                    blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf)
+                                    blood.drive_core.link_win_rename_noreplace_at(pdir, win_prev_leaf, side_leaf, win_prev_fid)
                                 } else {
-                                    try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; Option.None } catch { std.os.Errno { code: rc } => Option.Some(rc) }
+                                    try { sdir.link_at_bytes("prev.profdata.k2p", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
                                 }
                                 match res_err {
                                     .Some(rc) => {
@@ -2747,7 +2749,7 @@ pub fn profile_merge_standalone(
             if made { break }
             let nonce = std.u64.wrapping_add(seed, attempt)
             let cand = std.path.join_in(flavor, parent_dir, ".blood-pgo-${pid.to_i64()}-${nonce}")
-            let mk_err: Option<i32> = try { std.os.mkdir(cand, 448u32)?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+            let mk_err: Option<i32> = try { std.os.mkdir(cand, 448u32)?; .None } catch { std.os.Errno { code } => .Some(code) }
             match mk_err {
                 .None => { stage_dir = cand; made = true }
                 .Some(code) => if code != std.os.EEXIST {
@@ -2760,7 +2762,7 @@ pub fn profile_merge_standalone(
         let sdir_init_fid: Option<std.sys.FileId> = if std.os.lstat_code(stage_dir, mut sdir_init_st) == 0 {
             std.sys.stat_meta(sdir_init_st).file_id()
         } else {
-            Option.None
+            .None
         }
         let keep_stage = false
         let stage_prof = std.path.join_in(flavor, stage_dir, "merged.profdata")
@@ -2865,8 +2867,8 @@ pub fn profile_merge_standalone(
                     return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
                 }
             }
-            let q_err: Option<i32> = try { std.os.rename(side_path, backup_side)?; Option.None } catch {
-                std.os.Errno { code } => Option.Some(code)
+            let q_err: Option<i32> = try { std.os.rename(side_path, backup_side)?; .None } catch {
+                std.os.Errno { code } => .Some(code)
             }
             match q_err {
                 .None => {}
@@ -2891,8 +2893,8 @@ pub fn profile_merge_standalone(
                     .Owned => {}
                     .Absent => { side_existed = false }
                     .Unowned => {
-                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; Option.None } catch {
-                            std.os.Errno { code } => Option.Some(code)
+                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch {
+                            std.os.Errno { code } => .Some(code)
                         }
                         if rb_err is .Some(rc) {
                             keep_stage = true
@@ -2902,8 +2904,8 @@ pub fn profile_merge_standalone(
                         return prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt)
                     }
                     .Error { code } => {
-                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; Option.None } catch {
-                            std.os.Errno { code: rc } => Option.Some(rc)
+                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch {
+                            std.os.Errno { code: rc } => .Some(rc)
                         }
                         let note = match rb_err {
                             .Some(rc) => { keep_stage = true; "; restore failed (errno ${rc}), preserved under `${stage_dir}`" }
@@ -2916,8 +2918,8 @@ pub fn profile_merge_standalone(
         }
         // Install `side_path` first via non-clobbering `std.os.link` so a concurrent unowned entry
         // is never replaced and a sidecar failure leaves `out` untouched.
-        let side_ln_err: Option<i32> = try { std.os.link(stage_side, side_path)?; Option.None } catch {
-            std.os.Errno { code } => Option.Some(code)
+        let side_ln_err: Option<i32> = try { std.os.link(stage_side, side_path)?; .None } catch {
+            std.os.Errno { code } => .Some(code)
         }
         if side_ln_err is .Some(code) {
             let note = if side_existed {
@@ -2928,7 +2930,7 @@ pub fn profile_merge_standalone(
             } else { "" }
             return prof_k2_error("io_error", "cannot install PGO sidecar `${side_path}` (errno ${code})${note}", fmt)
         }
-        let out_mv_err: Option<i32> = try { std.os.rename(stage_prof, out)?; Option.None } catch { std.os.Errno { code } => Option.Some(code) }
+        let out_mv_err: Option<i32> = try { std.os.rename(stage_prof, out)?; .None } catch { std.os.Errno { code } => .Some(code) }
         if out_mv_err is .Some(code) {
             let pre_st = std.sys.zero_stat()
             let pre_same = std.os.lstat_code(side_path, mut pre_st) == 0
