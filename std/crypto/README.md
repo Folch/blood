@@ -37,6 +37,13 @@ unaudited too.
   `scrypt`, `scrypt_into`) are in none of BINSEC/Rel, `ctgrind`, or Wycheproof CI checks yet. They
   have unit tests with RFC/standard vectors (RFC 6070, RFC 7914), and `scrypt` uses
   password-dependent `ROMix` memory indexing.
+- **ML-KEM-768 and ML-DSA-65** (`mlkem768_*`, `mldsa65_*`, `Mlkem768EncapsKey`,
+  `Mlkem768DecapsKey`, `Mldsa65VerifyingKey`, `Mldsa65SigningKey`) are in none of BINSEC/Rel,
+  `ctgrind`, or Wycheproof CI checks yet. Both implementations are division-free (no `udiv`/`sdiv`
+  in release builds) and have unit tests cross-checked against FIPS 203/204 oracle outputs
+  (Go `crypto/mlkem` and OpenSSL). In ML-DSA-65, FIPS 204's rejection-sampling loops
+  (`RejBoundedPoly` during key generation and the signing abort loop) branch on rejection outcomes
+  as defined by the standard; inner norm checks and modular arithmetic are branchless.
 - **Erasing secrets** has limits. Runtime traps skip `defer`, so a wipe in a `defer` does not run
   after a trap. Copies can also remain in registers, spill slots or a caller's stack.
 - **`--dev` builds:** never use real secrets. The direct `--dev` backends compile `black_box` to a

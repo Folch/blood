@@ -1,0 +1,261 @@
+/// FIPS 203 ML-KEM-768 arithmetic, key validation, implicit rejection, wipe, and oracle tests.
+/// Deterministic vectors cross-checked against Go 1.26.3 `crypto/mlkem` and OpenSSL 4.1.1.
+namespace std.crypto;
+
+priv fn mlkt_is_hex(got: [u8], want: str) -> bool {
+    std.enc.hex_str(got) == want
+}
+
+priv fn mlkt_sha256_is(data: [u8], want: str) -> bool {
+    let digest: [u8; 32] = [0; 32]
+    sha256_into(data, mut digest)
+    mlkt_is_hex(digest, want)
+}
+
+priv fn mlkt_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn mlkt_is_err<T>(res: Result<T, Mlkem768Error>, want: Mlkem768Error) -> bool {
+    match res {
+        .Err(err) => err == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn mlkt_show_dk(dk: Mlkem768DecapsKey) -> str {
+    let s: str = ""
+    std.Show.show(dk, mut s)
+    s
+}
+
+priv layer MlktShortRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { [1, 2, 3] }
+}
+
+test "ML-KEM-768 field arithmetic, Compress_d, and NTT round-trip" {
+    for x_u64 in 0..3329 {
+        let x: u16 = x_u64.to_u16()
+        let exact_1: u16 = (((x_u64 << 2) + 3329) / 6658 & 1).to_u16()
+        let exact_4: u16 = (((x_u64 << 5) + 3329) / 6658 & 0x0f).to_u16()
+        let exact_10: u16 = (((x_u64 << 11) + 3329) / 6658 & 0x03ff).to_u16()
+        assert mlkem_compress_1(x) == exact_1
+        assert mlkem_compress_4(x) == exact_4
+        assert mlkem_compress_10(x) == exact_10
+        assert mlkem_add(x, 0) == x
+        assert mlkem_sub(x, x) == 0
+        if x > 0 { assert mlkem_add(x, 3329 - x) == 0 }
+    }
+    assert mlkem_decompress_1(0) == 0
+    assert mlkem_decompress_1(1) == 1665
+    assert mlkem_decompress_4(8) == 1665
+    assert mlkem_decompress_10(512) == 1665
+
+    let probes: [u64; 8] = [0, 1, 3328, 3329, 3330, 3328 * 3328, 3329 * 3329, 2 * 3328 * 3328]
+    for p in probes {
+        assert mlkem_barrett(p) == (p % 3329).to_u16()
+    }
+
+    let poly: [u16; 256] = [0; 256]
+    let orig: [u16; 256] = [0; 256]
+    for i in 0..256 {
+        let v: u16 = ((i * 173 + 41) % 3329).to_u16()
+        poly[i] = v
+        orig[i] = v
+    }
+    mlkem_ntt(mut poly)
+    mlkem_intt(mut poly)
+    for i in 0..256 { assert poly[i] == orig[i] }
+}
+
+test "ML-KEM-768 keygen, encaps, decaps, and implicit rejection match Go 1.26.3 and OpenSSL 4.1.1" {
+    // Vector 1: seed = 0x00..0x3f.
+    let seed1: [u8; 64] = [0; 64]
+    for i in 0..64 { seed1[i] = i.to_u8() }
+    let (ek1, dk1) = mlkem768_keygen_from_seed(seed1)
+    let ek1_bytes: [u8; 1184] = ek1.to_bytes()
+    let dk1_bytes: [u8; 2400] = dk1.to_bytes()
+    assert mlkt_sha256_is(ek1_bytes, "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9")
+    assert mlkt_sha256_is(dk1_bytes, "dac268bde6a8dd238e9887117d6b664e7a7a9350ad6b7c08a948e504809572a5")
+    assert mlkt_is_hex(ek1_bytes[0..32], "298aa10d423c8dda069d02bc59e6cdf03a096b8b3da4cab9b80ca4a14907672c")
+    assert mlkt_is_hex(ek1_bytes[1152..1184], "5e43481c3eeb397eb192505229b67a201ea893c3e2cb32da8bc342fa4dea0578")
+    assert dk1.encaps_key() == ek1
+
+    let dk1_from_seed = Mlkem768DecapsKey.from_seed(seed1)
+    assert ct_eq_fixed(dk1_from_seed.to_bytes(), dk1_bytes)
+
+    // Deterministic encapsulation matches OpenSSL 4.1.1 and Go 1.26.3.
+    let m1: [u8; 32] = [0; 32]
+    for i in 0..32 { m1[i] = (0xa0 + i).to_u8() }
+    let (ct_det, ss_det) = mlkem768_encaps_deterministic(ek1, m1)
+    assert mlkt_sha256_is(ct_det, "a86a10e3529994dd5ebd846b42716c8bc35f71edbbb72b43a0f6c7e1870777bc")
+    assert mlkt_is_hex(ss_det, "d4ab9572cd7c68df84854e27a7ddbfc54f89c74cd96d93fa1db660275420153b")
+    let ss_dec: [u8; 32] = mlkem768_decaps(dk1, ct_det) ?? [0; 32]
+    assert ct_eq_fixed(ss_dec, ss_det)
+
+    // Flip bit 0 -> implicit rejection matches Go 1.26.3.
+    let ct_det_bad: [u8; 1088] = ct_det
+    ct_det_bad[0] = ct_det_bad[0] ^ 0x01
+    let ss_det_bad: [u8; 32] = mlkem768_decaps(dk1, ct_det_bad) ?? [0; 32]
+    assert mlkt_is_hex(ss_det_bad, "7146a38f2b0631a5ddc8b1730d8f8600a968637d36e98ada7fadda07639afee4")
+
+    // Go 1.26.3 ciphertext decapsulation and implicit rejection vectors.
+    let ct1_vec: Vec<u8> = mlkt_hex("20fdfe207ae9e6d72cc8f8ea2bc3b3b5b82e93fe43c6d2f9b73972505773144016e7f2c4b6b296aa895d0a612a58dc81b172f33219eb6d384b65029cdbbb6da78cf9f5d06b6a194d9efdb64fe396ffa90583ad80560bb7e0c77a3e7f1f420a003f5be7d6bc53ffe58233dfc77b364499c0dc492f5e4d5f3301a235b6b688ad9dd7e8f7a7327e47954ea19877cbc458ceaf1f1f49b11dfe1698e2c5fa546f4e3374c553fac56595248aff8906d40298317555e2a873c62e05c833758b21351eb2bd2ce0cefb852c593e517f3691458108a9c80245d0ea571ffbf4dca4b7fe3c8c6f559882142f88173491048011181df095516b3cde73ebac7f77cb77a6b10e842e5f112368c6f5c5527d613ecb688c63e32c9c830c60da8f2f88b8187c202bbead127c3cbf91ecfa42e3e245b3353f35758cd1ce871a5c52fae875ab3fcd798538973faeec4655b53ead5ab49f945c2b8cb3b4e1ac98776715e51c80047db80f771fbe069d94937c0d5b70936036798ae2880903f8b668f6ff67d6ac93a1e77fdf7f971be59310d49957bc2877320ab43e8494c582fcdc50cabe4f872366d645dfbafcdd6dca0c71286fedb42f5c7a16bff9ba4a8d106bf8230f0cb548838ad6f770c1a777eab58ae78ea67f1f3535d4037f0dd19ac922beeb48bb37bfe15d8e8eecd73219771791cf552639e4352c76975a13904d78504da459817a51cb49e6f9ac925c6634da81be1cffe4f9bf140c6626987d000beb2126589785fd42b4e88b82299f026d50755d7fbb9d33882b5a76fbb61f4dfb0657dd2e671e7ad1b4c7543369d3c3497a27a02e3f413b71a06b05de237b8ac9515e3c8e583ed3f0a11f38ec9d407fe3039255f441f4a00e5084f1f68d68946d71c4078873e9e260ac93366df2c9b8596b3fcc1454a60d660ca674ee430340777293bf5f54996623c368b8100fde81b25d9ca82a61076b9607fc3370b8a2e5fccbf1ae32298741e117282d2b43a8f5479cc5463e4afe662ca256702772df172da7eb4846a2ad95d33f0e68eec712b1728c8fd146d8cfe827d56734ce34319dc222b1936fa28593f70eb7651bf17aaa605e885ab29f2831273db6c5b1452bcce582c1b6ae949a355fc8a29df666b108bff6e57988263d0f426dc2cbe33589193974b10a61db6ed82de070a71a8ab118c43e67a1cc511f76f5def276631b22afc0d882878cddb382debcaca0edbd528f2e93d08462bdc898de577ca5c4ef8f730aa03f4b2587367d82865e2945ee489f13868e63718560b6ef1a1039877330ee5bdb5a132cbcd532a71b43c680848d6a5f0d89ecd5796d2ec8bc4684a25b9d350f144d6aba0738b6e6ea110347c94e65a3028c9b4f04aca1f2317e082d5667b34bbf2fd9b365a5429b82a201329d6cf1047b4534c2a92bb9871e291a0eee4725526d58a0099a35422ca2cb0d3c3654c8050bbbecd994a37ef2da96188c36bc479f1ac0e6de993e486d7a9bd5f38326dfa1740f67e85575e88ffecbc71905e6e037d0695d65ef1800cf3fd0")
+    assert ct1_vec.len() == MLKEM768_CT_LEN
+    let ss1: [u8; 32] = mlkem768_decaps(dk1, ct1_vec.view_of()) ?? [0; 32]
+    assert mlkt_is_hex(ss1, "65f77c88b9f5fb720ee7cfd6732d5ed3491d208d5c1aedc7eb06a0082d7d80d3")
+
+    ct1_vec[0] = ct1_vec[0] ^ 0x01
+    let bad1: [u8; 32] = mlkem768_decaps(dk1, ct1_vec.view_of()) ?? [0; 32]
+    assert mlkt_is_hex(bad1, "ecfbd36dc5d5b1309df41aa70e61f5fe47f25c1e0ff632eba1d95c4eba862aee")
+
+    ct1_vec[0] = ct1_vec[0] ^ 0x01
+    ct1_vec[1087] = ct1_vec[1087] ^ 0x80
+    let bad2: [u8; 32] = mlkem768_decaps(dk1, ct1_vec.view_of()) ?? [0; 32]
+    assert mlkt_is_hex(bad2, "c0d19413e9d4289766d17c0b05befc4cf579bb04ed7299eda951291d7909d9c8")
+
+    // Vector 2: all-zero seed and all-zero ciphertext.
+    let seed2: [u8; 64] = [0; 64]
+    let (ek2, dk2) = mlkem768_keygen_from_seed(seed2)
+    assert mlkt_sha256_is(ek2.to_bytes(), "f95c185fe5b2335d2fc938dd889c6425944acd74376b6952bf1130f720f6ba99")
+    assert mlkt_sha256_is(dk2.to_bytes(), "a5e078867af0c0a9702149b3af1adf208dccf878bc9f9e32d4fb028473addd09")
+    let zero_ct: [u8; 1088] = [0; 1088]
+    let ss2: [u8; 32] = mlkem768_decaps(dk2, zero_ct) ?? [0; 32]
+    assert mlkt_is_hex(ss2, "0419c6fa226891f68d792ae5e5a2929f2876ecf86dc7bb27ee0b3563320adb8f")
+
+    // Vector 3: all-0xff seed.
+    let seed3: [u8; 64] = [0xff; 64]
+    let (ek3, _dk3) = mlkem768_keygen_from_seed(seed3)
+    assert mlkt_sha256_is(ek3.to_bytes(), "b212c1e61145cc7f4fb3ff1e6adf823f66a69e0fca3cd7d571ab259a96348509")
+}
+
+test "ML-KEM-768 key decoding enforces FIPS 203 length, modulus, and hash checks" {
+    let seed: [u8; 64] = [0x11; 64]
+    let (ek, dk) = mlkem768_keygen_from_seed(seed)
+    let ek_bytes: [u8; 1184] = ek.to_bytes()
+    let dk_bytes: [u8; 2400] = dk.to_bytes()
+
+    // Valid round-trip.
+    let ek_res: Result<Mlkem768EncapsKey, Mlkem768Error> = try Mlkem768EncapsKey.from_bytes(ek_bytes)
+    assert match ek_res { .Ok(parsed) => parsed == ek, .Err(_) => false }
+
+    let dk_res: Result<Mlkem768DecapsKey, Mlkem768Error> = try Mlkem768DecapsKey.from_bytes(dk_bytes)
+    assert match dk_res {
+        .Ok(parsed) => parsed.encaps_key() == ek && ct_eq_fixed(parsed.to_bytes(), dk_bytes),
+        .Err(_) => false,
+    }
+
+    // Wrong lengths.
+    assert mlkt_is_err<Mlkem768EncapsKey>(try Mlkem768EncapsKey.from_bytes(ek_bytes[0..1183]), .InvalidKeyLength)
+    let ek_long_buf: [u8; 1185] = [0; 1185]
+    let _ = std.slice.copy_bytes(mut ek_long_buf[0..1184], ek_bytes)
+    assert mlkt_is_err<Mlkem768EncapsKey>(try Mlkem768EncapsKey.from_bytes(ek_long_buf), .InvalidKeyLength)
+
+    assert mlkt_is_err<Mlkem768DecapsKey>(try Mlkem768DecapsKey.from_bytes(dk_bytes[0..2399]), .InvalidKeyLength)
+    let dk_long_buf: [u8; 2401] = [0; 2401]
+    let _ = std.slice.copy_bytes(mut dk_long_buf[0..2400], dk_bytes)
+    assert mlkt_is_err<Mlkem768DecapsKey>(try Mlkem768DecapsKey.from_bytes(dk_long_buf), .InvalidKeyLength)
+
+    // Maximum canonical coefficient 3328 (0x0d00) is accepted in both slots.
+    let edge_ok_buf: [u8; 1184] = ek_bytes
+    edge_ok_buf[0] = 0x00
+    edge_ok_buf[1] = 0x0d
+    edge_ok_buf[2] = 0xd0
+    let edge_res: Result<Mlkem768EncapsKey, Mlkem768Error> = try Mlkem768EncapsKey.from_bytes(edge_ok_buf)
+    assert edge_res is .Ok(_)
+
+    // Non-canonical 3329 (0x0d01) in even and odd slots at start, middle, and last polynomial.
+    let offsets: [u64; 3] = [0, 576, 1149]
+    for off in offsets {
+        let bad_even: [u8; 1184] = ek_bytes
+        bad_even[off] = 0x01
+        bad_even[off + 1] = (bad_even[off + 1] & 0xf0) | 0x0d
+        assert mlkt_is_err<Mlkem768EncapsKey>(try Mlkem768EncapsKey.from_bytes(bad_even), .InvalidEncapsKey)
+
+        let bad_odd: [u8; 1184] = ek_bytes
+        bad_odd[off + 1] = (bad_odd[off + 1] & 0x0f) | 0x10
+        bad_odd[off + 2] = 0xd0
+        assert mlkt_is_err<Mlkem768EncapsKey>(try Mlkem768EncapsKey.from_bytes(bad_odd), .InvalidEncapsKey)
+    }
+
+    // Decapsulation key hash check (FIPS 203 §7.3).
+    let dk_bad_h: [u8; 2400] = dk_bytes
+    dk_bad_h[2336] = dk_bad_h[2336] ^ 0x01
+    assert mlkt_is_err<Mlkem768DecapsKey>(try Mlkem768DecapsKey.from_bytes(dk_bad_h), .InvalidDecapsKey)
+
+    // Non-canonical embedded ek with updated H(ek) still rejected.
+    let dk_bad_ek: [u8; 2400] = dk_bytes
+    dk_bad_ek[1152] = 0x01
+    dk_bad_ek[1153] = (dk_bad_ek[1153] & 0xf0) | 0x0d
+    let h_bad_ek: [u8; 32] = sha3_256(dk_bad_ek[1152..2336])
+    let _ = std.slice.copy_bytes(mut dk_bad_ek[2336..2368], h_bad_ek)
+    assert mlkt_is_err<Mlkem768DecapsKey>(try Mlkem768DecapsKey.from_bytes(dk_bad_ek), .InvalidEncapsKey)
+
+    // Non-canonical secret coefficient in dk_PKE rejected.
+    let dk_bad_s: [u8; 2400] = dk_bytes
+    dk_bad_s[0] = 0x01
+    dk_bad_s[1] = (dk_bad_s[1] & 0xf0) | 0x0d
+    assert mlkt_is_err<Mlkem768DecapsKey>(try Mlkem768DecapsKey.from_bytes(dk_bad_s), .InvalidDecapsKey)
+}
+
+test "ML-KEM-768 ciphertext length errors, wiped keys, redaction, Secret, and OS entropy" {
+    let seed: [u8; 64] = [0x22; 64]
+    let (ek, dk) = mlkem768_keygen_from_seed(seed)
+    assert !dk.is_wiped()
+    assert mlkt_show_dk(dk) == "<REDACTED>"
+
+    let (ct, ss) = mlkem768_encaps_deterministic(ek, [0x33; 32])
+    let zeros: [u8; 32] = [0; 32]
+
+    // Wrong ciphertext lengths (short and long) fail and wipe ss_out.
+    let ss_short: [u8; 32] = [0xaa; 32]
+    assert mlkt_is_err<()>(try mlkem768_decaps_into(dk, ct[0..1087], mut ss_short), .InvalidCiphertextLength)
+    assert ct_eq_fixed(ss_short, zeros)
+
+    let ct_long: [u8; 1089] = [0; 1089]
+    let _ = std.slice.copy_bytes(mut ct_long[0..1088], ct)
+    let ss_long: [u8; 32] = [0xdd; 32]
+    assert mlkt_is_err<()>(try mlkem768_decaps_into(dk, ct_long, mut ss_long), .InvalidCiphertextLength)
+    assert ct_eq_fixed(ss_long, zeros)
+
+    // Transfer into Secret<Mlkem768DecapsKey> wipes source and allows decaps via with_secret.
+    let sec = Secret.from_mut<Mlkem768DecapsKey>(mut dk)
+    assert dk.is_wiped()
+    let ss_via_sec: [u8; 32] = Secret.with_secret<Mlkem768DecapsKey, [u8; 32]>(
+        sec,
+        |v: view Mlkem768DecapsKey| -> [u8; 32] { mlkem768_decaps(v, ct) ?? [0; 32] },
+    )
+    assert ct_eq_fixed(ss_via_sec, ss)
+    Secret.wipe<Mlkem768DecapsKey>(move sec)
+
+    // Wiped key fails decaps and wipes ss_out.
+    let ss_wiped: [u8; 32] = [0xbb; 32]
+    assert mlkt_is_err<()>(try mlkem768_decaps_into(dk, ct, mut ss_wiped), .WipedKey)
+    assert ct_eq_fixed(ss_wiped, zeros)
+
+    let blank: Mlkem768DecapsKey = Wipe.wipe_blank()
+    assert blank.is_wiped()
+    assert mlkt_is_err<[u8; 32]>(try mlkem768_decaps(blank, ct), .WipedKey)
+
+    // OS entropy wrappers round-trip.
+    provide { std.sys.Random.Live } {
+        let live_res: Result<bool, std.os.Errno> = try {
+            let (rk, rd) = mlkem768_keygen()?
+            let (rct, rss) = mlkem768_encaps(rk)?
+            let rdec: [u8; 32] = mlkem768_decaps(rd, rct) ?? [0; 32]
+            ct_eq_fixed(rss, rdec)
+        }
+        assert match live_res { .Ok(v) => v, .Err(_) => false }
+    }
+
+    // Short random output fails encaps_into and wipes ss_out.
+    provide { MlktShortRandom } {
+        let ct_out: [u8; 1088] = [0; 1088]
+        let ss_out: [u8; 32] = [0xcc; 32]
+        let rand_fail: bool = try {
+            mlkem768_encaps_into(ek, mut ct_out, mut ss_out)?
+            false
+        } catch { std.os.Errno { code } => code == std.os.EIO }
+        assert rand_fail && ct_eq_fixed(ss_out, zeros)
+    }
+}
