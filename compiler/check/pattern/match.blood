@@ -28,29 +28,216 @@ priv fn join_live_ty(mut s: State, join: blood.TyId) -> Option<blood.TyId> fails
     if ty_open(mut s, t) || ty_is_never(s.b.g.types, t) { .None } else { .Some(t) }
 }
 
-priv fn match_body(env: Env, mut s: State, req: Request, subject: PatSubject, bindings: Vec<PatBind>, mode: Mode, discard_match: bool, mut discard_all: bool, mut join: blood.TyId) -> VArmEnd fails { blood.Rejected, blood.Unsupported } {
+/// How a checked `match` arm joins into the match's running `join` type.
+@derive(Copy)
+priv enum MatchJoin {
+    /// `Mode.Synth` value-used match: join each arm eagerly.
+    Eager
+    /// `Mode.Synth` discarded match: widen the match to `()` once two live arms differ.
+    Discard
+    /// `Mode.Check` match: refine each arm against the closed expected type, deferring only
+    /// non-constant arms that need a CFG range proof after the decision tree and guards are wired.
+    Check
+    /// `Mode.Check` match where at least one earlier arm was joined while the expected type was
+    /// still open; once a later arm closes it, earlier arms are re-refined and `join` is rebuilt.
+    CheckHadOpen
+}
+
+/// Join status of one `Mode.Check` arm after its body finishes checking.
+@derive(Copy)
+priv enum ArmJoinState { Joined, JoinedOpen, NeedsJoin, DeferredRange }
+
+/// Outcome of attempting eager refinement/alignment on one closed `Mode.Check` branch.
+@derive(Copy)
+pub enum ArmCheckOutcome { Ready, DeferredRange }
+
+priv struct MatchArmEnd {
+    priv end: VArmEnd
+    priv state: ArmJoinState
+}
+
+priv fn match_dispatch_detached(s: State, mut cache: Option<bool>, dispatch: Option<blood.cfg.BlockId>) -> bool {
+    if cache is .Some(value) { return value }
+    let detached = match dispatch {
+        .Some(bb) => !s.b.reach_from(s.b.g.entry).contains(bb)
+        .None => false
+    }
+    cache = .Some(detached)
+    detached
+}
+
+/// Refine or align closed checked arm `n` against closed `expected` before `pat_tree_rows` runs.
+/// Non-constant arms eligible for a CFG span proof return `.DeferredRange` so the proof sees
+/// enclosing `if` bounds and `match` guards once the decision tree is wired.
+pub fn match_try_refine_eager(
+    env: Env,
+    mut s: State,
+    mut n: u32,
+    mut at_block: Option<blood.cfg.BlockId>,
+    expected: blood.TyId,
+    origin: std.meta.Expr,
+) -> ArmCheckOutcome fails { blood.Rejected, blood.Unsupported } {
+    if flow_dead(s, n) || node_open(mut s, n)? { return .Ready }
+    let at = site(origin)
+    let actual = known_ty(mut s, n, at)?
+    if same(env, s.b.g.types, actual, expected, at)? { return .Ready }
+    if at_block is .None || v_is_dead(s, n) {
+        if refine_dead_target(env, mut s, actual, expected, at)? is .Some(target) {
+            n = v_dead(mut s, target, origin)
+        }
+        return .Ready
+    }
+    let is_const = s.vals[n.to_u64()].info is .Lit { .. } | .Const
+    if !is_const && refine_range_eligible(env, mut s, actual, expected, at)? {
+        return .DeferredRange
+    }
+    let saved = s.b.at
+    s.b.at = at_block
+    n = refine_read(env, mut s, n, expected, .View, origin)?
+    at_block = s.b.at
+    s.b.at = saved
+    .Ready
+}
+
+/// Run the deferred span refinement for a single arm after `pat_tree_rows` and
+/// `pat_close_guards`. When this `match` itself sits inside a detached enclosing `match`,
+/// `destructure`, or `catch` block, defer an unproved span check to `elab_finalize` via a gap so
+/// outer guard edges are wired before `range_prove` runs.
+pub fn match_refine_deferred(
+    env: Env,
+    mut s: State,
+    value: u32,
+    mut at_block: Option<blood.cfg.BlockId>,
+    expected: blood.TyId,
+    dispatch: Option<blood.cfg.BlockId>,
+    mut detached: Option<bool>,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let saved = s.b.at
+    s.b.at = at_block
+    let out = if range_prove(env, mut s, value, expected, origin)? is .Some(proved) {
+        proved
+    } else if v_is_dead(s, value) {
+        let at = site(origin)
+        let actual = known_ty(mut s, value, at)?
+        match refine_dead_target(env, mut s, actual, expected, at)? {
+            .Some(target) => v_dead(mut s, target, origin)
+            .None => value
+        }
+    } else if !s.b.is_dead() && !s.in_guard && !s.in_defer && s.b.template is .None
+        && match_dispatch_detached(s, mut detached, dispatch)
+    {
+        elab_defer_refine(mut s, value, expected, origin)?
+    } else {
+        refine_read(env, mut s, value, expected, .View, origin)?
+    }
+    at_block = s.b.at
+    s.b.at = saved
+    out
+}
+
+/// Re-refine arms joined while `mode`'s expected type was still open once a later arm closes it,
+/// and rebuild `join` from `Never` so subsequent arms join against the refined types.
+priv fn match_refresh_open_arms(
+    env: Env,
+    mut s: State,
+    mut drafts: Vec<ArmDraft>,
+    mut states: Vec<ArmJoinState>,
+    arms: Vec<std.meta.MatchArm>,
+    expected: blood.TyId,
+    mode: Mode,
+    mut has_deferred: bool,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    let join = ty(mut s, .Never, at)?
+    for i in 0..drafts.len() {
+        let .Some(end) = std.mem.take(mut drafts[i].end) else { continue }
+        match states[i] {
+            .DeferredRange => ()
+            .Joined => elab_join_arm(env, mut s, mut join, end.n, mode, site(arms[i].body))?
+            .NeedsJoin => {
+                elab_join_arm(env, mut s, mut join, end.n, mode, site(arms[i].body))?
+                states[i] = .Joined
+            }
+            .JoinedOpen => {
+                match match_try_refine_eager(env, mut s, mut end.n, mut end.at, expected, arms[i].body)? {
+                    .DeferredRange => {
+                        states[i] = .DeferredRange
+                        has_deferred = true
+                    }
+                    .Ready => {
+                        elab_join_arm(env, mut s, mut join, end.n, mode, site(arms[i].body))?
+                        states[i] = .Joined
+                    }
+                }
+            }
+        }
+        drafts[i].end = .Some(end)
+    }
+    join
+}
+
+priv fn match_body(
+    env: Env,
+    mut s: State,
+    req: Request,
+    subject: PatSubject,
+    bindings: Vec<PatBind>,
+    mode: Mode,
+    join_mode: MatchJoin,
+    mut discard_all: bool,
+    mut join: blood.TyId,
+) -> MatchArmEnd fails { blood.Rejected, blood.Unsupported } {
     let locals = pat_locals(subject.holders[0].local, bindings)
     for i in 1..subject.holders.len() { locals.push(blood.Ordinal.of(subject.holders[i].local.to_u64())) }
     let n = pat_arm_expr(env, mut s, req, locals)?
-    if discard_match && !flow_dead(s, n) {
-        if ty_open(mut s, join) {
-            if elab_try_zonk(mut s, join)? is .Some(closed) { join = closed }
+    let at_block = s.b.at
+    s.b.at = .None
+    let state: ArmJoinState = match join_mode {
+        .Eager => {
+            elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+            .Joined
         }
-        if !discard_all {
-            let join_live = ty_open(mut s, join) || !ty_is_never(s.b.g.types, join)
-            let arm_ty = node_ty(mut s, n)?
-            if join_live && elab_discard_differs(env, mut s, join, arm_ty, site(req.expr))? {
-                discard_all = true
+        .Discard => {
+            if !flow_dead(s, n) {
+                if ty_open(mut s, join) {
+                    if elab_try_zonk(mut s, join)? is .Some(closed) { join = closed }
+                }
+                if !discard_all {
+                    let join_live = ty_open(mut s, join) || !ty_is_never(s.b.g.types, join)
+                    let arm_ty = node_ty(mut s, n)?
+                    if join_live && elab_discard_differs(env, mut s, join, arm_ty, site(req.expr))? {
+                        discard_all = true
+                    } else {
+                        elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+                    }
+                }
             } else {
                 elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
             }
+            .Joined
         }
-    } else {
-        elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+        .Check | .CheckHadOpen => match Mode.closed(mut s, mode)? {
+            .Some(expected) => {
+                match match_try_refine_eager(env, mut s, mut n, mut at_block, expected, req.expr)? {
+                    .DeferredRange => .DeferredRange
+                    .Ready => {
+                        if join_mode is .CheckHadOpen {
+                            .NeedsJoin
+                        } else {
+                            elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+                            .Joined
+                        }
+                    }
+                }
+            }
+            .None => {
+                elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+                .JoinedOpen
+            }
+        }
     }
-    let end = v_arm_end(mut s, n)
-    end.locals = locals
-    end
+    MatchArmEnd { end: VArmEnd { at: at_block, n, locals }, state }
 }
 
 pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -86,7 +273,15 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let sites: Vec<blood.Site> = Vec.with_capacity(arms.len())
             let rows: Vec<DecisionRow> = Vec.with_capacity(arms.len())
             let join = ty(mut s, blood.TyNode.Never, at)?
-            let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
+            let join_mode: MatchJoin = if r.ctx.elab is Mode.Check { .. } {
+                .Check
+            } else if r.ctx.value is .Discard {
+                .Discard
+            } else {
+                .Eager
+            }
+            let states: Vec<ArmJoinState> = if join_mode is .Check { Vec.with_capacity(arms.len()) } else { [] }
+            let has_deferred = false
             let discard_all = false
             let some_typed = for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
@@ -103,18 +298,30 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 let defers_from = s.b.defers.len()
                 let live_ty = join_live_ty(mut s, join)?
                 let bare = r.ctx.elab is Mode.Synth && sibling_typed(env, arm.body)
-                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && some_typed {
-                    (Option<VArmEnd>.None, scope)
+                let (end, arm_state, saved_scope): (Option<VArmEnd>, ArmJoinState, Vec<Binding>) = if bare && live_ty is .None && some_typed {
+                    (.None, .Joined, scope)
                 } else {
                     let arm_mode: Mode = if bare && live_ty is .Some(lt) {
                         Mode.Check { expected: lt, origin: ExpectOrigin.Branch { site: site(arm.body) } }
                     } else { r.ctx.elab }
-                    s.b.at = Option.Some(block)
+                    s.b.at = .Some(block)
                     let req = child_scoped(r, arm.body, move scope, arm_mode)
-                    if !(r.ctx.value is ValueUse.Read) && arm_mode is Mode.Synth { req.ctx.value = r.ctx.value }
-                    (Option.Some(match_body(env, mut s, req, subject, p.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?), [])
+                    if !(r.ctx.value is .Read) && arm_mode is .Synth { req.ctx.value = r.ctx.value }
+                    let res = match_body(env, mut s, req, subject, p.bindings, r.ctx.elab, join_mode, mut discard_all, mut join)?
+                    (.Some(res.end), res.state, [])
                 }
                 drafts.push(ArmDraft { plan, pattern: p, scope: saved_scope, guard, block, end, defer_start: defers_from, defer_end: s.b.defers.len(), binds })
+                if join_mode is .Check | .CheckHadOpen {
+                    states.push(arm_state)
+                    if arm_state is .DeferredRange { has_deferred = true }
+                    if arm_state is .JoinedOpen { join_mode = .CheckHadOpen }
+                    if join_mode is .CheckHadOpen {
+                        if Mode.closed(mut s, r.ctx.elab)? is .Some(expected) {
+                            join = match_refresh_open_arms(env, mut s, mut drafts, mut states, arms, expected, r.ctx.elab, mut has_deferred, at)?
+                            join_mode = .Check
+                        }
+                    }
+                }
             }
             let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
             for i in 0..arms.len() {
@@ -128,7 +335,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                         let deferred_mode = Mode.from_hint(hint, ExpectOrigin.Slot { site: site(arms[i].body) })
                         let req = child_scoped(r, arms[i].body, std.mem.take(mut drafts[i].scope), deferred_mode)
                         if !(r.ctx.value is ValueUse.Read) && deferred_mode is Mode.Synth { req.ctx.value = r.ctx.value }
-                        match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?
+                        match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, join_mode, mut discard_all, mut join)?.end
                     }
                 }
                 if was_deferred {
@@ -158,6 +365,29 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             s.b.at = Option.None
             pat_close_guards(env, mut s, guards_from, r.expr)?
             s.pat_guards.truncate(guards_from)
+            if has_deferred {
+                let detached: Option<bool> = .None
+                for i in 0..ends.len() {
+                    if !(states[i] is .DeferredRange) { continue }
+                    if ends[i].at is .Some(_) && !flow_dead(s, ends[i].n) && !node_open(mut s, ends[i].n)? {
+                        if Mode.closed(mut s, r.ctx.elab)? is .Some(expected) {
+                            let at_block = ends[i].at
+                            ends[i].n = match_refine_deferred(
+                                env,
+                                mut s,
+                                ends[i].n,
+                                mut at_block,
+                                expected,
+                                dispatch,
+                                mut detached,
+                                arms[i].body,
+                            )?
+                            ends[i].at = at_block
+                        }
+                    }
+                    elab_join_arm(env, mut s, mut join, ends[i].n, r.ctx.elab, site(arms[i].body))?
+                }
+            }
             if discard_all {
                 for i in 0..ends.len() {
                     if ends[i].at is Option.Some && !flow_dead(s, ends[i].n) {

@@ -256,19 +256,53 @@ pub fn refine_constant(env: Env, mut s: State, value: u32, expected: blood.TyId,
     Option.Some(refine_dispatch(env, mut s, callee, move path, want, value, origin, RefineMode.Trap)?)
 }
 
+/// Whether `range_prove` can attempt a CFG span proof from closed `actual` to closed `expected`.
+pub fn refine_range_eligible(
+    env: Env,
+    mut s: State,
+    actual: blood.TyId,
+    expected: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let .Some(want) = refine_base(env, mut s, expected, at)? else { return false }
+    if !(s.b.g.types.nodes[blood.Ordinal.index(want)] is .Int { signed: false, .. }) { return false }
+    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)].clone() else { return false }
+    if args.len() != 0 { return false }
+    let has_law = if slot.slots.len() == 0 {
+        law_of(env.own) is .Some(_)
+    } else {
+        law_of(env.sigs.sig_view(row_of(env, slot, at)?)) is .Some(_)
+    }
+    has_law && same(env, s.b.g.types, refine_base(env, mut s, actual, at)? ?? actual, want, at)?
+}
+
+/// Target type for a dead non-`Never` value (whose control flow diverged before producing it,
+/// such as `foo(return 0)`) when crossing a refinement or `str -> [u8]` read boundary to
+/// `expected`, without running a range proof or emitting a runtime check.
+pub fn refine_dead_target(
+    env: Env,
+    mut s: State,
+    actual: blood.TyId,
+    expected: blood.TyId,
+    at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if same(env, s.b.g.types, actual, expected, at)? { return .None }
+    if lend_side(s.b.g.types, actual) is .Text && lend_side(s.b.g.types, expected) is .Bytes { slice } {
+        return .Some(slice)
+    }
+    if refine_base(env, mut s, expected, at)? is .Some(want) && same(env, s.b.g.types, actual, want, at)? {
+        return .Some(expected)
+    }
+    refine_below(env, mut s, actual, expected, at)?
+}
+
 /// `value`, a value of refined type `expected` whose base it already is, when the graph written
 /// so far proves its range inside the type's law: the same bits under the refined type. A range
 /// wholly outside the law is refused here.
 pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
-    let .Some(want) = refine_base(env, mut s, expected, at)? else { return .None }
-    if !(s.b.g.types.nodes[blood.Ordinal.index(want)] is blood.TyNode.Int { signed: false, .. }) { return .None }
-    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)].clone() else { return .None }
-    if args.len() != 0 { return .None }
-    let has_law = if slot.slots.len() == 0 { law_of(env.own) is Option.Some } else { law_of(env.sigs.sig_view(row_of(env, slot, at)?)) is Option.Some }
-    if !has_law { return .None }
     let actual = known_ty(mut s, value, at)?
-    if !same(env, s.b.g.types, refine_base(env, mut s, actual, at)? ?? actual, want, at)? { return .None }
+    if !refine_range_eligible(env, mut s, actual, expected, at)? { return .None }
     let .Some(temp) = v_value(env, mut s, value)? else { return .None }
     if state_refine_range(mut s, env, temp, expected, at)? { .Some(v_temp(mut s, temp, expected, origin)) } else { .None }
 }
