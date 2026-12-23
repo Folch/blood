@@ -349,6 +349,19 @@ priv fn State.drop_blocked_stream(mut s: State, raw: u64) {
     }
 }
 
+/// Finalizes an already-removed or absent aborted stream once critical TX budget passes.
+/// Inserts an aborted tombstone while `!rx_fin`, queues `ResetStream` and `StopSending`, and
+/// returns `true` when the stream abort was recorded (not suppressed by overflow/closure).
+priv fn State.finish_abort_stream(mut s: State, sid: quic.StreamId, rx_fin: bool, code: u64) -> bool {
+    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return false }
+    if !rx_fin {
+        s.streams.insert(sid.raw(), ReqStream { aborted: true })
+    }
+    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
+    s.actions.push(.StopSending { stream_id: sid, error_code: code })
+    true
+}
+
 priv fn State.abort_active_stream(
     mut s: State,
     sid: quic.StreamId,
@@ -383,15 +396,7 @@ priv fn State.abort_active_stream(
     if fin {
         st.rx_fin = true
     }
-    if !st.rx_fin {
-        s.streams.insert(raw, ReqStream { aborted: true })
-    } else {
-        let _ = s.streams.remove(raw)
-    }
-    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return }
-    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
-    s.actions.push(.StopSending { stream_id: sid, error_code: code })
-    if emit_event {
+    if s.finish_abort_stream(sid, st.rx_fin, code) && emit_event {
         s.events.push(.StreamReset { stream_id: sid, error_code: code })
     }
 }
@@ -403,14 +408,7 @@ priv fn State.abort_untracked_stream(mut s: State, sid: quic.StreamId, fin: bool
     if s.closed_err is .None && sid.is_bidirectional() && s.config.settings.qpack_max_table_capacity > 0u64 {
         s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
     }
-    if !fin {
-        s.streams.insert(raw, ReqStream { aborted: true })
-    } else {
-        let _ = s.streams.remove(raw)
-    }
-    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return }
-    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
-    s.actions.push(.StopSending { stream_id: sid, error_code: code })
+    let _ = s.finish_abort_stream(sid, fin, code)
 }
 
 /// Aborts a single request stream with `RESET_STREAM` + `STOP_SENDING`.
@@ -1146,7 +1144,7 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
         return
     }
     if st.rx_fin {
-        if !st.tx_fin {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         return
@@ -1342,13 +1340,13 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
             return
         }
         s.events.push(.Finished { stream_id })
-        if !st.tx_fin {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         return
     }
 
-    if !st.aborted && !(st.rx_fin && st.tx_fin) {
+    if keep_req_stream(st) {
         s.streams.insert(raw, move st)
     }
 }
@@ -1510,7 +1508,7 @@ priv fn State.retry_blocked_streams(mut s: State) {
             continue
         }
         let process_trailing = !st.rx_fin && (trailing.len() > 0u64 || had_fin)
-        if !(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_) {
+        if keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
         if process_trailing {
@@ -1641,7 +1639,7 @@ priv fn state_on_stream_data_owned(
                             }
                         }
                         st.mode = if left == 0u64 { .NeedHeader } else { .InData { rem: left } }
-                        if !st.aborted && !(st.rx_fin && st.tx_fin) {
+                        if keep_req_stream(st) {
                             s.streams.insert(raw, move st)
                         }
                         s.events.push(.Data { stream_id, data: move chunk_buf, fin: is_final })
@@ -1650,7 +1648,7 @@ priv fn state_on_stream_data_owned(
                 }
             }
             let drop_chunk = st.aborted || st.rx_fin
-            if !st.aborted && !(st.rx_fin && st.tx_fin) {
+            if keep_req_stream(st) {
                 s.streams.insert(raw, move st)
             }
             if drop_chunk {
@@ -1671,13 +1669,34 @@ priv fn state_can_send_datagram(s: State, stream_id: quic.StreamId) -> bool {
     st.request_headers_seen && st.allows_datagram && !st.aborted && !st.tx_fin
 }
 
+/// Returns whether a non-aborted request stream must stay tracked in `State.streams`
+/// (either direction is still open, or a QPACK-blocked header block is awaiting decoding).
+priv fn keep_req_stream(st: ReqStream) -> bool {
+    !st.aborted && (!(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_))
+}
+
 priv fn state_note_stream_tx_fin(mut s: State, raw: u64) {
     if s.streams.remove(raw) is .Some(st) {
         st.tx_fin = true
-        if !st.rx_fin || st.blocked_headers is .Some(_) {
+        // Keep aborted tombstones until peer `rx_fin` so `STOP_SENDING` cannot erase them early.
+        if (st.aborted && !st.rx_fin) || keep_req_stream(st) {
             s.streams.insert(raw, move st)
         }
     }
+}
+
+/// Rolls back a newly opened client stream rejected by `GOAWAY` or failed before its ID was
+/// returned. Returns `true` when the caller should flush control streams before applying queued
+/// actions (neither already closed nor protocol-closed by `cancel_stream`).
+priv fn state_abort_unsent_stream(mut state: State, sid: quic.StreamId, is_closed: bool) -> bool {
+    if is_closed || state.is_protocol_closed() {
+        let raw = sid.raw()
+        let _ = state.pending_tx.remove(raw)
+        let _ = state.streams.remove(raw)
+        return false
+    }
+    state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+    !state.is_protocol_closed()
 }
 
 priv fn state_has_pending_tx(s: State, raw: u64) -> bool {

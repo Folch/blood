@@ -752,3 +752,129 @@ test "decode rejects stereo reconstruction outside sample range" {
     assert r is .Err(.Malformed)
     assert dst.len() == 0
 }
+
+priv fn write_rice_codes(mut w: Writer, codes: [u64], k: u64) -> u64 {
+    let mask = (1u64 << k) - 1
+    let bits = 0u64
+    for c in codes {
+        let q = c >> k
+        write_unary(mut w, q)
+        if k != 0 { write_bits(mut w, k, c & mask) }
+        bits += q + 1 + k
+    }
+    bits
+}
+
+test "read_partition_fast matches batch-window edges" {
+    let configs: [(u64, u64); 7] = [
+        (4, 0), (4, 8), (4, 10), (3, 11), (3, 15), (2, 16), (2, 24),
+    ]
+    for cfg in configs {
+        let (step, k) = cfg
+        let mask = (1u64 << k) - 1
+        let prefix = 1 + k
+        for skip in 0..8u64 {
+            let avail = 64 - skip
+            for extra in [0u64, 1u64] {
+                let codes: Vec<u64> = []
+                for j in 0..step {
+                    let q = if j + 1 == step { avail - step * prefix + extra } else { 0u64 }
+                    let tail = ((j + 1) * 0x1357_9bdfu64 + skip * 17) & mask
+                    codes.push((q << k) | tail)
+                }
+                for j in 0..step {
+                    codes.push(((j + 5) * 0x2468_ace1u64) & mask)
+                }
+                let w = Writer { bytes: [] }
+                if skip != 0 { write_bits(mut w, skip, 0x55u64 & ((1u64 << skip) - 1)) }
+                let total_bits = skip + write_rice_codes(mut w, codes.view_of(), k)
+                pad_byte(mut w)
+                // Add 8 trailing bytes so the following group stays within index <= safe.
+                for _ in 0..8u64 { w.bytes.push(0x3cu8) }
+                let out = Vec.filled(codes.len(), 0i64)
+                let b = Bits { pos: skip }
+                read_partition_fast(mut b, w.bytes.view_of(), k, mut out)?
+                assert b.pos == total_bits
+                for j in 0..codes.len() { assert out[j] == unfold(codes[j])? }
+            }
+        }
+    }
+}
+
+test "read_partition_fast handles tight 8-byte partition" {
+    let wt = Writer { bytes: [] }
+    let tight: [u64; 4] = [0x155u64, 0x2aau64, 0x333u64, (20u64 << 10) | 0x0f0u64]
+    let tight_bits = write_rice_codes(mut wt, tight, 10)
+    assert tight_bits == 64 && wt.used == 0 && wt.bytes.len() == 8
+    let out_t: [i64; 4] = [0; 4]
+    assert sf_fast_partition_result(wt.bytes.view_of(), 10, mut out_t) is .Ok(64)
+    for j in 0..4u64 { assert out_t[j] == unfold(tight[j])? }
+}
+
+test "read_partition_fast handles 63- and 64-bit shift boundaries" {
+    // k = 0: l0 = 63 (64 - l0 == 1) and l0 = 64 (l0 & 63 == 0);
+    // k = 24: q0 = 39 gives l0 = 64 (l0 & 63 == 0).
+    let shift_cases: [(u64, u64); 3] = [(0, 62), (0, 63), (24, (39u64 << 24) | 0xabc_defu64)]
+    for sc in shift_cases {
+        let (k, first) = sc
+        let mask = (1u64 << k) - 1
+        let codes: [u64; 5] = [
+            first,
+            0x111_111u64 & mask,
+            0x222_222u64 & mask,
+            0x333_333u64 & mask,
+            0x444_444u64 & mask,
+        ]
+        let w = Writer { bytes: [] }
+        let total_bits = write_rice_codes(mut w, codes, k)
+        pad_byte(mut w)
+        for _ in 0..8u64 { w.bytes.push(0xa5u8) }
+        let out: [i64; 5] = [0; 5]
+        let res = sf_fast_partition_result(w.bytes.view_of(), k, mut out)
+        assert res is .Ok(got) && got == total_bits
+        for j in 0..5u64 { assert out[j] == unfold(codes[j])? }
+    }
+}
+
+test "read_partition_fast restarts batching after overshift spike" {
+    // q = 70 makes w0 == 0 (l0 >= 65), forcing read_rice_slow before resuming.
+    for k in [0u64, 10u64, 15u64, 24u64] {
+        let mask = (1u64 << k) - 1
+        let codes: Vec<u64> = []
+        codes.push((70u64 << k) | (0x5a_5a5au64 & mask))
+        for j in 0..8u64 { codes.push(((j & 1) << k) | ((j * 97 + 13) & mask)) }
+        let ws = Writer { bytes: [] }
+        let total_bits = write_rice_codes(mut ws, codes.view_of(), k)
+        pad_byte(mut ws)
+        let unpadded_len = ws.bytes.len()
+        // Pad the valid decode buffer so index <= safe still holds after the spike (including k = 0).
+        for _ in 0..8u64 { ws.bytes.push(0xa5u8) }
+        assert ((70 + 1 + k) >> 3) <= ws.bytes.len() - 8
+        let out_s = Vec.filled(codes.len(), 0i64)
+        let ok = sf_fast_partition_result(ws.bytes.view_of(), k, mut out_s)
+        assert ok is .Ok(got) && got == total_bits
+        for j in 0..codes.len() { assert out_s[j] == unfold(codes[j])? }
+
+        let out_bad = Vec.filled(codes.len(), 0i64)
+        let trunc = ws.bytes.view_of()[..unpadded_len - 1]
+        assert trunc.len() >= 8
+        assert sf_fast_partition_result(trunc, k, mut out_bad) is .Err(.Truncated)
+    }
+}
+
+test "read_partition_fast falls back to scalar at tail guard" {
+    let tail_buf: [u8; 8] = [0x80, 0xc0, 0, 0, 0, 0, 0, 0]
+    let out_eof: [i64; 2] = [0; 2]
+    let be = Bits { pos: 8 }
+    read_partition_fast(mut be, tail_buf, 0, mut out_eof)?
+    assert be.pos == 10 && out_eof[0] == 0 && out_eof[1] == 0
+
+    let empty: Vec<i64> = []
+    let b0 = Bits { pos: 3 }
+    read_partition_fast(mut b0, tail_buf, 0, mut empty)?
+    assert b0.pos == 3
+
+    let one: [i64; 1] = [0]
+    assert sf_fast_partition_result(tail_buf, 0, mut one) is .Ok(1)
+    assert one[0] == 0
+}

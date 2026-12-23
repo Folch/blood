@@ -1086,8 +1086,7 @@ priv fn rn_emit_ascii_run<Msg>(
             let draw_cols: u64 = if span_cols > max_len { max_len } else { span_cols }
             rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, draw_cols.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, run.text, font, fg)
         } else {
-            let clipped: str = run.text[0u64..limit].clone()
-            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, limit.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, clipped, font, fg)
+            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, limit.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, run.text[0u64..limit], font, fg)
         }
         return
     }
@@ -1104,14 +1103,13 @@ priv fn rn_emit_ascii_run<Msg>(
             seg_end += 1u64
         }
         let seg_len: u64 = seg_end - seg_start
-        let seg_txt: str = run.text[seg_start..seg_end].clone()
         rn_emit_text_at(
             mut v,
             (run.start_col + seg_start).to_f32() * step_cw,
             seg_len.to_f32() * step_cw + step_cw * 2.0,
             text_h,
             slide_y,
-            seg_txt,
+            run.text[seg_start..seg_end],
             font,
             seg_ink,
         )

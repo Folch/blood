@@ -343,7 +343,7 @@ test "emit_format_pgo_report summarizes stale and unprofiled clang notes once pe
     assert msg_stale.contains("across 1/1 unit(s)")
     assert msg_stale.contains("coverage: provenance unknown")
     assert msg_stale.contains("top stale: foo (up to 42)")
-    assert msg_stale.contains("llvm-profdata") && msg_stale.contains("--pgo=use")
+    assert msg_stale.contains("matching llvm-profdata") && msg_stale.contains("`xcrun llvm-profdata`") && msg_stale.contains("--pgo=use")
     // Mixed IR PGO mismatch + IR PGO missing function + frontend `-Wprofile-instr-*` diagnostics.
     let ir2 = "warning: /tmp/v2.ll: no profile data available for function bar Hash = 456 up to 0 count discarded [-Wbackend-plugin]\n"
     let fe = "b.ll:1: warning: no profile data available [-Wprofile-instr-unprofiled]\n"
@@ -496,6 +496,83 @@ test "cc_pgo_snapshot repairs a corrupted same-length snapshot on a fresh read" 
         let held = blood.drive_core.disk_read(mut disk, snap)?
         assert blood.digest("b2.pgo.profdata.v1", held.view_of()).eq(blood.digest("b2.pgo.profdata.v1", good.view_of()))
         for e: std.sys.DirEntry in std.os.list_dir("$store/pgo")? { assert !e.name.starts_with(".tmp") }
+    }
+}
+
+test "compile_objects decorates --pgo=use profile format mismatches for Apple clang and explicit BLOOD_CC" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let prev_cc = blood.drive_core.env_text("BLOOD_CC")
+        defer { blood.drive_core.host_setenv("BLOOD_CC", prev_cc) }
+        let dir = blood.drive_core.scratch_work_dir("emit-cc-pgo-profdata-hint")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let store = "$dir/store"
+        let hb_prof = "$dir/hb.profdata"
+        std.os.mkdir_all(store)?
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_replace_fast(mut disk, hb_prof, [0xffu8, 0x6cu8, 0x70u8, 0x72u8, 0x6fu8, 0x66u8, 0x69u8, 0x81u8])?
+        let snap_mode = cc_pgo_snapshot(store, blood.drive_core.PgoMode.Use { profdata: hb_prof })?
+
+        // 1. Apple Clang rejecting a Homebrew LLVM `.profdata` surfaces `xcrun llvm-profdata merge` and `BLOOD_CC`.
+        let apple_dir = "$dir/apple-bin"
+        std.os.mkdir_all(apple_dir)?
+        let apple_cc = "$apple_dir/clang"
+        cc_test_write_script(
+            apple_cc,
+            "#!/bin/sh\ncase \"$$1\" in\n  --version) printf 'Apple clang version 21.0.0 (clang-2100.4.1.1)\\nTarget: arm64-apple-darwin25.6.0\\nThread model: posix\\n'; exit 0 ;;\n  -dumpmachine) echo 'arm64-apple-darwin25.6.0'; exit 0 ;;\nesac\nprof=''\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    -fprofile-use=*) prof=\"$${a#-fprofile-use=}\" ;;\n  esac\ndone\necho \"clang: error: Error in reading profile $$prof: unsupported instrumentation profile format version\" >&2\nexit 1\n",
+            true,
+        )?
+        blood.drive_core.host_setenv("BLOOD_CC", apple_cc)
+        let apple_flags = cc_target_flags_for_kind(
+            blood.drive_core.EmitPurpose.Release,
+            "arm64-apple-darwin",
+            "",
+            blood.drive_core.LtoMode.Full,
+            snap_mode,
+            blood.drive_core.LinkKind.Executable,
+        )
+        let apple_id = CcIdentity { version: "Apple clang version 21.0.0", target: "arm64-apple-darwin", flags: apple_flags, backend: CcBackend.Clang }
+        let (aplan, _) = emit_cc_test_plan("arm64-apple-darwin")
+        let acfg = emit_cc_test_cfg(apple_cc, apple_id)?
+        let apple_fault = try {
+            let _ = compile_objects(aplan, acfg, "$dir/objs-apple")?
+            EmitFault.DuplicateUnit { name: "unexpected-ok" }
+        } catch {
+            f => f
+        }
+        let apple_rendered = blood.diag.render_fault(emit_fault_to_fault(apple_fault, "repro.main"), .Compact)
+        assert apple_rendered.contains("cc exit 1:")
+        assert apple_rendered.contains("unsupported instrumentation profile format version")
+        assert apple_rendered.contains("hint: `--pgo=use` could not read the profile")
+        assert apple_rendered.contains("Apple Clang 21")
+        assert apple_rendered.contains("xcrun llvm-profdata merge -o")
+        assert apple_rendered.contains("BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang")
+
+        // 2. Explicit `BLOOD_CC` non-Apple Clang names its matching sibling `llvm-profdata` instead of `xcrun`.
+        let custom_dir = "$dir/llvm22/bin"
+        std.os.mkdir_all(custom_dir)?
+        let custom_cc = "$custom_dir/clang"
+        cc_test_write_script(
+            custom_cc,
+            "#!/bin/sh\ncase \"$$1\" in\n  --version) printf 'Homebrew clang version 22.1.8\\nTarget: arm64-apple-darwin25.6.0\\nThread model: posix\\n'; exit 0 ;;\n  -dumpmachine) echo 'arm64-apple-darwin25.6.0'; exit 0 ;;\nesac\necho 'clang: error: Error in reading profile /tmp/raw.profraw: invalid instrumentation profile data (bad magic)' >&2\nexit 1\n",
+            true,
+        )?
+        blood.drive_core.host_setenv("BLOOD_CC", custom_cc)
+        let custom_id = CcIdentity { version: "Homebrew clang version 22.1.8", target: "arm64-apple-darwin", flags: cc_pgo_flags(snap_mode), backend: CcBackend.Clang }
+        let (cplan, _) = emit_cc_test_plan("arm64-apple-darwin")
+        let ccfg = emit_cc_test_cfg(custom_cc, custom_id)?
+        let custom_err = try {
+            let _ = compile_objects(cplan, ccfg, "$dir/objs-custom")?
+            ""
+        } catch {
+            EmitFault.CcFailed { stderr, .. } => stderr
+            other => fail other
+        }
+        assert custom_err.contains("invalid instrumentation profile data (bad magic)")
+        assert custom_err.contains("Clang 22 (`$custom_cc`)")
+        assert custom_err.contains("`$custom_dir/llvm-profdata merge -o <out>.profdata <raw>.profraw`")
+        assert !custom_err.contains("xcrun llvm-profdata")
     }
 }
 
@@ -5724,11 +5801,11 @@ priv fn tool_test_push_note(mut out: binfmt.ByteSink, align: u64, ntype: u32, na
     out.push_u32_le(ntype)
     out.push_bytes(name)
     let name_end: u64 = 12u64 + name.len()
-    let desc_off: u64 = tool_align_up(name_end, align) ?? name_end
+    let desc_off: u64 = compiler.align_up(name_end, align) ?? name_end
     if desc_off > name_end { out.zeros(desc_off - name_end) }
     out.push_bytes(desc)
     let desc_end: u64 = desc_off + desc.len()
-    let next_off: u64 = tool_align_up(desc_end, align) ?? desc_end
+    let next_off: u64 = compiler.align_up(desc_end, align) ?? desc_end
     if next_off > desc_end { out.zeros(next_off - desc_end) }
 }
 
@@ -7481,4 +7558,79 @@ test "b2685: emit_cc_flags_for_cpu includes -Werror=frame-larger-than and stderr
     assert win.contains("-Werror=frame-larger-than")
     let wasm = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "wasm32-wasip1", "", blood.drive_core.LtoMode.Off)
     assert wasm.contains("-Werror=frame-larger-than")
+}
+
+/// Issue #1308: `emit_ir_with_size_attr` strips large-switch call-site `alwaysinline` on `-Os`/`-Oz`
+/// (preserving `define ... alwaysinline` and `@__blood_sso_pack`), and real `clang` inlines
+/// switch-arm helpers at `-O3` while keeping both plain and `inlinehint` helpers out of line at `-Os`/`-Oz`.
+test "issue 1308: emit_ir_with_size_attr strips switch-arm call alwaysinline and clang honors -O3 vs -Os/-Oz" {
+    let sample = "define internal fastcc i64 @user_always(i64 %x) alwaysinline #0 {\n  ret i64 %x\n}\n"
+    sample.push("define i64 @caller(ptr %p, i64 %k) #0 {\n")
+    sample.push("  %a = call fastcc i64 @small_fn(ptr %p, i64 %k) alwaysinline\n")
+    sample.push("  %b = call fastcc i64 @small_fn(ptr %p, i64 %k) alwaysinline, !dbg !7\n")
+    sample.push("  %s = call fastcc { ptr, i64, i64 } @__blood_sso_pack(ptr %p, i64 %k, i64 0) alwaysinline\n")
+    sample.push("  ret i64 %a\n}\nattributes #0 = { nounwind }\n")
+    assert emit_ir_with_size_attr(sample, 3i32) == sample
+    let patched_os = emit_ir_with_size_attr(sample, LIBLLVM_LEVEL_OS)
+    assert patched_os.contains("define internal fastcc i64 @user_always(i64 %x) alwaysinline #0")
+    assert patched_os.contains("call fastcc i64 @small_fn(ptr %p, i64 %k)\n")
+    assert patched_os.contains("call fastcc i64 @small_fn(ptr %p, i64 %k), !dbg !7\n")
+    assert patched_os.contains("@__blood_sso_pack(ptr %p, i64 %k, i64 0) alwaysinline\n")
+    assert patched_os.contains("attributes #0 = { optsize nounwind }")
+    assert emit_ir_with_size_attr(patched_os, LIBLLVM_LEVEL_OS) == patched_os
+
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-1308")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc_path = blood.drive_core.cc_program()
+        let rel_cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let ir = libllvm_issue_1308_ir(rel_cc.target)
+
+        // -O3: both read_small and read_hint inline across all 100 switch arms.
+        let o3_ll = "$dir/sw100_o3.ll"
+        let o3_s = "$dir/sw100_o3.s"
+        let o3_bytes = std.bytes.of_str(ir)
+        std.os.replace_file(o3_ll, o3_bytes.view_of(), std.os.Durability.RenameOnly)?
+        let cmd = std.sys.command(cc_path)
+        cmd.env = Option.Some(native_cc_env())
+        std.sys.arg(mut cmd, "-S")
+        for f in rel_cc.flags {
+            if f == "-flto=thin" || f == "-flto=full" { continue }
+            std.sys.arg(mut cmd, f)
+        }
+        std.sys.arg(mut cmd, "-o"); std.sys.arg(mut cmd, o3_s); std.sys.arg(mut cmd, "--"); std.sys.arg(mut cmd, o3_ll)
+        let r = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert blood.drive_core.exit_code(r.status) == 0u32
+        let o3_buf = std.bytes.Bytes.new()
+        std.os.read_file(o3_s, mut o3_buf)?
+        let asm_o3 = std.bytes.to_str(o3_buf.view_of())?
+        assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_small")
+        assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_hint")
+        assert libllvm_asm_defines_sym(asm_o3, "issue1308_never_fn")
+        assert libllvm_asm_defines_sym(asm_o3, "issue1308_cold_fn")
+
+        // -Os and -Oz: emit_ir_with_size_attr strips call-site alwaysinline and stamps optsize/minsize,
+        // keeping both plain read_small and inlinehint read_hint out of line.
+        for (tag, opt, lv) in [("os", blood.drive_core.OptLevel.Os, LIBLLVM_LEVEL_OS), ("oz", blood.drive_core.OptLevel.Oz, LIBLLVM_LEVEL_OZ)] {
+            let sz_ll = "$dir/sw100_$tag.ll"
+            let sz_s = "$dir/sw100_$tag.s"
+            let sz_bytes = std.bytes.of_str(emit_ir_with_size_attr(ir, lv))
+            std.os.replace_file(sz_ll, sz_bytes.view_of(), std.os.Durability.RenameOnly)?
+            let sz_cmd = std.sys.command(cc_path)
+            sz_cmd.env = Option.Some(native_cc_env())
+            std.sys.arg(mut sz_cmd, "-S")
+            for f in emit_cc_flags_with_opt(rel_cc.flags, Option.Some(opt)) {
+                if f == "-flto=thin" || f == "-flto=full" { continue }
+                std.sys.arg(mut sz_cmd, f)
+            }
+            std.sys.arg(mut sz_cmd, "-o"); std.sys.arg(mut sz_cmd, sz_s); std.sys.arg(mut sz_cmd, "--"); std.sys.arg(mut sz_cmd, sz_ll)
+            let sr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(sz_cmd)? }
+            assert blood.drive_core.exit_code(sr.status) == 0u32
+            let sz_buf = std.bytes.Bytes.new()
+            std.os.read_file(sz_s, mut sz_buf)?
+            let asm_sz = std.bytes.to_str(sz_buf.view_of())?
+            assert libllvm_asm_defines_sym(asm_sz, "issue1308_read_small")
+            assert libllvm_asm_defines_sym(asm_sz, "issue1308_read_hint")
+        }
+    }
 }

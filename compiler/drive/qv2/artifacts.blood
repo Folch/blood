@@ -25,6 +25,14 @@ fn qv2_host_refused(refusal: HostRefusal, fmt: blood.diag.RenderFormat, code: u8
     blood.diag.Rendered.json(V2HostRefusal { route: "query-v2", ok: false, error, message: refusal.text.clone() }, exit)
 }
 
+priv fn qv2_workspace_fault_text(err: blood.drive_core.WorkspaceFault) -> str {
+    match err {
+        blood.drive_core.WorkspaceFault.Missing { path } => "missing manifest $path"
+        blood.drive_core.WorkspaceFault.Unreadable { path } => "unreadable manifest $path"
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => "$path: $at"
+    }
+}
+
 fn qv2_id(mut owner: blood.store_v2.Session, name: blood_core.DefName) -> blood_core.DefId needs { std.sys.Fs } fails { HostRefusal } {
     let fence = owner.view().fence()
     let current = owner.fetch_input(fence, blood.store_v2.candidate(name))
@@ -247,9 +255,7 @@ fn qv2_host_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.s
             ?? fail HostRefusal { text: "library root resolution names no admitted definition" }
         let product = blood.query.member_product(shape.exports[0], .Link)
         let link = try { blood.drive_core.pkg_native_link(mut disk, root_key, anchor_path, target.triple)? } catch {
-            blood.drive_core.WorkspaceFault.Missing { path } => fail HostRefusal { text: "missing manifest $path" }
-            blood.drive_core.WorkspaceFault.Unreadable { path } => fail HostRefusal { text: "unreadable manifest $path" }
-            blood.drive_core.WorkspaceFault.Malformed { path, at } => fail HostRefusal { text: "malformed manifest $path: $at" }
+            err => fail HostRefusal { text: qv2_workspace_fault_text(err) }
         }
         let native = qv2_library_link(mut request, move target, move link)
         request.scope = .Roots([product])
@@ -280,8 +286,9 @@ fn qv2_host_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.s
         let product = blood.query.member_product(id, phase)
         products.push(product)
         if phase is .Access { continue }
-        let link = blood.emit.native_link_for_path(mut disk, root_key, d.path, target.triple)
-            ?? fail HostRefusal { text: "cannot resolve native inputs for $full" }
+        let link = try { blood.emit.native_link_for_path(mut disk, root_key, d.path, target.triple)? } catch {
+            err => fail HostRefusal { text: qv2_workspace_fault_text(err) }
+        }
         // A hot image imports the host's native symbols, including those from package C files.
         let native = if shape.kind is .Dylib { blood.emit.NativeLinkSpec {} } else { link }
         selected.push(V2Root { product, name: full, native, path: d.path.clone() })
@@ -652,9 +659,63 @@ priv fn format_def_display(name: blood_core.DefName) -> str {
     if name.ns == "" { name.label.clone() } else { "${name.ns}.${name.label}" }
 }
 
-/// Collects a deterministic `warning[dbg_in_release]` line when a Release build reaches any
-/// trusted `std.dbg` unit, naming up to 8 sorted callers from `prog` / `link`.
-priv fn collect_release_dbg_warnings(link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, is_emit_ir: bool) -> Vec<str> {
+/// PoolTasks also links the VM hooks, and serial helpers use Tasks.Deterministic
+/// just to poll cancellation. Check the actual clock layer or the provider wired
+/// into each reachable std.tasks.sleep specialization, even in mixed programs.
+priv fn native_simulation_warning(link: blood.query.LinkInputs, request: blood.query.QueryRequest) -> Option<str> {
+    // Specialized symbols use source hashes, so a row's memo cannot reconstruct its linked name.
+    // Check the same package trust that qualifies std names during linking.
+    if !k2_pkg_is_std_meta(request.parameters, "std") { return .None }
+    let deterministic: Option<blood.ingest.Lineage> = .None
+    let sleeps = Set.new<blood.link.UnitId>()
+    for row in link.units {
+        if row.name.pkg != "std" || !(row.name.ns == "std.tasks" || row.name.ns == "std.tasks.Tasks") { continue }
+        let name = format_def_display(row.name)
+        if name == "std.tasks.SimClock" {
+            return .Some("warning[native_simulation]: SimClock stays at zero and its sleep returns immediately in native builds. Tasks.Deterministic runs forks inline, so race winners can change. Use blood test --engine vm for virtual time.")
+        }
+        if name == "std.tasks.sleep" { let _ = sleeps.insert(row.id) }
+        else if name == "std.tasks.Tasks.Deterministic" { deterministic = .Some(blood.query.as_lineage(row.key.id)) }
+    }
+    let .Some(layer) = deterministic else { return .None }
+    if sleeps.len() == 0 { return .None }
+    for node in link.graph {
+        if !sleeps.contains(node.summary.id) { continue }
+        for edge in node.summary.callees {
+            if edge is .Inst { req } && req.template == layer {
+                return .Some("warning[native_simulation]: Tasks.Deterministic runs forks inline in native builds. std.tasks.sleep can block and race can pick a different winner. Use blood test --engine vm for simulation or PoolTasks for native concurrency.")
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum ReleaseDbgHint {
+    Build
+    EmitIr
+    Test
+}
+
+/// Deduplicated accumulator of trusted `std.dbg` callers reached during a release build or
+/// `blood test --release` run, formatted through [[release_dbg_finish]].
+priv struct ReleaseDbgCollector {
+    priv reached: bool = false
+    priv seen: Set<str> = Set.new()
+    priv callers: Vec<str> = []
+}
+
+priv fn release_dbg_collector() -> ReleaseDbgCollector { ReleaseDbgCollector {} }
+
+priv fn release_dbg_closed_has_unit(prog: blood.query.ClosedBundle) -> bool {
+    for fu in prog.units {
+        if blood.link.is_release_dbg_unit(fu.unit) { return true }
+    }
+    false
+}
+
+/// Records any trusted `std.dbg` units and their caller display names from `prog` / `link`.
+priv fn release_dbg_collect(mut c: ReleaseDbgCollector, link: blood.query.LinkInputs, prog: blood.query.ClosedBundle) {
     let dbg_ids = Set.new<blood.link.UnitId>()
     let dbg_hashes = Set.new<blood.Hash>()
     for fu in prog.units {
@@ -663,38 +724,39 @@ priv fn collect_release_dbg_warnings(link: blood.query.LinkInputs, prog: blood.q
             let _ = dbg_hashes.insert(fu.content)
         }
     }
-    if dbg_ids.len() == 0u64 { return [] }
+    if dbg_ids.len() == 0u64 { return }
+    c.reached = true
     let id_to_name = Map.with_capacity<blood.link.UnitId, str>(link.units.len())
     for row in link.units {
         id_to_name.insert(row.id, format_def_display(row.name))
     }
-    let seen = Set.new<str>()
-    let callers: Vec<str> = []
     for fu in prog.units {
         if dbg_ids.contains(fu.id) { continue }
-        let calls_dbg: bool = false
-        for r in fu.unit.refs {
-            if r is Option.Some(h) && dbg_hashes.contains(h) {
-                calls_dbg = true
-                break
-            }
-        }
+        let calls_dbg = for r in fu.unit.refs {
+            if r is .Some(h) && dbg_hashes.contains(h) { break true }
+        } else { false }
         if !calls_dbg { continue }
         let label: str = id_to_name.get_cloned(fu.id) ?? match fu.unit.symbol {
-            Option.Some(sym) => compiler.symbol_wire_name(sym),
-            Option.None => fu.content.hex(),
+            .Some(sym) => compiler.symbol_wire_name(sym),
+            .None => fu.content.hex(),
         }
-        if !seen.contains(label) {
-            let _ = seen.insert(label.clone())
-            callers.push(label)
+        if !c.seen.contains(label) {
+            let _ = c.seen.insert(label.clone())
+            c.callers.push(label)
         }
     }
-    let sorted = compiler.sorted_text(callers.view_of())
+}
+
+/// Formats one deterministic `warning[dbg_in_release]` line when `c` reached at least one
+/// trusted `std.dbg` unit, naming up to 8 sorted callers.
+priv fn release_dbg_finish(c: ReleaseDbgCollector, hint_kind: ReleaseDbgHint) -> Option<str> {
+    if !c.reached { return .None }
+    let sorted = compiler.sorted_text(c.callers.view_of())
     let shown: u64 = if sorted.len() > 8u64 { 8u64 } else { sorted.len() }
-    let hint: str = if is_emit_ir {
-        "`--emit-ir` always emits release IR"
-    } else {
-        "pass `--dev` or use `blood run` to print"
+    let hint: str = match hint_kind {
+        .EmitIr => "`--emit-ir` always emits release IR"
+        .Build => "pass `--dev` or use `blood run` to print"
+        .Test => "omit `--release` or pass `--dev` to print"
     }
     let msg: str = if shown == 0u64 {
         "warning[dbg_in_release]: `dbg` is stripped in release builds; $hint"
@@ -709,7 +771,15 @@ priv fn collect_release_dbg_warnings(link: blood.query.LinkInputs, prog: blood.q
         }
         "warning[dbg_in_release]: `dbg` is stripped in release builds (called from ${listed}); $hint"
     }
-    [msg]
+    .Some(msg)
+}
+
+/// Collects a deterministic `warning[dbg_in_release]` line when a Release build reaches any
+/// trusted `std.dbg` unit, naming up to 8 sorted callers from `prog` / `link`.
+priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, hint: ReleaseDbgHint) -> Option<str> {
+    let c = release_dbg_collector()
+    release_dbg_collect(mut c, link, prog)
+    release_dbg_finish(c, hint)
 }
 
 priv fn emit_should_release_session(retention: EmitSessionRetention, rss: Option<u64>) -> bool {
@@ -761,6 +831,7 @@ priv fn qv2_collect_unit_sources_with(
     units: [blood.query.DevRow],
     sites: ImportSites,
     request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
     filter: UnitSourceFilter,
     mut spec_memo: Map<blood_core.DefName, Option<compiler.UnitSource>>,
     mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
@@ -772,9 +843,9 @@ priv fn qv2_collect_unit_sources_with(
             .OnlyStd => if row.name.pkg != "std" { continue }
         }
         let found = if row.key.specialization is .Some {
-            unit_source_memo(mut spec_memo, sites, row.name, request)
+            unit_source_memo_with_std(mut spec_memo, sites, row.name, request, std_request)
         } else {
-            query_unit_source(sites, row.name, request)
+            query_unit_source_with_std(sites, row.name, request, std_request)
         }
         match move found {
             Option.Some(src) => sources.insert(row.id, move src)
@@ -787,13 +858,14 @@ priv fn qv2_collect_unit_sources(
     units: [blood.query.DevRow],
     sites: ImportSites,
     request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
     filter: UnitSourceFilter,
     mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
 ) {
     // Only monomorphized rows share a generic `DefName` across instances; keep `spec_memo`
     // local to this pass so it drops before `qv2_image_with_pre_proof` and `cs.closed`.
     let spec_memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
-    qv2_collect_unit_sources_with(units, sites, request, filter, mut spec_memo, mut sources)
+    qv2_collect_unit_sources_with(units, sites, request, std_request, filter, mut spec_memo, mut sources)
 }
 
 /// Build-only. A selected test never reaches this driver: `dispatch_test_plan_k2` owns every
@@ -849,10 +921,13 @@ fn qv2_artifacts(
         } else {
             link.units.len()
         }
+        let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
         let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
-        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, if native { UnitSourceFilter.SkipStd } else { UnitSourceFilter.All }, mut sources)
+        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
         let sources_complete = !native
         let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        product.warnings = []
+        if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // `--emit-ir` writes every closed unit's LLVM text through the bankless export path: the
         // manifest, staged native sources and `bootstrap.ps1` alone, never an object.
         if emit_ir {
@@ -862,14 +937,13 @@ fn qv2_artifacts(
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
             let library_prog = qv2_target_program(prog, env.shape.kind)
-            let ir_warnings = collect_release_dbg_warnings(link, library_prog, true)
+            if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let report = try {
                 blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
             } catch {
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }
-            build_product_replay_warnings(ir_warnings.view_of())
             return .Ir(report)
         }
         if native {
@@ -904,14 +978,14 @@ fn qv2_artifacts(
                 fail HostRefusal { text: "native dev backend fell back to LLVM (--no-fallback)" }
             }
             blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
-            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, UnitSourceFilter.OnlyStd, mut sources)
+            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .OnlyStd, mut sources)
             sources_complete = true
         }
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
         let prog = try { cs.closed(root.product)? } catch {
             why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
         }
-        product.dbg_warnings = if !dev { collect_release_dbg_warnings(link, prog, false) } else { [] }
+        if !dev && release_dbg_warning(link, prog, .Build) is .Some(warning) { product.warnings.push(warning) }
         blood.drive_core.advance_span(mut prof, mut phase, .ProductPrep)
         let state = try { qv2_state_abi(prog, env.shape.state)? } catch {
             ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
@@ -1052,7 +1126,6 @@ fn qv2_artifacts(
             .None
         }
         qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.frozen), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive)?
-        build_product_replay_warnings(product.dbg_warnings.view_of())
         return .Built { text: "ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }

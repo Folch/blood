@@ -570,6 +570,87 @@ priv fn cache_give_ext(k: u64, addr: u64) {
 /// Number of blocks drained from a full (256-deep) small-class TLS free list on overflow.
 priv const CACHE_DRAIN_SMALL: u64 = 128u64;
 
+/// Drains `popped[0..count]` for slab class `k < SLAB_ALL_CLASSES` (with the caller's
+/// `TLS_BUF_EXT` `table`) via the two-phase Dekker sequence shared by [[cache_drain_and_push_small]]
+/// and [[box_drain_and_push_16]]. Traps `TRAP_BOUNDS_CHECK` if `count > popped.len()`.
+/// Phase 1 validates and marks every owned-slab block in `SLAB_BITS` before the shared fence,
+/// overwriting `popped[0..own_n]` in place as scratch (`own_n <= i`). Every popped block stays
+/// live until processed, so chunk membership and ownership stay stable across host/guard frees;
+/// foreign `slab_give` conservatively resets both unaligned (`1u64`) memo sentinels. After one
+/// `SeqCst` Dekker fence pairing with remote `slab_give`, Phase 2 verifies `SLAB_RFREED` and
+/// coalesces contiguous same-slab links/metadata updates.
+@cold
+@overflow(trap)
+priv fn cache_drain_batch_small(k: u64, table: u64, mut popped: [u64], count: u64) {
+    if count > popped.len() { rt_trap(TRAP_BOUNDS_CHECK, 0u64) }
+    let own_n: u64 = 0u64
+    let last_chunk: u64 = 1u64
+    let last_chunk_held: bool = false
+    let last_slab: u64 = 1u64
+    let last_slab_ok: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        let blk: u64 = popped[i]
+        i += 1u64
+        if rt_guard_holds(blk) { rt_guard_free(blk); continue }
+        let ch: u64 = blk & SLAB_CHUNK_MASK
+        let held: bool = if ch == last_chunk {
+            last_chunk_held
+        } else {
+            let h: bool = slab_holds(blk)
+            last_chunk = ch
+            last_chunk_held = h
+            h
+        }
+        if !held { rt_host_free(blk); continue }
+        let s: u64 = slab_of(blk)
+        let ok: bool = if s == last_slab {
+            last_slab_ok
+        } else {
+            let o: bool = table >= 8u64 && slab_owned(s, table)
+            last_slab = s
+            last_slab_ok = o
+            o
+        }
+        if !ok || slab_foreign(s, blk, k) {
+            last_chunk = 1u64
+            last_slab = 1u64
+            slab_give(k, blk, false)
+            continue
+        }
+        if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
+            rt_trap(TRAP_DOUBLE_FREE, 0u64)
+        }
+        slab_mark(s, blk, k, true)
+        popped[own_n] = blk
+        own_n += 1u64
+    }
+    if own_n == 0u64 { return () }
+    // Single Dekker fence pairing with remote `slab_give`: every `SLAB_BITS` store above is ordered
+    // before every `SLAB_RFREED` load below (including against C-spawned threads).
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let cur_s: u64 = 0u64
+    let cur_free: u64 = 0u64
+    let cur_cnt: u64 = 0u64
+    let j: u64 = 0u64
+    while j < own_n {
+        let blk: u64 = popped[j]
+        j += 1u64
+        let s: u64 = slab_of(blk)
+        if slab_remote_freed(s, blk, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        if s != cur_s {
+            if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+            cur_s = s
+            cur_free = rt_load_u64(s, SLAB_FREE)
+            cur_cnt = 0u64
+        }
+        rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
+        cur_free = blk
+        cur_cnt += 1u64
+    }
+    if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+}
+
 /// Cold overflow path for class `k < SLAB_CLASSES` when its TLS free list reaches depth 256.
 /// Pops up to [[CACHE_DRAIN_SMALL]] blocks from the top of the list (leaving `new_head`'s cached
 /// depth intact) while trapping on any intersection with `addr` or non-decreasing depth before
@@ -611,77 +692,7 @@ priv fn cache_drain_and_push_small(k: u64, addr: u64, head: u64, table: u64, che
         if k == 0u64 { tls_set(TLS_BUF_HEAD_0, cur) } else { tls_set(TLS_BUF_HEAD_1, cur) }
         block_release(k, addr, bytes, false)
     }
-    // Phase 1: validate and mark every owned-slab block in `SLAB_BITS` before the shared fence,
-    // compacting owned pointers in place into `popped` (`own_n <= i`). Every popped block stays
-    // live until processed, so chunk membership and ownership stay stable across host/guard frees;
-    // foreign `slab_give` conservatively resets both unaligned (`1u64`) memo sentinels.
-    let own_n: u64 = 0u64
-    let last_chunk: u64 = 1u64
-    let last_chunk_held: bool = false
-    let last_slab: u64 = 1u64
-    let last_slab_ok: bool = false
-    let i: u64 = 0u64
-    while i < pop_n {
-        let blk: u64 = popped[i]
-        i += 1u64
-        if rt_guard_holds(blk) { rt_guard_free(blk); continue }
-        let ch: u64 = blk & SLAB_CHUNK_MASK
-        let held: bool = if ch == last_chunk {
-            last_chunk_held
-        } else {
-            let h: bool = slab_holds(blk)
-            last_chunk = ch
-            last_chunk_held = h
-            h
-        }
-        if !held { rt_host_free(blk); continue }
-        let s: u64 = slab_of(blk)
-        let ok: bool = if s == last_slab {
-            last_slab_ok
-        } else {
-            let o: bool = table >= 8u64 && slab_owned(s, table)
-            last_slab = s
-            last_slab_ok = o
-            o
-        }
-        if !ok || slab_foreign(s, blk, k) {
-            last_chunk = 1u64
-            last_slab = 1u64
-            slab_give(k, blk, false)
-            continue
-        }
-        if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
-            rt_trap(TRAP_DOUBLE_FREE, 0u64)
-        }
-        slab_mark(s, blk, k, true)
-        popped[own_n] = blk
-        own_n += 1u64
-    }
-    if own_n == 0u64 { return () }
-    // Single Dekker fence pairing with remote `slab_give`: every `SLAB_BITS` store above is ordered
-    // before every `SLAB_RFREED` load below (including against C-spawned threads).
-    std.sync.fence(std.sync.Ordering.SeqCst)
-    // Phase 2: verify `SLAB_RFREED` and coalesce contiguous same-slab links/metadata updates.
-    let cur_s: u64 = 0u64
-    let cur_free: u64 = 0u64
-    let cur_cnt: u64 = 0u64
-    let j: u64 = 0u64
-    while j < own_n {
-        let blk: u64 = popped[j]
-        j += 1u64
-        let s: u64 = slab_of(blk)
-        if slab_remote_freed(s, blk, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-        if s != cur_s {
-            if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
-            cur_s = s
-            cur_free = rt_load_u64(s, SLAB_FREE)
-            cur_cnt = 0u64
-        }
-        rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
-        cur_free = blk
-        cur_cnt += 1u64
-    }
-    if cur_s != 0u64 { slab_finish_own_run(table, cur_s, k, cur_free, cur_cnt) }
+    cache_drain_batch_small(k, table, mut popped, pop_n)
 }
 /// Tail-callable `TRAP_DOUBLE_FREE` sink so hot free paths emit a `jmp` instead of a non-tail
 /// `call __blood_rt_trap` (which prevents LLVM from shrink-wrapping `push %rbp` when multiple
@@ -1518,7 +1529,7 @@ priv fn rt_sanitize_init() -> u64 {
     let prof_sites: bool = prof_on && (prof_ctl & PROF_CTL_SITES) != 0u64;
     let prof_live: bool = prof_on && (prof_ctl & PROF_CTL_LIVE) != 0u64;
     let prof_bit: u64 = (if prof_sites || prof_live { CACHE_PROF_SITES_ON } else { 0u64 }) | (if prof_live { CACHE_PROF_LIVE_ON } else { 0u64 });
-    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK)) | san | prof_bit;
+    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE)) | san | prof_bit;
     if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64 || prof_on { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) };
     flags
 }
@@ -1889,70 +1900,7 @@ priv fn box_drain_and_push_16(addr: u64, head: u64, cur_depth: u64, table: u64, 
             batch_n += 1u64
         }
         rem -= batch_n
-        let own_n: u64 = 0u64
-        let last_chunk: u64 = 1u64
-        let last_chunk_held: bool = false
-        let last_slab: u64 = 1u64
-        let last_slab_ok: bool = false
-        let i: u64 = 0u64
-        while i < batch_n {
-            let blk: u64 = popped[i]
-            i += 1u64
-            if rt_guard_holds(blk) { rt_guard_free(blk); continue }
-            let ch: u64 = blk & SLAB_CHUNK_MASK
-            let held: bool = if ch == last_chunk {
-                last_chunk_held
-            } else {
-                let h: bool = slab_holds(blk)
-                last_chunk = ch
-                last_chunk_held = h
-                h
-            }
-            if !held { rt_host_free(blk); continue }
-            let s: u64 = slab_of(blk)
-            let ok: bool = if s == last_slab {
-                last_slab_ok
-            } else {
-                let o: bool = table >= 8u64 && slab_owned(s, table)
-                last_slab = s
-                last_slab_ok = o
-                o
-            }
-            if !ok || slab_foreign(s, blk, SLAB_CLASS_BOX16) {
-                last_chunk = 1u64
-                last_slab = 1u64
-                slab_give(SLAB_CLASS_BOX16, blk, false)
-                continue
-            }
-            if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
-                rt_trap(TRAP_DOUBLE_FREE, 0u64)
-            }
-            slab_mark(s, blk, SLAB_CLASS_BOX16, true)
-            popped[own_n] = blk
-            own_n += 1u64
-        }
-        if own_n == 0u64 { continue }
-        std.sync.fence(std.sync.Ordering.SeqCst)
-        let cur_s: u64 = 0u64
-        let cur_free: u64 = 0u64
-        let cur_cnt: u64 = 0u64
-        let j: u64 = 0u64
-        while j < own_n {
-            let blk: u64 = popped[j]
-            j += 1u64
-            let s: u64 = slab_of(blk)
-            if slab_remote_freed(s, blk, SLAB_CLASS_BOX16) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-            if s != cur_s {
-                if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
-                cur_s = s
-                cur_free = rt_load_u64(s, SLAB_FREE)
-                cur_cnt = 0u64
-            }
-            rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
-            cur_free = blk
-            cur_cnt += 1u64
-        }
-        if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
+        cache_drain_batch_small(SLAB_CLASS_BOX16, table, mut popped, batch_n)
     }
 }
 
@@ -3317,10 +3265,13 @@ priv fn buf_regrow_u8_val_slow(data: u64, old_len: u64, old_cap: u64, used_or_el
 /// for the caller to store into its own slot: the old pointer is never freed and the slot's
 /// address never crosses the call. [[buf_class_span_flags]] rounds a cached size up to its full
 /// size class, while uncached and guarded allocations keep the exact count without a power-of-two
-/// pre-round.
+/// pre-round. Live `Box` sentinel clones charge [[buf_copy_charge]] before allocating only when
+/// `site != 0 && copy_len != 0` so a copy-budget trap leaks no block, while `site == 0` and
+/// `copy_len == 0` (the `Box.new` fallback and empty-box retain) stay uncharged.
 @overflow(trap)
 pub fn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) {
     if alloc_len >= BUF_CAP_LIMIT && (alloc_len == BOX_FREE_16_CAP || alloc_len == BOX_FREE_CAP) {
+        if site != 0u64 && copy_len != 0u64 { buf_copy_charge(site) }
         let fresh: u64 = if alloc_len == BOX_FREE_16_CAP { box_alloc_16(site) } else { box_alloc(elem_size, elem_align, site) };
         let kept: u64 = if copy_len == 0u64 || (old_data == 0u64 && elem_size != 0u64) { 0u64 } else { 1u64 };
         if kept > 0u64 && elem_size > 0u64 && old_data != 0u64 {

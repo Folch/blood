@@ -1167,6 +1167,7 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
         compiler.BirOp.BufSet { place, index: idx, elem, bounds, .. } => { eval_inst_buf_set(m, mut bc, bb, ip, place, idx, elem, bounds, mut f, mut h, mut clk)?; EvalNext.Continue }
         compiler.BirOp.BufPop { dst, place, bounds } => { eval_inst_buf_pop(m, mut bc, dst, place, bounds, mut f, mut h, mut clk)?; EvalNext.Continue }
         compiler.BirOp.BufTruncate { place, len } => { eval_buf_truncate(m, mut bc, place, len, mut f, mut h, mut clk)?; EvalNext.Continue }
+        compiler.BirOp.BufCopyBytes { place, at, src, from, count, bounds } => { seq_copy_bytes(m, mut bc, place, src, seq_index(f, at)?, seq_index(f, from)?, seq_index(f, count)?, bounds, mut f, mut h, mut clk)?; EvalNext.Continue }
         compiler.BirOp.ArenaAllocSlice { dst, elem_ty, len, init } => { eval_inst_arena_alloc_slice(m, mut bc, dst, elem_ty, len, init, mut f, mut h, mut clk)?; EvalNext.Continue }
         compiler.BirOp.BufFilled { dst, count, elem_ty, elem } => { eval_inst_buf_filled(m, mut bc, dst, count, elem_ty, elem, mut f, mut h, mut clk)?; EvalNext.Continue }
         _ => {

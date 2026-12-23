@@ -22,6 +22,7 @@ priv const FB_TYPE_LARGE_UTF8: u8 = 20u8
 priv const FB_TYPE_LARGE_LIST: u8 = 21u8
 
 priv const FB_METADATA_V5: i16 = 4i16
+priv const FB_FEATURE_DICTIONARY_REPLACEMENT: i64 = 1i64
 priv const FB_FEATURE_COMPRESSED_BODY: i64 = 2i64
 
 priv fn time_unit_to_fb(u: TimeUnit) -> i16 {
@@ -306,11 +307,20 @@ pub fn decode_schema_fb(st: FbTable) -> Schema fails { Error } {
 
 /// Decode an Arrow FlatBuffers `Schema` table, capping cumulative decoded string bytes at
 /// `min(st.buf.len() * SCHEMA_STR_BUDGET_FACTOR, max_str_bytes)` and failing `Error.SizeLimit`
-/// when exceeded.
+/// when exceeded. Fails `Error.UnsupportedType` on big-endian schemas or unrecognized
+/// `Schema.features` (only `DICTIONARY_REPLACEMENT` and `COMPRESSED_BODY` are recognized).
 pub fn decode_schema_fb_with_limit(st: FbTable, max_str_bytes: u64) -> Schema fails { Error } {
     let endian: i16 = st.get_i16(4u64, 0i16)?
     if endian != 0i16 {
         fail Error.UnsupportedType
+    }
+    if st.get_struct_vec(10u64, 8u64)? is .Some((feat_bytes, feat_count)) {
+        for i in 0u64..feat_count {
+            let feat: i64 = std.bytes.load_i64_le(feat_bytes, i * 8u64)
+            if feat != FB_FEATURE_DICTIONARY_REPLACEMENT && feat != FB_FEATURE_COMPRESSED_BODY {
+                fail Error.UnsupportedType
+            }
+        }
     }
     let budget: SchemaBudget = initial_schema_budget(st.buf.len(), max_str_bytes)
     let fields: Vec<Field> = []

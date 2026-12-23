@@ -223,6 +223,7 @@ priv layer FwCancelOnCloseNet: std.sys.Net needs { PtNetCtrl, FwCancelGate } {
             },
             .Eof => 0u64,
             .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
         }
     }
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {

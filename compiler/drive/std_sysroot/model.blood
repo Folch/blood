@@ -334,6 +334,22 @@ fn QueryStd.stage(lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.in
     cand
 }
 
+/// Whether `(pkg, path)` came from this mounted `QueryStd` rather than the local workspace.
+pub fn QueryStd.owns_site(lib: QueryStd, pkg: str, path: str) -> bool {
+    if lib.packages.len() != 0 {
+        for p in lib.packages {
+            if p.root == pkg { return true }
+        }
+        return false
+    }
+    if lib.files is .Some(files) {
+        for f in files {
+            if f.path == path { return true }
+        }
+    }
+    false
+}
+
 fn QueryStd.mount(lib: QueryStd, mut program: blood.drive_core.PkgProgram) -> Option<str> {
     if lib.packages.len() == 0 { return .None }
     let roots = ing_norm_pkg_roots(lib.packages)

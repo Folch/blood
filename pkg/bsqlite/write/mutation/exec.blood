@@ -571,7 +571,7 @@ priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], nco
     if facts.current is .Same {
         if facts.committed.len() == 0u64 { return }
     }
-    if facts.current is .Same || facts.current is .Delta {
+    if facts.current is .Same || facts.current is .Delta(_) {
         let pending: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
         let next: ClassDelta = pending
         let mask = CLASS_BUCKETS - 1u64
@@ -579,20 +579,15 @@ priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], nco
         let fallback: bool = for class in facts.committed.view_of() {
             let idx = ci
             ci += 1u64
-            if class.table != table { continue }
-            if class.state is .Unavailable { continue }
+            if class.table != table || class.state is .Unavailable { continue }
             let col = class.column.raw.to_u64()
-            if col >= ncols || idx >= 65536u64 || next.len.to_u64() >= CLASS_DELTA_CAP { break true }
-            let slot = vals[col].to_u64() & mask
-            let key = (idx.to_u32() << 16u32) | slot.to_u32()
-            if class.state is .Ready(counts) {
-                if counts.len() != CLASS_BUCKETS || counts[slot].to_u64() + class_delta_count(next, key) >= 65535u64 { break true }
-            } else { break true }
-            next.entries[next.len.to_u64()] = key
-            next.len = next.len + 1u8
+            if col >= ncols { break true }
+            if !class_delta_record(mut next, class.state, idx, vals[col].to_u64() & mask, .Add) {
+                break true
+            }
         } else { false }
         if !fallback {
-            if next.len > 0u8 { facts.current = .Delta(next) }
+            facts.current = if next.len > 0u8 { .Delta(next) } else { .Same }
             return
         }
         facts.current = .Active(materialize_class_deltas(facts.committed.view_of(), pending))
@@ -612,22 +607,6 @@ priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], nco
                 }
             }
             facts.current = .Active(move classes)
-        }
-        _ => (),
-    }
-}
-
-/// Decrement `slot` while `state` is `.Ready` and non-zero, retiring to `.Unavailable` otherwise.
-@inline(always) @overflow(wrap)
-priv fn class_counts_dec(mut state: ClassCounts, slot: u64) {
-    let held = move state
-    state = .Unavailable
-    match move held {
-        .Ready(counts) => {
-            if counts.len() == CLASS_BUCKETS && slot < CLASS_BUCKETS && counts[slot] != 0u16 {
-                counts[slot] -= 1u16
-                state = .Ready(move counts)
-            }
         }
         _ => (),
     }

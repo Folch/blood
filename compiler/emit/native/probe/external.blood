@@ -69,33 +69,10 @@ priv fn np_is_msvc_x86_triple(triple: str) -> bool needs { std.os.Libc } {
         || arch == "i386" || arch == "i486" || arch == "i586" || arch == "i686"
 }
 
-priv fn np_extract_target_flag(flag: str) -> Option<str> {
-    if flag.starts_with("--target=") { return .Some(flag[9..flag.len()].clone()) }
-    if flag.starts_with("-target=") { return .Some(flag[8..flag.len()].clone()) }
-    .None
-}
-
 /// Whether `plan` targets x86/x86_64 Windows MSVC (honoring `plan.target_flag`, `plan.cc.flags`
 /// `--target`/`-target`, and `plan.cc.target`, including cross-compiles from non-Windows hosts).
 priv fn np_is_msvc_x86_target(plan: NativePlan) -> bool needs { std.os.Libc } {
-    if np_extract_target_flag(plan.target_flag.trim()) is .Some(t) {
-        return np_is_msvc_x86_triple(t)
-    }
-    let cc_flag_t = ""
-    let i: u64 = 0
-    while i < plan.cc.flags.len() {
-        let f = plan.cc.flags[i].trim()
-        if np_extract_target_flag(f) is .Some(t) {
-            cc_flag_t = t
-        } else if (f == "--target" || f == "-target") && i + 1 < plan.cc.flags.len() {
-            cc_flag_t = plan.cc.flags[i + 1].trim().clone()
-            i += 2
-            continue
-        }
-        i += 1
-    }
-    if cc_flag_t != "" { return np_is_msvc_x86_triple(cc_flag_t) }
-    np_is_msvc_x86_triple(plan.cc.target)
+    np_is_msvc_x86_triple(np_plan_target_triple(plan))
 }
 
 priv fn np_is_hws(b: u8) -> bool { b == ' ' || b == '\t' || b == 11u8 || b == 12u8 }

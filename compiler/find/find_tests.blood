@@ -5583,19 +5583,35 @@ test "find scans guard out-of-bounds roots, scopes, and references" {
     assert expr_ty(scope_stale, sub_ty, 0u64) == ""
 }
 
-test "trim_empty_rest skips commas inside line comments and trims commas after strings containing //" {
-    let (b1, a1) = trim_empty_rest("foo(a // , \n", "foo(a // , \n, b)", 12u64, 12u64, 10u64)
-    assert b1 == "foo(a // , \n" && a1 == 12u64
-    let (b2, a2) = trim_empty_rest("foo(a // ,", "foo(a // ,)", 10u64, 10u64, 10u64)
-    assert b2 == "foo(a // ," && a2 == 10u64
-    let (b3, a3) = trim_empty_rest("foo(a // ", "foo(a //   , b)", 9u64, 9u64, 0u64)
-    assert b3 == "foo(a // " && a3 == 9u64
-    let (b4, a4) = trim_empty_rest("foo(a // c\n", "foo(a // c\n  , b)", 11u64, 11u64, 0u64)
-    assert b4 == "foo(a // c\n" && a4 == 11u64
-    let (b5, a5) = trim_empty_rest("foo(\"// ,\", ", "foo(\"// ,\", )", 12u64, 12u64, 11u64)
-    assert b5 == "foo(\"// ,\"" && a5 == 12u64
-    let (b6, a6) = trim_empty_rest("foo(a, // ,", "foo(a, // ,, b)", 11u64, 11u64, 12u64)
-    assert b6 == "foo(a, // ," && a6 == 11u64
+priv fn run_trim_empty_rest(move out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64, bool) {
+    let plan = empty_rest_plan_trim(out, text, at, rest_lo, back_tpl_end)
+    let needs_skel = match plan {
+        EmptyRestTrimPlan.DropLeftUnlessBareControl { .. } | EmptyRestTrimPlan.CheckRight { .. } => true,
+        _ => false,
+    }
+    let skel = ""
+    let skel_off = out.len
+    if needs_skel && at <= text.len && std.text.is_char_boundary(text, at) {
+        skel.push(out)
+        skel.push(text[at..text.len])
+    }
+    let cur_len = out.len
+    empty_rest_apply_trim(move out, plan, skel, skel_off, cur_len, text, at)
+}
+
+test "empty_rest_apply_trim skips commas inside line comments and reports refusals" {
+    let (b1, a1, r1) = run_trim_empty_rest("foo(a // , \n", "foo(a // , \n, b)", 12u64, 12u64, 10u64)
+    assert b1 == "foo(a // , \n" && a1 == 12u64 && !r1
+    let (b2, a2, r2) = run_trim_empty_rest("foo(a // ,", "foo(a // ,)", 10u64, 10u64, 10u64)
+    assert b2 == "foo(a // ," && a2 == 10u64 && !r2
+    let (b3, a3, r3) = run_trim_empty_rest("foo(a // ", "foo(a //   , b)", 9u64, 9u64, 0u64)
+    assert b3 == "foo(a // " && a3 == 9u64 && !r3
+    let (b4, a4, r4) = run_trim_empty_rest("foo(a // c\n", "foo(a // c\n  , b)", 11u64, 11u64, 0u64)
+    assert b4 == "foo(a // c\n" && a4 == 11u64 && !r4
+    let (b5, a5, r5) = run_trim_empty_rest("foo(\"// ,\", ", "foo(\"// ,\", )", 12u64, 12u64, 11u64)
+    assert b5 == "foo(\"// ,\"" && a5 == 12u64 && !r5
+    let (b6, a6, r6) = run_trim_empty_rest("foo(a, // ,", "foo(a, // ,, b)", 11u64, 11u64, 12u64)
+    assert b6 == "foo(a, // ," && a6 == 11u64 && !r6
     assert empty_rest_prev_sep_from_skel("foo(", 4u64) == Option.Some(true)
     assert empty_rest_prev_sep_from_skel("foo(a", 5u64) == Option.Some(false)
     assert empty_rest_prev_sep_from_skel("foo(a, // , \n", 13u64) == Option.Some(true)
@@ -5607,15 +5623,244 @@ test "trim_empty_rest skips commas inside line comments and trims commas after s
     assert empty_rest_next_separator_at("f(a, )", 4u64, 4u64)
     assert empty_rest_next_separator_at("f(a, , b)", 4u64, 4u64)
     assert !empty_rest_next_separator_at("f(a, - b)", 4u64, 4u64)
+    let (u1_s, u1_a, u1_ref) = empty_rest_apply_trim("abcde", EmptyRestTrimPlan.DropLeftUnlessBareControl { cut_len: 10u64 }, "abcde", 5u64, 5u64, "abcde", 5u64)
+    assert u1_ref && u1_s == "abcde" && u1_a == 5u64
+    let (u2_s, u2_a, u2_ref) = empty_rest_apply_trim("abcde", EmptyRestTrimPlan.DropLeftUnlessBareControl { cut_len: 0u64 }, "ab", 2u64, 5u64, "ab", 2u64)
+    assert u2_ref && u2_s == "abcde" && u2_a == 2u64
+    let (u3_s, u3_a, u3_ref) = empty_rest_apply_trim("a ", EmptyRestTrimPlan.CheckRight { comma_at: 2u64, saw_comment: false }, "\"$${foo(", 7u64, 2u64, "a , b", 2u64)
+    assert u3_ref && u3_s == "a " && u3_a == 2u64
+    let nested_body = "\"a $${b + \"$${c}\"}\""
+    let nested_idx = InterpIndex {}
+    let nested_spans = interp_hole_spans(mut nested_idx, nested_body)
+    assert nested_spans.len() == 2u64 && nested_spans[0] == (5u64, 15u64) && nested_spans[1] == (12u64, 13u64)
+    assert interp_enclosing_hole(mut nested_idx, nested_body, 12u64, 13u64) == Option.Some((12u64, 13u64))
+    assert interp_enclosing_hole_lo(mut nested_idx, nested_body, 12u64, 13u64) == Option.Some(12u64)
+    assert interp_enclosing_hole(mut nested_idx, nested_body, 5u64, 10u64) == Option.Some((5u64, 15u64))
+    assert interp_enclosing_hole_lo(mut nested_idx, nested_body, 5u64, 10u64) == Option.Some(5u64)
 }
 
-test "fill trim_empty_rest uses full template prefix across interpolation holes and comments" {
+test "find template fill join marks and assert detached dot" {
+    let closing = ParenMark { lit: 0u64, off: 2u64, is_open: false, check_ctor: false, sep_prefix: false }
+    let opening = ParenMark { lit: 0u64, off: 2u64, is_open: true, check_ctor: false, sep_prefix: false }
+    let j_closing = fill_join_output_positions(["[ab]"], [], [], [opening, closing], "\n", false, [], LitChunks { lo: [], hi: [], lit: [], base: [] }, [(0u64, 2u64), (0u64, 3u64)])
+    assert j_closing.len() == 2u64 && j_closing[0] == 3u64 && j_closing[1] == 5u64
+    let open_prefix = ParenMark { lit: 0u64, off: 2u64, is_open: true, check_ctor: false, sep_prefix: true }
+    let j_prefix = fill_join_output_positions(["[ab]"], [], [], [open_prefix], "\n", false, [], LitChunks { lo: [], hi: [], lit: [], base: [] }, [(0u64, 2u64), (0u64, 3u64)])
+    assert j_prefix.len() == 2u64 && j_prefix[0] == 2u64 && j_prefix[1] == 6u64
+    let split_open = ParenMark { lit: 0u64, off: 2u64, is_open: true, check_ctor: false, sep_prefix: true }
+    let j_split = fill_join_output_positions(["[a", "]"], ["x"], [false], [split_open], "\n", false, [], LitChunks { lo: [], hi: [], lit: [], base: [] }, [(0u64, 2u64), (1u64, 0u64)])
+    assert j_split.len() == 2u64 && j_split[0] == 2u64 && j_split[1] == 6u64
+    assert needs_paste_parens("$$x .V", 0u64, 2u64, "assert", false, false)
+    assert !needs_paste_parens("$$x.x", 0u64, 2u64, "assert", false, false)
+    assert !needs_paste_parens("$$x\n.V", 0u64, 2u64, "assert", false, false)
+    assert fill_free("assert", [sp(0u32, 6u32)], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "$$x .V")?, 0u64) == .Some("(assert) .V")
+    assert fill_free("assert", [sp(0u32, 6u32)], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "$$x.x")?, 0u64) == .Some("assert.x")
+}
+
+test "fill empty_rest_apply_trim uses full template prefix across interpolation holes and comments" {
     let (a_out, a_u) = rewrite_resolved_all("fn t(x: i64) { app.wrap(x) }", "app.wrap($$x, ..$$rest)", "app.f(\"$${$$x}\", \"http://a\", ..$$rest, 1)")?
     assert a_u == 0u32 && a_out == "fn t(x: i64) { app.f(\"$${x}\", \"http://a\", 1) }"
     let (b_out, b_u) = rewrite_resolved_all("fn t(x: i64) { app.wrap(x) }", "app.wrap($$x, ..$$rest)", "app.f(\"$${$$x}\", \"http://a\", ..$$rest)")?
     assert b_u == 0u32 && b_out == "fn t(x: i64) { app.f(\"$${x}\", \"http://a\") }"
     let (c_out, c_u) = rewrite_resolved_all("fn t(x: i64) { app.wrap(x) }", "app.wrap($$x, ..$$rest)", "app.f(\"$${$$x}\", app.g(1, // ,\n..$$rest))")?
     assert c_u == 0u32 && c_out == "fn t(x: i64) { app.f(\"$${x}\", app.g(1, // ,\n)) }"
+}
+
+test "meta_non_stmt_blocks marks format and tagged-format let blocks" {
+    let fmt_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 1 }, name: "l0", body: std.meta.Expr { id: 8 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "hi " } },
+        std.meta.ExprNode.Local { name: "x" },
+        std.meta.ExprNode.Local { name: "l0" },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: true, member: "show",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 2 } },
+                std.meta.CallArg { convention: std.meta.Convention.Inout, value: std.meta.Expr { id: 3 } },
+            ],
+        },
+        std.meta.ExprNode.Local { name: "l0" },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "!" } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 5 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 6 } },
+            ],
+        },
+        std.meta.ExprNode.Block { stmts: [std.meta.Expr { id: 4 }, std.meta.Expr { id: 7 }], has_tail: true, tail: std.meta.Expr { id: 9 } },
+        std.meta.ExprNode.Local { name: "l0" },
+    ]
+    let fmt_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 8u32), sp(0u32, 8u32), sp(4u32, 2u32), sp(0u32, 8u32), sp(4u32, 2u32),
+        sp(0u32, 8u32), sp(0u32, 8u32), sp(0u32, 8u32), sp(0u32, 8u32), sp(0u32, 8u32),
+    ]
+    let fmt_def = dot_test_fn_def(fmt_exprs, 0u64)
+    let fmt_flags = meta_non_stmt_blocks(fmt_def, fmt_spans)
+    assert fmt_flags[8u64]
+    let fmt_slots = build_outer_ctx(fmt_def, fmt_spans, "\"hi $$x!\"")
+    assert !fmt_slots[2u64].gates.allow_stmt_sep && !fmt_slots[2u64].gates.no_tight_minus_head
+    assert !fmt_slots[4u64].gates.allow_stmt_sep && !fmt_slots[4u64].gates.no_tight_minus_head
+    assert !fmt_slots[7u64].gates.allow_stmt_sep && !fmt_slots[7u64].gates.no_tight_minus_head
+    assert !fmt_slots[9u64].gates.allow_stmt_sep && !fmt_slots[9u64].gates.no_tight_minus_head
+    assert !fmt_slots[8u64].gates.allow_stmt_sep && !fmt_slots[0u64].gates.allow_stmt_sep
+
+    let tag_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 3 }, name: "l0", body: std.meta.Expr { id: 12 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 1u64 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 2u64 } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 2 } },
+            ],
+        },
+        std.meta.ExprNode.Local { name: "l0" },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "a " } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 5 } },
+            ],
+        },
+        std.meta.ExprNode.Local { name: "x" },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 7 } },
+            ],
+        },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "" } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 9 } },
+            ],
+        },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } }],
+        },
+        std.meta.ExprNode.Block {
+            stmts: [std.meta.Expr { id: 6 }, std.meta.Expr { id: 8 }, std.meta.Expr { id: 10 }],
+            has_tail: true, tail: std.meta.Expr { id: 11 },
+        },
+    ]
+    let tag_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 9u32), sp(0u32, 9u32), sp(0u32, 9u32), sp(0u32, 3u32), sp(0u32, 9u32),
+        sp(0u32, 9u32), sp(0u32, 9u32), sp(6u32, 2u32), sp(0u32, 9u32), sp(0u32, 9u32),
+        sp(0u32, 9u32), sp(0u32, 9u32), sp(0u32, 9u32),
+    ]
+    let tag_def = dot_test_fn_def(tag_exprs, 0u64)
+    let tag_flags = meta_non_stmt_blocks(tag_def, tag_spans)
+    assert tag_flags[12u64]
+    let tag_slots = build_outer_ctx(tag_def, tag_spans, "tag\"a $$x\"")
+    assert !tag_slots[6u64].gates.allow_stmt_sep && !tag_slots[6u64].gates.no_tight_minus_head
+    assert !tag_slots[7u64].gates.allow_stmt_sep && !tag_slots[7u64].gates.no_tight_minus_head
+    assert !tag_slots[8u64].gates.allow_stmt_sep && !tag_slots[8u64].gates.no_tight_minus_head
+    assert !tag_slots[10u64].gates.allow_stmt_sep && !tag_slots[10u64].gates.no_tight_minus_head
+    assert !tag_slots[11u64].gates.allow_stmt_sep && !tag_slots[11u64].gates.no_tight_minus_head
+    assert !tag_slots[12u64].gates.allow_stmt_sep
+
+    let paren_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 3 }, name: "l0", body: std.meta.Expr { id: 13 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 1u64 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 2u64 } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 2 } },
+            ],
+        },
+        std.meta.ExprNode.Local { name: "l0" },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "a " } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 5 } },
+            ],
+        },
+        std.meta.ExprNode.Local { name: "x" },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 7 } },
+            ],
+        },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "" } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 9 } },
+            ],
+        },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 4 } }],
+        },
+        std.meta.ExprNode.Propagate { value: std.meta.Expr { id: 11 } },
+        std.meta.ExprNode.Block {
+            stmts: [std.meta.Expr { id: 6 }, std.meta.Expr { id: 8 }, std.meta.Expr { id: 10 }],
+            has_tail: true, tail: std.meta.Expr { id: 12 },
+        },
+    ]
+    let paren_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 11u32), sp(0u32, 11u32), sp(0u32, 11u32), sp(1u32, 3u32), sp(0u32, 11u32),
+        sp(0u32, 11u32), sp(0u32, 11u32), sp(7u32, 2u32), sp(0u32, 11u32), sp(0u32, 11u32),
+        sp(0u32, 11u32), sp(0u32, 11u32), sp(0u32, 12u32), sp(0u32, 11u32),
+    ]
+    let paren_def = dot_test_fn_def(paren_exprs, 0u64)
+    let paren_flags = meta_non_stmt_blocks(paren_def, paren_spans)
+    assert paren_flags[13u64]
+    let paren_slots = build_outer_ctx(paren_def, paren_spans, "(tag\"a $$x\")?")
+    assert !paren_slots[6u64].gates.allow_stmt_sep && !paren_slots[6u64].gates.no_tight_minus_head
+    assert !paren_slots[7u64].gates.allow_stmt_sep && !paren_slots[7u64].gates.no_tight_minus_head
+    assert !paren_slots[8u64].gates.allow_stmt_sep && !paren_slots[8u64].gates.no_tight_minus_head
+    assert !paren_slots[11u64].gates.allow_stmt_sep && !paren_slots[11u64].gates.no_tight_minus_head
+    assert !paren_slots[12u64].gates.allow_stmt_sep && !paren_slots[12u64].gates.no_tight_minus_head
+    assert !paren_slots[13u64].gates.allow_stmt_sep
+
+    let user_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 1 }, name: "x", body: std.meta.Expr { id: 2 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "hi" } },
+        std.meta.ExprNode.Block { stmts: [std.meta.Expr { id: 3 }], has_tail: true, tail: std.meta.Expr { id: 3 } },
+        std.meta.ExprNode.Local { name: "x" },
+    ]
+    let user_spans: Vec<blood.ingest.ExprSpan> = [sp(0u32, 22u32), sp(8u32, 4u32), sp(14u32, 8u32), sp(16u32, 1u32)]
+    let user_def = dot_test_fn_def(user_exprs, 0u64)
+    let user_flags = meta_non_stmt_blocks(user_def, user_spans)
+    assert !user_flags[2u64]
+    let user_slots = build_outer_ctx(user_def, user_spans, "let x = \"hi\"; { x; x }")
+    assert user_slots[3u64].gates.allow_stmt_sep
+
+    let neg_exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Let { ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 3 }, name: "x", body: std.meta.Expr { id: 4 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 1u64 } },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 2u64 } },
+        std.meta.ExprNode.Call {
+            callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "",
+            args: [
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1 } },
+                std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 2 } },
+            ],
+        },
+        std.meta.ExprNode.Block { stmts: [std.meta.Expr { id: 5 }], has_tail: true, tail: std.meta.Expr { id: 5 } },
+        std.meta.ExprNode.Local { name: "x" },
+    ]
+    let neg_spans: Vec<blood.ingest.ExprSpan> = [
+        sp(0u32, 9u32), sp(0u32, 1u32), sp(1u32, 1u32), sp(0u32, 3u32),
+        sp(0u32, 9u32), sp(7u32, 1u32),
+    ]
+    let neg_flags = meta_non_stmt_blocks(dot_test_fn_def(neg_exprs, 0u64), neg_spans)
+    assert !neg_flags[4u64]
 }
 
 test "parenthesized negated numeric literals stay standalone under wildcard rewrites" {
