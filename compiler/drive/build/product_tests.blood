@@ -94,11 +94,6 @@ test "build_product_key normalizes relative and canonical roots and declines und
             ..inv.clone()
         }
         let k_cdylib = build_product_key(disk, cdylib_inv.clone(), abs.clone(), lib, id, req.clone(), content)
-        // A Windows host keeps no finished receipt at all.
-        if host.is_windows() {
-            assert k_rel is .None && k_abs is .None && k_cdylib is .None
-            return
-        }
         assert k_rel is .Some(_) && k_rel == k_abs
 
         // Layout-independent: switching .Selection <-> .BranchGreen keeps the exact same artifact key.
@@ -161,10 +156,6 @@ test "build_product_base folds the emit stage digest beside the emitter" {
         let lib = QueryStd {}
         let a = build_product_base(disk, inv.clone(), abs.clone(), lib, id, req.clone())
         let b = build_product_base(disk, inv, abs, lib, moved, req)
-        if blood.drive_core.host_target().is_windows() {
-            assert a is .None && b is .None
-            return
-        }
         assert a is .Some(_) && b is .Some(_)
         let (slot_a, base_a) = a ?? return
         let (slot_b, base_b) = b ?? return
@@ -315,10 +306,6 @@ test "build_product_key keys wasm32 modules apart from the host and declines oth
             bp_key(disk, abs, lib, id, "wasm32-wasip1"),
             bp_key(disk, abs, lib, id, cross),
         ]
-        if host_t.is_windows() {
-            for k in keys { assert k is .None }
-            return
-        }
         assert keys[0] is .Some(_) && keys[1] is .Some(_) && keys[2] is .Some(_)
         assert keys[3] is .None
         let .Some((host_slot, _)) = keys[0] else { return }
@@ -978,10 +965,6 @@ test "build_product_key slots --emit-header on, off and each header path apart, 
         let plain = bp_header_key(disk, abs, lib, id, .None, "")
         let a = bp_header_key(disk, abs, lib, id, .Some("include/a.h"), "")
         let b = bp_header_key(disk, abs, lib, id, .Some("include/b.h"), "")
-        if blood.drive_core.host_target().is_windows() {
-            assert plain is .None && a is .None && b is .None
-            return
-        }
         let .Some((plain_slot, plain_key)) = plain else { fail std.sys.io(std.sys.IoKind.NotFound, "no key for a plain --cdylib") }
         let .Some((a_slot, a_key)) = a else { fail std.sys.io(std.sys.IoKind.NotFound, "no key for --emit-header") }
         let .Some((b_slot, _)) = b else { fail std.sys.io(std.sys.IoKind.NotFound, "no key for another --emit-header") }

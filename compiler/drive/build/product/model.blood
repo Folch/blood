@@ -258,11 +258,12 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     if inv.frozen || request.mode is .Cold || !request.ban.permits(request.ban, request.domains.check.space) { return .None }
     let host = blood.drive_core.host_target_triple()
     let Option.Some(host_t) = (try blood.drive_core.Target.parse_or_host(host)).ok() else { return .None }
-    // A host build, or a `wasm32` module: its only tools are the host's own clang and wasm-ld,
-    // which the native proof hashes like any host linker. Other cross targets stay unreceipted.
+    // A host build, or a `wasm32` module: its only tools are the host's own clang and linker
+    // (lld-link on Windows), which the native proof hashes like any host linker. Other cross
+    // targets stay unreceipted.
     let triple = qv2_target_triple(inv.cmd)
     let Option.Some(parsed_t) = (try blood.drive_core.Target.parse_or_host(triple)).ok() else { return .None }
-    if (triple != host && !parsed_t.is_wasm()) || host_t.is_windows() { return .None }
+    if triple != host && !parsed_t.is_wasm() { return .None }
     // A C header rides a native link only: [[build_product_header]] stamps it beside the library.
     if emit_header is .Some(_) && parsed_t.is_wasm() { return .None }
     if host_t.is_apple() && blood.drive_core.env_text("TOOLCHAINS") != "" { return .None }
