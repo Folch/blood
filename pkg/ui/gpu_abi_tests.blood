@@ -986,55 +986,80 @@ test "the numbers ui_clips.h repeats are the ones Blood uses" {
     }
 }
 
-/// `source` cut into names, numbers and signs, without comments or preprocessor lines. A number comes
-/// out as `#` and its value, minus sign included, so `-0.5f` and `-.5` are both `#-0.5`.
-priv fn shader_words(source: str) -> Vec<str> fails { std.Malformed, std.Overflow } {
+/// `source` cut into names, numbers and signs via `shader.lex`, without comments or preprocessor
+/// lines. Numbers come out as `#` and their value, unary minus included, so `-0.5f` and `-.5` are
+/// both `#-0.5`.
+priv fn shader_words(source: str) -> Vec<str> fails { shader.Error } {
+    let toks = shader.lex(source)?
     let out: Vec<str> = []
-    let at: u64 = 0
-    while at < source.len() {
-        let rest = source[at..source.len()]
-        if rest.starts_with("#") || rest.starts_with("//") { at = std.text.find_from(source, "\n", at) ?? source.len(); continue }
-        // WGSL nests these and the others don't, so no shader uses them.
-        if rest.starts_with("/*") { fail std.Malformed { at } }
-        let from = at
-        let b = source.byte(at)
-        at += 1
-        if std.text.is_ascii_space(b) { continue }
-        let number = std.text.is_ascii_digit(b) || (b == '.' && at < source.len() && std.text.is_ascii_digit(source.byte(at)))
-        let hex = b == '0' && at < source.len() && std.text.ascii_lower(source.byte(at)) == 'x'
-        // Metal reads `016` as octal, so no shader starts a number that way.
-        if b == '0' && at < source.len() && std.text.is_ascii_digit(source.byte(at)) { fail std.Malformed { at: from } }
-        while at < source.len() && (number || std.text.is_ascii_alpha(b) || b == '_') {
-            let c = source.byte(at)
-            let exponent = (c == '-' || c == '+') && !hex && std.text.ascii_lower(source.byte(at - 1)) == 'e'
-            if !std.text.is_ascii_alnum(c) && c != '_' && !(number && (c == '.' || exponent)) { break }
-            at += 1
+    let prev_line: u64 = 0
+    let skip_line: u64 = 0
+    let prev_num = false
+    let prev_b: u64 = 0
+    for tok in toks {
+        if tok.kind == shader.T_EOF { break }
+        if tok.line == skip_line {
+            prev_line = tok.line
+            continue
         }
-        let word: str = source[from..at].clone()
-        if !number { out.push(word); continue }
-        let digits = std.text.trim_bytes(std.text.ascii_lower_str(word), |c: u8| -> bool { c == 'u' || c == 'i' || (!hex && (c == 'f' || c == 'h')) })
-        let value: f64 = if hex { std.num.parse_u64_radix(digits[2..digits.len()], 16)?.to_f64() } else { std.num.parse_f64(digits)? }
+        let raw = source[tok.a..tok.b]
+        if tok.line != prev_line && tok.kind == shader.T_PUNCT && raw == "#" {
+            skip_line = tok.line
+            prev_line = tok.line
+            prev_num = false
+            continue
+        }
+        prev_line = tok.line
+        if tok.kind == shader.T_IDENT && prev_num && tok.a == prev_b {
+            fail shader.serr("unsupported numeric suffix", tok.line)
+        }
+        prev_b = tok.b
+        prev_num = false
+        if tok.kind == shader.T_IDENT || tok.kind == shader.T_PUNCT {
+            out.push(raw.clone())
+            continue
+        }
+        if tok.kind != shader.T_INT && tok.kind != shader.T_FLOAT {
+            fail shader.serr("unsupported numeric literal", tok.line)
+        }
+        // Metal reads `016` as octal, so reject leading-zero decimal integers.
+        if tok.kind == shader.T_INT && raw.len() > 1 && raw.byte(0) == '0' && shader.is_digit(raw.byte(1)) {
+            fail shader.serr("leading-zero integer literal", tok.line)
+        }
+        let value = if tok.kind == shader.T_INT { tok.iv.to_f64() } else { tok.fv }
         let n = out.len()
         if n > 0 && out[n - 1] == "-" {
             // After a name, a number or a closing bracket, the minus subtracts.
             let last = if n > 1 && out[n - 2] != "return" && out[n - 2] != "case" { out[n - 2].byte(out[n - 2].len() - 1) } else { '(' }
-            if !std.text.is_ascii_alnum(last) && last != '_' && last != ')' && last != ']' { out.truncate(n - 1); value = -value }
+            if !shader.is_alpha(last) && !shader.is_digit(last) && last != ')' && last != ']' {
+                out.truncate(n - 1)
+                value = -value
+            }
         }
         out.push("#$value")
+        prev_num = true
     }
     out
 }
 
-/// Whether `code`, written with spaces between its words, starts `back` words before `at`.
-priv fn spells(words: [str], at: u64, back: u64, code: str) -> bool {
-    let want: Vec<str> = std.text.split(code, " ")
-    at >= back && at - back + want.len() <= words.len() && words[at - back..at - back + want.len()] == want.view_of()
+priv const CORNER_C: [str; 5] = ["[", "#6.0", "]", "=", "{"]
+priv const CORNER_WGSL: [str; 10] = ["array", "<", "vec2", "<", "f32", ">", ",", "#6.0", ">", "("]
+priv const CLIP_CIX: [str; 4] = ["cix", "<", "#16384.0", ")"]
+priv const CLIP_CLIP_IX: [str; 4] = ["clip_ix", "<", "#16384.0", ")"]
+priv const CLIP_SLOT: [str; 4] = ["slot", "<", "#16384.0", ")"]
+priv const CLIP_CSLOT: [str; 4] = ["cslot", ">=", "#16384.0", ")"]
+priv const QUAD_KIND: [str; 4] = ["q", ".", "kind", "=="]
+
+/// Whether `want` matches `words` starting `back` tokens before `at`.
+priv fn spells(words: [str], at: u64, back: u64, want: [str]) -> bool {
+    at >= back && at - back + want.len() <= words.len() && words[at - back..at - back + want.len()] == want
 }
 
 /// The numbers each function in the shader at `path` uses, in order, by the function's name. Left out
 /// are 0 and 1, because one shader's `saturate(x)` is another's `clamp(x, 0.0, 1.0)`; the length of a
-/// list of six corners, which HLSL never spells out; and the limit on clips, which only Metal checks.
-priv fn shader_numbers(path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+/// list of six corners, which HLSL never spells out; and the exact limit comparisons on clips, which
+/// only Metal checks.
+priv fn shader_numbers(path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, shader.Error } {
     let out: Map<str, Vec<str>> = Map.new()
     let words = shader_words(std.sys.Fs.read_text(path)?)?
     let name = ""
@@ -1042,15 +1067,22 @@ priv fn shader_numbers(path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fai
     for i in 2..words.len() {
         let last = words[i - 1].clone()
         match words[i] {
-            "{" => { depth += 1; if !name.is_empty() { let _ = out.ensure(name.clone(), []) } },
-            "}" => { depth -= 1; if depth == 0 { name = "" } },
+            "{" => {
+                depth += 1
+                if !name.is_empty() { let _ = out.ensure(name.clone(), []) }
+            },
+            "}" => {
+                depth -= 1
+                if depth == 0 { name = "" }
+            },
             ";" => if depth == 0 { name = "" },
             "(" => if depth == 0 && name.is_empty() { name = last },
             "#0.0" | "#1.0" => (),
             _ => {
-                let corners = spells(words, i, 1, "[ #6.0 ] = {") || spells(words, i, 7, "array < vec2 < f32 > , #6.0 > (")
-                let clip = path.contains("metal") && words[i] == "#16384.0" && (spells(words, i, 2, "cix <") || spells(words, i, 2, "clip_ix <") || spells(words, i, 2, "slot <") || spells(words, i, 3, "cslot > ="))
-                if depth > 0 && !name.is_empty() && words[i].starts_with("#") && !corners && !clip { out.push_entry(name.clone(), words[i].clone()) }
+                let w = words[i]
+                let corners = w == "#6.0" && (spells(words, i, 1, CORNER_C) || spells(words, i, 7, CORNER_WGSL))
+                let clip = path.contains("metal") && w == "#16384.0" && (spells(words, i, 2, CLIP_CIX) || spells(words, i, 2, CLIP_CLIP_IX) || spells(words, i, 2, CLIP_SLOT) || spells(words, i, 2, CLIP_CSLOT))
+                if depth > 0 && !name.is_empty() && w.starts_with("#") && !corners && !clip { out.push_entry(name.clone(), w.clone()) }
             },
         }
     }
@@ -1076,7 +1108,12 @@ test "every function Metal shares with WGSL or HLSL uses the same numbers" {
                 if path.contains("wgsl") && name.starts_with("tri_") { continue }
                 compared += 1
                 let used = numbers.clone()
-                if loose.contains(name) { used.sort(); used.dedup(); want.sort(); want.dedup() }
+                if loose.contains(name) {
+                    used.sort()
+                    used.dedup()
+                    want.sort()
+                    want.dedup()
+                }
                 let extra: Vec<str> = [n.clone() for n in used if !want.contains(n)]
                 let missing: Vec<str> = [n.clone() for n in want if !used.contains(n)]
                 std.r#test.assert_msg(used == want, "$name: only $path uses $extra, only Metal uses $missing, or the order or count differs")
@@ -1097,14 +1134,15 @@ test "Metal, WGSL and HLSL test for each quad kind by Blood's number, in the sam
             let want: Vec<str> = ["#${kind.to_f64()}" for kind in kinds]
             let words = shader_words(std.sys.Fs.read_text(path)?)?
             let used: Vec<str> = []
-            for i in 7..words.len() - 2 {
-                if !spells(words, i, 5, "q . kind = =") { continue }
+            for i in 6..words.len() - 1 {
+                if !spells(words, i, 4, QUAD_KIND) { continue }
                 // Any other word beside the comparison changes what is compared.
-                let (first, last) = (words[i - 7].clone(), words[i - 6].clone())
-                let (next, after) = (words[i + 1].clone(), words[i + 2].clone())
-                let opens = last == "(" || last == "," || (last == "=" && std.text.is_ascii_alpha(first.byte(0))) || (last == first && (last == "&" || last == "|"))
-                let ends = next == ")" || next == ";" || (next == after && (next == "&" || next == "|"))
-                used.push(if opens && ends { words[i].clone() } else { "$first $last q.kind == ${words[i]} $next $after" })
+                let first = words[i - 6]
+                let last = words[i - 5]
+                let next = words[i + 1]
+                let opens = last == "(" || last == "," || last == "&&" || last == "||" || (last == "=" && shader.is_alpha(first.byte(0)))
+                let ends = next == ")" || next == ";" || next == "&&" || next == "||"
+                used.push(if opens && ends { words[i].clone() } else { "$first $last q.kind == ${words[i]} $next" })
             }
             std.r#test.assert_msg(used == want, "$path tests for the kinds $used, not $want")
         }

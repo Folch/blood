@@ -1,8 +1,10 @@
 /// The simulated host (`std.sim.SimHost`), used from a package that may not touch the real one.
 namespace verify.tests
 
-/// `verify` has no right to processes, random numbers, files, the network or polling. This test uses all
-/// five, so the compiler refuses it if `SimHost` reaches the real host for any of them.
+/// The compiler refuses this test if `SimHost`'s `Process`, `Random`, `Fs`, `Net` or `Poll` layer
+/// touches the real host, because `verify` lacks those five capabilities. `SimClock`, `SimSysEnv`
+/// and `Stdio.Null` are not covered here because `verify`'s `test_caps` include `Clock`, `Env` and
+/// `Stdio`.
 test "a program on the simulated host never needs the real one" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         std.sim.Env.seed(1)
