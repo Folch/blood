@@ -270,7 +270,7 @@ pub fn entry_name_allowed(name: blood_core.DefName, meta: Option<blood.PkgMeta>)
     if blood.ingest.vis_is_private(name.label) { return false }
     let home = display_name(name)
     if !blood.check.provide_entry_name(home) { return false }
-    blood.check.provide_pkg_entry_allowed(meta, home)
+    blood.check.provide_pkg_entry_allowed(meta)
 }
 
 /// Whether a definition with `name`, `visibility`, and package metadata `meta` is subject to the
@@ -278,6 +278,17 @@ pub fn entry_name_allowed(name: blood_core.DefName, meta: Option<blood.PkgMeta>)
 pub fn entry_allowed(name: blood_core.DefName, visibility: Visibility, meta: Option<blood.PkgMeta>) -> bool {
     if visibility is .Private { return false }
     entry_name_allowed(name, meta)
+}
+
+/// Whether `sig` and `home` have an actual program-root `main` signature: parameterless,
+/// non-generic, unexported `Fn` matching `blood.check.provide_fn_is_entry`.
+priv fn entry_sig_is_root(sig: blood.Sig, home: str) -> bool {
+    sig.generics.len() == 0 && blood.check.provide_fn_is_entry(sig.node, home)
+}
+
+/// Whether `meta`'s manifest `entry` explicitly names `home`.
+priv fn entry_is_declared_target(meta: Option<blood.PkgMeta>, home: str) -> bool {
+    meta is .Some(pkg) && pkg.entry != "" && pkg.entry == home
 }
 
 /// Law S1 at a program root: whether `stage_inst` may wire ambient `needs` for a definition with
@@ -517,6 +528,44 @@ priv fn entry_root_check<R: blood_core.Reads + FrontReads>(
     }
 }
 
+/// Validate an explicitly linked non-library `main` whose signature skipped `entry_root_check`
+/// during `Phase.Check` (generic, or parameterized/exported with `needs`). Parameterless,
+/// non-generic, unexported `main`s are already checked in `Phase.Check`, so this adds no extra
+/// reads for them.
+priv fn entry_link_root_check<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    id: blood_core.DefId,
+) -> Option<Vec<blood_core.Output>> fails { blood_core.ReadFault } {
+    let .Some(row) = entry_sig_row(mut ctx, id)? else { return .None }
+    let needs_check = match row.sig.node {
+        .Fn { params, export_name, needs, .. } =>
+            row.sig.generics.len() != 0 || (needs.len() != 0 && !entry_root_wires(params.len(), export_name is .Some(_)))
+        _ => false
+    }
+    if !needs_check { return .None }
+    let name = close_name(mut ctx, id)?
+    let home = display_name(name)
+    if blood.ingest.vis_is_private(name.label) || !blood.check.provide_entry_name(home) { return .None }
+    let meta = FrontReads.pkg_meta(mut ctx, name.pkg)?
+    if !blood.check.provide_pkg_entry_allowed(meta) { return .None }
+    let own = front_load_own(mut ctx, id)?
+    if own.visibility is .Private { return .None }
+    try {
+        entry_root_check(mut ctx, meta, name.pkg, row)?
+        .None
+    } catch {
+        blood.Rejected { diags } => .Some([blood_core.Output {
+            facet: .Diagnostics,
+            answer: .Rejected(blood_core.packed(blood.drive_core.Fault.rejected(.Check, home, diags))),
+        }])
+        blood.Unsupported { feature, site } => .Some([blood_core.Output {
+            facet: .Diagnostics,
+            answer: .Rejected(blood_core.packed(blood.drive_core.Fault.unsupported(.Check, home, blood.Unsupported { feature, site }))),
+        }])
+        fault => fail fault
+    }
+}
+
 /// Resolve the provider graph when `id` is an authorized, parameterless, unexported, non-generic
 /// binary `main` with `needs`. Checks the binding name before reading `PkgMeta` or `id`'s own
 /// `Form` so non-entry functions with `needs` do not observe package metadata or their own form.
@@ -533,7 +582,7 @@ priv fn entry_wired_plan<R: blood_core.Reads + FrontReads>(
     let home = display_name(name)
     if blood.ingest.vis_is_private(name.label) || !blood.check.provide_entry_name(home) { return .None }
     let meta = FrontReads.pkg_meta(mut ctx, name.pkg)?
-    if !blood.check.provide_pkg_entry_allowed(meta, home) { return .None }
+    if !blood.check.provide_pkg_entry_allowed(meta) { return .None }
     let own = front_load_own(mut ctx, id)?
     if own.visibility is .Private { return .None }
     let auth = EntryAuthority { ceiling: entry_root_ceiling(meta), wires: true }

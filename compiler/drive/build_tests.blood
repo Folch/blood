@@ -42,6 +42,44 @@ test "drive build: K2 build closes, emits, compiles, and links a runnable execut
     }
 }
 
+test "drive build: a main the manifest's entry does not name builds with its default layers (#399)" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        b2b_put(proj, "package.blood", "Package { name: \"app\", src: \"src\", caps: [], entry: \"b.main\" }\n")
+        b2b_put(proj, "src/code.blood", "namespace code;\npub service Code default Code.Plain { fn get() -> u8; }\npub layer Code.Plain: Code { fn get() -> u8 { 40 } }\n")
+        b2b_put(proj, "src/a.blood", "namespace a;\npub fn main() -> u8 needs { code.Code } { code.Code.get() + 1 }\n")
+        b2b_put(proj, "src/b.blood", "namespace b;\npub fn main() -> u8 needs { code.Code } { code.Code.get() + 2 }\n")
+        k2_build_expect_ok(proj, db, .Build { entry: "a.main", out: "$dir/a.bin" })?
+        assert std.sys.Process.run_status(std.sys.command("$dir/a.bin"))?.status is .Code { code: 41 }
+        k2_build_expect_ok(proj, db, .Build { entry: "b.main", out: "$dir/b.bin" })?
+        assert std.sys.Process.run_status(std.sys.command("$dir/b.bin"))?.status is .Code { code: 42 }
+
+        // A parameterized `main` outside `entry` stays a callable helper during check and build,
+        // while selecting it directly as a binary target is still refused.
+        b2b_put(proj, "src/helper.blood", "namespace helper;\npub fn main(x: u8) -> u8 needs { code.Code } { code.Code.get() + x }\n")
+        b2b_put(proj, "src/b.blood", "namespace b;\npub fn main() -> u8 needs { code.Code } { helper.main(5) }\n")
+        assert tgt_run(tgt_inv(db, .Check { names: ["helper.main"] }), proj)?.code == 0
+        k2_build_expect_ok(proj, db, .Build { entry: "b.main", out: "$dir/b_help.bin" })?
+        assert std.sys.Process.run_status(std.sys.command("$dir/b_help.bin"))?.status is .Code { code: 45 }
+        let bad_bin = tgt_run(tgt_inv(db, .Build { entry: "helper.main", out: "$dir/helper.bin" }), proj)?
+        assert bad_bin.code != 0 && bad_bin.text.contains("service_wiring") && bad_bin.text.contains("no parameters")
+
+        // An `entry` naming a function that does not exist yet stops no other `main`.
+        b2b_put(proj, "package.blood", "Package { name: \"app\", src: \"src\", caps: [], entry: \"c.main\" }\n")
+        k2_build_expect_ok(proj, db, .Build { entry: "a.main", out: "$dir/a2.bin" })?
+        assert std.sys.Process.run_status(std.sys.command("$dir/a2.bin"))?.status is .Code { code: 41 }
+
+        // The package's caps bound every `main`, and check agrees with build.
+        b2b_put(proj, "src/a.blood", "namespace a;\npub extern service Native { fn code_native() -> u64 = \"labs\"; }\npub fn main() -> u8 needs { Native } { let _ = Native.code_native(); 0 }\n")
+        let checked = tgt_run(tgt_inv(db, .Check { names: ["a.main"] }), proj)?
+        assert checked.code != 0 && checked.text.contains("service_wiring") && checked.text.contains("`.Ffi`")
+        assert tgt_run(tgt_inv(db, .Build { entry: "a.main", out: "$dir/a3.bin" }), proj)?.code != 0
+    }
+}
+
 test "drive build: checked load then build hits 0 duplicate BodyAsk and InstAsk misses" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()

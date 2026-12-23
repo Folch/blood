@@ -595,9 +595,10 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
             }
             other => other.clone()
         }
+        let is_private = member.visibility is .Private || blood.ingest.vis_is_private(member.name.label)
         let (checked, cand) = blood.check.check_subject_with_sig(
             move draft, move env, .Some(subject), own_sig, names.home, names.own_path, .Some(member.trust),
-            move check_meta, .Some(own_pkg_id), names.row_pkgs.clone(), names.row_trusts.clone(), own_ns, names.row_ns.clone())?
+            move check_meta, .Some(own_pkg_id), names.row_pkgs.clone(), names.row_trusts.clone(), own_ns, names.row_ns.clone(), is_private)?
         QtCheck.Checked { checked, cand }
     } catch {
         blood.Rejected { diags } => {
@@ -685,9 +686,11 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: Qt
             raw.append_move(move bare_seals)
             qt_privacy(member.name, names.own_path, member.meta, .Some(member.trust), qt_seals(raw, names.row_names))?
         }
-        if entry_allowed(member.name, member.visibility, member.meta) {
+        if checked.def.kind is .Fn { .. } && entry_allowed(member.name, member.visibility, member.meta) {
             if FrontReads.signature(mut ctx, member.id)? is .Some(shell) {
-                entry_root_check(mut ctx, member.meta, member.name.pkg, shell.row)?
+                if entry_is_declared_target(member.meta, names.home) || entry_sig_is_root(shell.row.sig, names.home) {
+                    entry_root_check(mut ctx, member.meta, member.name.pkg, shell.row)?
+                }
             }
         }
         if member.row.to_u64() >= closed.sig_count() { fail blood_core.ReadFault.Inconsistent }
