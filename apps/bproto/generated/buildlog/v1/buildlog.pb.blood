@@ -148,7 +148,7 @@ pub fn RunSummary.write(msg: RunSummary, mut w: proto.Writer) {
     } else if msg.labels.len() > 1 {
         let order: std.Vec<u64> = std.Vec.with_capacity<u64>(msg.labels.len())
         for i in 0..msg.labels.len() { order.push(i) }
-        order.sort_by(|ai: u64, bi: u64| -> std.Ordering { let a = msg.labels[ai]; let b = msg.labels[bi]; a.key.cmp(b.key) })
+        order.sort_by({ (ai: u64, bi: u64) -> std.Ordering => let a = msg.labels[ai]; let b = msg.labels[bi]; a.key.cmp(b.key) })
         for i in order {
             let e = msg.labels[i]
             w.write_message_header(4, RunSummary_LabelsEntry.encoded_len(e))
@@ -191,7 +191,7 @@ pub fn RunSummary.merge_reader(move msg: RunSummary, mut r: proto.Reader, data: 
                             let _u_have: u64 = out.labels[i].unknown.len()
                             let _u_max: u64 = r.options().max_unknown_bytes
                             if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: proto.Fault.UnknownLimit { max: _u_max } }
+                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
                             }
                             proto.UnknownFields.push_raw(mut out.labels[i].unknown, unknown.view_of())
                         }

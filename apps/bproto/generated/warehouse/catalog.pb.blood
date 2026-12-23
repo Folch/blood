@@ -12,7 +12,7 @@ pub struct Item_ByRowEntry {
 pub fn Item_ByRowEntry.encoded_len(msg: Item_ByRowEntry) -> u64 {
     let n: u64 = 0
     n += 1u64 + proto.size_varint(msg.key.to_u64())
-    if msg.value is .Some(v) { let _s = Item_Shelf.encoded_len(v); n += 1u64 + proto.size_varint(_s) + _s } else { n += proto.size_ld(2, 0) }
+    if msg.value is .Some(v) { let _s = Item_Shelf.encoded_len(v); n += 1u64 + proto.size_varint(_s) + _s } else { n += 2u64 }
     n + msg.unknown.len()
 }
 
@@ -191,7 +191,7 @@ pub fn Item.write(msg: Item, mut w: proto.Writer) {
     } else if msg.by_row.len() > 1 {
         let order: std.Vec<u64> = std.Vec.with_capacity<u64>(msg.by_row.len())
         for i in 0..msg.by_row.len() { order.push(i) }
-        order.sort_by(|ai: u64, bi: u64| -> std.Ordering { let a = msg.by_row[ai]; let b = msg.by_row[bi]; if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal } })
+        order.sort_by({ (ai: u64, bi: u64) -> std.Ordering => let a = msg.by_row[ai]; let b = msg.by_row[bi]; if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal } })
         for i in order {
             let e = msg.by_row[i]
             w.write_message_header(13, Item_ByRowEntry.encoded_len(e))
@@ -219,7 +219,7 @@ pub fn Item.write(msg: Item, mut w: proto.Writer) {
     } else if msg.flags.len() > 1 {
         let order: std.Vec<u64> = std.Vec.with_capacity<u64>(msg.flags.len())
         for i in 0..msg.flags.len() { order.push(i) }
-        order.sort_by(|ai: u64, bi: u64| -> std.Ordering { let a = msg.flags[ai]; let b = msg.flags[bi]; if a.key == b.key { .Equal } else if !a.key { .Less } else { .Greater } })
+        order.sort_by({ (ai: u64, bi: u64) -> std.Ordering => let a = msg.flags[ai]; let b = msg.flags[bi]; if a.key == b.key { .Equal } else if !a.key { .Less } else { .Greater } })
         for i in order {
             let e = msg.flags[i]
             w.write_message_header(22, Item_FlagsEntry.encoded_len(e))
@@ -304,7 +304,7 @@ pub fn Item.merge_reader(move msg: Item, mut r: proto.Reader, data: [u8]) -> Ite
                             let _u_have: u64 = out.by_row[i].unknown.len()
                             let _u_max: u64 = r.options().max_unknown_bytes
                             if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: proto.Fault.UnknownLimit { max: _u_max } }
+                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
                             }
                             proto.UnknownFields.push_raw(mut out.by_row[i].unknown, unknown.view_of())
                         }
@@ -337,7 +337,7 @@ pub fn Item.merge_reader(move msg: Item, mut r: proto.Reader, data: [u8]) -> Ite
                             let _u_have: u64 = out.flags[i].unknown.len()
                             let _u_max: u64 = r.options().max_unknown_bytes
                             if _u_have > _u_max || _u_add > _u_max - _u_have {
-                                fail proto.Error { at: f.start(), fault: proto.Fault.UnknownLimit { max: _u_max } }
+                                fail proto.Error { at: f.start(), fault: .UnknownLimit { max: _u_max } }
                             }
                             proto.UnknownFields.push_raw(mut out.flags[i].unknown, unknown.view_of())
                         }

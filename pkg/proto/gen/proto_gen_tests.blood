@@ -343,8 +343,8 @@ test "map write sorts indices with len<=1 fast path and map decode replaces dupl
     assert contains_text(c, "if msg.s.len() == 1 {")
     assert contains_text(c, "else if msg.s.len() > 1 {")
     assert contains_text(c, "let order: std.Vec<u64> = std.Vec.with_capacity<u64>(msg.s.len())")
-    assert contains_text(c, "order.sort_by(|ai: u64, bi: u64| -> std.Ordering { let a = msg.s[ai]; let b = msg.s[bi]; a.key.cmp(b.key) })")
-    assert contains_text(c, "order.sort_by(|ai: u64, bi: u64| -> std.Ordering { let a = msg.bv[ai]; let b = msg.bv[bi]; if a.key == b.key { .Equal } else if !a.key { .Less } else { .Greater } })")
+    assert contains_text(c, "order.sort_by({ (ai: u64, bi: u64) -> std.Ordering => let a = msg.s[ai]; let b = msg.s[bi]; a.key.cmp(b.key) })")
+    assert contains_text(c, "order.sort_by({ (ai: u64, bi: u64) -> std.Ordering => let a = msg.bv[ai]; let b = msg.bv[bi]; if a.key == b.key { .Equal } else if !a.key { .Less } else { .Greater } })")
     // Scalar map decode borrows incoming key and merges duplicates in place.
     assert contains_text(c, "find_index_M_SEntry(out.s, incoming.key)")
     assert !contains_text(c, "incoming.key.clone()")

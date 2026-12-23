@@ -155,13 +155,14 @@ both packed and unpacked values regardless of the schema's encoding preference.
 
 Open enums emit `Unknown(i32)` and an explicit `impl std.Default` (Blood does not derive
 `Default` on enums). Nested messages use `r.child` + `Type.merge_reader` so repeated
-occurrences merge; map entries are child readers with key 1/value 2 defaults. The hand-written
-codecs in `codec_tests.blood` exercise this pattern against exact wire vectors.
+occurrences merge. Map entries use a child reader and supply defaults for missing keys
+(field 1) and values (field 2). The [generated codec tests](../../apps/bproto/generated_tests.blood)
+check these rules against exact wire vectors.
 
 ## Tests
 
 ```sh
-blood test pkg/proto/
+blood test apps/bproto/ pkg/proto/
 ```
 
 Vectors include the Protobuf encoding guide's `uint64 150` (`08 96 01`), `"testing"`,
