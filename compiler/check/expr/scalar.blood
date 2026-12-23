@@ -198,18 +198,28 @@ pub fn is_shift_op(op: std.meta.BinOp) -> bool {
     op is .Shl || op is .Shr
 }
 
-priv fn scalar_untyped_mode(env: Env, e: std.meta.Expr, allow_typed_shift_rhs: bool, int_only: bool) -> bool {
+@derive(Copy, Eq)
+priv enum UntypedScan {
+    Pure,
+    PureInt,
+    PeerTy,
+    PeerInt,
+}
+
+priv fn scalar_untyped_scan(env: Env, e: std.meta.Expr, scan: UntypedScan) -> bool {
     if e.id >= env.d.exprs.len() { return false }
+    let int_only = scan == .PureInt || scan == .PeerInt
+    let peer = scan == .PeerTy || scan == .PeerInt
     match env.d.exprs[e.id] {
         .Lit { lit } => if int_only { lit is .Int || lit is .Char } else { lit is .Int || lit is .Float || lit is .Char }
         .Int { .. } | .Uint { .. } => true
         .Binary { op, lhs, rhs } => {
-            if allow_typed_shift_rhs && is_shift_op(op) {
-                scalar_untyped_mode(env, lhs, true, int_only)
+            if peer && is_shift_op(op) {
+                scalar_untyped_scan(env, lhs, scan)
             } else {
                 scalar_same_ty_binop(op)
-                    && scalar_untyped_mode(env, lhs, allow_typed_shift_rhs, int_only)
-                    && scalar_untyped_mode(env, rhs, allow_typed_shift_rhs, int_only)
+                    && scalar_untyped_scan(env, lhs, scan)
+                    && scalar_untyped_scan(env, rhs, scan)
             }
         }
         _ => false
@@ -217,7 +227,7 @@ priv fn scalar_untyped_mode(env: Env, e: std.meta.Expr, allow_typed_shift_rhs: b
 }
 
 pub fn scalar_untyped(env: Env, e: std.meta.Expr) -> bool {
-    scalar_untyped_mode(env, e, false, false)
+    scalar_untyped_scan(env, e, .Pure)
 }
 
 /// Whether `e`'s type is still undetermined without an outer or sibling type — a pure untyped
@@ -226,7 +236,7 @@ pub fn scalar_untyped(env: Env, e: std.meta.Expr) -> bool {
 /// typed shift counts, so callers keep source order and defer the untyped literal rather than
 /// flipping past `e`.
 pub fn scalar_needs_peer_ty(env: Env, e: std.meta.Expr) -> bool {
-    scalar_untyped_mode(env, e, true, false)
+    scalar_untyped_scan(env, e, .PeerTy)
 }
 
 pub fn sibling_typed(env: Env, e: std.meta.Expr) -> bool {
@@ -386,8 +396,12 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
         (hint is .None || in_widen) && scalar_needs_peer_ty(env, lhs) && !scalar_needs_peer_ty(env, rhs)
     } else {
         hint is .None && !(r.ctx.elab is .Check)
-            && scalar_untyped_mode(env, lhs, false, true) && !scalar_untyped(env, rhs)
+            && scalar_untyped_scan(env, lhs, .PureInt) && !scalar_untyped(env, rhs)
     }
+    // A shift checked under an open outer `Mode.Check` (e.g. `apply { => 1 << v }`) must NOT
+    // link its LHS literal directly to the outer `?T` before seeing `rhs`, because a SIMD `rhs`
+    // gives the shift type `simd<lane, N>` while the LHS literal has scalar type `lane`.
+    let shift_open_outer: bool = is_shift && hint is .None && r.ctx.elab is .Check
     // Reserve an emission slot ahead of `rhs` when checking a compound untyped `lhs` second
     // for sibling-driven type inference, so trapping `lhs` arithmetic runs before `rhs`.
     let lhs_gap: Option<(blood.cfg.BlockId, blood.cfg.BlockId)> = if flip && !scalar_bare(env, lhs) && !s.b.is_dead() {
@@ -404,7 +418,7 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
     let first_hint: Option<blood.TyId> = if defer_first { .None } else if hint is .Some(h) && is_shift && scalar_needs_peer_ty(env, one) {
         .Some(scalar_lane(s.b.g.types, h, site(r.expr))? ?? h)
     } else { hint }
-    let first_mode: Mode = if defer_first {
+    let first_mode: Mode = if defer_first || shift_open_outer {
         let (_, open_ty) = elab_fresh(mut s, ExpectOrigin.Slot { site: site(one) }, InferKind.General)?
         Mode.Check { expected: open_ty, origin: ExpectOrigin.Slot { site: site(one) } }
     } else if first_hint is .Some(h) {
@@ -430,9 +444,12 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
         .Some(ty(mut s, blood.TyNode.Slice { elem: byte }, site(r.expr))?)
     } else { .Some(first_ty) }
     let second_mode: Mode = if two_hint is .Some(h) {
-        let second_widen = ((first_open && in_widen) || (!first_open && (compares || is_shift)))
+        let second_widen = ((first_open && in_widen) || (!first_open && lane_a is .None && (compares || is_shift)))
             && unsigned_bits(s.b.g.types, h) is .Some(_)
         Mode.Check { expected: h, origin: if second_widen { ExpectOrigin.Widen { site: site(two) } } else { ExpectOrigin.Slot { site: site(two) } } }
+    } else if is_shift && first_open && scalar_untyped_scan(env, two, .PeerInt) {
+        let (_, open_count) = elab_fresh(mut s, ExpectOrigin.Slot { site: site(two) }, InferKind.General)?
+        Mode.Check { expected: open_count, origin: ExpectOrigin.Slot { site: site(two) } }
     } else if !compares && !is_shift && r.ctx.elab is .Check {
         r.ctx.elab
     } else {
@@ -465,6 +482,7 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
             if is_shift && defer_first && s.elab.in_open_let == 0 {
                 let _ = elab_zonk_or_reject(mut s, cty, site(lhs), blood.Code.UntypedLiteral)?
             }
+            if shift_open_outer { elab_defer_pending(env, mut s, r.ctx.elab, site(r.expr), cty)? }
             let (n, gap) = if compares {
                 let boolean = ty(mut s, blood.TyNode.Bool, site(r.expr))?
                 v_gap_known(mut s, boolean, r.expr)?
@@ -491,7 +509,7 @@ pub fn scalar_closed_binary(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32
     let right = refine_operand(env, mut s, rhs, origin)?
     let (lt, rt) = (node_ty(mut s, left)?, node_ty(mut s, right)?)
     if is_shift && ty_open(mut s, lt) {
-        if !ty_open(mut s, rt) && scalar_lane(s.b.g.types, rt, at)? is .Some(lane) {
+        if !ty_open(mut s, rt) && scalar_lane(s.b.g.types, scalar_peel_view_ty(s.b.g.types, rt), at)? is .Some(lane) {
             elab_unify_cty(env, mut s, lt, lane, Rel.Read, ExpectOrigin.Branch { site: at }, blood.Code.TypeMismatch)?
             let _ = node_ty(mut s, left)?
             return .Done { node: scalar_lane_binary(env, mut s, origin, op, f, left, right)? }
@@ -1491,13 +1509,10 @@ priv fn scalar_rewrite_from_facts(env: Env, facts: ScalarPeerFacts, d: blood.Dia
     Option.Some(blood.Diag { code: d.code, site: d.site, args: [blood.DiagArg.Word { text }] })
 }
 
-/// Check `target` with `hint`; only on a single non-neutral `Code.UntypedLiteral` rejection whose
-/// site shares `target`'s result type, collect facts across `target` (plus optional `peer` and
-/// `ctx` constraints) and pick the unified hint. Zero allocation on the happy path.
-priv fn scalar_expr_in_ctx(env: Env, mut s: State, r: Request, target: std.meta.Expr, hint: Option<blood.TyId>, peer: Option<std.meta.Expr>, ctx: ScalarCtx) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    scalar_expr_in_mode(env, mut s, r, target, hint, Mode.from_hint(hint, ExpectOrigin.Slot { site: site(target) }), peer, ctx)?
-}
-
+/// Check `target` in `mode` (with closed `hint`); only on a single non-neutral
+/// `Code.UntypedLiteral` rejection whose site shares `target`'s result type, collect facts across
+/// `target` (plus optional `peer` and `ctx` constraints) and pick the unified hint. Zero allocation
+/// on the happy path.
 priv fn scalar_expr_in_mode(env: Env, mut s: State, r: Request, target: std.meta.Expr, hint: Option<blood.TyId>, mode: Mode, peer: Option<std.meta.Expr>, ctx: ScalarCtx) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let target_req = child_mode(r, target, mode)
     if hint is .None && !ctx.need_signed && !ctx.need_int && !ctx.need_bool && peer is .None {
@@ -1566,7 +1581,7 @@ pub fn scalar(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected,
         std.meta.ExprNode.Unary { op, operand } => {
             let expected = Mode.closed(mut s, r.ctx.elab)?
             let hint = refine_hint(env, mut s, expected, at)?
-            let x = scalar_expr_in_ctx(env, mut s, r, operand, hint, Option.None, ScalarCtx { need_signed: op is std.meta.UnOp.Neg, need_int: op is std.meta.UnOp.BitNot, need_bool: op is std.meta.UnOp.Not })?
+            let x = scalar_expr_in_mode(env, mut s, r, operand, hint, Mode.from_hint(hint, ExpectOrigin.Slot { site: site(operand) }), .None, ScalarCtx { need_signed: op is .Neg, need_int: op is .BitNot, need_bool: op is .Not })?
             let xt = node_ty(mut s, x)?
             if ty_open(mut s, xt) {
                 let (n, gap) = v_pending_gap(mut s, xt, r.expr)?
