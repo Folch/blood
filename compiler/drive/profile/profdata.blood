@@ -2072,24 +2072,41 @@ priv fn pgo_sidecar_preflight_err(state: blood.drive_core.LinkSealedState, side_
     }
 }
 
-priv fn pgo_write_file_at_excl(dir: std.os.DirFd, leaf: str, bytes: [u8]) -> Option<i32> needs { std.os.Libc } {
+priv fn pgo_unlink_staged_at(dir: std.os.DirFd, leaf: str, fid: Option<std.sys.FileId>) needs { std.os.Libc } {
+    if std.os.windows() {
+        if fid is .Some(f) {
+            let _ = try std.rt.win_unlink_at_file_id(dir.raw_fd(), leaf[0u64..leaf.len()], 0, f)
+        }
+    } else {
+        let _ = try dir.unlink_at(leaf, 0)
+    }
+}
+
+priv fn pgo_write_file_at_excl(dir: std.os.DirFd, leaf: str, bytes: [u8]) -> std.Result<Option<std.sys.FileId>, i32> needs { std.os.Libc } {
     let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
     let fd: std.os.Fd = try { dir.open_at_bytes(leaf, flags, 438u32)? } catch {
-        std.os.Errno { code } => return Option.Some(code)
+        std.os.Errno { code } => return .Err(code)
     }
-    let werr: Option<i32> = try { std.os.write_all(fd, bytes)?; Option.None } catch {
-        std.os.Errno { code } => Option.Some(code)
+    let fid: Option<std.sys.FileId> = match (try fd.fstat()) {
+        .Ok(st) => std.sys.stat_meta(st).file_id()
+        .Err(_) => .None
+    }
+    let werr: Option<i32> = try { std.os.write_all(fd, bytes)?; .None } catch {
+        std.os.Errno { code } => .Some(code)
     }
     match werr {
         .Some(code) => {
             std.os.close_quiet(move fd)
-            let _ = try dir.unlink_at(leaf, 0)
-            Option.Some(code)
+            pgo_unlink_staged_at(dir, leaf, fid)
+            .Err(code)
         }
-        .None => try { std.os.close(move fd)?; Option.None } catch {
+        .None => try {
+            std.os.close(move fd)?
+            .Ok(fid)
+        } catch {
             std.os.Errno { code } => {
-                let _ = try dir.unlink_at(leaf, 0)
-                Option.Some(code)
+                pgo_unlink_staged_at(dir, leaf, fid)
+                .Err(code)
             }
         }
     }
@@ -2341,16 +2358,9 @@ pub fn profile_merge_standalone(
         let keep_win_prev = false
         defer {
             if !keep_stage {
-                if std.os.windows() {
-                    if win_merged_fid is .Some(mf) {
-                        let _ = try std.rt.win_unlink_at_file_id(sdir.raw_fd(), "merged.profdata", 0, mf)
-                    }
-                    if win_side_fid is .Some(sf) {
-                        let _ = try std.rt.win_unlink_at_file_id(sdir.raw_fd(), "merged.profdata.k2p", 0, sf)
-                    }
-                } else {
-                    let _ = try sdir.unlink_at("merged.profdata", 0)
-                    let _ = try sdir.unlink_at("merged.profdata.k2p", 0)
+                pgo_unlink_staged_at(sdir, "merged.profdata", win_merged_fid)
+                pgo_unlink_staged_at(sdir, "merged.profdata.k2p", win_side_fid)
+                if !std.os.windows() {
                     let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
                     let _ = try sdir.unlink_at("rollback.cur", 0)
                 }
@@ -2432,14 +2442,12 @@ pub fn profile_merge_standalone(
         if frame.len() > blood.emit.PGO_SIDECAR_MAX_BYTES {
             return prof_k2_error("sidecar_too_large", "PGO sidecar exceeds ${blood.emit.PGO_SIDECAR_MAX_BYTES} bytes (${frame.len()} bytes)", fmt)
         }
-        if pgo_write_file_at_excl(sdir, "merged.profdata.k2p", frame.view_of()) is .Some(code) {
-            return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
+        let staged_side_fid: Option<std.sys.FileId> = match pgo_write_file_at_excl(sdir, "merged.profdata.k2p", frame.view_of()) {
+            .Ok(fid) => fid
+            .Err(code) => return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
         }
-        let new_side_fid: std.sys.FileId = match (try sdir.fstatat("merged.profdata.k2p", std.os.AT_SYMLINK_NOFOLLOW)) {
-            .Ok(st) => std.sys.stat_meta(st).file_id() ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar", fmt)
-            .Err(e) => return prof_k2_error("io_error", "cannot stat staged PGO sidecar (errno ${e.code})", fmt)
-        }
-        if std.os.windows() { win_side_fid = .Some(new_side_fid) }
+        if std.os.windows() { win_side_fid = staged_side_fid }
+        let new_side_fid: std.sys.FileId = staged_side_fid ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar", fmt)
 
         let lock: std.os.Fd = match move (try blood.drive_core.link_acquire_publish_lock(lock_key)) {
             .Ok(fd) => fd

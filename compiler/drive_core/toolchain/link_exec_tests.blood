@@ -2368,3 +2368,114 @@ test "link_objects_with eliminates bss-only PT_LOAD segments on Linux x86-64 acr
         assert exit_code(std.sys.Process.run_status(std.sys.command(bin_lto))?.status) == 0u32
     }
 }
+
+test "win_rename_at and win_unlink_at_file_id: handle-relative replace, collision, fid check, and ENOSYS" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = scratch_work_dir("win-rename-fid")?
+        defer { std.os.remove_all(root) ?? () }
+        if !std.os.windows() {
+            let pdfd = std.os.DirFd.open_dir(root)?
+            defer { std.os.DirFd.close_quiet(move pdfd) }
+            assert link_win_rename_noreplace_at(pdfd, "a", "b") == .Some(std.os.ENOSYS)
+            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            assert match (try std.rt.win_unlink_at_file_id(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            return
+        }
+        let src_dir = std.path.join_in(.Windows, root, "src")
+        let src_moved = std.path.join_in(.Windows, root, "src-moved")
+        let dst_dir = std.path.join_in(.Windows, root, "dst")
+        let sub_dir = std.path.join_in(.Windows, dst_dir, "empty")
+        std.sys.Fs.make_dir_all(src_dir.clone())?
+        std.sys.Fs.make_dir_all(sub_dir.clone())?
+        write_rsp(std.path.join_in(.Windows, src_dir, "f1"), "new1")?
+        write_rsp(std.path.join_in(.Windows, dst_dir, "f2"), "old2")?
+        write_rsp(std.path.join_in(.Windows, src_dir, "ro_src"), "new-ro")?
+        write_rsp(std.path.join_in(.Windows, dst_dir, "ro_dst"), "old-ro")?
+        write_rsp(std.path.join_in(.Windows, src_dir, "nr_src"), "nr-new")?
+        write_rsp(std.path.join_in(.Windows, dst_dir, "nr_dst"), "nr-keep")?
+        write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "pinned-body")?
+        write_rsp(std.path.join_in(.Windows, dst_dir, "del"), "bye")?
+        {
+            let sfd = std.os.DirFd.open_dir(src_dir.clone())?
+            defer { std.os.DirFd.close_quiet(move sfd) }
+            let dfd = std.os.DirFd.open_dir(dst_dir.clone())?
+            defer { std.os.DirFd.close_quiet(move dfd) }
+            std.rt.win_rename_at(sfd.raw_fd(), "f1", dfd.raw_fd(), "f2", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "f2")) ?? "") == "new1"
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_dir, "f1")) ?? true)
+            {
+                let ro_fd = dfd.open_at_bytes("ro_dst", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+                defer { std.os.close_quiet(move ro_fd) }
+                std.os.fchmod(ro_fd.borrow().raw_fd(), 292u32)?
+            }
+            std.rt.win_rename_at(sfd.raw_fd(), "ro_src", dfd.raw_fd(), "ro_dst", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "ro_dst")) ?? "") == "new-ro"
+            assert match (try std.rt.win_rename_at(sfd.raw_fd(), "nr_src", dfd.raw_fd(), "nr_dst", .NoReplace)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "nr_dst")) ?? "") == "nr-keep"
+            let .Some(del_fid) = std.sys.stat_meta(dfd.fstatat("del", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
+            let del_wrong_fid = std.sys.FileId { dev: del_fid.dev, low: del_fid.low ^ 1u64, high: del_fid.high }
+            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, del_wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            assert std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? false
+            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, del_fid)?
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? true)
+            let .Some(dir_fid) = std.sys.stat_meta(dfd.fstatat("empty", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
+            let dir_wrong_fid = std.sys.FileId { dev: dir_fid.dev, low: dir_fid.low ^ 1u64, high: dir_fid.high }
+            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, dir_wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, dir_fid)?
+            assert !(std.sys.Fs.exists(sub_dir) ?? true)
+            // Pinned handle follows renamed source parent rather than a decoy at the old path.
+            std.os.rename(src_dir.clone(), src_moved.clone())?
+            std.sys.Fs.make_dir_all(src_dir.clone())?
+            write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "decoy")?
+            std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace)?
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "pin_out")) ?? "") == "pinned-body"
+            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, src_dir, "pin")) ?? "") == "decoy"
+            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_moved, "pin")) ?? true)
+        }
+    }
+}
+
+test "BorrowedDirFd.rename_at_noreplace: success, EEXIST, embedded NUL, and ENOSYS" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = scratch_work_dir("rename-noreplace")?
+        defer { std.os.remove_all(root) ?? () }
+        let dfd = std.os.DirFd.open_dir(root.clone())?
+        defer { std.os.DirFd.close_quiet(move dfd) }
+        let db = dfd.borrow_dir()
+        if std.os.target() is .Windows | .Wasm {
+            assert match (try db.rename_at_noreplace("a", db, "b")) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
+            return
+        }
+        write_rsp(std.path.join_in(.Posix, root, "src"), "one")?
+        write_rsp(std.path.join_in(.Posix, root, "keep"), "two")?
+        std.sys.Fs.make_dir_all(std.path.join_in(.Posix, root, "d1"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(.Posix, root, "d2"))?
+        assert match (try db.rename_at_noreplace("src\0x", db, "dst")) { .Ok(_) => false, .Err(e) => e.code == std.os.EINVAL }
+        assert match (try db.rename_at_noreplace("src", db, "dst\0x")) { .Ok(_) => false, .Err(e) => e.code == std.os.EINVAL }
+        assert match (try db.rename_at_noreplace("src", db, "keep")) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+        assert match (try db.rename_at_noreplace("d1", db, "d2")) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+        assert (std.sys.Fs.read_text(std.path.join_in(.Posix, root, "keep")) ?? "") == "two"
+        db.rename_at_noreplace("src", db, "moved")?
+        assert (std.sys.Fs.read_text(std.path.join_in(.Posix, root, "moved")) ?? "") == "one"
+        assert !(std.sys.Fs.exists(std.path.join_in(.Posix, root, "src")) ?? true)
+        db.rename_at_noreplace("d1", db, "d1_moved")?
+        assert std.sys.Fs.exists(std.path.join_in(.Posix, root, "d1_moved")) ?? false
+    }
+}
+
+test "publish companion paths and explicit cwd lock keys match host-aware split" {
+    assert link_publish_lock_key_for("../../b", .Some("C:\\work"), .Windows) == "c:/b"
+    assert link_publish_lock_key_for("C:../../b", .Some("C:\\work"), .Windows) == "c:/b"
+    assert link_publish_lock_key_for("/sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
+    let out = if std.os.windows() { "D:app.dll" } else { "a\\b.dll" }
+    let st = windows_pe_stage(out, .CDylib, 7i32, 3u64, .Managed)
+    assert st.pdb_tmp == windows_pdb_path(out, st.pe_tmp, .CDylib)
+    assert st.pdb_out == windows_pdb_path(out, out, .CDylib)
+    assert st.implib_tmp == .Some(windows_implib_path(out, st.pe_tmp))
+    assert st.implib_out == .Some(windows_implib_path(out, out))
+    if std.os.windows() {
+        assert st.pdb_out == "D:app.pdb" && st.implib_out == .Some("D:app.lib")
+    } else {
+        assert st.pdb_out == "a\\b.pdb" && st.implib_out == .Some("a\\b.lib")
+    }
+}

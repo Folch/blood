@@ -980,6 +980,20 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let stg_chain = "${prot_dir}/chain.tmp"
         blood.drive_core.write_rsp(stg_chain.clone(), "bin")?
         assert match (try blood.drive_core.link_publish_staged("${prot_dir}/chainapp", stg_chain, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: cfids, protected_ancestor_fids: cafids })) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+        // Symlink target containing `..` after a directory symlink (`input -> hop/../p`, `hop -> dsym/sub`).
+        let dot_dir = "${root}/dot-chain"
+        let dot_real = "${dot_dir}/real.profdata"
+        let dot_dsym = "${dot_dir}/dotapp.dSYM"
+        std.sys.Fs.make_dir_all("${dot_dsym}/sub")?
+        blood.drive_core.write_rsp(dot_real, "dr")?
+        std.os.symlink("../real.profdata", "${dot_dsym}/p")?
+        std.os.symlink("${dot_dsym}/sub", "${dot_dir}/hop")?
+        let dot_in = "${dot_dir}/input.profdata"
+        std.os.symlink("hop/../p", dot_in.clone())?
+        assert (try qv2_check_pgo_use_build_collisions("${dot_dir}/dotapp", blood.drive_core.MACOS_ARM64, .Executable, .None, dot_in, "", "")).is_err()
+        let dot_in2 = "${dot_dir}/input2.profdata"
+        std.os.symlink("hop/../../real.profdata", dot_in2.clone())?
+        assert (try qv2_check_pgo_use_build_collisions("${dot_dir}/dotapp", blood.drive_core.MACOS_ARM64, .Executable, .None, dot_in2, "", "")).is_err()
         let anc_dir = "${root}/anc-prof"
         std.sys.Fs.make_dir_all(anc_dir.clone())?
         blood.drive_core.write_rsp("${anc_dir}/p.profdata", "ap")?
@@ -998,7 +1012,6 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         assert pr_abi.is_err()
         assert !(std.sys.Fs.exists(ok_abi) ?? true)
         assert !(std.sys.Fs.exists(ok_dsym) ?? true)
-
 
         // Overlong sidecar basename (252-byte output name + ".k2p" = 256 > NAME_MAX 255) fails cleanly before touching output.
         let long_b = std.text.Builder.new()
@@ -1095,74 +1108,5 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let .Some(gen_st) = blood.emit.stamp_output_file(gen_bin.clone(), mut disk) else { assert false; return }
         assert blood.emit.retire_output_pgo_vintage_if_primary(gen_bin, gen_st.digest, Option.None, mut disk) is blood.emit.RetireVintageStatus.Retired
         assert (try std.os.lstat(real_vp)).is_err()
-    }
-}
-
-test "win_rename_at and win_unlink_at_file_id: handle-relative replace, collision, fid check, and ENOSYS" {
-    provide { std.os.Libc, std.sys.SystemFs } {
-        let root = blood.drive_core.scratch_work_dir("win-rename-fid")?
-        defer { std.os.remove_all(root) ?? () }
-        if !std.os.windows() {
-            let pdfd = std.os.DirFd.open_dir(root)?
-            defer { std.os.DirFd.close_quiet(move pdfd) }
-            assert blood.drive_core.link_win_rename_noreplace_at(pdfd, "a", "b") == .Some(std.os.ENOSYS)
-            assert match (try std.rt.win_rename_at(pdfd.raw_fd(), "a", pdfd.raw_fd(), "b", .Replace)) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
-            assert match (try std.rt.win_unlink_at_file_id(pdfd.raw_fd(), "a", 0, std.sys.FileId { dev: 1u64, low: 1u64, high: 0u64 })) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOSYS }
-            return
-        }
-        let src_dir = std.path.join_in(.Windows, root, "src")
-        let src_moved = std.path.join_in(.Windows, root, "src-moved")
-        let dst_dir = std.path.join_in(.Windows, root, "dst")
-        let sub_dir = std.path.join_in(.Windows, dst_dir, "empty")
-        std.sys.Fs.make_dir_all(src_dir.clone())?
-        std.sys.Fs.make_dir_all(sub_dir.clone())?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "f1"), "new1")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "f2"), "old2")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "ro_src"), "new-ro")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "ro_dst"), "old-ro")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "nr_src"), "nr-new")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "nr_dst"), "nr-keep")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "pinned-body")?
-        blood.drive_core.write_rsp(std.path.join_in(.Windows, dst_dir, "del"), "bye")?
-        {
-            let sfd = std.os.DirFd.open_dir(src_dir.clone())?
-            defer { std.os.DirFd.close_quiet(move sfd) }
-            let dfd = std.os.DirFd.open_dir(dst_dir.clone())?
-            defer { std.os.DirFd.close_quiet(move dfd) }
-            // Cross-directory .Replace over existing file.
-            std.rt.win_rename_at(sfd.raw_fd(), "f1", dfd.raw_fd(), "f2", .Replace)?
-            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "f2")) ?? "") == "new1"
-            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_dir, "f1")) ?? true)
-            // Cross-directory .Replace over read-only destination.
-            {
-                let ro_fd = dfd.open_at_bytes("ro_dst", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
-                defer { std.os.close_quiet(move ro_fd) }
-                std.os.fchmod(ro_fd.borrow().raw_fd(), 292u32)?
-            }
-            std.rt.win_rename_at(sfd.raw_fd(), "ro_src", dfd.raw_fd(), "ro_dst", .Replace)?
-            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "ro_dst")) ?? "") == "new-ro"
-            // Cross-directory .NoReplace collision fails EEXIST without replacing target.
-            assert match (try std.rt.win_rename_at(sfd.raw_fd(), "nr_src", dfd.raw_fd(), "nr_dst", .NoReplace)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
-            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "nr_dst")) ?? "") == "nr-keep"
-            // win_unlink_at_file_id rejects wrong FileId (EEXIST) and removes matching file and empty dir.
-            let .Some(del_fid) = std.sys.stat_meta(dfd.fstatat("del", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
-            let wrong_fid = std.sys.FileId { dev: del_fid.dev, low: del_fid.low ^ 1u64, high: del_fid.high }
-            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
-            assert std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? false
-            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "del", 0, del_fid)?
-            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, dst_dir, "del")) ?? true)
-            let .Some(dir_fid) = std.sys.stat_meta(dfd.fstatat("empty", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else { assert false; return }
-            assert match (try std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, wrong_fid)) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
-            std.rt.win_unlink_at_file_id(dfd.raw_fd(), "empty", std.os.AT_REMOVEDIR, dir_fid)?
-            assert !(std.sys.Fs.exists(sub_dir) ?? true)
-            // Pinned handle follows renamed source parent rather than a decoy at the old path.
-            std.os.rename(src_dir.clone(), src_moved.clone())?
-            std.sys.Fs.make_dir_all(src_dir.clone())?
-            blood.drive_core.write_rsp(std.path.join_in(.Windows, src_dir, "pin"), "decoy")?
-            std.rt.win_rename_at(sfd.raw_fd(), "pin", dfd.raw_fd(), "pin_out", .Replace)?
-            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, dst_dir, "pin_out")) ?? "") == "pinned-body"
-            assert (std.sys.Fs.read_text(std.path.join_in(.Windows, src_dir, "pin")) ?? "") == "decoy"
-            assert !(std.sys.Fs.exists(std.path.join_in(.Windows, src_moved, "pin")) ?? true)
-        }
     }
 }

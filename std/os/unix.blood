@@ -254,14 +254,22 @@ priv fn unix_publish_noreplace(from_dirfd: i32, from: str, to_dirfd: i32, to: st
 
 /// Atomically renames `old_rel` under `old_dir` to `new_rel` under `new_dir` without replacing an
 /// existing entry or following a trailing symlink (`renameat2(RENAME_NOREPLACE)` on Linux,
-/// `renameatx_np(RENAME_EXCL)` on macOS). Fails `EEXIST` if `new_rel` exists, and `ENOSYS` on
-/// Windows and Wasm.
+/// `renameatx_np(RENAME_EXCL)` on macOS). Fails `EEXIST` if `new_rel` exists, `EINVAL` if either
+/// name contains an embedded NUL byte, and `ENOSYS` on Windows and Wasm.
 pub fn std.os.BorrowedDirFd.rename_at_noreplace(
     old_dir: std.os.BorrowedDirFd,
     old_rel: str,
     new_dir: std.os.BorrowedDirFd,
     new_rel: str,
 ) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if std.text.find_byte_in(old_rel, 0u64, old_rel.len(), 0u8) < old_rel.len()
+        || std.text.find_byte_in(new_rel, 0u64, new_rel.len(), 0u8) < new_rel.len()
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
     unix_publish_noreplace(old_dir.raw_fd(), old_rel, new_dir.raw_fd(), new_rel)?
 }
 

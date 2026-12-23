@@ -459,7 +459,7 @@ test "drive test_runner: Windows Unicode paths stay UTF-8 safe across ascii_lowe
         assert rsp_word("日本語/obj.o") == "日本語/obj.o\n"
         assert rsp_word("D:\\Smoke [v0.0.2] — 日本語\\hello.o") == "\"D:\\\\Smoke [v0.0.2] — 日本語\\\\hello.o\"\n"
 
-        // 5. link_publish_lock_key normalizes ASCII drive case, never treats C:foo.exe as absolute,
+        // 5. link_publish_lock_key_for normalizes Windows drive case, never treats C:foo.exe as absolute,
         //    and hashes a normalized path into a `lock.<hex>` leaf if cwd is unavailable.
         let lock_upper = link_publish_lock_key_for("D:\\Smoke [v0.0.2] — 日本語\\hello.exe", .None, .Windows)
         let lock_lower = link_publish_lock_key_for("d:\\Smoke [v0.0.2] — 日本語\\hello.exe", .None, .Windows)

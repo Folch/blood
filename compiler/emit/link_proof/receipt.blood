@@ -112,24 +112,6 @@ pub fn stamp_output_file(path: str, mut disk: blood.drive_core.Disk) -> Option<O
     lp_stamp_regular_file_at(path, path, true, mut disk)
 }
 
-priv fn lp_windows_stem(base: str, kind: blood.drive_core.LinkKind) -> str {
-    let shared = blood.drive_core.link_is_shared(kind)
-    let ext = if shared { ".dll" } else { ".exe" }
-    let raw = if blood.drive_core.ascii_ends_with_ignore_case(base, ext) {
-        base[0..(base.len() - ext.len())].clone()
-    } else {
-        base.clone()
-    }
-    if raw == "" {
-        if shared { "blood-lib" } else { "blood" }
-    } else {
-        raw
-    }
-}
-
-priv fn lp_join_parent(parent: str, leaf: str) -> str {
-    if parent == "" { leaf } else { blood.drive_core.path_join_sep(parent, leaf) }
-}
 
 priv fn lp_path_absent_on_disk(path: str, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
     if !disk.is_system() {
@@ -245,12 +227,9 @@ priv fn lp_plan_output_companions(
     }
 
     if windows {
-        let src_dir = blood.drive_core.path_parent_dir(src_out)
-        let dst_dir = blood.drive_core.path_parent_dir(plan.out_path)
-        let stem = lp_windows_stem(blood.drive_core.path_basename(plan.out_path), plan.kind)
         if blood.drive_core.link_is_shared(plan.kind) {
-            let src_lib = lp_join_parent(src_dir, "$stem.lib")
-            let dst_lib = lp_join_parent(dst_dir, "$stem.lib")
+            let src_lib = blood.drive_core.windows_implib_path(plan.out_path, src_out)
+            let dst_lib = blood.drive_core.windows_implib_path(plan.out_path, plan.out_path)
             let status = lp_stamp_optional_companion(src_lib, dst_lib, mut companions, mut absent, mut disk)
             if status is .Invalid {
                 ok = false
@@ -259,8 +238,8 @@ priv fn lp_plan_output_companions(
             sidecars.implib = .Some(blood.drive_core.StagedSidecar { tmp: src_lib, out: dst_lib, present: .Some(status is .Present) })
         }
         if pdb_mode is blood.drive_core.WinPdbMode.Managed {
-            let src_pdb = lp_join_parent(src_dir, "$stem.pdb")
-            let dst_pdb = lp_join_parent(dst_dir, "$stem.pdb")
+            let src_pdb = blood.drive_core.windows_pdb_path(plan.out_path, src_out, plan.kind)
+            let dst_pdb = blood.drive_core.windows_pdb_path(plan.out_path, plan.out_path, plan.kind)
             let has_pdb = false
             if keep_syms {
                 let status = lp_stamp_optional_companion(src_pdb, dst_pdb, mut companions, mut absent, mut disk)

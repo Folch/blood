@@ -40,7 +40,7 @@ priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInpu
     ensure_parent_dir(plan.out_path)?
     let scratch_dir = link_scratch_stem(plan.out_path, pid, nonce)
     std.os.mkdir(scratch_dir.clone(), 448u32)?
-    let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
+    let scratch = LinkScratch.of(link_join_parent_leaf(scratch_dir.clone(), "link"), pid, nonce)
     scratch.scratch_dir = .Some(scratch_dir.clone())
     if plan.target.obj_format() is compiler.ObjFormat.Coff {
         let pdb_mode = if win_ld_flags_has_pdb(inputs.ld_flags) { WinPdbMode.External } else { WinPdbMode.Managed }

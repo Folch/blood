@@ -127,22 +127,23 @@ priv fn windows_pe_stem(basename: str, kind: LinkKind) -> str {
 }
 
 /// Import library path passed to `-Xlinker /IMPLIB:...` inside the staged DLL's directory.
+priv fn windows_companion_path(out_path: str, staged_pe: str, kind: LinkKind, ext: str) -> str {
+    let (dir, staged_base) = link_split_stage_parent_leaf(staged_pe)
+    let (_, raw_base) = link_split_stage_parent_leaf(out_path)
+    let eff_base = if raw_base != "" { raw_base } else { staged_base }
+    let stem = windows_pe_stem(eff_base, kind)
+    if dir == "" { "${stem}${ext}" } else { link_join_parent_leaf(dir, "${stem}${ext}") }
+}
+
+/// Import-library path inside `staged_dll`'s directory using `out_path`'s final stem (`<dir>/<stem>.lib`).
 pub fn windows_implib_path(out_path: str, staged_dll: str) -> str {
-    let dir = path_parent_dir(staged_dll)
-    let raw_base = path_basename(out_path)
-    let eff_base = if raw_base != "" { raw_base } else { path_basename(staged_dll) }
-    let stem = windows_pe_stem(eff_base, LinkKind.CDylib)
-    if dir == "" { "$stem.lib" } else { path_join_sep(dir, "$stem.lib") }
+    windows_companion_path(out_path, staged_dll, .CDylib, ".lib")
 }
 
 /// Staged PDB path inside `staged_pe`'s directory using the final output stem (`<dir>/<stem>.pdb`),
 /// so `/pdbaltpath:%_PDB%` embeds deterministic `<stem>.pdb` rather than a `.tmp` name.
 pub fn windows_pdb_path(out_path: str, staged_pe: str, kind: LinkKind) -> str {
-    let dir = path_parent_dir(staged_pe)
-    let raw_base = path_basename(out_path)
-    let eff_base = if raw_base != "" { raw_base } else { path_basename(staged_pe) }
-    let stem = windows_pe_stem(eff_base, kind)
-    if dir == "" { "$stem.pdb" } else { path_join_sep(dir, "$stem.pdb") }
+    windows_companion_path(out_path, staged_pe, kind, ".pdb")
 }
 
 priv fn win_token_is_pdb_flag(tok: str) -> bool {
@@ -209,16 +210,11 @@ pub fn windows_pe_stage(out_path: str, kind: LinkKind, pid: i32, nonce: u64, pdb
     let leaf = ".blood-stage-${pid.to_i64()}-${nonce}"
     let stage_dir = if parent == "" { leaf } else { link_join_parent_leaf(parent, leaf) }
     let pe_tmp = link_join_parent_leaf(stage_dir, base)
-    let stem = windows_pe_stem(base, kind)
-    let pdb_tmp = link_join_parent_leaf(stage_dir, "$stem.pdb")
-    let pdb_out = if parent == "" { "$stem.pdb" } else { link_join_parent_leaf(parent, "$stem.pdb") }
+    let pdb_tmp = windows_pdb_path(out_path, pe_tmp, kind)
+    let pdb_out = windows_pdb_path(out_path, out_path, kind)
     let res_tmp = link_join_parent_leaf(stage_dir, "blood-embed.res")
-    let implib_tmp: Option<str> = if shared { .Some(link_join_parent_leaf(stage_dir, "$stem.lib")) } else { .None }
-    let implib_out: Option<str> = if shared {
-        .Some(if parent == "" { "$stem.lib" } else { link_join_parent_leaf(parent, "$stem.lib") })
-    } else {
-        .None
-    }
+    let implib_tmp: Option<str> = if shared { .Some(windows_implib_path(out_path, pe_tmp)) } else { .None }
+    let implib_out: Option<str> = if shared { .Some(windows_implib_path(out_path, out_path)) } else { .None }
     WindowsPeStage { stage_dir, pe_tmp, pdb_tmp, pdb_out, res_tmp, implib_tmp, implib_out, pdb_mode }
 }
 

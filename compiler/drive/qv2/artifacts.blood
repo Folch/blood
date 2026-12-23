@@ -640,48 +640,46 @@ priv fn qv2_pgo_push_unique_path(mut out: Vec<(str, str)>, label: str, path: str
     out.push((label.clone(), path.clone()))
 }
 
-priv fn qv2_pgo_expand_first_symlink(path: str, flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Fs } {
-    let steps: Vec<(str, str)> = []
-    let cur = path.clone()
-    let suffix = ""
-    loop {
-        if cur == "" || cur == "." || cur == "/" { break }
-        steps.push((cur.clone(), suffix.clone()))
-        let (parent, leaf) = blood.drive_core.link_split_parent_leaf(cur)
-        if leaf != "" {
-            suffix = if suffix == "" { leaf } else { std.path.join_in(flavor, leaf, suffix) }
-        }
-        if qv2_pgo_is_terminal_parent(parent, cur) { break }
-        cur = parent
-    }
-    let idx = steps.len()
-    while idx > 0u64 {
-        idx -= 1u64
-        let (prefix, tail) = steps[idx]
-        if (try std.sys.Fs.read_link(prefix)).ok() is .Some(target) {
-            let resolved_prefix = if std.path.is_abs_in(flavor, target) {
-                std.path.normalize_in(flavor, target)
-            } else {
-                let (pp, _) = blood.drive_core.link_split_stage_parent_leaf(prefix)
-                std.path.normalize_in(flavor, if pp == "" { target } else { std.path.join_in(flavor, pp, target) })
-            }
-            return .Some(if tail == "" { resolved_prefix } else { std.path.join_in(flavor, resolved_prefix, tail) })
-        }
-    }
-    .None
+priv fn qv2_path_is_strict_child(parent: str, child: str) -> bool {
+    if child.len() <= parent.len() || !child.starts_with(parent) { return false }
+    if parent.ends_with("/") || (std.os.windows() && parent.ends_with("\\")) { return true }
+    let sep = child.byte(parent.len())
+    sep == '/' || (std.os.windows() && sep == '\\')
 }
 
 priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } {
     qv2_pgo_push_unique_path(mut out, label, path.clone())
-    // Record every intermediate symlink hop (including directory symlinks) so a chain like
-    // `input.profdata -> app.dSYM/p -> /data/real.profdata` keeps `app.dSYM` protected.
+    // Walk through `std.path.ResolveWalk` so symlink targets (including `..`, relative, and
+    // Windows drive-rooted targets) expand left-to-right before `..` folds, keeping intermediate
+    // links and `..`-traversed directories (e.g. `input -> hop/../p`, `hop -> app.dSYM/sub`)
+    // in the protected set without recording every plain ancestor of a deep path.
     let flavor = std.path.host_flavor()
-    let cur = path.clone()
-    for _hop in 0u64..40u64 {
-        let .Some(next) = qv2_pgo_expand_first_symlink(cur, flavor) else { break }
-        if next == cur { break }
-        qv2_pgo_push_unique_path(mut out, label, next.clone())
-        cur = next
+    let base = if std.sys.resolve_needs_cwd_in(flavor, path) {
+        (try std.sys.Fs.resolve(".")).ok() ?? ""
+    } else {
+        ""
+    }
+    let w = std.path.resolve_start_in(flavor, base, path)
+    let prev_cand = ""
+    loop {
+        let .Some(cand) = std.path.resolve_next(mut w) else { break }
+        if prev_cand != "" && !qv2_path_is_strict_child(prev_cand, cand) {
+            qv2_pgo_push_unique_path(mut out, label, prev_cand.clone())
+        }
+        if (try std.sys.Fs.read_link(cand)).ok() is .Some(target) {
+            qv2_pgo_push_unique_path(mut out, label, cand.clone())
+            prev_cand = ""
+            if (try std.path.resolve_link(mut w, target, path)).is_err() { break }
+        } else {
+            prev_cand = cand
+        }
+    }
+    if prev_cand != "" {
+        qv2_pgo_push_unique_path(mut out, label, prev_cand)
+    }
+    let fin = std.path.resolve_finish(w)
+    if fin != "" {
+        qv2_pgo_push_unique_path(mut out, label, fin)
     }
     if (try std.sys.Fs.resolve(path)).ok() is .Some(resolved) {
         qv2_pgo_push_unique_path(mut out, label, resolved)
@@ -743,9 +741,10 @@ priv fn qv2_check_pgo_use_output_collision(
 }
 
 /// Refuse `-o`, `--emit-header`, and every planned link companion (`.state-abi.json`,
-/// `.pgo-vintage`, Apple `.dSYM` bundle and its descendants, and Windows `.pdb`/`.lib` plus any
-/// explicit `/PDB:` flag) that aliases or contains any active `--pgo=use` / `BLOOD_PGO_USE`
-/// profile, snapshot, or sidecar.
+/// `.pgo-vintage`, Apple `.dSYM` bundle and its descendants, managed Windows `.pdb` unless an
+/// explicit `/PDB:`/`-pdb:` opts out, Windows `.lib`, plus any explicit `/PDB:`/`-pdb:` or
+/// `/IMPLIB:`/`-implib:` flag) that aliases or contains any active `--pgo=use` / `BLOOD_PGO_USE`
+/// profile, its intermediate symlink hops, its snapshot, or its sidecar.
 priv fn qv2_check_pgo_use_build_collisions(
     dest: str,
     target: blood.drive_core.Target,
