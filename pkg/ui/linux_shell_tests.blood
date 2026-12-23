@@ -3786,7 +3786,21 @@ int main(void) {
     HostEvent down;
     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
-    assert(!s.ptr_inside && !s.ptr_down && s.head == s.tail);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
+
+    // Releasing one of two held buttons keeps the drag, until the last one goes.
+    hover(&s);
+    expect_move(&s, MOD_SHIFT, 7, 8);
+    ptr_l.button(&s, s.wl_ptr, 7, 0, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 8, 0, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 9, 0, 0x111u, WL_POINTER_BUTTON_STATE_RELEASED);
+    HostEvent up;
+    assert(drain_inbox(&s, &up, 1uLL) == 1uLL && up.kind == EV_UP);
+    assert(s.ptr_buttons == (1u << UI_BUTTON_LEFT));
+    pointer_left(&s);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
 
     // Hiding the window need not wait for the compositor's leave.
     hover(&s);
@@ -4996,7 +5010,7 @@ test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits a
         ] { assert c.contains(row) }
         for row in [
             "static inline bool wayland_button_code(uint32_t button, uint32_t *out)",
-            "push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);",
+            "push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);",
         ] { assert wl.contains(row) }
         for row in [
             "static inline bool x11_button_code(uint8_t detail, uint32_t *out)",
