@@ -1076,28 +1076,102 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
     }
 }
 
-/// Expand a quote's missing helper definitions into a cloned `world`, or return `.None` when
-/// `world` already holds every quoted definition.
+priv fn visit_quote_ref(d: blood.Def, r: std.meta.Def, visit: blood.Hash -> bool) -> bool {
+    let .Some(lin) = method_ref(d, r) else { return false }
+    visit(sig_identity(as_id(lin)))
+}
+
+priv fn visit_quote_expr_target(d: blood.Def, e: std.meta.Expr, visit: blood.Hash -> bool) -> bool {
+    if e.id >= d.exprs.len() { return false }
+    match d.exprs[e.id] {
+        .Def { target, .. } => visit_quote_ref(d, target, visit)
+        .Call { callee, has_member: false, .. } => visit_quote_ref(d, callee, visit)
+        _ => false
+    }
+}
+
+/// Visit the external declaration edges `compiler/eval/plan/effects.blood` (`plan_wired_into`,
+/// `plan_layer_needs`, `plan_effect_call`) may resolve from `d`.
+priv fn any_quote_helper_edge(d: blood.Def, visit: blood.Hash -> bool) -> bool {
+    match d.kind {
+        .Bundle { items } => {
+            for item in items {
+                match item {
+                    .Wiring { item: arg } => if visit_quote_expr_target(d, arg.value, visit) { return true }
+                    .Service { service, layer } => {
+                        if visit_quote_ref(d, service, visit) { return true }
+                        if visit_quote_expr_target(d, layer, visit) { return true }
+                    }
+                }
+            }
+            false
+        }
+        .Layer { targets, services, .. } => {
+            for t in targets { if visit_quote_ref(d, t, visit) { return true } }
+            for s in services { if visit_quote_ref(d, s, visit) { return true } }
+            false
+        }
+        .Fn { func } => {
+            for s in func.services { if visit_quote_ref(d, s, visit) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn enqueue_quote_edges(d: blood.Def, mut seen: Set<blood.Hash>, mut todo: Vec<blood.Hash>) {
+    let _ = any_quote_helper_edge(d) { edge =>
+        if seen.insert(edge) { todo.push(edge) }
+        false
+    }
+}
+
+/// Expand a quote's missing helper definitions, along with transitive `Bundle`, `Layer`, and callee
+/// `needs` edges read by `compiler/eval/plan/effects.blood`, into a lazily cloned `world`. Returns
+/// `.None` when `world` already holds every reachable lineage-backed definition.
 priv fn expand_quote_helpers(
     mut r: WaveRecorder,
     world: blood.eval.World,
     quote_rows: [Option<blood.Hash>],
-    need_quotes: bool,
 ) -> Option<blood.eval.World> fails { blood_core.ReadFault } {
-    // A quote may call a helper absent from the target signature.
-    // Plan effect inference reads those helpers' declaration headers.
-    let missing = need_quotes && for ref in quote_rows { if ref is .Some(h) && !world.defs.contains(h) { break true } } else { false }
-    if !missing { return .None }
-    let expanded = world.clone()
-    let waiting: Option<blood_core.ReadFault> = .None
-    for ref in quote_rows {
+    let needs_walk = for ref in quote_rows {
         let .Some(h) = ref else { continue }
-        if expanded.defs.contains(h) { continue }
+        match world.defs.get_view(h) {
+            .None => if blood.ingest.slot_handle_lineage(h) is .Some(_) { break true }
+            .Some(d) => if (any_quote_helper_edge(d) { _ => true }) { break true }
+        }
+    } else { false }
+    if !needs_walk { return .None }
+    let todo: Vec<blood.Hash> = []
+    let seen: Set<blood.Hash> = Set.new()
+    for ref in quote_rows {
+        if ref is .Some(h) && seen.insert(h) { todo.push(h) }
+    }
+    let expanded: Option<blood.eval.World> = .None
+    let waiting: Option<blood_core.ReadFault> = .None
+    let cursor: u64 = 0
+    while cursor < todo.len() {
+        let h = todo[cursor]
+        cursor += 1
+        let found = {
+            let cur: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
+            if cur.defs.get_view(h) is .Some(d) {
+                enqueue_quote_edges(d, mut seen, mut todo)
+                true
+            } else { false }
+        }
+        if found { continue }
         let lin = blood.ingest.slot_handle_lineage(h) ?? continue
-        try { reflect_member_cached(mut r, mut expanded, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
+        let copy = match move expanded {
+            .Some(existing) => move existing
+            .None => world.clone()
+        }
+        try { reflect_member_cached(mut r, mut copy, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
+        if copy.defs.get_view(h) is .Some(d) { enqueue_quote_edges(d, mut seen, mut todo) }
+        expanded = .Some(move copy)
     }
     if waiting is .Some(fault) { fail fault }
-    .Some(expanded)
+    expanded
 }
 
 /// Re-prepare a cached lane program's native state after a downgrade to `.Unprepared`, keeping
@@ -1131,7 +1205,7 @@ priv fn derive_program(
     match move lane {
         .Some(t) => {
             defer { tables = .Some(move t) }
-            let expanded = expand_quote_helpers(mut r, world, t.quotes.rows, need_quotes)?
+            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, t.quotes.rows)? } else { .None }
             let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
             if t.native is .Unprepared && !(t.mode is .Vm) {
                 let want = blood.comptime.Target { target_os: world.target_os, ptr_width: world.ptr_width }
@@ -1142,7 +1216,7 @@ priv fn derive_program(
         },
         .None => {
             let quotes = blood.eval.quote_handles(m)
-            let expanded = expand_quote_helpers(mut r, world, quotes.rows, need_quotes)?
+            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, quotes.rows)? } else { .None }
             let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
             blood.comptime.comptime_derive(active, move seal, m, blood.eval.eval_callees(m), blood.eval.meta_host_table(m), quotes, std_syms)?
         },
@@ -1198,21 +1272,9 @@ impl FrontReads for WaveRecorder {
             if horizon_program_head(r.horizon, r.dag, id, need_quotes) is .Some((behavior, quote_rows, cold)) {
                 r.reads.push(behavior)
                 if cold && !r.warm_programs.contains(id) { r.warm_programs.push(id) }
-                // Clone `world` only when a quote row names a definition it lacks.
-                let missing = need_quotes && for ref in quote_rows { if ref is .Some(h) && !world.defs.contains(h) { break true } } else { false }
-                if missing {
-                    let expanded = world.clone()
-                    let waiting: Option<blood_core.ReadFault> = .None
-                    for ref in quote_rows {
-                        let .Some(h) = ref else { continue }
-                        if expanded.defs.contains(h) { continue }
-                        let lin = blood.ingest.slot_handle_lineage(h) ?? continue
-                        try { reflect_member_cached(mut r, mut expanded, as_id(lin))? } catch { fault => record_need(mut r, mut waiting, fault)? }
-                    }
-                    if waiting is .Some(fault) { fail fault }
-                    return .Some(horizon_derive(r.horizon, r.dag, id, expanded, move seal)?)
-                }
-                return .Some(horizon_derive(r.horizon, r.dag, id, world, move seal)?)
+                let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, quote_rows)? } else { .None }
+                let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
+                return .Some(horizon_derive(r.horizon, r.dag, id, active, move seal)?)
             }
             if !r.warm_programs.contains(id) { r.warm_programs.push(id) }
         }
