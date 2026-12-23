@@ -27,6 +27,7 @@ pub linear struct Statement {
     priv retained: u64,
     priv state: StatementPhase,
     priv failed_ext: i32 = 0,
+    priv failed_trigger: Option<str> = .None,
     priv values: Vec<OwnedVal>,
     priv cells: Vec<OwnedVal>,
     priv single: OwnedVal = .Null,

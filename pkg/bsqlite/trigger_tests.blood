@@ -1252,7 +1252,7 @@ test "trigger direct insert falls back for REPLACE default expansion and generat
         let tdir = std.r#test.TempDir.path(ttmp)
         let d260 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         // Case 0: inner INSERT OR REPLACE NOT NULL DEFAULT expansion near retained limit.
-        // Case 1: outer UPDATE OR REPLACE inherited via trigger_mode.
+        // Case 1: outer UPDATE OR REPLACE inherited via step_policy.
         for outer in 0..2 {
             let ins_kw = if outer == 0 { "INSERT OR REPLACE" } else { "INSERT" }
             let upd_kw = if outer == 0 { "UPDATE" } else { "UPDATE OR REPLACE" }
@@ -1325,8 +1325,9 @@ priv fn trig_step_kind(mut db: Database, trig_name: str) -> u8 needs { std.sys.F
     let cache = trigger_cache_with_key(default_hash_key())
     for rule in objects.triggers {
         if rule.name == trig_name {
-            if rule.body.len() != 1 { fail Error.Corrupt }
-            let step = compile_trigger_step(mut db.session.pager, cat, rule, mut cache, rule.body[0])?
+            let .Ready(body) = rule.body else { fail Error.Unsupported }
+            if body.len() != 1 { fail Error.Corrupt }
+            let step = compile_trigger_step(mut db.session.pager, cat, rule, mut cache, body[0])?
             return trigger_single_values_kind(step)
         }
     }
@@ -1630,5 +1631,190 @@ test "trigger, alter and view hash tables stay stamped with the session SipKey" 
         assert outs[0] == "1|9|7\n2|3|7\n3|0|7\n"
         assert outs[1] == "q|2\nt1|3\nt2|3\nt3|3\nt4|3\nt5|3\nt6|3\n"
         assert outs[2] == "1|5\n2|8\n"
+    }
+}
+
+test "a DELETE resets the conflict policy for the triggers it fires" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a UNIQUE,b); CREATE TABLE queue(x); CREATE TABLE log(k PRIMARY KEY,v);
+            CREATE TRIGGER t1 AFTER INSERT ON t BEGIN DELETE FROM queue; END;
+            CREATE TRIGGER t3 AFTER UPDATE ON t BEGIN DELETE FROM queue; END;
+            CREATE TRIGGER t2 AFTER DELETE ON queue BEGIN INSERT INTO log VALUES('k','new'); END;
+            INSERT INTO t VALUES(0,0); INSERT INTO queue VALUES(1); INSERT INTO log VALUES('k','old')")?
+        for sql in ["INSERT INTO t VALUES(1,1)", "INSERT OR REPLACE INTO t VALUES(1,1)", "INSERT OR IGNORE INTO t VALUES(1,1)",
+                    "UPDATE OR REPLACE t SET b=1", "UPDATE OR IGNORE t SET b=1"] {
+            assert (try db.exec(sql)) is .Err(.Constraint)
+            assert db.last_constraint_kind() == .Some(.PrimaryKey)
+            assert trig_seq_text(mut db, "SELECT v,(SELECT count(*) FROM queue),(SELECT count(*) FROM t) FROM log")? == "old|1|1\n"
+        }
+        // The nested step's own clause applies again.
+        let _ = db.exec("DROP TRIGGER t2;
+            CREATE TRIGGER t2 AFTER DELETE ON queue BEGIN INSERT OR IGNORE INTO log VALUES('k','new'); END;
+            INSERT OR ABORT INTO t VALUES(1,1); INSERT INTO queue VALUES(2);
+            INSERT INTO t VALUES(1,1) ON CONFLICT(a) DO UPDATE SET b=2")?
+        assert trig_seq_text(mut db, "SELECT v,(SELECT count(*) FROM queue),(SELECT sum(b) FROM t) FROM log")? == "old|0|2\n"
+        // Without a DELETE in between, the statement's clause still wins.
+        let _ = db.exec("DROP TRIGGER t1; CREATE TRIGGER t1 AFTER INSERT ON t BEGIN INSERT OR ABORT INTO log VALUES('k','direct'); END;
+            INSERT OR REPLACE INTO t VALUES(3,3)")?
+        assert trig_seq_text(mut db, "SELECT v FROM log")? == "direct\n"
+    }
+}
+
+test "a cascaded DELETE fires triggers without a conflict policy" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; CREATE TABLE p(i INTEGER PRIMARY KEY); CREATE TABLE log(k PRIMARY KEY,v);
+            CREATE TABLE c(k INT REFERENCES p ON DELETE CASCADE); CREATE TABLE n(k INT REFERENCES p ON DELETE SET NULL);
+            CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT OR REPLACE INTO log VALUES('k','new'); END;
+            CREATE TRIGGER nu AFTER UPDATE ON n BEGIN INSERT OR REPLACE INTO log VALUES('k','set null'); END;
+            INSERT INTO p VALUES(1),(2); INSERT INTO c VALUES(1); INSERT INTO n VALUES(2); INSERT INTO log VALUES('k','old');
+            DELETE FROM p WHERE i=1")?
+        assert trig_seq_text(mut db, "SELECT v FROM log")? == "new\n"
+        // SET NULL is an UPDATE, which SQLite runs as OR ABORT.
+        assert (try db.exec("DELETE FROM p WHERE i=2")) is .Err(.Constraint)
+        assert trig_seq_text(mut db, "SELECT v,(SELECT count(*) FROM p) FROM log")? == "new|1\n"
+    }
+}
+
+/// Turn each `/*~ .. ~*/` in the stored schema into live SQL, for programs CREATE TRIGGER refuses.
+priv fn trig_uncomment(path: str) needs { std.sys.Fs } fails { Error } {
+    let file = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+    for i in 0..file.len() - 2 {
+        let mark = file[i..i + 3]
+        if mark == b"/*~" || mark == b"~*/" { for j in i..i + 3 { file[j] = ' ' } }
+    }
+    try { std.sys.Fs.write(path, file)? } catch { _ => fail Error.Io }
+}
+
+priv const TRIG_TABLES: str = "CREATE TABLE t(id INTEGER PRIMARY KEY,b); CREATE TABLE totals(k PRIMARY KEY,n); CREATE TABLE other(z);"
+
+test "an unsupported stored trigger blocks only the writes that would fire it" {
+    for part in [
+        "BEGIN INSERT INTO totals VALUES('k',1) /*~ON CONFLICT(k) DO UPDATE SET n=n+1~*/; END",
+        "BEGIN UPDATE totals SET /*~(~*/n/*~)~*/=1; END",
+        "BEGIN UPDATE totals SET n=1 /*~FROM other~*/; END",
+        "BEGIN SELECT CASE WHEN NEW.b=1 THEN RAISE(ABORT,'a') /*~WHEN NEW.b=2 THEN RAISE(ABORT,'b')~*/ END; END",
+        "BEGIN /*~WITH x AS (SELECT 1)~*/ SELECT 1; END",
+        "WHEN 1 /*~+ RAISE(IGNORE)~*/ BEGIN SELECT 1; END",
+    ] {
+        provide { std.sys.MemFs } {
+            let _ = write_test_script("$TRIG_TABLES INSERT INTO t VALUES(1,1); CREATE TRIGGER g AFTER INSERT ON t $part")?
+            trig_uncomment("/db")?
+            {
+                let db = Database.open_rw("/db")?
+                defer Database.close(move db)
+                let _ = db.exec("INSERT INTO other VALUES(2); UPDATE t SET b=5; BEGIN; INSERT INTO other VALUES(3)")?
+                assert (try db.exec("INSERT INTO t VALUES(2,2)")) is .Err(.Unsupported)
+                assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger g"
+                assert (try statement_run(mut db, "INSERT INTO t VALUES(2,2)")) is .Err(.Unsupported)
+                assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger g"
+                let _ = db.exec("COMMIT; VACUUM")?
+                assert db.error_text(.Unsupported) == "unsupported SQLite feature"
+                assert trig_seq_text(mut db, "SELECT count(*),sum(b),(SELECT sum(z) FROM other),(SELECT count(*) FROM totals) FROM t")? == "1|5|5|0\n"
+            }
+            let _ = write_test_script("DROP TRIGGER g; INSERT INTO t VALUES(2,2)")?
+            assert write_test_script("SELECT count(*) FROM t; PRAGMA integrity_check")? == "2\nok\n"
+        }
+    }
+}
+
+test "an unsupported trigger blocks writes that reach it through other triggers and cascades" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("$TRIG_TABLES CREATE TABLE p(i INTEGER PRIMARY KEY); CREATE TABLE c(k INT REFERENCES p ON DELETE CASCADE);
+            INSERT INTO p VALUES(1); INSERT INTO c VALUES(1);
+            CREATE TRIGGER a AFTER INSERT ON other BEGIN INSERT INTO t(b) VALUES(NEW.z); END;
+            CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE totals SET n=1 /*~FROM other~*/; END;
+            CREATE TRIGGER d AFTER DELETE ON c BEGIN UPDATE totals SET n=1 /*~FROM other~*/; END")?
+        trig_uncomment("/db")?
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON")?
+        assert (try db.exec("INSERT INTO other VALUES(1)")) is .Err(.Unsupported)
+        assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger g"
+        assert (try db.exec("DELETE FROM p")) is .Err(.Unsupported)
+        assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger d"
+        assert trig_seq_text(mut db, "SELECT (SELECT count(*) FROM other),(SELECT count(*) FROM p),(SELECT count(*) FROM c)")? == "0|1|1\n"
+        assert (try db.transaction(|tx| { let _ = tx.exec("INSERT INTO t VALUES(1,1)")? })) is .Err(.Unsupported)
+        assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger g"
+        assert (try db.exec_params("DROP TABLE p", [])) is .Err(.Unsupported)
+        assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger d"
+    }
+}
+
+test "a failed statement keeps the name of the unsupported trigger" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("$TRIG_TABLES CREATE TABLE p(i INTEGER PRIMARY KEY); CREATE TABLE c(k INT REFERENCES p ON DELETE CASCADE);
+            CREATE TRIGGER d AFTER DELETE ON c BEGIN UPDATE totals SET n=1 /*~FROM other~*/; END")?
+        trig_uncomment("/db")?
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let st = db.prepare("DELETE FROM p")?
+        let toggled = try db.exec("PRAGMA foreign_keys=ON")
+        for _ in 0..2 {
+            assert (try st.step(mut db)) is .Err(.Unsupported)
+            assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger d"
+        }
+        assert erg_finish(move st, mut db) == .Some(.Unsupported)
+        assert toggled is .Ok
+        assert db.error_text(.Unsupported) == "unsupported SQLite feature in trigger d"
+    }
+}
+
+test "the C ABI names an unsupported trigger in its error message" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("$TRIG_TABLES CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE totals SET n=1 /*~FROM other~*/; END")?
+        trig_uncomment("/db")?
+        let db = 0u64
+        assert c_bs_open(b"/db", ABI_WRITER, mut db) == ABI_OK
+        assert api_exec(db, b"INSERT INTO other VALUES(1)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO t VALUES(1,1)") == ABI_UNSUPPORTED
+        let primary = 0i32
+        let extended = 0i32
+        let offset = 0i32
+        let needed = 0u64
+        let text = [0u8; 40]
+        let info = [0u8; 40]
+        assert read_diagnostic(db, mut text, mut needed) == ABI_OK
+        assert text[0..needed] == b"unsupported SQLite feature in trigger g"
+        assert abi_errinfo(db, mut primary, mut extended, mut offset, mut info, mut needed) == ABI_OK
+        assert primary == ABI_UNSUPPORTED && extended == 0 && offset == -1 && info[0..needed] == text[0..needed]
+        assert api_exec(db, b"SELECT 1") == ABI_OK
+        assert read_diagnostic(db, mut text, mut needed) == ABI_OK && needed == 12
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "CREATE TRIGGER refuses unsupported programs and admission still rejects damaged ones" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(TRIG_TABLES)?
+        for body in ["INSERT INTO totals VALUES('k',1) ON CONFLICT(k) DO UPDATE SET n=n+1",
+                     "INSERT INTO totals SELECT 'k',1 WHERE 1 ON CONFLICT DO NOTHING",
+                     "UPDATE totals SET (n)=(1)", "UPDATE totals SET k=1,(n)=(1)", "UPDATE totals SET n=1 FROM other"] {
+            assert (try write_test_script("CREATE TRIGGER g AFTER INSERT ON t BEGIN $body; END")) is .Err(.Unsupported)
+        }
+        let _ = write_test_script("CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1/*~; COMMIT~*/; END")?
+        trig_uncomment("/db")?
+        assert (try write_test_script("INSERT INTO other VALUES(1)")) is .Err(.Corrupt)
+    }
+}
+
+test "open_rw writes beside an UPSERT trigger stored by SQLite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("trigger-upsert")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/r.db"
+        let _ = b8_stock(path, "$TRIG_TABLES CREATE TRIGGER g AFTER INSERT ON t BEGIN
+            INSERT INTO totals VALUES('k',1) ON CONFLICT(k) DO UPDATE SET n=n+1; END")?
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO other VALUES(2)")?
+            assert (try db.exec("INSERT INTO t VALUES(1,1)")) is .Err(.Unsupported)
+        }
+        assert b8_stock(path, "INSERT INTO t VALUES(1,1),(2,2); SELECT n,z FROM totals,other; PRAGMA integrity_check")? == "2\t2\nok\n"
     }
 }

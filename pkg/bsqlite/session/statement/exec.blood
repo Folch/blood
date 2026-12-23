@@ -792,6 +792,7 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
     flush_range_buf(mut db.session, mut st)
     if st.state is .Failed(e) {
         if e is .Constraint { db.session.pager.err_ext = st.failed_ext }
+        db.session.pager.err_trigger = st.failed_trigger.clone()
         if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
             release_session_locks(mut db.session)
         }
@@ -865,6 +866,7 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
             }
             if e is .Constraint { db.session.pager.err_ext = ext }
         }
+        st.failed_trigger = db.session.pager.err_trigger.clone()
         if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
             release_session_locks(mut db.session)
         }
@@ -899,6 +901,7 @@ priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs }
     let previous = st.state
     let prev_ext = st.failed_ext
     st.failed_ext = 0i32
+    let prev_trigger = std.mem.take(mut st.failed_trigger)
     clear_pager_err(mut db.session.pager)
     if st.state is .SingleRow { st.single = .Null }
     if st.cells.len() != 0 { st.cells.clear() }
@@ -922,6 +925,7 @@ priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs }
     } else { st.state = .Ready }
     if previous is .Failed(e) {
         if e is .Constraint { db.session.pager.err_ext = prev_ext }
+        db.session.pager.err_trigger = move prev_trigger
         fail e
     }
     if completed is .Err(e) { fail e }

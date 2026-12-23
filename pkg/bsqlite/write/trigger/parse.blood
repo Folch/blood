@@ -5,9 +5,13 @@ namespace bsqlite
 /// validate the whole stored grammar now, not the body's dependencies.
 priv struct TriggerRule {
     priv line: ObjectRef, priv target: ObjectRef, priv verb: RowVerb, priv timing: FireAt,
-    priv update_of: Vec<str>, priv guard: str, priv body: Vec<str>,
+    priv update_of: Vec<str>, priv guard: str, priv body: TriggerBody,
     priv name: str, priv owner: str, priv definition: str,
 }
+
+/// A stored program outside the supported grammar blocks only the writes
+/// that would fire it.
+priv enum TriggerBody { Ready(Vec<str>), Unsupported }
 
 /// A semicolon inside BEGIN ends a command. Only a command boundary
 /// followed by the unquoted END token can terminate a trigger. In
@@ -69,6 +73,8 @@ priv fn trigger_when_end(sql: [u8], start: u64) -> u64 fails { Error } {
     }
 }
 
+/// Split a trigger into its header, WHEN and commands without parsing the last
+/// two, so stored SQL that is damaged differs from syntax this engine lacks.
 priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRule fails { Error } {
     let d = Ddl { b: sql, at: 0 }
     d.expect("CREATE")?
@@ -101,38 +107,44 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
     let guard = ""
     if d.accept("WHEN") {
         let start = d.peek().off
-        let end = trigger_when_end(sql, start)?
-        let tail = sql[start..end]
-        let p = Parser { b: tail, toks: trigger_tokens(tail)?, params: [], pos: 0,
-            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }) }
-        let q = empty_query()
-        let _ = parse_expr(mut p, mut q, 0)?
-        if q.subqueries.len() != 0 { trigger_check_subqueries(q.subqueries.view_of(), 0)? }
-        d.at = start + p.peek().off
+        d.at = trigger_when_end(sql, start)?
+        if d.at == start { fail Error.Sql { at: start } }
         guard = ddl_slice(sql, start, d.at)?
     }
     d.expect("BEGIN")?
     let body: Vec<str> = []
     loop {
-        if body.len() >= 128 { fail Error.ResourceLimit }
         let start = d.peek().off
-        if !is_dml(sql, d.peek()) && !d.is_word("SELECT") { fail Error.Sql { at: start } }
+        if !is_dml(sql, d.peek()) && !is_read(sql, d.peek()) { fail Error.Sql { at: start } }
         let extent = sql_extent(sql, start)?
         if extent.end == sql.len || extent.returning is .Some { fail Error.Sql { at: extent.end } }
-        let command = ddl_slice(sql, start, extent.end)?
-        check_trigger_command(command)?
-        body.push(move command)
+        body.push(ddl_slice(sql, start, extent.end)?)
         d.at = extent.end + 1
         if d.accept("END") { break }
     }
     ddl_finish(sql, d.at)?
     let definition = ddl_canonical("CREATE TRIGGER ", raw_text(sql, token), d.b[tok_after(token)..d.at])?
-    TriggerRule { line: id, target, verb, timing, update_of, guard, body, name, owner, definition }
+    TriggerRule { line: id, target, verb, timing, update_of, guard, body: .Ready(body), name, owner, definition }
+}
+
+priv fn check_trigger_program(rule: TriggerRule) fails { Error } {
+    let .Ready(body) = rule.body else { fail Error.Unsupported }
+    if rule.guard.len() != 0 {
+        let p = Parser { b: rule.guard, toks: trigger_tokens(rule.guard)?, params: [], pos: 0,
+            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }) }
+        let q = empty_query()
+        let _ = parse_expr(mut p, mut q, 0)?
+        end_statement(p)?
+        if q.subqueries.len() != 0 { trigger_check_subqueries(q.subqueries.view_of(), 0)? }
+    }
+    if body.len() > 128 { fail Error.ResourceLimit }
+    for sql in body { let _ = trigger_syntax(sql, .StoredRead)? }
 }
 
 priv fn parse_trigger(cat: Catalog, rows: [SchemaLine], sql: str) -> TriggerRule fails { Error } {
     let id = new_object(rows)?
     let rule = trigger_header(sql, id, id)?
+    check_trigger_program(rule)?
     rule.target = trigger_target(cat, rule.owner, rule.timing)?
     rule
 }
@@ -185,7 +197,10 @@ priv fn catalog_triggers(cat: Catalog, rows: [Vec<OwnedVal>]) -> Vec<TriggerRule
         rule.target = try { trigger_target(cat, rule.owner, rule.timing)? } catch {
             e => { if e is .NotFound { fail Error.Corrupt }; fail catalog_error(e) }
         }
-        charge(mut retained, 512 + sql.len * 3 + (rule.update_of.len() + rule.body.len()) * 48)?
+        // A refusal here may be a gap or limit of this engine, not damage.
+        if (try check_trigger_program(rule)) is .Err(_) { rule.body = .Unsupported }
+        let commands: u64 = if rule.body is .Ready(body) { body.len() } else { 0 }
+        charge(mut retained, 512 + sql.len * 3 + (rule.update_of.len() + commands) * 48)?
         rule.definition = move sql
         rules.push(move rule)
     }
@@ -283,6 +298,7 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
         if !select && p.punct('(') { fields = ident_list(mut p)? }
         if !p.word("SELECT") && !p.word("VALUES") { fail Error.Sql { at: p.peek().off } }
         let at = p.peek().off
+        if verb == .Insert && sql_extent(sql, 0)?.conflict is .Some { fail Error.Unsupported }
         let sb: [u8] = sql
         q = read_syntax(sb[at..sb.len], [], .Some(SlotSource { uses: [], base: .None }), syntax)?
         if q.arms.len() > 0 || q.ctes.len() > 0 { fail Error.Unsupported }
@@ -291,6 +307,7 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
         if verb == .Update {
             p.expect("SET")?
             loop {
+                if p.punct('(') { fail Error.Unsupported }
                 fields.push(p.ident()?)
                 p.expect_punct('=')?
                 let expr = parse_expr(mut p, mut q, 0)?
@@ -298,6 +315,7 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
                 if !p.punct(',') { break }
                 p.pos += 1
             }
+            if p.word("FROM") { fail Error.Unsupported }
         }
         q.projected = q.exprs.len()
         if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
@@ -308,8 +326,4 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
         trigger_check_subqueries(q.subqueries.view_of(), 0)?
     }
     TriggerSyntax { verb, table, fields, mode, arena: move q }
-}
-
-priv fn check_trigger_command(sql: str) fails { Error } {
-    let _ = trigger_syntax(sql, .StoredRead)?
 }

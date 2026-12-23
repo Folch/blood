@@ -4,8 +4,7 @@ namespace bsqlite
 // neither the database nor the prepared statement moves on a normal call.
 // Place small hot ABI metadata before the multi-kilobyte engine structs so
 // `parent`/`last` share the leading cache line of each cell.
-@derive(Copy)
-priv enum AbiDiagnostic { Good, Range, Error(Error) }
+priv enum AbiDiagnostic { Good, Range, Error(Error), Trigger(str) }
 @derive(Copy)
 priv struct AbiErrMeta { priv primary: i32 = 0, priv ext: i32 = 0, priv offset: i32 = -1 }
 @repr(C)
@@ -71,6 +70,7 @@ priv const EXT_CONSTRAINT_DATATYPE: i32 = 3091
 priv fn clear_pager_err(mut p: Pager) {
     if p.err_primary != 0 { p.err_primary = 0 }
     if p.err_ext != 0 { p.err_ext = 0 }
+    if p.err_trigger is .Some { p.err_trigger = .None }
 }
 
 @inline
@@ -145,9 +145,13 @@ priv fn set_simple_err(mut last: AbiDiagnostic, mut meta: AbiErrMeta, e: Error) 
 
 priv fn record_pager_err(mut p: Pager, mut last: AbiDiagnostic, mut meta: AbiErrMeta, e: Error) -> i32 {
     meta = meta_from_err(p, e)
+    last = pager_diagnostic(p, e)
     clear_pager_err(mut p)
-    last = .Error(e)
     abi_code(e)
+}
+
+priv fn pager_diagnostic(p: Pager, e: Error) -> AbiDiagnostic {
+    if e is .Unsupported && p.err_trigger is .Some(name) { .Trigger(name.clone()) } else { .Error(e) }
 }
 
 priv fn abi_copy(src: [u8], mut out: [u8]) -> u64 {
@@ -161,6 +165,7 @@ priv fn abi_message(last: AbiDiagnostic, mut out: [u8]) -> u64 {
         .Good => abi_copy(b"not an error", mut out),
         .Range => abi_copy(b"index out of range", mut out),
         .Error(e) => abi_copy(error_text(e), mut out),
+        .Trigger(name) => abi_copy(trigger_error_text(name), mut out),
     }
 }
 

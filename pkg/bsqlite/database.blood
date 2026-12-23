@@ -223,6 +223,10 @@ pub fn Database.last_constraint_kind(db: Database) -> Option<ConstraintKind> {
     constraint_kind_of_ext(db.session.pager.err_ext)
 }
 
+/// Describes `e`, the failure of the most recent operation on `db`. Unlike the free
+/// `error_text`, it names the trigger when an unsupported one blocked the write.
+pub fn Database.error_text(db: Database, e: Error) -> str { pager_error_text(db.session.pager, e) }
+
 /// Override the connection's wall clock (UTC nanoseconds). Unset uses the
 /// deterministic fallback exposed by `clock_wall_ns`.
 pub fn Database.set_clock_wall_ns(mut db: Database, wall_ns: i64) {
@@ -469,10 +473,12 @@ pub fn Database.returning(mut db: Database, sql: str) -> RowSet needs { std.sys.
 
 priv fn rollback_preserving_ext(mut db: Database) needs { std.sys.Fs } {
     let saved_ext = db.session.pager.err_ext
+    let saved_trigger = std.mem.take(mut db.session.pager.err_trigger)
     match (try db.exec("ROLLBACK")) {
         .Ok(_) | .Err(_) => (),
     }
     db.session.pager.err_ext = saved_ext
+    db.session.pager.err_trigger = move saved_trigger
 }
 
 /// Run `body` inside an explicit `BEGIN` transaction on `db`.

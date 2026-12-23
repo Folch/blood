@@ -278,6 +278,8 @@ pub struct Pager {
     pub err_primary: i32 = 0,
     /// Optional SQLite extended error code recorded right before failing (e.g. UNIQUE = 2067).
     pub err_ext: i32 = 0,
+    /// The trigger whose program made the last statement fail `Unsupported`.
+    priv err_trigger: Option<str> = .None,
     /// PRAGMA busy_timeout in milliseconds (0..2^31-1).
     pub busy_timeout_ms: i64 = 0,
     /// The last published WAL index header this connection's snapshot follows.

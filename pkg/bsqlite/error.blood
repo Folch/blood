@@ -100,3 +100,10 @@ pub fn error_text(e: Error) -> str {
         .BrokenPipe => "broken pipe"
     }
 }
+
+priv fn trigger_error_text(name: str) -> str { "${error_text(.Unsupported)} in trigger $name" }
+
+/// `error_text`, plus the trigger that made the last statement `Unsupported`.
+priv fn pager_error_text(p: Pager, e: Error) -> str {
+    if e is .Unsupported && p.err_trigger is .Some(name) { trigger_error_text(name) } else { error_text(e) }
+}

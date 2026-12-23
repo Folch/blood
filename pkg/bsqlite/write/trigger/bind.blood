@@ -557,13 +557,14 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
 }
 
 priv fn bind_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache) needs { std.sys.Fs } fails { Error } {
+    let .Ready(body) = rule.body else { fail Error.Unsupported }
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
     let condition = bind_trigger_guard(mut p, cat, rule, owner)?
     let steps: Vec<TriggerStep> = []
     let bytes = 0u64
     charge(mut bytes, 4096 + rule.definition.len * 4)?
     if condition is .Some(c) { charge(mut bytes, ss_query_bytes(c.arena) + c.arena.exprs.len() * 256)? }
-    for sql in rule.body {
+    for sql in body {
         let step = compile_trigger_step(mut p, cat, rule, mut cache, sql)?
         charge(mut bytes, 4096 + ss_query_bytes(step.arena) + step.arena.exprs.len() * 256)?
         for frag in step.fragments {
@@ -691,7 +692,7 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
         sets.actions.insert(move akey, ())
         visits.actions.push((id, visit.verb))
         if action == .Cascade && visit.verb == .Delete {
-            visit_trigger(mut visits, .Table(rule.owner), .Delete, .Some(.Abort), [], [], false)?
+            visit_trigger(mut visits, .Table(rule.owner), .Delete, .None, [], [], false)?
         } else {
             let child = cat.schema.tables[rule.owner.raw]
             let fields: Vec<str> = []
@@ -706,24 +707,23 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
     }
 }
 
-priv fn trigger_mode(outer: Option<ConflictPolicy>, inner: Option<ConflictPolicy>) -> Option<ConflictPolicy> {
-    if outer is .Some { outer } else { inner }
-}
-
 priv fn expand_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mode: Option<ConflictPolicy>,
                        mut state: RuleState, mut visits: TriggerVisits, mut sets: VisitSets) needs { std.sys.Fs } fails { Error } {
     let skey: str = trigger_seen_key(rule.line, mode)
     if sets.seen.contains_str(skey) { return }
     sets.seen.insert(move skey, ())
     visits.seen.push((rule.line, mode))
-    if !trigger_has_unit(state.cache, rule.line) { bind_trigger(mut p, cat, rule, mut state.cache)? }
+    if !trigger_has_unit(state.cache, rule.line) {
+        try { bind_trigger(mut p, cat, rule, mut state.cache)? } catch {
+            e => { if e is .Unsupported { p.err_trigger = .Some(rule.name.clone()) }; fail e }
+        }
+    }
     let unit = trigger_unit(state.cache, rule.line)?
     for step in unit.steps {
         let .Some(t) = step.target else { continue }
         let verb: RowVerb = if step.verb == .Insert { .Insert } else if step.verb == .Delete { .Delete } else { .Update }
-        let policy = trigger_mode(mode, step.mode)
         if state.foreign_keys && t is .Table(ti) { validate_event(cat, ti, verb, step.targets.view_of(), true)? }
-        visit_trigger(mut visits, t, verb, policy, step.mentioned.view_of(), step.targets.view_of(), false)?
+        visit_trigger(mut visits, t, verb, step_policy(step, mode), step.mentioned.view_of(), step.targets.view_of(), false)?
     }
 }
 

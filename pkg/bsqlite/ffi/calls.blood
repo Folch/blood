@@ -109,10 +109,10 @@ priv fn record_child_err(mut c: AbiConnection, mut child: AbiPrepared, e: Error,
         meta_from_err(c.db.session.pager, e)
     }
     let active_busy = e is .Busy && meta.primary == ABI_BUSY
+    child.last = pager_diagnostic(c.db.session.pager, e)
+    c.last = child.last.clone()
     clear_pager_err(mut c.db.session.pager)
-    child.last = .Error(e)
     child.meta = meta
-    c.last = .Error(e)
     c.meta = meta
     if active_busy { ABI_BUSY } else { abi_code(e) }
 }
