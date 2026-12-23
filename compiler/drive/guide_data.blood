@@ -93,7 +93,7 @@ priv const GUIDE_DOC_LANGUAGE: str = r##"# Blood Language
 Each `.blood` file belongs to one package. `namespace a.b` runs to the next `namespace` or the file's end. No imports: write `p.thing`, or a bare `@prelude` name (`Vec`, `Option`, `Result`, `Map`, `Eq`). `//` and `///` only; omit `;`. Dot paths, never `::`.
 
 ## Definitions & visibility
-`pub` exports an item or field. A `priv` item is for its namespace, a `priv` method for its file. Others can read a `priv` field, but not write it or build, update or destructure its struct. With neither, it's public for now.
+`pub` exports an item or field. A `priv` item is for its own namespace and package, where other files use its bare name. A `priv fn T.f` is for its file. Others can read a `priv` field, except in `std`'s types, but not write it or build, update or destructure its struct. With neither word, it's public for now.
 ```blood
 namespace shop.cart
 pub struct Line { sku: str, qty: u64 = 1 }
@@ -337,7 +337,7 @@ Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such
 - **Sources:** `.Blood` is one of Blood's own packages, fetched at your compiler's `vX.Y.Z` release tag. `.Path { path: "../shared" }` is a workspace member's folder, relative to this one; with no `source`, the member is found by name. `.Git { url, tag | branch | rev, path? }` is a repository (`path` picks a subfolder). `package.lock` pins the exact contents.
 - **Capabilities:** `caps` limits host access to what you list: any of `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`, or `[]` for none. Without `caps`, all of them are allowed. It limits what the package's own code may `provide`, what the program's `main` may have in `needs`, and what you can grant to dependencies. Tests here also get `test_caps`. For a workspace dependency, your `caps` and its `Dep.caps` must both cover what it declares and passes on (in `test_deps`, your `test_caps` count too).
 - **In your own workspace, `caps` doesn't limit what a caller passes in.** A function with `needs { std.sys.Env }` can read the environment even if its package has `caps: []`, as long as its caller has that service.
-- **Packages you download are checked for what they need, too.** If one of their functions needs access that you haven't granted, `blood check` refuses it. A direct dependency gets what its `Dep { caps }` lists. A package you don't depend on directly needs a `Grant` if it asks for access, and `via` starts at the package you added. `blood pkg add http` prints these lines, ready to paste (`--caps` covers only the `Dep`). Then run `blood pkg lock`. A package in your `deps` can't also have a `Grant`.
+- **Packages you download are checked for what they need, too.** If one of their functions needs access that you haven't granted, `blood check` refuses it. A direct dependency may need what its `Dep { caps }` lists, or less if its own `caps` says so. A package you don't depend on directly needs a `Grant` if it asks for access, and `via` starts at the package you added. `blood pkg add http` prints these lines, ready to paste (`--caps` covers only the `Dep`). Then run `blood pkg lock`. A package in your `deps` can't also have a `Grant`.
 - **`grants`** go in `workspace.blood`, or in `package.blood` if there's no workspace. Those in a fetched package don't count, and its `test_deps` aren't fetched.
 - **C code** needs `ffi`, `allow_ffi` or `allow_callbacks`: see `blood guide ffi`.
 - **Other fields:** `trust`, `version`, `src`, `batches`, `unloaded`, and `toolchain` if there's no workspace. A name can't be in both `deps` and `test_deps`.
@@ -370,7 +370,7 @@ blood pkg info NAME
 
 `.Blood` uses the release tag, so `csv@ref`, `--tag`, `--branch` and `--rev` are refused. Between releases a source build can keep the last version number while `std` changes. To match that build, use its full lowercase commit SHA for each direct dependency: change `http`'s `source` to `.Git { url: "https://github.com/anomalyco/blood.git", rev: "SHA", path: "pkg/http" }`, keep `caps` and `grants`, then run `blood pkg lock`. Workspace siblings follow that commit.
 
-**Publishing:** there's no central registry. Run `blood new mylib --lib`, push it to Git and tag it (`git tag v0.1.0 && git push --tags`). Others add `github:owner/mylib@v0.1.0`, with `--path` for a folder in a bigger repository. Put its programs, such as examples, in a workspace member of their own. A `main` in the library's package has to be granted the access it needs wherever it's fetched, and one that provides a layer such as `std.tasks.PoolTasks` is refused there.
+**Publishing:** there's no central registry. Run `blood new mylib --lib`, push it to Git and tag it (`git tag v0.1.0 && git push --tags`). Others add `github:owner/mylib@v0.1.0`, with `--path` for a folder in a bigger repository. Put its programs, such as examples, in a workspace member of their own. A `main` in the library's package has to be granted the access it needs wherever it's fetched, and one that provides a host layer such as `std.tasks.PoolTasks` is refused there.
 
 ## Compiler version
 
@@ -541,7 +541,7 @@ Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` o
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. Add `std.tasks.SimClock` for virtual time. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
 
-On WebAssembly, a task that waits for a later one with no timeout (`Channel.recv`) never ends.
+On WebAssembly, tasks run one after another. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` does.
 
 ## Scoped tasks
 - `scope { ... }` joins on exit. With `scope(max_concurrency = N)`, waiting forks may run queued work.
@@ -748,7 +748,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 - Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
 - Try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
 - `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
-- `BLOOD_CPU` picks the CPU to build for: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. By default, x86-64 builds need AVX2 (`x86-64-v3`) and Mac builds need an M1.
+- When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
 - To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
@@ -787,7 +787,7 @@ priv const GUIDE_DOC_FFI: str = r#"# FFI, C ABI and WebAssembly
 
 `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). Include Objective-C selectors and classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. `std.os.Libc` alone: `Ffi {}`. External deps using FFI directly or indirectly need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With `allow_ffi`, `main` or tests can `provide` a direct dep's service without `ffi`.
 
-C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. Native `ld_flags` are `-pthread`, `-L<dir>` (no space) and `-Wl,-rpath,<dir>`. `<dir>` is in the package or a system folder; an rpath can also start with `@loader_path`, `@executable_path` or `@rpath`.
+C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. Native `ld_flags` are `-pthread`, `-L<dir>` (no space) and `-Wl,-rpath,<dir>`. `<dir>` can be in the package, or under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`. An rpath can also be `@loader_path`, `@executable_path`, `@rpath` or `$ORIGIN` (in a raw string, `r".."`), alone or before `/lib` or `/../lib`.
 
 ## Imports: `extern service`
 

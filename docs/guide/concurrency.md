@@ -4,7 +4,7 @@ Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` o
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. Add `std.tasks.SimClock` for virtual time. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
 
-On WebAssembly, a task that waits for a later one with no timeout (`Channel.recv`) never ends.
+On WebAssembly, tasks run one after another. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` does.
 
 ## Scoped tasks
 - `scope { ... }` joins on exit. With `scope(max_concurrency = N)`, waiting forks may run queued work.
