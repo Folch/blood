@@ -30,6 +30,10 @@ priv const OP_ARROW: u8 = 22
 priv const OP_ARROW2: u8 = 23
 priv const MAX_EXPR_DEPTH: u32 = 96
 priv const MAX_STORED_READ_TOKENS: u64 = 8_192
+// Matches SQLite's default SQLITE_MAX_FUNCTION_ARG / SQLITE_MAX_COLUMN and
+// compat/sqlite3_shim.c (SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_COLUMN).
+priv const MAX_CALL_ARGS: u64 = 127
+priv const MAX_CALL_ORDER_TERMS: u64 = 2_000
 
 /// A typed handle into a query's expression arena.
 @derive(Copy, std.Eq, std.Show)
@@ -664,11 +668,20 @@ priv fn aggregate_of(name: str) -> Option<Aggregate> {
     .None
 }
 
-priv fn parse_agg_order_by(mut p: Parser, mut q: Query) fails { Error } {
+/// Parses a trailing `ORDER BY` inside a function call, rejecting nested
+/// aggregates/windows and (when `max_terms` is `.Some`) more than `limit`
+/// terms. Zero-argument calls pass `.None` because SQLite discards their
+/// `ORDER BY` clause before enforcing `SQLITE_LIMIT_COLUMN`.
+priv fn parse_agg_order_by(mut p: Parser, mut q: Query, max_terms: Option<u64>) fails { Error } {
     p.pos += 2
     let aggs_before: u64 = q.agg_args.len()
     let wins_before: u64 = q.windows.len()
+    let terms: u64 = 0
     loop {
+        if max_terms is .Some(limit) {
+            if terms >= limit { fail .Sql { at: p.peek().off } }
+        }
+        terms += 1
         let _ = parse_expr(mut p, mut q, 0)?
         if p.word("DESC") || p.word("ASC") { p.pos += 1 }
         if p.consume("NULLS") {
@@ -707,7 +720,8 @@ priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_se
     if require_sep && separator is .None { fail Error.Sql { at: p.peek().off } }
     let has_order: bool = false
     if !has_star && p.word("ORDER") && p.word_at(1, "BY") {
-        parse_agg_order_by(mut p, mut q)?
+        let order_limit: Option<u64> = if arg is .Some(_) { .Some(MAX_CALL_ORDER_TERMS) } else { .None }
+        parse_agg_order_by(mut p, mut q, order_limit)?
         has_order = true
     }
     p.expect_punct(')')?

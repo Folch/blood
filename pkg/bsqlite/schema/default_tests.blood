@@ -33,7 +33,7 @@ test "parse_default preserves hex provenance and rejects negated parenthesized i
     assert parsed.table.cols.len() == 10
 }
 
-test "parse_stored_call accepts ORDER BY in stored defaults and views while keeping validation" {
+test "parse_stored_call accepts ORDER BY in stored defaults, views, and triggers while keeping validation" {
     for deferred_ok in [
         "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT DEFAULT (group_concat('a' ORDER BY 1)))",
         "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT (my_udf(1 ORDER BY 1)))",
@@ -120,9 +120,64 @@ test "parse_stored_call accepts ORDER BY in stored defaults and views while keep
     ] {
         assert (try trigger_header(bad_trig, tid, tid)) is .Err(.Sql { .. })
     }
-    // Direct ss_default_exprs(.DeferUnsupported) also rejects malformed stored ORDER BY.
+    // Direct ss_default_exprs(.DeferUnsupported) also rejects a non-constant stored ORDER BY term.
     let bad_t = write_table("CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT 1)")?.table
     bad_t.cols[1].dflt = .Expr("my_udf(1 ORDER BY x)")
     let retained_bad: u64 = 0
     assert (try ss_default_exprs(bad_t, .DeferUnsupported, mut retained_bad)) is .Err(.Sql { .. })
+}
+
+priv fn default_test_ones(n: u64) -> str {
+    let out: str = std.text.with_capacity(n * 2)
+    for i in 0u64..n {
+        if i > 0 { out.push(",") }
+        out.push("1")
+    }
+    out
+}
+
+test "parse_stored_call and parse_aggregate enforce call arg and ORDER BY term ceilings" {
+    let a127 = default_test_ones(MAX_CALL_ARGS)
+    let a128 = default_test_ones(MAX_CALL_ARGS + 1)
+    let o2000 = default_test_ones(MAX_CALL_ORDER_TERMS)
+    let o2001 = default_test_ones(MAX_CALL_ORDER_TERMS + 1)
+    let tid = ObjectRef { rowid: 1 }
+
+    // Views (.StoredRead): 127 args and 2,000 non-zero-arg ORDER BY terms pass; zero-arg ORDER BY stays uncapped.
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a127})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a127} ORDER BY 1)")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a127} ORDER BY ${o2000})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT count(1 ORDER BY ${o2000})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT count(ORDER BY ${o2001})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT count(DISTINCT ORDER BY ${o2001})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT count(ALL ORDER BY ${o2001})")) is .Ok(_)
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a128})")) is .Err(.Sql { .. })
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a128} ORDER BY 1)")) is .Err(.Sql { .. })
+    assert (try bind_view("CREATE VIEW v AS SELECT count(1 ORDER BY ${o2001})")) is .Err(.Sql { .. })
+    assert (try bind_view("CREATE VIEW v AS SELECT my_udf(${a127} ORDER BY ${o2001})")) is .Err(.Sql { .. })
+
+    // Triggers (.StoredRead): 127/128 arg boundary hits MAX_CALL_ARGS in both body and WHEN
+    // (2,000+ ORDER BY terms are already blocked earlier by trigger_tokens' 960-token cap).
+    assert (try trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT my_udf(${a127} ORDER BY 1); END", tid, tid)) is .Ok(_)
+    assert (try trigger_header("CREATE TRIGGER tr_w_ok AFTER INSERT ON t WHEN my_udf(${a127} ORDER BY 1) BEGIN SELECT 1; END", tid, tid)) is .Ok(_)
+    assert (try trigger_header("CREATE TRIGGER tr_a AFTER INSERT ON t BEGIN SELECT my_udf(${a128} ORDER BY 1); END", tid, tid)) is .Err(.Sql { .. })
+    assert (try trigger_header("CREATE TRIGGER tr_w_a AFTER INSERT ON t WHEN my_udf(${a128} ORDER BY 1) BEGIN SELECT 1; END", tid, tid)) is .Err(.Sql { .. })
+    assert (try trigger_header("CREATE TRIGGER tr_o AFTER INSERT ON t BEGIN SELECT count(1 ORDER BY ${o2001}); END", tid, tid)) is .Err(.ResourceLimit)
+
+    // Deferred stored defaults (.StoredDefault).
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (my_udf(${a127})))", default_hash_key(), .DeferUnsupported)) is .Ok(_)
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (my_udf(${a127} ORDER BY ${o2000})))", default_hash_key(), .DeferUnsupported)) is .Ok(_)
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (count(ORDER BY ${o2001})))", default_hash_key(), .DeferUnsupported)) is .Ok(_)
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (my_udf(${a128})))", default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (my_udf(${a128} ORDER BY 1)))", default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (count(1 ORDER BY ${o2001})))", default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
+
+    // Strict defaults and live aggregate parsing (parse_aggregate -> parse_agg_order_by):
+    // valid ordered aggregates parse and then fail .Unsupported via q.has_ordered_agg,
+    // whereas > MAX_CALL_ORDER_TERMS on a non-zero-arg call fails .Sql during parsing.
+    assert (try parse_read("SELECT count(1 ORDER BY ${o2000})", [], .None)) is .Err(.Unsupported)
+    assert (try parse_read("SELECT count(ORDER BY ${o2001})", [], .None)) is .Err(.Unsupported)
+    assert (try parse_read("SELECT count(1 ORDER BY ${o2001})", [], .None)) is .Err(.Sql { .. })
+    assert (try write_table("CREATE TABLE t(x INT DEFAULT (count(1 ORDER BY ${o2000})))")) is .Err(.Unsupported)
+    assert (try write_table("CREATE TABLE t(x INT DEFAULT (count(1 ORDER BY ${o2001})))")) is .Err(.Sql { .. })
 }
