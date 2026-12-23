@@ -256,6 +256,10 @@ test "MemFs clamps parent steps at the working directory" {
         assert try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("a/dangling"))?; false } catch {
             std.sys.IoError { kind, .. } => kind is .NotFound,
         }
+        assert try { std.sys.Fs.make_dir_all("a/dangling/child")?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+        }
+        assert !std.sys.Fs.exists("missing")?
     }
 
     provide { std.sys.MemFs } {

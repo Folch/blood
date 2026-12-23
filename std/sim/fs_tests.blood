@@ -3741,6 +3741,10 @@ test "mem_tree_norm and SimFs clamp parent steps at . and /" {
         assert try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("a/dangling"))?; false } catch {
             std.sys.IoError { kind, .. } => kind is .NotFound,
         }
+        assert try { std.sys.Fs.make_dir_all("a/dangling/child")?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+        }
+        assert !std.sys.Fs.exists("missing")?
         std.sys.Fs.write("a/c", [1])?
         for blocked in ["a/b/../c", "../a/b/../c"] {
             assert try { std.sys.Fs.make_dir_all(blocked)?; false } catch {

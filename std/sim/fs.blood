@@ -3131,7 +3131,7 @@ priv fn memtree_reject_dot_leaf(path: str) fails { std.sys.IoError } {
 /// paths (`push_parts_rev_from` already drops `""` and `.`).
 priv fn memtree_resolve_next(mut w: std.path.ResolveWalk) -> Option<str> {
     if !w.abs {
-        while !w.queue.is_empty() && w.queue[w.queue.len() - 1] == ".." {
+        while resolve_next_is_parent(w) {
             let _ = w.resolved.try_pop()
             let _ = w.queue.try_pop()
         }
