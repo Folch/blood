@@ -331,6 +331,11 @@ priv fn sn_want_plain_bits_deps(deps: blood.Sigs, types: blood.Types, root: bloo
 /// (recording it in `param_moved`), while `PlainBits` parameters copy on call and stay retained;
 /// earlier `let` fields stay read-only until a cleanup (`takes`) runs.
 priv fn sn_step_call(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_params: Vec<blood.SigParam>, made: u64, takes: bool, mut param_moved: Vec<bool>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, mut wants: Vec<blood.SlotPath>) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let ignored: u32 = 0u32
+    sn_step_call_rule(d, deps, e, sig_params, made, takes, mut param_moved, mut types, mut ix, mut values, mut wants, mut ignored)?
+}
+
+priv fn sn_step_call_rule(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_params: Vec<blood.SigParam>, made: u64, takes: bool, mut param_moved: Vec<bool>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, mut wants: Vec<blood.SlotPath>, mut rule: u32) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
     if e.id >= d.exprs.len() { fail sig_gap(blood.Construct.Malformed) }
     let (call, asked): (std.meta.Expr, bool) = match d.exprs[e.id] { std.meta.ExprNode.Propagate { value } => (value, true), _ => (e, false) }
     if call.id >= d.exprs.len() { fail sig_gap(blood.Construct.Malformed) }
@@ -352,6 +357,7 @@ priv fn sn_step_call(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_param
     let ids: Vec<u32> = []
     let step_moved: Vec<u64> = []
     let failed = false
+    let saw_nested = false
     for ai in 0..args.len() {
         let arg = args[ai]
         let ok_conv = arg.convention is std.meta.Convention.Read || arg.convention is std.meta.Convention.Move
@@ -375,13 +381,19 @@ priv fn sn_step_call(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_param
             }
         } else { blood.check.sv_value(d, deps, arg.value, Option<blood.TyId>.None, mut types, mut ix, mut values, 1, mut wants)? }
         let Option.Some(value) = val else {
-            if wants.len() > wm { failed = true; continue }
+            let nested = ok_conv && sn_slot_ref(d, arg.value, base + made) is Option.None && sn_is_call_arg(d, arg.value)
+            if wants.len() > wm { failed = true; if nested { saw_nested = true }; continue }
             values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt)
+            if nested { rule = blood.LAYER_STEP_NESTED_CALL }
             return Option.None
         }
         ids.push(value)
     }
-    if failed { values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt); return Option.None }
+    if failed {
+        values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt)
+        if saw_nested { rule = blood.LAYER_STEP_NESTED_CALL }
+        return Option.None
+    }
     if !takes { for p in step_moved { param_moved[p] = true } }
     values.push(blood.SigValue.Call { callee: path, args: ids })
     Option.Some((values.len() - 1).to_u32())
@@ -397,7 +409,7 @@ priv fn sn_layer_steps_ix(d: blood.Def, deps: blood.Sigs, sig_params: Vec<blood.
     let param_moved: Vec<bool> = Vec.filled(base, false)
     let lets: Vec<blood.SigStateField> = []
     let cleanups: Vec<blood.SigCleanup> = []
-    let cleanup_failed = false
+    let cleanup_gap: Option<blood.Unsupported> = Option<blood.Unsupported>.None
     for step in steps {
         match step {
             blood.LayerStep.Let { state: f } => {
@@ -412,17 +424,22 @@ priv fn sn_layer_steps_ix(d: blood.Def, deps: blood.Sigs, sig_params: Vec<blood.
             blood.LayerStep.Cleanup { kind, action } => {
                 let ignored: Vec<bool> = Vec.filled(base, false)
                 let wm = wants.len()
-                let call = sn_step_call(d, deps, action, sig_params, lets.len(), true, mut ignored, mut types, mut ix, mut values, mut wants)?
+                let step_rule: u32 = 0u32
+                let call = sn_step_call_rule(d, deps, action, sig_params, lets.len(), true, mut ignored, mut types, mut ix, mut values, mut wants, mut step_rule)?
                 let Option.Some(call_val) = call else {
-                    if wants.len() > wm { cleanup_failed = true; continue }
-                    fail blood.check.sig_gap(blood.Construct.LayerStep)
+                    let g = blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.LayerStep }, site: blood.Site.Whole, rule: step_rule }
+                    if wants.len() > wm {
+                        if cleanup_gap is Option.None { cleanup_gap = Option<blood.Unsupported>.Some(g) }
+                        continue
+                    }
+                    fail g
                 }
                 let made = lets.len().to_u32()
                 cleanups.push(match kind { blood.DeferKind.Always => blood.SigCleanup.Always { made, call: call_val }, blood.DeferKind.OnFail => blood.SigCleanup.OnFail { made, call: call_val } })
             }
         }
     }
-    if cleanup_failed { fail blood.check.sig_gap(blood.Construct.LayerStep) }
+    if cleanup_gap is Option.Some(g) { fail g }
     let state: Vec<blood.SigStateField> = []
     for p in 0..base {
         if !param_moved[p] {
@@ -544,6 +561,39 @@ pub fn layer_expr_local_use(d: blood.Def, root: std.meta.Expr, flagged: Vec<bool
         sn_push_children(d.exprs[id], false, mut work)
     }
     Option.None
+}
+
+/// Whether `e` is directly a call or `call?`, excluding uppercase enum variant constructors.
+priv fn sn_is_call_arg(d: blood.Def, e: std.meta.Expr) -> bool {
+    if e.id >= d.exprs.len() { return false }
+    let inner: std.meta.Expr = match d.exprs[e.id] {
+        std.meta.ExprNode.Propagate { value } | std.meta.ExprNode.Move { value } => value
+        _ => e
+    }
+    if inner.id >= d.exprs.len() { return false }
+    match d.exprs[inner.id] {
+        std.meta.ExprNode.Call { has_member, member, .. } =>
+            !has_member || member.len == 0 || member.byte(0) < 'A' || member.byte(0) > 'Z'
+        std.meta.ExprNode.CallClosure { .. } => true
+        _ => false
+    }
+}
+
+/// `Construct.LayerStep` gap at `at`, reusing `sn_step_call_rule` to tag `LAYER_STEP_NESTED_CALL`
+/// only when a non-closed argument is directly a call or `call?`.
+pub fn layer_step_gap(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, sig_params: Vec<blood.SigParam>, made: u64, own_types: blood.Types, at: blood.Site) -> blood.Unsupported {
+    let moved: Vec<bool> = Vec.filled(sig_params.len(), false)
+    let types = own_types.clone()
+    let ix = type_interner_new()
+    let values: Vec<blood.SigValue> = []
+    let wants: Vec<blood.SlotPath> = []
+    let rule: u32 = 0u32
+    let _ = try {
+        sn_step_call_rule(d, deps, e, sig_params, made, false, mut moved, mut types, mut ix, mut values, mut wants, mut rule)?
+    } catch {
+        blood.Rejected { .. } | blood.Unsupported { .. } => Option<u32>.None
+    }
+    blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.LayerStep }, site: at, rule }
 }
 priv fn sn_op_inline_entry(d: blood.Def, ops: Vec<blood.DefOp>, found: Option<u64>, base: u64) -> blood.SigOpInline fails { blood.Rejected } {
     match found {

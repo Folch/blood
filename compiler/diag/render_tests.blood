@@ -506,6 +506,55 @@ test "drive render: an ownership gap with a reason prints the exact reason and l
     assert blood.drive_core.unsupported_detail(mute, Option<blood.Presentation>.None) == ""
 }
 
+test "drive render: layer_step detail renders only for nested-call rule and service op needs stays scoped" {
+    let nested_gap = blood.Unsupported {
+        feature: blood.Feature.Construct { what: blood.Construct.LayerStep },
+        site: blood.Site.Expr { id: 0u32 },
+        rule: blood.LAYER_STEP_NESTED_CALL,
+    }
+    let plain_gap = blood.Unsupported {
+        feature: blood.Feature.Construct { what: blood.Construct.LayerStep },
+        site: blood.Site.Expr { id: 0u32 },
+    }
+    let empty_names = blood.drive_core.slot_names_of(Option<blood.Presentation>.None)
+    assert blood.drive_core.unsupported_detail(nested_gap, Option<blood.Presentation>.None).contains("nested call")
+    assert blood.drive_core.unsupported_detail(plain_gap, Option<blood.Presentation>.None) == ""
+    let nested_msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Unsupported { gap: nested_gap }, empty_names))
+    let plain_msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Unsupported { gap: plain_gap }, empty_names))
+    assert nested_msg.contains("unsupported construct: layer_step:") && nested_msg.contains("closed value") && nested_msg.contains("helper `fn`") && !nested_msg.contains("without nested calls")
+    assert plain_msg == "unsupported construct: layer_step" && !plain_msg.contains("nested call") && !plain_msg.contains("helper `fn`")
+
+    let nf = blood.drive_core.Fault.unsupported(blood.drive_core.Stage.Check, "a.Live", nested_gap)
+    let pf = blood.drive_core.Fault.unsupported(blood.drive_core.Stage.Check, "a.Live", plain_gap)
+    let nt = render_fault(nf, RenderFormat.Tty)
+    let pt = render_fault(pf, RenderFormat.Tty)
+    assert nt.contains("unsupported construct: layer_step") && nt.contains("helper `fn`")
+    assert pt.contains("unsupported construct: layer_step") && !pt.contains("nested call")
+    let nj = render_fault(nf, RenderFormat.Json)
+    let pj = render_fault(pf, RenderFormat.Json)
+    assert rt_valid_json(nj) && nj.contains("\"detail\":") && nj.contains("nested call")
+    assert rt_valid_json(pj) && pj.contains("\"detail\":null") && !pj.contains("nested call")
+    let nframe = build_fault_frame(nf, Option<DiagSpanContext>.None, Map.new<str, DiagSpanContext>())
+    assert nframe.head.contains("nested call") && nframe.fix is Option.None
+
+    let svc_src = "service Store { fn get() -> u64 needs { std.sys.Clock } }\n"
+    let svc_ctx = Option<DiagSpanContext>.Some { value: DiagSpanContext.Text { path: "src/b.blood", source: svc_src } }
+    let svc_d = blood.Diag {
+        code: blood.Code.NotBuiltYet,
+        site: blood.Site.Text { lo: 16u32, hi: 55u32 },
+        args: [blood.DiagArg.Word { text: "service operation `get` cannot declare `needs`: remove it here and write it on the layer (`layer Live: Store needs { std.sys.Clock }`)" }],
+    }
+    let svc_human = render_fault_with_context(blood.drive_core.Fault.rejected(blood.drive_core.Stage.Load, "src/b.blood", [svc_d]), svc_ctx, RenderFormat.Tty)
+    assert svc_human.contains("not_built_yet: service operation `get` cannot declare `needs`") && svc_human.contains("layer Live: Store needs { std.sys.Clock }")
+    let bare_d = blood.Diag {
+        code: blood.Code.NotBuiltYet,
+        site: blood.Site.Text { lo: 0u32, hi: 7u32 },
+        args: [blood.DiagArg.Word { text: "service" }],
+    }
+    let bare_human = render_fault_with_context(blood.drive_core.Fault.rejected(blood.drive_core.Stage.Load, "src/b.blood", [bare_d]), svc_ctx, RenderFormat.Tty)
+    assert bare_human.contains("not_built_yet: service") && !bare_human.contains("cannot declare `needs`")
+}
+
 test "drive render: an unsupported construct with a fix names the fix instead of the generic fallback (b1586)" {
     let gap = blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.ByteSlice }, site: blood.Site.Whole }
     let line = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Unsupported { gap: gap }, blood.drive_core.slot_names_of(Option<blood.Presentation>.None)))

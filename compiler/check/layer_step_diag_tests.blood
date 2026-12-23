@@ -1,0 +1,141 @@
+/// Non-closed call arguments in layer steps carry `LAYER_STEP_NESTED_CALL`.
+/// Other unsupported shapes keep `rule = 0`.
+namespace blood.check;
+
+priv const LSD_HDR: str = """
+namespace t;
+struct Missing {}
+struct Box { x: u64 }
+linear struct Fd { raw: u64 }
+enum Opt<T> { None, Some { value: T } }
+enum E<T> { Unit, Pair { a: T, b: u64 } }
+service Clock { fn now() -> u64 }
+layer Fixed: Clock { fn now() -> u64 { 0u64 } }
+service Store { fn get() -> u64 }
+fn open_u(p: u64) -> u64 fails { Missing } { if p == 0u64 { fail Missing {} } else { p } }
+fn open_zero() -> u64 fails { Missing } { 3u64 }
+fn maybe_opt(x: u64) -> Opt<()> { let _ = x; Opt<()>.None }
+fn twice(x: u64) -> u64 { x * 2u64 }
+fn bump(x: u64) -> u64 { x + 1u64 }
+fn def_bump(x: u64, k: u64 = 1u64) -> u64 { x + k }
+fn pair(x: u64, y: u64) -> u64 { x + y }
+fn same<T>(x: T) -> T { x }
+fn read_clock() -> u64 needs { Clock } { Clock.now() }
+fn take_box(b: Box) -> u64 { b.x }
+fn move_box(move b: Box) -> Box { b }
+fn take_move_box(move b: Box) -> u64 { b.x }
+fn apply(f: |u64| -> u64) -> u64 { f(1u64) }
+fn pair_mut(mut b: Box, y: u64) -> u64 { b.x = y; b.x }
+fn mk_fd() -> Fd { Fd { raw: 1u64 } }
+fn wrap_fd(move f: Fd) -> Fd { f }
+fn close_fd(move f: Fd) { let Fd { raw } = f; let _ = raw }
+fn close_gen<T>(x: T) { let _ = x }
+fn close_e(e: E<u64>) { let _ = e }
+fn op_only() -> u64 { 7u64 }
+"""
+
+priv fn lsd_verdict(tail: str) -> str {
+    try {
+        let env = blood.Sigs.empty()
+        let draft = seal_draft_last("${LSD_HDR}${tail}", mut env)?
+        let full = fill_restore_dot_slots(draft, env)
+        for row in 0..full.defs.len() {
+            let r = row.to_u32()
+            if !full.slot.contains(r) { full.slot.push(r) }
+        }
+        let _ = check_draft(draft, full)?
+        "accepted"
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { "rejected" } else { "rejected:${blood.code_name(diags[0].code)}" }
+        blood.Unsupported { feature, rule, .. } => "unsupported:${blood.feature_name(feature)}:${rule}"
+        std.Malformed { .. } => "malformed"
+        blood.codec.Unsupported { .. } => "codec_unsupported"
+    }
+}
+
+priv fn lsd_sig_verdict(tail: str) -> str {
+    try {
+        let env = blood.Sigs.empty()
+        let draft = seal_draft_last("${LSD_HDR}${tail}", mut env)?
+        let wants: Vec<blood.SlotPath> = []
+        let _ = sig_single_in_mut_wants(draft.def, mut env, Option.None, mut wants)?
+        "accepted"
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { "rejected" } else { "rejected:${blood.code_name(diags[0].code)}" }
+        blood.Unsupported { feature, rule, .. } => "unsupported:${blood.feature_name(feature)}:${rule}"
+        std.Malformed { .. } => "malformed"
+        blood.codec.Unsupported { .. } => "codec_unsupported"
+    }
+}
+
+test "non-closed direct nested calls in layer steps set LAYER_STEP_NESTED_CALL across let, defer, and errdefer" {
+    let want = "unsupported:construct: layer_step:${blood.LAYER_STEP_NESTED_CALL}"
+    for tail in [
+        "layer Live(p: u64): Store fails { Missing } { let s: u64 = twice(open_u(p)?); fn get() -> u64 { s } }",
+        "layer Live: Store { let a: u64 = 1u64; let b: u64 = bump(bump(a)); fn get() -> u64 { b } }",
+        "layer Live: Store fails { Missing } { let s: u64 = twice(open_zero()?); fn get() -> u64 { s } }",
+        "layer Live: Store needs { Clock } { let s: u64 = twice(read_clock()); fn get() -> u64 { s } }",
+        "layer Live: Store needs { Clock } { let s: u64 = twice(Clock.now()); fn get() -> u64 { s } }",
+        "layer Live: Store { let s: u64 = twice(def_bump(1u64)); fn get() -> u64 { s } }",
+        "layer Live(move p: Box): Store { let s: u64 = take_move_box(move_box(move p)); fn get() -> u64 { s } }",
+        "layer Live: Store { let a: u64 = 1u64; defer bump(bump(a)); fn get() -> u64 { a } }",
+        "layer Live: Store { let a: u64 = 1u64; errdefer bump(bump(a)); fn get() -> u64 { a } }",
+        "layer Live: Store { let fd: Fd = mk_fd(); defer close_fd(wrap_fd(move fd)); fn get() -> u64 { fd.raw } }",
+    ] {
+        assert lsd_verdict(tail) == want
+    }
+
+    // `sig_single_in_mut_wants` with a body-only op slot takes the slot-masking catch path and keeps `rule`.
+    assert lsd_sig_verdict("layer Live: Store { let a: u64 = 1u64; defer bump(bump(a)); fn get() -> u64 { a + op_only() } }") == want
+}
+
+test "non-call unsupported layer steps, provide sites, and type/cap/fail errors keep rule 0 or prior codes" {
+    let plain = "unsupported:construct: layer_step:0"
+    for tail in [
+        "layer Live: Store { let a: u64 = 1u64; let b: u64 = a + 1u64; fn get() -> u64 { b } }",
+        "layer Live: Store { let a: u64 = 1u64; defer bump(a + 1u64); fn get() -> u64 { a } }",
+        "layer Live: Store { let a: u64 = 1u64; defer { let _ = bump(a) }; fn get() -> u64 { a } }",
+        "layer Live: Store { let a: u64 = 1u64; let b: u64 = same<u64>(a); fn get() -> u64 { b } }",
+        "layer Live: Store { let a: u64 = 1u64; defer same<u64>(a); fn get() -> u64 { a } }",
+        "layer Live: Store { let a: u64 = 1u64; let b: u64 = pair(bump(1u64), a + 1u64); fn get() -> u64 { b } }",
+        "layer Live: Store { let a: u64 = 1u64; let b: u64 = twice(bump(1u64) + 1u64); fn get() -> u64 { b + a } }",
+        "layer Live(p: u64): Store { let s: u64 = take_box(Box { x: bump(p) }); fn get() -> u64 { s } }",
+        "layer Live: Store { let s: u64 = apply(|x: u64| -> u64 { bump(x) }); fn get() -> u64 { s } }",
+        "layer Live: Store needs { Clock } { let s: u64 = Clock.now(); fn get() -> u64 { s } }",
+        "layer Live(move p: Box): Store { let a: u64 = 1u64; let s: u64 = pair_mut(mut p, bump(a)); fn get() -> u64 { s } }",
+        "layer Live: Store { let a: u64 = 1u64; defer maybe_opt(bump(a))?; fn get() -> u64 { a } }",
+        "layer Live(p: u64): Store fails { Missing } { let s: u64 = twice(open_u(p)?); fn get() -> u64 { s } }\nfn run() -> u64 fails { Missing } { provide { Live(2u64) } { Store.get() } }",
+    ] {
+        assert lsd_verdict(tail) == plain
+    }
+
+    // Uppercase variant calls and unconstrained generic `.None` stay `rule = 0`.
+    for sig_tail in [
+        "layer Live: Store { defer close_gen(.None); fn get() -> u64 { 0u64 } }",
+        "layer Live: Store { defer close_e(.Unit()); fn get() -> u64 { 0u64 } }",
+        "layer Live: Store { defer close_e(E.Pair(1u64, 2u64)); fn get() -> u64 { 0u64 } }",
+        "layer Live: Store { defer close_e(E<u64>.Pair(1u64, 2u64)); fn get() -> u64 { 0u64 } }",
+    ] {
+        assert lsd_sig_verdict(sig_tail) == plain
+    }
+
+    // Closed pure nested calls remain accepted; type, failure, and capability errors still report before `LayerStep`.
+    assert lsd_verdict("layer Live: Store { let s: u64 = twice(bump(1u64)); fn get() -> u64 { s } }") == "accepted"
+    assert lsd_verdict("layer Live(p: u64): Store { let s: u64 = twice(open_u(p)?); fn get() -> u64 { s } }") == "rejected:unhandled_failure"
+    assert lsd_verdict("layer Live: Store { let s: u64 = twice(read_clock()); fn get() -> u64 { s } }") == "rejected:service_wiring"
+    assert lsd_verdict("layer Live: Store { let a: u64 = 1u64; let s: u64 = twice(bump(true)); fn get() -> u64 { s } }") == "rejected:type_mismatch"
+}
+
+test "recommended rewrites for nested layer calls and service op needs check cleanly" {
+    let rewrite_let = "fn opened(p: u64) -> u64 fails { Missing } { twice(open_u(p)?) }\nlayer Live(p: u64): Store fails { Missing } { let s: u64 = opened(p)?; fn get() -> u64 { s } }\n"
+    assert lsd_verdict(rewrite_let) == "accepted"
+    assert lsd_verdict("${rewrite_let}fn run() -> u64 fails { Missing } { provide { Live(2u64) } { Store.get() } }") == "accepted"
+
+    let rewrite_defer = "fn close_wrapped(move f: Fd) { close_fd(wrap_fd(move f)) }\nlayer Live: Store { let fd: Fd = mk_fd(); defer close_wrapped(move fd); fn get() -> u64 { fd.raw } }\n"
+    assert lsd_verdict(rewrite_defer) == "accepted"
+    assert lsd_verdict("${rewrite_defer}fn run() -> u64 { provide { Live } { Store.get() } }") == "accepted"
+
+    let rewrite_needs = "layer Live: Store needs { Clock } { fn get() -> u64 { Clock.now() } }\n"
+    assert lsd_verdict(rewrite_needs) == "accepted"
+    assert lsd_verdict("${rewrite_needs}fn run() -> u64 { provide { Fixed, Live } { Store.get() } }") == "accepted"
+}

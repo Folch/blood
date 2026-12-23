@@ -653,7 +653,7 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(
             }
             QtCheck.Refused(qt_rejected(mut ctx, w, names.home, move diags)?)
         }
-        blood.Unsupported { feature, site } => QtCheck.Refused(qt_unsupported(names.home, blood.Unsupported { feature, site }))
+        blood.Unsupported { feature, site, rule } => QtCheck.Refused(qt_unsupported(names.home, blood.Unsupported { feature, site, rule }))
         fault => fail fault
     }
 }

@@ -135,6 +135,10 @@ test "worker_violation_fix omits internal ticket ids from user-facing fix text" 
         assert match partial_gap_reason(rule) { Option.Some(g) => partial_gap_code(g) == partial_gap_code(row.gap), Option.None => false }
     }
     assert partial_gap_reason(0u32) is Option.None && partial_gap_reason(99u32) is Option.None
+    assert unsupported_fix(Feature.Construct { what: Construct.LayerStep }) == ""
+    let nested = layer_step_rule_text(LAYER_STEP_NESTED_CALL)
+    assert nested.contains("closed value") && nested.contains("nested call") && nested.contains("helper `fn`") && !nested.contains("without nested calls")
+    assert layer_step_rule_text(0u32) == "" && layer_step_rule_text(99u32) == ""
 }
 
 test "SecondClassClosure site word overrides default fix, Feature.Closure guides named fns, EffectKindMismatch excludes layers" {
