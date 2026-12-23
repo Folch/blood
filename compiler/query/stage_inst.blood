@@ -1072,7 +1072,7 @@ fn inst_test_key<R: blood_core.Reads + FrontReads>(mut ctx: R, subject: blood.De
     (key, blood.DefSubject.Definition { hi: svc_lin.hi, lo: svc_lin.lo })
 }
 
-fn inst_specialize<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, key: blood.link.CanonInstKey, move graph: blood.cfg.Cfg, slots: Vec<Option<blood.ingest.Lineage>>, expected_asserts: Option<blood.DefSubject>, dispatch_names: bool) -> SolvedInstance fails { blood_core.ReadFault, ConductFault } {
+priv fn inst_specialize<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, key: blood.link.CanonInstKey, move graph: blood.cfg.Cfg, slots: Vec<Option<blood.ingest.Lineage>>, has_contract_bounds: bool, expected_asserts: Option<blood.DefSubject>, dispatch_names: bool) -> SolvedInstance fails { blood_core.ReadFault, ConductFault } {
     let (env, own) = inst_env(mut ctx, id, key, slots, dispatch_names)?
     if expected_asserts is .Some(want) {
         for i in 0..env.sig_count() {
@@ -1081,6 +1081,7 @@ fn inst_specialize<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.
             }
         }
     }
+    if has_contract_bounds { inst_contract_bounds(mut ctx, id, key, env)? }
     let abi = try { blood.link.instance_concrete(key, move graph, move env)? }
         catch { gap => fail inst_unsupported(gap) }
     inst_solve(mut ctx, move abi, .Some(own))?
@@ -1107,7 +1108,7 @@ fn inst_apply<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, mo
     let id = as_id(row.lin)
     let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
     if req_key.def != subject { fail blood_core.ReadFault.Inconsistent }
-    let (graph, slots) = match move member.kind {
+    let (graph, slots, has_contract_bounds) = match move member.kind {
         .Concrete { cfg, slot_lineages, unit } => {
             if !inst_is_plain(req_key) { fail inst_gap() }
             let lean: Option<LeanInstance> = if cfg.blocks.rows.len() != 0 { .None } else { inst_concrete_lean(mut ctx, id, row, req_key, unit, slot_lineages)? }
@@ -1125,29 +1126,29 @@ fn inst_apply<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, mo
             let facts = member.facts_sig.sig ?? fail blood_core.ReadFault.Inconsistent
             return (SolvedInstance { unit, cfg, env, deterministic: facts.deterministic, host_reach: facts.host_reach, function: .None }, .Plain, scan)
         }
-        .Template { cfg, slot_lineages } => (cfg, slot_lineages)
-        .Deferred { cfg, slot_lineages } => (cfg, slot_lineages)
+        .Template { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
+        .Deferred { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
         .ImplOps { ops, slot_lineages } => {
             // Decode only the requested method; sibling ops stay packed.
             let op = req_key.op ?? fail inst_gap()
             let raw = ops.swap_remove(op.to_u64()) ?? fail inst_gap()
             let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-            (move body, slot_lineages)
+            (move body, slot_lineages, false)
         }
         .Header { .. } | .Intrinsic { .. } => fail inst_gap()
     }
     if row.sig.node is .Test && inst_is_plain(req_key) && blood.drive_core.has_open_evidence(graph) {
         let (key, asserts) = inst_test_key(mut ctx, subject)?
-        return (inst_specialize(mut ctx, id, key, move graph, slots, .Some(asserts), true)?, .Plain, .None)
+        return (inst_specialize(mut ctx, id, key, move graph, slots, has_contract_bounds, .Some(asserts), true)?, .Plain, .None)
     }
     if row.sig.node is .Fn && inst_is_plain(req_key) {
         let entry_key = inst_entry_key(mut ctx, id, subject, row)?
         if move entry_key is .Some(key) {
-            let solved = inst_specialize(mut ctx, id, key, move graph, slots, .None, false)?
+            let solved = inst_specialize(mut ctx, id, key, move graph, slots, has_contract_bounds, .None, false)?
             return (solved, .Instance { key: move key }, .None)
         }
     }
-    let solved = inst_specialize(mut ctx, id, req_key, move graph, slots, .None, row.sig.node is .Test)?
+    let solved = inst_specialize(mut ctx, id, req_key, move graph, slots, has_contract_bounds, .None, row.sig.node is .Test)?
     (solved, .Instance { key: move req_key }, .None)
 }
 

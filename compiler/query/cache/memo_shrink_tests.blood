@@ -396,7 +396,7 @@ test "summarize deduplicates reads per page without inflating bloom width" {
 }
 
 test "CACHE_FORMAT 12 seal and INTERN_FORMAT 4 intern.pack are rejected cleanly" {
-    assert blood_core.CACHE_FORMAT == 31u32
+    assert blood_core.CACHE_FORMAT == 32u32
     assert INTERN_FORMAT == 5u32
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -506,7 +506,7 @@ priv fn w15_ready(outs: [blood_core.Output], facet: blood_core.Facet) -> Option<
     .None
 }
 
-test "a Template seals only its graph and slot lineages in CheckedUnit while ControlFlowLoan keeps the exact FactsSig" {
+test "a Template seals the contract flag with its graph and slots and leaves ControlFlowLoan unchanged" {
     let sig = blood.own.empty_sig(2u32)
     sig.hash = blood.own.sig_hash(sig)
     let want_loan = blood_core.packed(BodyFactsSig { sig: .Some(sig.clone()) })
@@ -514,14 +514,15 @@ test "a Template seals only its graph and slot lineages in CheckedUnit while Con
     let def_hash = blood.Hash { a: 7u64, b: 0u64, c: 0u64, d: 0u64 }
     let slot_lineages: Vec<Option<blood.ingest.Lineage>> = [.Some(as_lineage(blood_core.DefId { hi: 912, lo: 2 })), .None]
     let cfg = blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
-    let kind = BodyMemberKind.Template { cfg: cfg.clone(), slot_lineages: slot_lineages.clone() }
+    let kind = BodyMemberKind.Template { has_contract_bounds: true, cfg: cfg.clone(), slot_lineages: slot_lineages.clone() }
     let kind_bytes = blood_core.packed(kind)
     // A Deferred member carries exactly what a Template does: no slot hashes, reason or handoff
     // (callers read the deferral from `BodyFactsSig`), so only the variant tag differs.
-    let deferred = BodyMemberKind.Deferred { cfg: cfg.clone(), slot_lineages: slot_lineages.clone() }
+    let deferred = BodyMemberKind.Deferred { has_contract_bounds: true, cfg: cfg.clone(), slot_lineages: slot_lineages.clone() }
     let deferred_bytes = blood_core.packed(deferred)
     assert kind_bytes.len() == deferred_bytes.len()
     assert kind_bytes != deferred_bytes
+    assert decode_answer<BodyMemberKind>(deferred_bytes.view_of())? is .Deferred { has_contract_bounds: true, .. }
 
     let outs = body_publish(lin, def_hash, move kind, BodyFactsSig { sig: .Some(sig) }, .None)
     assert outs.len() == 2u64
@@ -534,7 +535,8 @@ test "a Template seals only its graph and slot lineages in CheckedUnit while Con
     assert blood_core.packed(sealed.kind) == kind_bytes
     // Names every Template field without `..`, so the wire shape is pinned here.
     match sealed.kind {
-        .Template { cfg: got_cfg, slot_lineages: got_lineages } => {
+        .Template { cfg: got_cfg, slot_lineages: got_lineages, has_contract_bounds } => {
+            assert has_contract_bounds
             assert blood_core.packed(got_cfg) == blood_core.packed(cfg)
             assert blood_core.packed(got_lineages) == blood_core.packed(slot_lineages)
         }

@@ -627,10 +627,10 @@ priv fn qt_types_close(checked: blood.Checked, move cand: blood.Sigs) -> blood.S
     closed
 }
 
-priv fn qt_types_law<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, checked: blood.Checked, closed: blood.Sigs) fails { blood_core.ReadFault, blood.Unsupported, blood.Rejected } {
+priv fn qt_types_law<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, checked: blood.Checked, closed: blood.Sigs) -> Vec<blood.check.ContractBound> fails { blood_core.ReadFault, blood.Unsupported, blood.Rejected } {
     let has_clauses = blood.check.contract_has_clauses(checked.def)
     let is_refined = checked.def.kind is blood.DefKind.Refined
-    if !has_clauses && !is_refined { return }
+    if !has_clauses && !is_refined { return [] }
     let law_env = closed.clone()
     qt_bind_handles(mut law_env)
     let clauses = Set.new<blood.cfg.OpId>()
@@ -639,17 +639,18 @@ priv fn qt_types_law<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_cor
     let law = QtLaw { owner: id }
     let edges: Vec<blood.check.LawEdge> = []
     if has_clauses {
-        for e in blood.check.contract_clause_targets_cfg(checked.cfg, law_env, Set.new<blood.cfg.BlockId>(), clauses)? { edges.push(e) }
+        edges = blood.check.contract_clause_targets_cfg(checked.cfg, law_env, Set.new<blood.cfg.BlockId>(), clauses)?
     }
     if is_refined {
         needs = blood.check.refined_law_needs_cfg(checked.def, checked.cfg, law_env)?
-        for need in needs { edges.push(need.edge) }
+        for need in needs { edges.push(need.edge.clone()) }
     }
     for edge in edges { let _ = qt_law_prove(mut ctx, edge, [], mut law)? }
     if has_clauses {
-        blood.check.check_contract_totality_cfg(checked.cfg, law_env, law.certs, Set.new<blood.cfg.BlockId>(), clauses)?
+        return blood.check.check_contract_totality_cfg(checked.cfg, law_env, law.certs, Set.new<blood.cfg.BlockId>(), clauses)?
     }
     if is_refined && needs.len() != 0 { blood.check.law_verify(needs, law.certs)? }
+    []
 }
 
 priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: QtHome, names: QtBindings, w: QtClosure, was_open: bool, move source: LawBody, move checked: blood.Checked, move cand: blood.Sigs) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
@@ -665,7 +666,8 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: Qt
         fault => record_need(mut ctx, mut waiting, fault)?
     }
     let core: blood_core.Answer = try {
-        try { qt_types_law(mut ctx, member.id, checked, closed)? } catch {
+        let bounds: Vec<blood.check.ContractBound> = []
+        try { bounds = qt_types_law(mut ctx, member.id, checked, closed)? } catch {
             blood_core.ReadFault.Need(p) => record_need(mut ctx, mut waiting, .Need(p))?
             blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
             blood_core.ReadFault.Unavailable => record_need(mut ctx, mut waiting, .Unavailable)?
@@ -696,7 +698,7 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: Qt
             let law = qt_law_body(checked, move source.form, move source.targets)
             let types = qt_checked(move checked, as_lineage(member.id), closed.sig_view(member.row.to_u64()), closed, names.pre_rows, member.body_kind)
             qt_access_hints(mut ctx, member.id, types, closed)
-            blood_core.Answer.Ready(blood_core.packed(CheckCore { types, law }))
+            blood_core.Answer.Ready(blood_core.packed(CheckCore { types, law, bounds }))
         }
     } catch {
         blood.Rejected { diags } => {

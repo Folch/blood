@@ -27,16 +27,18 @@ pub enum BodyMemberKind {
     /// `BodyMemberSealed.facts_sig` and the `.ControlFlowLoan` facet; the instance stage
     /// re-proves each specialization, so the full `blood.Facts` is never packed here.
     /// It keeps no `slot_hashes` either: `inst_env` reads each slot's row by its lineage;
-    /// neither does any other sealed kind.
+    /// neither does any other sealed kind. Only a pending proof needs to read TypedCore again.
     Template {
         cfg: blood.cfg.Cfg
         slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        has_contract_bounds: bool
     }
     /// A generic body whose callback formal defers its proof to each specialization. Callers
     /// read the deferral from `BodyFactsSig.is_deferred`, not from this member.
     Deferred {
         cfg: blood.cfg.Cfg
         slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        has_contract_bounds: bool
     }
     /// A closed body and its planned unit. `cfg` is the whole graph only when a closure or
     /// elided layer state needs it respecialized (`body_unit_cfg`).
