@@ -157,16 +157,16 @@ pub struct StagedSidecar {
 /// Sidecar options for [[link_publish_staged]].
 pub struct PublishSidecars {
     state_stage: Option<str> = Option<str>.None
-    pgo_vintage_stage: Option<str> = .None
+    pub pgo_vintage_stage: Option<str> = .None
     pdb: Option<StagedSidecar> = Option<StagedSidecar>.None
     implib: Option<StagedSidecar> = Option<StagedSidecar>.None
     dsym_stage: Option<str> = Option<str>.None
     keep_syms: bool = false
     retire_dsym: bool = false
-    retire_pgo_vintage: bool = false
-    protected_fids: Vec<std.sys.FileId> = []
-    protected_ancestor_fids: Vec<std.sys.FileId> = []
-    expected_parent_fid: Option<std.sys.FileId> = .None
+    pub retire_pgo_vintage: bool = false
+    pub protected_fids: Vec<std.sys.FileId> = []
+    pub protected_ancestor_fids: Vec<std.sys.FileId> = []
+    pub expected_parent_fid: Option<std.sys.FileId> = .None
 }
 
 /// Ownership inspection result for a compiler-managed sealed companion file.
@@ -1690,9 +1690,9 @@ pub enum LinkWinPathForm {
 /// with any clean `\\?\` or device drive/UNC prefix stripped; when `form is .Verbatim`, `path`
 /// preserves the original spelling untouched.
 pub struct LinkWinPreparedPath {
-    path: str,
-    form: LinkWinPathForm,
-    is_abs: bool,
+    pub path: str,
+    pub form: LinkWinPathForm,
+    pub is_abs: bool,
 }
 
 /// Prepare `raw` under Win32 prefix rules without reading `cwd` or probing the filesystem.

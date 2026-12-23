@@ -582,9 +582,9 @@ pub fn emit_pgo_push_sanitized_symbol(mut out: std.text.Builder, sym: str) {
 /// for one PGO build (`0` = full cross-shard leaf mirroring, `1` = LTO-aware export-only).
 @derive(Eq)
 pub struct PgoVintageInfo {
-    vintage: blood.Hash
-    clang_version: str
-    leaf_policy: u8
+    pub vintage: blood.Hash
+    pub clang_version: str
+    pub leaf_policy: u8
 }
 
 priv fn pgo_leaf_policy(purpose: blood.drive_core.EmitPurpose, move flags: Vec<str>, backend: CcBackend) -> u8 {

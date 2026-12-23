@@ -785,45 +785,45 @@ priv const PGO_EVAL_TOP_N: u64 = 5u64
 /// Provenance of the binary that generated a PGO profile.
 @derive(std.Eq, bind.Pack)
 pub struct PgoVintageStamp {
-    version: u16 = PGO_VINTAGE_VERSION,
-    vintage: blood.Hash,
-    blood_version: str,
-    clang_version: str,
-    target: str,
-    entry: str,
-    program: blood.Hash,
-    shard_layout: u16 = blood.emit.PGO_SHARD_LAYOUT_VERSION,
-    leaf_policy: u8 = 0u8,
+    pub version: u16 = PGO_VINTAGE_VERSION,
+    pub vintage: blood.Hash,
+    pub blood_version: str,
+    pub clang_version: str,
+    pub target: str,
+    pub entry: str,
+    pub program: blood.Hash,
+    pub shard_layout: u16 = blood.emit.PGO_SHARD_LAYOUT_VERSION,
+    pub leaf_policy: u8 = 0u8,
 }
 
 /// One merged profile inventory row, keyed by canonical symbol and old IR CFG hash.
 @derive(std.Eq, bind.Pack)
 pub struct PgoInventoryEntry {
-    symbol_hash: blood.Hash,
-    cfg_hash: u64,
-    count: u64,
-    is_blood_fn: bool = false,
-    blood_sym_hi: u64 = 0u64,
-    blood_sym_lo: u64 = 0u64,
+    pub symbol_hash: blood.Hash,
+    pub cfg_hash: u64,
+    pub count: u64,
+    pub is_blood_fn: bool = false,
+    pub blood_sym_hi: u64 = 0u64,
+    pub blood_sym_lo: u64 = 0u64,
 }
 
 /// Sealed companion sidecar written beside a merged `.profdata`.
 @derive(std.Eq, bind.Pack)
 pub struct PgoSidecar {
-    version: u16 = PGO_SIDECAR_VERSION,
-    profile: blood.Hash,
-    vintage: blood.Hash,
-    has_vintage: bool = false,
-    blood_version: str = "",
-    clang_version: str = "",
-    target: str = "",
-    entry: str = "",
-    program: blood.Hash,
-    shard_layout: u16 = 0u16,
-    leaf_policy: u8 = 0u8,
-    workloads: Vec<PgoWorkloadRecord> = [],
-    total_count: u64 = 0u64,
-    inventory: Vec<PgoInventoryEntry> = [],
+    pub version: u16 = PGO_SIDECAR_VERSION,
+    pub profile: blood.Hash,
+    pub vintage: blood.Hash,
+    pub has_vintage: bool = false,
+    pub blood_version: str = "",
+    pub clang_version: str = "",
+    pub target: str = "",
+    pub entry: str = "",
+    pub program: blood.Hash,
+    pub shard_layout: u16 = 0u16,
+    pub leaf_policy: u8 = 0u8,
+    pub workloads: Vec<PgoWorkloadRecord> = [],
+    pub total_count: u64 = 0u64,
+    pub inventory: Vec<PgoInventoryEntry> = [],
 }
 
 /// Result of looking for a `.profdata.k2p` sidecar beside a profile.
@@ -845,35 +845,35 @@ pub enum PgoVintageStatus {
 /// One stale function in the formatted sidecar staleness summary.
 @derive(std.Eq)
 pub struct PgoTopStale {
-    symbol: str,
-    count: u64,
-    discarded_count: u64,
-    in_inventory: bool,
+    pub symbol: str,
+    pub count: u64,
+    pub discarded_count: u64,
+    pub in_inventory: bool,
 }
 
 /// Four-figure staleness evaluation of a build against its profile sidecar.
 @derive(std.Eq)
 pub struct PgoEval {
-    active: bool = true,
-    has_sidecar: bool,
-    sidecar_invalid_reason: str = "",
-    vintage: PgoVintageStatus,
-    total_count: u64 = 0u64,
-    stale_count: u64 = 0u64,
-    stale_fns: u64 = 0u64,
-    stale_unmatched_in_inv: u64 = 0u64,
-    stale_unnamed: u64 = 0u64,
-    absent_count: u64 = 0u64,
-    absent_fns: u64 = 0u64,
-    matched_count: u64 = 0u64,
-    unprofiled_fns: u64 = 0u64,
-    llvm_discard_bound: u64 = 0u64,
-    ambiguous_cfg_fns: u64 = 0u64,
-    counts_inconsistent: bool = false,
-    counts_overflow: bool = false,
-    warned_units: u64 = 0u64,
-    total_units: u64 = 0u64,
-    top_stale: Vec<PgoTopStale> = [],
+    pub active: bool = true,
+    pub has_sidecar: bool,
+    pub sidecar_invalid_reason: str = "",
+    pub vintage: PgoVintageStatus,
+    pub total_count: u64 = 0u64,
+    pub stale_count: u64 = 0u64,
+    pub stale_fns: u64 = 0u64,
+    pub stale_unmatched_in_inv: u64 = 0u64,
+    pub stale_unnamed: u64 = 0u64,
+    pub absent_count: u64 = 0u64,
+    pub absent_fns: u64 = 0u64,
+    pub matched_count: u64 = 0u64,
+    pub unprofiled_fns: u64 = 0u64,
+    pub llvm_discard_bound: u64 = 0u64,
+    pub ambiguous_cfg_fns: u64 = 0u64,
+    pub counts_inconsistent: bool = false,
+    pub counts_overflow: bool = false,
+    pub warned_units: u64 = 0u64,
+    pub total_units: u64 = 0u64,
+    pub top_stale: Vec<PgoTopStale> = [],
 }
 
 priv fn pgo_checked_add_u64(a: u64, b: u64) -> Option<u64> {
@@ -883,21 +883,21 @@ priv fn pgo_checked_add_u64(a: u64, b: u64) -> Option<u64> {
 /// Structured result of `blood profile merge`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ProfileMergeReport {
-    schema: str,
-    ok: bool,
-    exit_code: u8,
-    output: str,
-    sidecar: str,
-    tool: str,
-    merged_inputs: u64,
-    functions: u64,
-    total_count: u64,
-    profile: str,
-    has_vintage: bool,
-    vintage: str = "",
-    blood_version: str = "",
-    clang_version: str = "",
-    workloads: Vec<PgoWorkloadRecord> = [],
+    pub schema: str,
+    pub ok: bool,
+    pub exit_code: u8,
+    pub output: str,
+    pub sidecar: str,
+    pub tool: str,
+    pub merged_inputs: u64,
+    pub functions: u64,
+    pub total_count: u64,
+    pub profile: str,
+    pub has_vintage: bool,
+    pub vintage: str = "",
+    pub blood_version: str = "",
+    pub clang_version: str = "",
+    pub workloads: Vec<PgoWorkloadRecord> = [],
 }
 
 /// Parses `--pgo-max-stale` as basis points in `0..=10000` (up to two decimals, optional `%`).

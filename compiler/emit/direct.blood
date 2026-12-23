@@ -146,7 +146,7 @@ pub struct DirectEmitResult {
     pgo: PgoReport = PgoReport {}
     /// Emitted Blood `SymbolHash` values collected after Release `$own` move specialization
     /// (before `std` archive pruning) when `--pgo=use` is active; empty otherwise.
-    live_symbol_ids: Vec<compiler.SymbolHash> = []
+    pub live_symbol_ids: Vec<compiler.SymbolHash> = []
 }
 
 priv const EMIT_SHARD_LOCATE_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.locate.v1")

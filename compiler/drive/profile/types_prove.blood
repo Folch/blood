@@ -32,10 +32,10 @@ priv const PROFILE_STDERR_MAX_BYTES: u64 = 512
 /// One recorded training workload embedded in a `.profdata.k2p` sidecar by `blood profile merge`.
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct PgoWorkloadRecord {
-    name: str,
-    exit_code: u8,
-    expected_exit_codes: Vec<u8> = [0u8],
-    profraw_count: Option<u64> = .None,
+    pub name: str,
+    pub exit_code: u8,
+    pub expected_exit_codes: Vec<u8> = [0u8],
+    pub profraw_count: Option<u64> = .None,
 }
 
 /// Exclusive operational mode of `blood profile`. Replaces the 12 overlapping mode flags so
