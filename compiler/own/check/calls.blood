@@ -797,9 +797,13 @@ priv fn check_split_cut_pair(loans: LoanTable, n: u64, w: u64, pairs: Vec<(u64, 
         let cut01 = a0 && !a1 && b1 && !b0
             && !check_reaches_without(loans, n, w, la, sh_a, s0)
             && !check_reaches_without(loans, n, w, lb, sh_b, s1)
+            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, s0)
+                && !check_reaches_without(loans, n, w, lb, sh_a, s1)))
         let cut10 = !cut01 && a1 && !a0 && b0 && !b1
             && !check_reaches_without(loans, n, w, la, sh_a, s1)
             && !check_reaches_without(loans, n, w, lb, sh_b, s0)
+            && (sh_b == sh_a || (!check_reaches_without(loans, n, w, la, sh_b, s1)
+                && !check_reaches_without(loans, n, w, lb, sh_a, s0)))
         if cut01 || cut10 { return true }
     }
     false

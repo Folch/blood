@@ -19,12 +19,26 @@ priv fn flow_parents(mut loans: LoanTable, loan: blood.cfg.LoanId, bits: Vec<u64
     let n = loans.metas.len()
     let w = (n + 63) / 64
     let li = blood.Ordinal.index(loan)
+    let strip_entry = loans.metas[li].source is .MoveParamStorage
     let (li_w, li_mask, base) = (li / 64, ~(1u64 << (li % 64)), li * w)
     let changed = false
     let count: u32 = 0
     let only: Option<u32> = Option.None
     for wi in 0..w {
         let word = if wi == li_w { bits[boff + wi] & li_mask } else { bits[boff + wi] }
+        if strip_entry {
+            // A `MoveParamStorage` loan borrows the callee's own dying storage for a `move`
+            // parameter, not a caller-backed `BlockEntry` `Entry` loan held inside that slot;
+            // keep `LoanRole.Copy` (`CopiedStrParam`) taint so `StrSlice` retains it.
+            let rem = word
+            while rem != 0 {
+                let b = rem.trailing_zeros()
+                let p = wi * 64 + b
+                if p >= n { break }
+                if loans.metas[p].starts is .BlockEntry && loans.metas[p].role is .Entry { word = word & ~(1u64 << b) }
+                rem = rem & (rem - 1)
+            }
+        }
         let old = loans.parent_words[base + wi]
         let next = old | word
         if old != next { changed = true; loans.parent_words[base + wi] = next }
