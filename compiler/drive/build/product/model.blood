@@ -166,10 +166,10 @@ struct BuildProduct {
     slot: Option<blood_core.ContentDigest> = .None
     key: Option<blood_core.ContentDigest> = .None
     /// Checkout-independent base digest paired with `key` so a concurrent sidecar change refuses receipt save.
-    priv base: Option<blood_core.ContentDigest> = .None
+    pub base: Option<blood_core.ContentDigest> = .None
     /// Fingerprint of the `.profdata.k2p` sidecar folded into `key`: `None` when uncaptured,
     /// `Some(None)` when absent, and `Some(Some(h))` when present.
-    priv pgo_sidecar_fp: Option<Option<blood.Hash>> = .None
+    pub pgo_sidecar_fp: Option<Option<blood.Hash>> = .None
     effective: Option<blood_core.ContentDigest> = .None
     closure: Option<Vec<u8>> = .None
     base_pin: Option<blood.query.CacheStamp> = .None
