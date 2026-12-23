@@ -702,14 +702,15 @@ priv fn is_real_dir_if_present(dir: str) -> bool needs { std.sys.Fs } fails { Ca
     }
 }
 
-/// Collect every multi-linked (`nlink > 1`) `std/{intern,memo}.pack` across the
-/// `Main` and `Spare` slots of `cache_dir`, checking `spare` and `std`
-/// subdirectories with `lstat` so planted symlinks are never followed (while
-/// allowing `cache_dir` itself to be a symlinked root already locked by
-/// `cache.lock`). Fast O(1) `fstat` probe returning an empty list when all packs
-/// are already single-link; I/O failures propagate as `CacheFault.Storage`.
-priv fn collect_shared_std_packs(cache_dir: str) -> Vec<str> needs { std.sys.Fs } fails { CacheFault } {
-    let shared: Vec<str> = []
+/// Collect every multi-linked (`nlink > 1`) `std/{intern,memo}.pack` alongside
+/// its observed `Stat` across the `Main` and `Spare` slots of `cache_dir`,
+/// checking `spare` and `std` subdirectories with `lstat` so planted symlinks
+/// are never followed (while allowing `cache_dir` itself to be a symlinked root
+/// already locked by `cache.lock`). Fast O(1) `fstat` probe returning an empty
+/// list when all packs are already single-link; concurrent drift maps to
+/// `CacheFault.Stale` and I/O failures propagate as `CacheFault.Storage`.
+priv fn collect_shared_std_packs(cache_dir: str) -> Vec<(str, std.sys.Stat)> needs { std.sys.Fs } fails { CacheFault } {
+    let shared: Vec<(str, std.sys.Stat)> = []
     for slot in [PackSlot.Main, PackSlot.Spare] {
         let slot_dir = slot.dir(cache_dir)
         if slot is .Spare {
@@ -719,24 +720,26 @@ priv fn collect_shared_std_packs(cache_dir: str) -> Vec<str> needs { std.sys.Fs 
         if !is_real_dir_if_present(std_dir)? { continue }
         for leaf in ["intern.pack", "memo.pack"] {
             let path = "$std_dir/$leaf"
-            let linked: bool = try {
-                blood.store_v2.is_shared_linked_pack(path)?
+            let found: Option<std.sys.Stat> = try {
+                blood.store_v2.shared_linked_pack_stat(path)?
             } catch {
                 std.sys.IoError { .. } => fail CacheFault.Storage
                 fault => fail map_store_pack_fault(fault)
             }
-            if linked { shared.push(path) }
+            if found is .Some(st) { shared.push((path, st)) }
         }
     }
     shared
 }
 
-/// Detach every shared pack path collected by [[collect_shared_std_packs]] onto
-/// a private `SyncMode.Stable` inode, propagating all detachment failures.
-priv fn detach_shared_std_pack_paths(paths: Vec<str>) needs { std.sys.Fs } fails { CacheFault } {
-    for path in paths {
-        let _ = try {
-            blood.store_v2.detach_shared_pack_if_linked(path, .Stable)?
+/// Detach every `(path, expected_stat)` entry collected by
+/// [[collect_shared_std_packs]] onto a private `SyncMode.Stable` inode. Any
+/// concurrent disappearance or drift fails `CacheFault.Stale`, and I/O or
+/// corruption failures fail `CacheFault.Storage`.
+priv fn detach_shared_std_pack_entries(entries: Vec<(str, std.sys.Stat)>) needs { std.sys.Fs } fails { CacheFault } {
+    for (path, st) in entries {
+        try {
+            blood.store_v2.detach_shared_pack_at(path, st, .Stable)?
         } catch {
             std.sys.IoError { .. } => fail CacheFault.Storage
             fault => fail map_store_pack_fault(fault)
@@ -748,7 +751,7 @@ priv fn detach_shared_std_pack_paths(paths: Vec<str>) needs { std.sys.Fs } fails
 /// `Main` and `Spare` slots of `cache_dir` under `cache.lock`.
 priv fn detach_shared_std_packs(cache_dir: str) needs { std.sys.Fs } fails { CacheFault } {
     let shared = collect_shared_std_packs(cache_dir)?
-    detach_shared_std_pack_paths(shared)?
+    detach_shared_std_pack_entries(shared)?
 }
 
 /// Pins the std proof packs under `$dir/std`. `$dir` is assumed caller-owned while

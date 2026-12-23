@@ -447,36 +447,7 @@ pub fn std.os.exchange(from: str, to: str) needs { std.os.Libc } fails { std.os.
     if from.len == 0u64 || to.len == 0u64 {
         fail std.os.Errno { code: std.os.ENOENT }
     };
-    if std.os.target() is .Linux {
-        let nr = linux_renameat2_nr()?
-        let dfd = std.os.AT_FDCWD.to_i64()
-        let flags = std.os.RENAME_EXCHANGE.to_i64()
-        loop {
-            let got: std.os.Attempt<()> = try {
-                provide { std.os.ExchangeSys } {
-                    let _ = std.os.ExchangeSys.renameat2_sys(nr, dfd, from, dfd, to, flags)?
-                }
-                .Done(())
-            } catch {
-                std.os.Errno { code } => std.os.interrupted(code),
-            }
-            if std.os.settle(got)? is .Some(_) { break }
-        }
-    } else if std.os.target() is .MacOs {
-        loop {
-            let got: std.os.Attempt<()> = try {
-                provide { std.sys.FsSys } {
-                    let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_SWAP)?
-                }
-                .Done(())
-            } catch {
-                std.os.Errno { code } => std.os.interrupted(code),
-            }
-            if std.os.settle(got)? is .Some(_) { break }
-        }
-    } else {
-        fail std.os.Errno { code: std.os.ENOSYS }
-    }
+    unix_rename_flags(from, to, std.os.RENAME_EXCHANGE, std.os.RENAME_SWAP)?
 }
 
 priv fn linux_renameat2_nr() -> i64 fails { std.os.Errno } {
@@ -497,26 +468,11 @@ priv fn linux_renameat2_nr() -> i64 fails { std.os.Errno } {
     }
 }
 
-/// Atomically renames `from` to `to` without replacing an existing entry or following a trailing
-/// symlink (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS,
-/// `NtSetInformationFile(FileRenameInformation)` with `ReplaceIfExists = FALSE` on Windows for
-/// sibling names in the same directory). Fails `EEXIST` when `to` already exists, `ENOENT` on
-/// empty paths, `EINVAL` on embedded NUL or trailing separators, and
-/// `ENOSYS`/`ENOTSUP`/`EINVAL`/`EPERM`/`EXDEV` when the host or filesystem lacks atomic
-/// no-replace rename.
-priv fn rename_noreplace(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
-    if from.len() == 0 || to.len() == 0 {
-        fail std.os.Errno { code: std.os.ENOENT }
-    }
-    if std.text.find_byte_in(from, 0, from.len(), 0) < from.len()
-        || std.text.find_byte_in(to, 0, to.len(), 0) < to.len()
-    {
-        fail std.os.Errno { code: std.os.EINVAL }
-    }
+priv fn unix_rename_flags(from: str, to: str, linux_flags: u32, macos_flags: u32) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Linux {
         let nr = linux_renameat2_nr()?
         let dfd = std.os.AT_FDCWD.to_i64()
-        let flags = std.os.RENAME_NOREPLACE.to_i64()
+        let flags = linux_flags.to_i64()
         loop {
             let got: std.os.Attempt<()> = try {
                 provide { std.os.ExchangeSys } {
@@ -532,7 +488,7 @@ priv fn rename_noreplace(from: str, to: str) needs { std.os.Libc } fails { std.o
         loop {
             let got: std.os.Attempt<()> = try {
                 provide { std.sys.FsSys } {
-                    let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_EXCL)?
+                    let _ = std.sys.FsSys.renamex_np(from, to, macos_flags)?
                 }
                 .Done(())
             } catch {
@@ -540,6 +496,29 @@ priv fn rename_noreplace(from: str, to: str) needs { std.os.Libc } fails { std.o
             }
             if std.os.settle(got)? is .Some(_) { break }
         }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Atomically renames `from` to `to` without replacing an existing entry or following a trailing
+/// symlink (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS,
+/// `NtSetInformationFile(FileRenameInformation)` with `ReplaceIfExists = FALSE` on Windows for
+/// sibling names in the same directory). Fails `EEXIST` when `to` already exists, `ENOENT` on
+/// empty paths, `EINVAL` on embedded NUL (and on trailing separators on Windows), `EXDEV` across
+/// directories on Windows, and `ENOSYS`/`ENOTSUP`/`EOPNOTSUPP`/`EINVAL` when the host or
+/// filesystem lacks atomic no-replace rename.
+priv fn rename_noreplace(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if from.len() == 0 || to.len() == 0 {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    if std.text.find_byte_in(from, 0, from.len(), 0) < from.len()
+        || std.text.find_byte_in(to, 0, to.len(), 0) < to.len()
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        unix_rename_flags(from, to, std.os.RENAME_NOREPLACE, std.os.RENAME_EXCL)?
     } else if std.os.target() is .Windows {
         let flavor = std.path.PathFlavor.Windows
         if std.path.is_sep_in(flavor, from.byte(from.len() - 1))
@@ -1269,11 +1248,15 @@ pub fn std.os.copy_range_unsupported(code: i32) -> bool {
     code == std.os.EXDEV || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.EPERM
 }
 
+/// Darwin `EOPNOTSUPP` (`102`, distinct from Darwin `ENOTSUP` `45`; Linux aliases both to `95`).
+priv const DARWIN_EOPNOTSUPP: i32 = 102
+
 /// Whether a failed [[rename_noreplace]] means this host or file system lacks atomic no-replace
 /// rename, so `CopyOverwrite.FailIfExists` should fall back to `link`+`unlink`. `EEXIST`,
-/// `ENOSPC`, `ENOENT`, and `EIO` are real failures, not fallbacks.
+/// `EXDEV`, `EPERM`, `ENOSPC`, `ENOENT`, and `EIO` are real failures, not fallbacks.
 priv fn rename_noreplace_unsupported(code: i32) -> bool {
-    code == std.os.EXDEV || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.EPERM
+    code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL
+        || (std.os.target() is .MacOs && code == DARWIN_EOPNOTSUPP)
 }
 
 /// Clones the file open as `src_fd` to the new path `dst_path` in one call on macOS

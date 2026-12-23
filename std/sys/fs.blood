@@ -1569,10 +1569,10 @@ priv fn fs_copy_publish_host(tmp: str, to: str, overwrite: std.sys.CopyOverwrite
     }
     try {
         std.os.link(tmp, to)?
-        std.os.unlink(tmp)?
     } catch {
         std.os.Errno { code } => fail fs_copy_errno(code, to),
     }
+    std.os.unlink_quiet(tmp)
 }
 
 /// Finalizes a newly `fclonefileat`-created `tmp`: opens `tmp` with `O_NOFOLLOW`, applies the

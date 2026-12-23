@@ -19,7 +19,12 @@ priv fn sync_regular_pack_with(
     ownership: PackOwnership,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !(expected.kind is .File) { fail DiskFault.Corrupt }
-    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    let fd = try {
+        std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail DiskFault.Superseded
+        err => fail err
+    }
     let matched = false
     {
         errdefer std.sys.close_quiet(move fd)
@@ -34,25 +39,31 @@ priv fn sync_regular_pack_with(
         }
     }
     std.sys.Fs.close(move fd)?
-    if !matched || !same_stat_stamp(std.sys.Fs.lstat(path)?, expected) {
+    let post_ok: bool = match lstat_if_present(path)? {
+        .Some(st) => same_stat_stamp(st, expected)
+        .None => false
+    }
+    if !matched || !post_ok {
         fail DiskFault.Superseded
     }
 }
 
 /// Flush an already-verified regular pack file at `path` with `mode` without
 /// following symlinks, creating, or truncating it. Fails `DiskFault.Corrupt` if
-/// `expected` is non-regular, `DiskFault.Superseded` if the entry drifted
-/// concurrently, and `std.sys.IoError` on I/O failure.
+/// `expected` is non-regular, `DiskFault.Superseded` if the entry disappeared or
+/// drifted concurrently, and `std.sys.IoError` on other I/O failure.
 pub fn sync_regular_pack(path: str, expected: std.sys.Stat, mode: std.os.SyncMode) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     sync_regular_pack_with(path, expected, mode, .Any)?
 }
 
 /// Open `path` with [[open_regular_read]] and verify its descriptor still matches
-/// `expected`. Returns `.None` if the entry is non-regular or drifted concurrently.
+/// `expected`. Returns `.None` if the entry disappeared, is non-regular, or
+/// drifted concurrently.
 priv fn open_verified_regular(path: str, expected: std.sys.Stat) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = try {
         open_regular_read(path)?
     } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
         DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => return .None
         err => fail err
     }
@@ -126,6 +137,14 @@ pub fn stage_private_pack_copy(
             std.sys.Fs.copy_file_with(from, tmp, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default })?
         } catch {
             std.sys.IoError { kind: .Exists, .. } => continue
+            std.sys.IoError { kind: .NotFound, path: err_path } => {
+                let src_present: bool = match lstat_if_present(from)? {
+                    .Some(cur) => same_stat_stamp(cur, expected_src)
+                    .None => false
+                }
+                if !src_present || err_path == from { fail DiskFault.Superseded }
+                fail std.sys.io(.NotFound, err_path)
+            }
             err => fail err
         }
         let keep = false
@@ -204,31 +223,15 @@ priv fn compare_private_files(
     if from_path_ok && to_path_ok { .Equal } else { .Drift }
 }
 
-/// Reports whether `path` is an existing regular file on a host filesystem with
-/// `nlink > 1` (for example after `cp -al`, hard-linked snapshots, or a store
-/// seeded by an older toolchain). Fast O(1) `fstat` check returning `false`
-/// when `path` is absent, non-regular, virtual, or single-link.
-pub fn is_shared_linked_pack(path: str) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let .Some(st) = lstat_if_present(path)? else { return false }
-    if !(st.kind is .File) { return false }
-    let .Some(fd) = open_verified_regular(path, st)? else { fail DiskFault.Superseded }
-    defer std.sys.close_quiet(move fd)
-    match std.sys.file_link_count(fd)? {
-        .Some(n) => n > 1
-        .None => false
-    }
-}
-
-/// Permanent single-link isolation invariant: if `path` is an existing regular
-/// file on a host filesystem with `nlink > 1`, stage a verified private copy
-/// flushed at `mode`, stream-compare its bytes against `path`, atomically
-/// replace `path`, and sync its parent directory. Fast O(1) `fstat` no-op
-/// returning `false` when `path` is absent, non-regular, virtual, or already
-/// single-link.
-pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let .Some(st) = lstat_if_present(path)? else { return false }
-    if !(st.kind is .File) { return false }
-    let needs_detach: bool = {
+/// Probes `path` for single-link ownership. Returns `.Some(st)` when `path` is
+/// an existing regular host file with `nlink > 1` (for example after `cp -al`,
+/// hard-linked snapshots, or a store seeded by an older toolchain), `.None`
+/// when `path` is absent, non-regular, virtual, or already single-link, and
+/// fails `DiskFault.Superseded` if `path` disappears or drifts concurrently.
+pub fn shared_linked_pack_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(st) = lstat_if_present(path)? else { return .None }
+    if !(st.kind is .File) { return .None }
+    let shared: bool = {
         let .Some(fd) = open_verified_regular(path, st)? else { fail DiskFault.Superseded }
         defer std.sys.close_quiet(move fd)
         match std.sys.file_link_count(fd)? {
@@ -236,13 +239,27 @@ pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool ne
             .None => false
         }
     }
-    if !needs_detach { return false }
-    let tmp = stage_private_pack_copy(path, path, st, mode)?
+    let after_ok: bool = match lstat_if_present(path)? {
+        .Some(cur) => same_stat_stamp(cur, st)
+        .None => false
+    }
+    if !after_ok { fail DiskFault.Superseded }
+    if shared { .Some(st) } else { .None }
+}
+
+/// Detaches a multi-linked pack at `path` whose observed stat is `expected`
+/// onto a verified private copy flushed at `mode`. Fails `DiskFault.Superseded`
+/// if `path` disappeared, became non-regular, or drifted from `expected` before
+/// commit (never silently succeeding without detaching).
+pub fn detach_shared_pack_at(path: str, expected: std.sys.Stat, mode: std.os.SyncMode) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(cur) = lstat_if_present(path)? else { fail DiskFault.Superseded }
+    if !(cur.kind is .File) || !same_stat_stamp(cur, expected) { fail DiskFault.Superseded }
+    let tmp = stage_private_pack_copy(path, path, expected, mode)?
     let cmp: PackCompare = {
         errdefer { std.sys.Fs.remove(tmp) ?? () }
         let tmp_st = std.sys.Fs.lstat(tmp)?
-        if !(tmp_st.kind is .File) || tmp_st.len != st.len { fail DiskFault.Corrupt }
-        compare_private_files(path, tmp, st, tmp_st, st.len)?
+        if !(tmp_st.kind is .File) || tmp_st.len != expected.len { fail DiskFault.Corrupt }
+        compare_private_files(path, tmp, expected, tmp_st, expected.len)?
     }
     match cmp {
         .Equal => ()
@@ -258,6 +275,16 @@ pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool ne
     commit_staged_pack(tmp, path)?
     let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Permanent single-link isolation invariant: if `path` is an existing regular
+/// file on a host filesystem with `nlink > 1`, detach it onto a verified
+/// private copy flushed at `mode` and return `true`. Fast O(1) `fstat` no-op
+/// returning `false` when `path` is absent, non-regular, virtual, or already
+/// single-link.
+pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(st) = shared_linked_pack_stat(path)? else { return false }
+    detach_shared_pack_at(path, st, mode)?
     true
 }
 

@@ -3214,7 +3214,7 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
         let shared = collect_shared_std_packs(request.cache_dir)?
         if shared.len() != 0 {
             cache_unmap_idle(mut cache)
-            detach_shared_std_pack_paths(shared)?
+            detach_shared_std_pack_entries(shared)?
         }
         let seal = publish_seal(cache, old, request, current, wave, .None)?
         cache.image = .Some(old)

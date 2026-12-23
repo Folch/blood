@@ -7175,7 +7175,7 @@ priv fn fs_test_join_lock_thread(handle: u64) -> bool {
 }
 
 test "copy_file_with FailIfExists publishes via atomic no-replace rename and preserves existing targets" {
-    if std.os.target_os() >= 3 { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-noreplace")?
         defer { std.os.remove_all(dir) ?? () }
@@ -7208,7 +7208,7 @@ test "std.sys.file_link_count returns None on SimFs, rejects negative host fd wi
             assert std.sys.file_link_count(fd)? is .None
         }
     }
-    if std.os.target_os() >= 3 { return }
+    if std.os.target() is .Wasm { return }
     let want_ebadf = std.sys.io_of(std.os.EBADF, "").kind
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         {

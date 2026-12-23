@@ -32,6 +32,23 @@ priv layer FailCopyFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer DisappearOnOpenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/intern.pack") {
+            fail std.sys.io(.NotFound, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer VanishOnCopyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, from)
+    }
+    ..
+}
+
 priv fn pin_pack_test(from: str, to: str, size: u64) needs { std.sys.Fs } fails { CacheFault } {
     let installed = false
     let _ = pin_pack(from, to, size, mut installed)?
@@ -696,7 +713,7 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
 priv fn seed_target_build_proof_in(std_root: str, seed_dir: str, key: blood_core.ContentDigest, base_target: CloseTarget) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std_root)?
     let cuts = blood.store_v2.Cuts {}
-    blood.store_v2.initialize(seed_dir, 11u64, "std", mut cuts)?
+    blood.store_v2.initialize(seed_dir, 11, "std", mut cuts)?
     let seed = blood.store_v2.recover_tip(seed_dir)?
     let edits: Vec<blood_core.EditOp> = []
     let shared = Set.new<blood_core.DraftId>()
@@ -2772,8 +2789,8 @@ test "StdPrefix.pin rejects aliased source/dst directory, refuses ZeroInode reus
 /// - Read-only `std-store` proof packs (`0444` files inside a `0555` directory) pin cleanly
 ///   into owner-writable private copies.
 test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard links, and supports read-only std-store" {
-    if std.os.target_os() >= 3 { return }
-    let is_posix = std.os.target_os() < 2
+    if std.os.target() is .Wasm { return }
+    let is_posix = std.os.target() is .Linux | .MacOs
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-iso")?
         let src_dir = "$root/proof-src"
@@ -2836,7 +2853,7 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
             defer std.sys.close_quiet(move fd)
             let b0 = std.bytes.Bytes.new()
             assert std.sys.Fs.read_at(fd, 0, 1, mut b0)? == 1
-            let _ = std.sys.Fs.write_at(fd, 0, [b0.view_of()[0] ^ 0x20u8])?
+            let _ = std.sys.Fs.write_at(fd, 0, [b0.view_of()[0] ^ 0x20])?
             std.sys.Fs.truncate(fd, 0)?
         }
         assert std.sys.Fs.read(src_intern)? == intern_bytes
@@ -2883,6 +2900,7 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
             let detach_failed = provide { FailCopyFs } { (try detach_shared_std_packs(ws_up)) is .Err(.Storage) }
             assert detach_failed
             assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 3
+
             detach_shared_std_packs(ws_up)?
             assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
             assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
@@ -2986,9 +3004,55 @@ test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard lin
         let ro_i_st = std.sys.Fs.lstat("$ws_ro/std/intern.pack")?
         let ro_m_st = std.sys.Fs.lstat("$ws_ro/std/memo.pack")?
         assert ro_i_st.file_id() != src_i_id && ro_m_st.file_id() != src_m_id
-        assert (ro_i_st.mode & 0o200u16) != 0 && (ro_m_st.mode & 0o200u16) != 0
+        assert (ro_i_st.mode & 0o200) != 0 && (ro_m_st.mode & 0o200) != 0
         assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
         assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
         p.check("$ws_ro/std")?
+    }
+}
+
+test "collect_shared_std_packs and detach_shared_std_pack_entries map concurrent disappearance and drift to Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-drift")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str("$ws/std/intern.pack"))).ok() is .Some(_) {
+            // Concurrent disappearance between lstat and open maps to `.Stale`, never `.Storage`.
+            let open_vanished = provide { DisappearOnOpenFs } { (try collect_shared_std_packs(ws)) is .Err(.Stale) }
+            assert open_vanished
+
+            // Collected shared entry disappearing or drifting before detach fails `.Stale`
+            // (never silently returning `.Ok(())` to allow reseal).
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            std.sys.Fs.remove("$ws/std/intern.pack")?
+            assert (try detach_shared_std_pack_entries(collected)) is .Err(.Stale)
+            std.sys.Fs.write_atomic("$ws/std/intern.pack", bytes.view_of())?
+            assert (try detach_shared_std_pack_entries(collected)) is .Err(.Stale)
+        }
+    }
+}
+
+test "detach_shared_std_pack_entries maps copy_file_with source NotFound to Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-copy-vanish")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str("$ws/std/intern.pack"))).ok() is .Some(_) {
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            let copy_vanished = provide { VanishOnCopyFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
+            assert copy_vanished
+        }
     }
 }

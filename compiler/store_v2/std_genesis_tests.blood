@@ -189,8 +189,8 @@ priv struct SgProbeCounts {
     pack_lstats: u64 = 0u64
     pin_opens: u64 = 0u64
     links: u64 = 0u64
-    copies: u64 = 0
-    fallback_creates: u64 = 0
+    priv copies: u64 = 0
+    priv fallback_creates: u64 = 0
     renames_to_pin: u64 = 0u64
 }
 
@@ -305,7 +305,6 @@ priv layer SgResetSkewOnRenameFs: std.sys.Fs needs { std.sys.Fs, SgProbe } {
     ..
 }
 
-
 test "StdGenesis.open reads a multi-part pack in one open and one buffer and rejects flips in either part" {
     provide { std.sim.SimDisk, SgProbeStore } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -373,7 +372,8 @@ test "pin_genesis stages a private copy and verifies identical_pack in Ordered a
         }
     }
     // Any source inode/device/kind drift or dishonest aliased copy falls back to `replace_durable` + `identical_pack`.
-    for skew in [SgStatSkew.ZeroInode, SgStatSkew.DiffDev, SgStatSkew.DiffInode, SgStatSkew.DiffInodeHi, SgStatSkew.SymlinkSrc, SgStatSkew.AliasedCopy] {
+    let skews: Vec<SgStatSkew> = [.ZeroInode, .DiffDev, .DiffInode, .DiffInodeHi, .SymlinkSrc, .AliasedCopy]
+    for skew in skews {
         provide { std.sim.SimDisk, SgProbeStore } {
             provide { std.sys.SimFs, std.sys.Process.Test } {
                 let (key, _) = genesis_fixture()?
@@ -439,8 +439,8 @@ test "pin_genesis stages a private copy and verifies identical_pack in Ordered a
 }
 
 test "pin_genesis stages private copy across host ctime-only bump, isolates workspaces, works on read-only std-store, and rejects corrupt bytes" {
-    if std.os.target_os() >= 3 { return }
-    let is_posix = std.os.target_os() < 2
+    if std.os.target() is .Wasm { return }
+    let is_posix = std.os.target() is .Linux | .MacOs
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-iso")?
         let cache = "${dir}/cache"
@@ -487,7 +487,7 @@ test "pin_genesis stages private copy across host ctime-only bump, isolates work
         let older_changed = std.time.Timestamp { ns: if src_st.changed.ns > 1_000_000_000i64 { src_st.changed.ns - 1_000_000_000i64 } else { src_st.changed.ns + 1_000_000_000i64 } }
         g.index.stamp.changed = older_changed
         let older_stamp = g.index.stamp
-        let .Ok(_) = s_a.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        let .Ok(_) = s_a.prepare_genesis(move g, [k2_create(0, "main", [1], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
 
         provide { SgProbeStore } {
             SgProbe.reset(.None)
@@ -499,7 +499,7 @@ test "pin_genesis stages private copy across host ctime-only bump, isolates work
         initialize(app_b, 7, "main", mut cuts)?
         let s_b = recover_tip(app_b)?
         let g_b = StdGenesis.open(cache, key, 29)?
-        let .Ok(_) = s_b.prepare_genesis(move g_b, [k2_create(0, "main", [2u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        let .Ok(_) = s_b.prepare_genesis(move g_b, [k2_create(0, "main", [2], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
         s_b.publish(mut cuts)?
 
         let pin_a_st = std.sys.Fs.lstat("${app}/backing")?
@@ -525,7 +525,7 @@ test "pin_genesis stages private copy across host ctime-only bump, isolates work
             defer std.sys.close_quiet(move fd)
             let b0 = std.bytes.Bytes.new()
             assert std.sys.Fs.read_at(fd, 40, 1, mut b0)? == 1
-            let _ = std.sys.Fs.write_at(fd, 40, [b0.view_of()[0] ^ 0x20u8])?
+            let _ = std.sys.Fs.write_at(fd, 40, [b0.view_of()[0] ^ 0x20])?
         }
         assert std.sys.Fs.read(src_path)? == src_bytes
         assert std.sys.Fs.read("${app_b}/backing")? == src_bytes
@@ -576,18 +576,18 @@ test "pin_genesis stages private copy across host ctime-only bump, isolates work
         initialize(app_ro, 7, "main", mut cuts)?
         let s_ro = recover_tip(app_ro)?
         let g_ro = StdGenesis.open(cache, key, 29)?
-        let .Ok(_) = s_ro.prepare_genesis(move g_ro, [k2_create(0, "main", [3u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        let .Ok(_) = s_ro.prepare_genesis(move g_ro, [k2_create(0, "main", [3], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
         s_ro.publish(mut cuts)?
         let ro_pin_st = std.sys.Fs.lstat("${app_ro}/backing")?
         assert ro_pin_st.file_id() != src_st.file_id()
-        assert (ro_pin_st.mode & 0o200u16) != 0
+        assert (ro_pin_st.mode & 0o200) != 0
         assert std.sys.stat_nlink(std.os.lstat(src_path)?) == 1
         let back_ro = recover_tip(app_ro)?
         back_ro.audit()?
 
         // Single-link enforcement regression: an existing published gen>=1 workspace whose
-        // `$dir/backing` is hard-linked fails publish if detachment fails, and detaches onto a
-        // private inode once writable.
+        // `$dir/backing` is hard-linked detaches onto a private inode on its next incremental
+        // publish and across `swap_checkpoint`.
         if is_posix {
             let dfd = std.os.open(cache, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
             defer std.os.close_quiet(move dfd)
@@ -624,7 +624,7 @@ test "pin_genesis stages private copy across host ctime-only bump, isolates work
             initialize(app_ckpt, 7, "main", mut cuts)?
             let s_ck = recover_tip(app_ckpt)?
             let g_ck = StdGenesis.open(cache, key, 29)?
-            let .Ok(_) = s_ck.prepare_genesis(move g_ck, [k2_create(0, "main", [4u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+            let .Ok(_) = s_ck.prepare_genesis(move g_ck, [k2_create(0, "main", [4], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
             s_ck.publish(mut cuts)?
             std.sys.Fs.remove("${app_ckpt}/backing")?
             std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str("${app_ckpt}/backing"))?
@@ -652,7 +652,7 @@ priv layer SgFailCopyFs: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "publish propagates detachment failure when a shared backing pack cannot be detached" {
-    if std.os.target_os() >= 3 { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-detach-fail")?
         defer { std.os.remove_all(dir) ?? () }
@@ -673,7 +673,7 @@ test "publish propagates detachment failure when a shared backing pack cannot be
         initialize(app, 7, "main", mut cuts)?
         let s = recover_tip(app)?
         let g = StdGenesis.open(cache, key, 29)?
-        let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
+        let .Ok(_) = s.prepare_genesis(move g, [k2_create(0, "main", [1], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])])? else { fail damaged() }
         s.publish(mut cuts)?
 
         if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str("${dir}/link-probe"))).ok() is .Some(_) {

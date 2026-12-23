@@ -95,7 +95,7 @@ test "a pinned library publish reads through backing on reopen and refuses witho
             let shared: Set<blood_core.DraftId> = []
             let _ = shared.insert(library)
             let batch: Vec<blood_core.EditOp> = [
-                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(0, "main", [1], [.Local(library)])
                 k2_create(1, "library", b"body", [])
             ]
             let .Ok(tip) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
@@ -205,7 +205,7 @@ priv layer TamperedPinFs: std.sys.Fs needs { std.sys.Fs, PinTamper } {
             defer std.sys.close_quiet(move fd)
             let word = std.bytes.Bytes.new()
             let _ = std.sys.Fs.read_at(fd, 40, 1, mut word)?
-            let _ = std.sys.Fs.write_at(fd, 40, [word.view_of()[0] ^ 0xffu8])?
+            let _ = std.sys.Fs.write_at(fd, 40, [word.view_of()[0] ^ 0xff])?
         }
     }
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
@@ -239,14 +239,12 @@ priv layer TamperedPinFs: std.sys.Fs needs { std.sys.Fs, PinTamper } {
     fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
     fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
         if PinTamper.mode() is .ShortCopy {
-            // The staged copy is one byte short of the pack.
-            let bytes: Vec<u8> = std.sys.Fs.read(from)?
+            let bytes = std.sys.Fs.read(from)?
             let short = bytes.view_of()[0..bytes.len() - 1].to_vec()
             std.sys.Fs.write(to, short)?
             return short.len()
         }
         if PinTamper.mode() is .AliasedCopy {
-            // A dishonest copy hard-links the shared inode instead of allocating a private one.
             let st = std.sys.Fs.lstat(from)?
             std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
             return st.len
@@ -377,7 +375,7 @@ test "a pin that fails its post-copy check fails the publish closed" {
                 let shared: Set<blood_core.DraftId> = []
                 let _ = shared.insert(library)
                 let batch: Vec<blood_core.EditOp> = [
-                    k2_create(0, "main", [1u8], [.Local(library)])
+                    k2_create(0, "main", [1], [.Local(library)])
                     k2_create(1, "library", b"body", [])
                 ]
                 let .Ok(tip) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
@@ -609,7 +607,7 @@ test "a checkout drops the staged library prefix and its seal" {
             let shared: Set<blood_core.DraftId> = []
             let _ = shared.insert(library)
             let batch: Vec<blood_core.EditOp> = [
-                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(0, "main", [1], [.Local(library)])
                 k2_create(1, "library", b"body", [])
             ]
             let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail damaged() }
@@ -642,7 +640,7 @@ test "an orphan pack from a crashed first publish never stands in for local byte
             let shared: Set<blood_core.DraftId> = []
             let _ = shared.insert(library)
             let batch: Vec<blood_core.EditOp> = [
-                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(0, "main", [1], [.Local(library)])
                 k2_create(1, "library", b"body", [])
             ]
             let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail damaged() }
@@ -705,7 +703,7 @@ test "a symlinked or dangling backing past genesis is refused as damage" {
             let shared: Set<blood_core.DraftId> = []
             let _ = shared.insert(library)
             let batch: Vec<blood_core.EditOp> = [
-                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(0, "main", [1], [.Local(library)])
                 k2_create(1, "library", b"body", [])
             ]
             let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail damaged() }
@@ -2941,7 +2939,7 @@ test "pin_backing rejects an aliased-inode copy and fails the publish closed" {
                 let shared: Set<blood_core.DraftId> = []
                 let _ = shared.insert(library)
                 let batch: Vec<blood_core.EditOp> = [
-                    k2_create(0, "main", [1u8], [.Local(library)])
+                    k2_create(0, "main", [1], [.Local(library)])
                     k2_create(1, "library", b"body", [])
                 ]
                 let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
@@ -2979,7 +2977,7 @@ test "pin_backing declines cleanly to local WAL when shared pack drifts during c
                 let shared: Set<blood_core.DraftId> = []
                 let _ = shared.insert(library)
                 let batch: Vec<blood_core.EditOp> = [
-                    k2_create(0, "main", [1u8], [.Local(library)])
+                    k2_create(0, "main", [1], [.Local(library)])
                     k2_create(1, "library", b"body", [])
                 ]
                 let .Ok(tip) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
@@ -3003,7 +3001,7 @@ test "pin_backing declines cleanly to local WAL when shared pack drifts during c
 /// workspace A's `backing` in place never changes the shared pack or breaks
 /// workspace B.
 test "real SystemFs pin_backing isolates workspace backing inodes from shared cache and sibling workspaces" {
-    if std.os.target_os() >= 3 { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-iso")?
         defer { std.os.remove_all(root) ?? () }
@@ -3021,7 +3019,7 @@ test "real SystemFs pin_backing isolates workspace backing inodes from shared ca
             let shared: Set<blood_core.DraftId> = []
             let _ = shared.insert(library)
             let batch: Vec<blood_core.EditOp> = [
-                k2_create(0, "main", [1u8], [.Local(library)])
+                k2_create(0, "main", [1], [.Local(library)])
                 k2_create(1, "library", b"body", [])
             ]
             let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail DiskFault.Corrupt }
@@ -3046,7 +3044,7 @@ test "real SystemFs pin_backing isolates workspace backing inodes from shared ca
             defer std.sys.close_quiet(move fd)
             let byte = std.bytes.Bytes.new()
             assert std.sys.Fs.read_at(fd, 40, 1, mut byte)? == 1
-            let _ = std.sys.Fs.write_at(fd, 40, [byte.view_of()[0] ^ 0x20u8])?
+            let _ = std.sys.Fs.write_at(fd, 40, [byte.view_of()[0] ^ 0x20])?
         }
         assert std.sys.Fs.read(shared_pack)? == orig
         assert std.sys.Fs.read("$ws_b/backing")? == orig
