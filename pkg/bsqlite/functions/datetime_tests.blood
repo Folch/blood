@@ -66,6 +66,55 @@ test "dt civil helpers round trip a 400 year cycle and i64 extremes" {
     assert dt_civil_is(std.i64.MAX, 25252734927768524, 7, 27)
 }
 
+test "julianday modifier accepts numbers and numeric text before other modifiers" {
+    provide { std.sys.MemFs } {
+        assert drop_sql(
+            "SELECT datetime(2451545.0,'julianday'), date(' 2451545.0 ','julianday','+1 day'), time(2451545,'JuLiAnDaY')"
+        )? == "2000-01-01 12:00:00\t2000-01-02\t12:00:00\n"
+        assert drop_sql(
+            "SELECT quote(julianday('2.451545e6','julianday')), unixepoch(2440587.5,'julianday'), strftime('%Y-%m-%d %H:%M',2451545.25,'julianday')"
+        )? == "2451545.0\t0\t2000-01-01 18:00\n"
+        assert drop_sql(
+            "SELECT timediff(datetime(2451545,'julianday'),2451544.5), timediff(2451545,'julianday') IS NULL"
+        )? == "+0000-00-00 12:00:00.000\t1\n"
+        assert (try drop_sql("SELECT timediff(2451545,2451544.5,'julianday')")) is .Err(.Sql { .. })
+    }
+}
+
+test "julianday modifier rounds to milliseconds before applying shifts" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT date(2451545.5000462905,'julianday','-4 seconds')")? == "2000-01-02\n"
+        assert drop_sql("SELECT datetime(5373484.499999994,'julianday','-1 day')")? == "9999-12-31 00:00:00\n"
+        assert drop_sql("SELECT datetime(5373484.499999994,'julianday') IS NULL")? == "1\n"
+        assert drop_sql("SELECT datetime(5373484.5,'julianday','-1 day') IS NULL")? == "1\n"
+        assert drop_sql("SELECT timediff(5373484.499999994,2451545) IS NULL")? == "1\n"
+        assert drop_sql("SELECT timediff(2451545,5373484.499999994) IS NULL")? == "1\n"
+    }
+}
+
+test "julianday modifier requires an in-range number as the initial time value" {
+    provide { std.sys.MemFs } {
+        assert drop_sql(
+            "SELECT datetime(0,'julianday'), datetime('5373484.499999','julianday'), date(-0.1,'julianday') IS NULL, date(5373484.5,'julianday') IS NULL"
+        )? == "-4713-11-24 12:00:00\t9999-12-31 23:59:59\t1\t1\n"
+        assert drop_sql(
+            "SELECT date('5373484.5','julianday') IS NULL, date(1700000000,'julianday') IS NULL, date(5373484.499999994,'julianday') IS NULL, date(9e999,'julianday') IS NULL"
+        )? == "1\t1\t1\t1\n"
+        assert drop_sql(
+            "SELECT date('2000-01-01','julianday') IS NULL, time('12:00','julianday') IS NULL, datetime('now','julianday') IS NULL, date('2451545x','julianday') IS NULL"
+        )? == "1\t1\t1\t1\n"
+        assert drop_sql(
+            "SELECT date(2451545,'+1 day','julianday') IS NULL, date(2451545,'julianday','julianday') IS NULL, date(2451545,'auto','julianday') IS NULL"
+        )? == "1\t1\t1\n"
+        assert drop_sql(
+            "SELECT date(2451545,'unixepoch','julianday') IS NULL, date(2451545,'julianday','auto') IS NULL, date(2451545,'julianday','unixepoch') IS NULL"
+        )? == "1\t1\t1\n"
+        assert drop_sql(
+            "SELECT date(2451545,' julianday') IS NULL, date(2451545,'julianday ') IS NULL, date(NULL,'julianday') IS NULL, date(2451545,'julianday',NULL) IS NULL"
+        )? == "1\t1\t1\t1\n"
+    }
+}
+
 test "timediff avoids negative days on multi-step month overshoot" {
     provide { std.sys.MemFs } {
         let got = drop_sql(

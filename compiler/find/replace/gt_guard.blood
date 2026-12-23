@@ -762,7 +762,6 @@ priv struct HoleSpec {
     priv gt_hi: u64
     priv lhs_lo: u64
     priv lhs_hi: u64
-    priv fixed: bool = false
     priv open_lit: u64 = 0u64
     priv open_off: u64 = 0u64
     priv close_lit: u64 = 0u64
@@ -1017,37 +1016,6 @@ priv fn unmap_lit_offset(lit: u64, off: u64, chunk_lo: Vec<u64>, chunk_hi: Vec<u
         }
     }
     Option.None
-}
-
-/// Drops chunks strictly past `new_len` and clamps the final chunk on `active_lit` after
-/// `empty_rest_apply_trim` shortens the active literal buffer. A chunk starting at `chunk_base == new_len`
-/// is clamped to a zero-length anchor (`chunk_hi = chunk_lo`) rather than dropped so
-/// `map_tpl_offset(chunk_lo)` still resolves an immediately preceding hole's end offset (such as
-/// `gt_hi` in `f(a < b, c > $x, ..$ys)`), while `unmap_lit_offset` skips it via strict `<`.
-priv fn trim_active_chunks(
-    active_lit: u64,
-    new_len: u64,
-    mut chunk_lo: Vec<u64>,
-    mut chunk_hi: Vec<u64>,
-    mut chunk_lit: Vec<u64>,
-    mut chunk_base: Vec<u64>,
-) {
-    while chunk_lit.len() > 0u64 {
-        let last = chunk_lit.len() - 1u64
-        if chunk_lit[last] != active_lit { break }
-        if chunk_base[last] > new_len {
-            let _ = chunk_lo.pop() ?? break
-            let _ = chunk_hi.pop() ?? break
-            let _ = chunk_lit.pop() ?? break
-            let _ = chunk_base.pop() ?? break
-        } else {
-            let max_len = new_len - chunk_base[last]
-            if chunk_hi[last] - chunk_lo[last] > max_len {
-                chunk_hi[last] = chunk_lo[last] + max_len
-            }
-            break
-        }
-    }
 }
 
 /// Byte spans inside `tpl_text` covered by string, byte, C-string, or char literals containing a

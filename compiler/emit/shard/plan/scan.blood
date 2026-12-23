@@ -305,9 +305,25 @@ priv fn emit_target_push_unit_edges(
     }
 }
 
+/// Whether `cu`'s `@target` OS mask allows `target_bit` (from `blood.target_os_bit`): conservative
+/// `true` for unknown/synthetic targets (`target_bit == 0`) or an undecodable unit (so a real
+/// decode fault still surfaces during lowering, and synthetic test bundles stay intact).
+priv fn emit_target_row_allowed(cu: blood.query.FinalUnit, target_bit: u8) -> bool {
+    if target_bit == 0u8 { return true }
+    let mask: u8 = try {
+        let (f, _) = emit_decode_unit_body_only(cu.unit)?
+        f.target_mask
+    } catch {
+        err => { let _ = err; 255u8 }
+    }
+    (mask & target_bit) != 0u8
+}
+
 /// Units of `prog` no longer reachable on `prog.target` once target-dead branches
 /// (`compiler.target_live_blocks`) are pruned. Returns empty when no unit cut a target-dead
 /// call or C symbol reference, preserving synthetic bundles without target guards untouched.
+/// Compiler-emitted LLVM IR calls `compiler.RT_IR_CALLED_HOOKS` directly, so any hook present
+/// in `prog.units` and allowed by its `@target` mask is seeded live.
 priv fn emit_target_dead_units(
     prog: blood.query.ClosedBundle,
     unit_edges: [blood.link.UnitEdges],
@@ -320,6 +336,7 @@ priv fn emit_target_dead_units(
     let by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
     let dup_indices = Map.new<blood.link.UnitId, Vec<u64>>()
     let export_by_c_name = Map.new<str, Vec<blood.link.UnitId>>()
+    let ir_hook_rows: Vec<u64> = []
     for i in 0..n {
         let uid = prog.units[i].id
         if by_id.contains(uid) {
@@ -329,6 +346,12 @@ priv fn emit_target_dead_units(
             by_id.insert(uid, i)
         }
         if reaches[i].export_name is Option.Some(cname) {
+            for hook in compiler.RT_IR_CALLED_HOOKS {
+                if cname == hook {
+                    ir_hook_rows.push(i)
+                    break
+                }
+            }
             let slot = export_by_c_name.ensure_str(cname, Vec.new<blood.link.UnitId>())
             export_by_c_name.push_at(slot, uid)
         }
@@ -365,6 +388,14 @@ priv fn emit_target_dead_units(
     }
     for uid in prog.rt_by_name.values_view() {
         if live.insert(uid) { work.push(uid) }
+    }
+    let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
+    for row_i in ir_hook_rows {
+        let tid = prog.units[row_i].id
+        if live.contains(tid) { continue }
+        if !emit_target_row_allowed(prog.units[row_i], target_bit) { continue }
+        let _ = live.insert(tid)
+        work.push(tid)
     }
     while work.len() > 0u64 {
         let uid = work.pop() ?? break

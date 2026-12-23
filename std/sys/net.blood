@@ -87,14 +87,16 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// The port `fd` is bound to.
     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
     /// Writes all of `bytes` to `fd`. On a non-blocking socket it can send part of `bytes` and then
-    /// fail `WouldBlock` without saying how much went out, so use `send_from` there.
+    /// fail `WouldBlock` without saying how much went out, so use `send_from` there. Empty `bytes`
+    /// returns successfully without a syscall or validating `fd`.
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
     /// One write of `tx[from..]`: how many bytes the socket took, fewer when its send buffer
-    /// filled (`send` writes all of `bytes`).
+    /// filled (`send` writes all of `bytes`). Both `from > tx.len()` and `from == tx.len()`
+    /// skip the syscall and `fd` validation: the former fails `.Invalid`, and the latter returns `0`.
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
     /// One scatter-gather write of `a` then `b` in a single syscall (`writev`/`sendmsg`), returning
     /// how many bytes the socket took, fewer when its send buffer filled. Empty slices are skipped;
-    /// both empty returns `0`. Suppresses `SIGPIPE` like `send`.
+    /// both empty returns `0` without a syscall or validating `fd`. Suppresses `SIGPIPE` like `send`.
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError };
     /// Kernel zero-copy `sendfile` of up to `len` bytes from the opaque native-file witness
     /// `file` (issued only by [[std.sys.Fs.native_fd]] for host descriptors) at `offset` to

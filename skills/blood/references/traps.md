@@ -195,8 +195,8 @@ Other ownership and clone traps:
 - **Slicing large `const` arrays:** eligible read-only slices (and index reads) of baked `const`
   fixed arrays with no interior mutability, module `const` trap, mutation, whole move/read, or
   lending slot/ownership annotation read directly from `.rodata` via a GEP with no `alloca` or
-  stack copy (`staged_const_slot_use` in `compiler/codegen/module.blood`, `staged_consts` in `compiler/llvm/body/places.blood`, and the
-  `staged_consts` and read-only/writable const-array slice tests in
+  stack copy (`staged_const_slot_use` in `compiler/codegen/module.blood`, `plan_staged_consts` in `compiler/llvm/body/places.blood`, and the
+  `plan_staged_consts` and read-only/writable const-array slice tests in
   `compiler/llvm/llvm_const_index_tests.blood` in the Blood compiler repo,
   verified on 4 KiB arrays and nested slices). A stack copy is still kept for writable slices,
   unbaked arrays, or trap cases (and mutated, interior-mutable, moved, or lending slots).

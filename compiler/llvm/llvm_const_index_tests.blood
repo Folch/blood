@@ -46,7 +46,8 @@ pub fn const_index_emit(m: BirModule, f: BirFunction, target: LlvmTarget) -> (Fn
     let pw = target_ptr_width(target)
     let memo = emit_memo_at(m, pw)
     let flags = RcFlags { needs_zero: false, borrowed: false }
-    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags for _r in 0..f.reg_types.len()], blocks: [] }, strings: static_strings(), staged: staged_consts(f, m, memo)? }
+    let (staged, _) = plan_staged_consts(f, m, mut memo)?
+    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags for _r in 0..f.reg_types.len()], blocks: [] }, strings: static_strings(), staged }
     let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_$i" for i in 0..f.reg_types.len()], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.None, ptr_width: pw }
     (c, fe, memo, m.clone())
 }
@@ -117,7 +118,8 @@ test "a const array a mut local can write keeps its stack copy" {
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = const_index_ctx()?
         let at = InstPosition { block: 0, index: 1, origin: Option<u32>.None }
         let written = with_second_store(c.f)
-        let c_written = FnCtx { f: written.clone(), staged: staged_consts(written, m, memo)?, ..c }
+        let (staged_written, _) = plan_staged_consts(written, m, mut memo)?
+        let c_written = FnCtx { f: written.clone(), staged: staged_written, ..c }
         assert c_written.staged.len() == 0
         let fe_written = FnEmitter { at: Option<InstPosition>.Some(at), ..fe }
         let out = ""
@@ -249,7 +251,8 @@ test "a non-array const in a temp slot is skipped, not a BodyGap, when its body 
         m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U8), BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
         let projections: Vec<BirProj> = [BirProj.Index { index: 3, elem_ty: 0, bounds: Bounds.Checked }]
         let f = staged_const_read_function(0u32, 0u32, 3u32, projections)
-        assert staged_consts(f, m, emit_memo(m))?.len() == 0
+        let memo = emit_memo(m)
+        assert plan_staged_consts(f, m, mut memo)?.0.len() == 0
     }
 }
 
@@ -435,14 +438,14 @@ priv fn const_slice_unit(shape: UnitSliceShape, triple: str) -> (UnitInput, str)
     (fixture_unit_input_with(w, 2, StepCount.Off, false, [cref])?, sym)
 }
 
-test "staged_consts accepts read-only BufSlice on Temp and Local slots and rejects unsafe or writable forms" {
+test "plan_staged_consts accepts read-only BufSlice on Temp and Local slots and rejects unsafe or writable forms" {
     let baked = Option<BirConstValue>.Some(BirConstValue.Value { value: 0 })
     for mode in [SliceSlotMode.Temp, SliceSlotMode.Local, SliceSlotMode.LocalLexical] {
         for acc in [SliceAccessMode.ReadWhole, SliceAccessMode.ReadIndexed] {
             let (m, f): (BirModule, BirFunction) = const_slice_fixture(4096, mode, acc, baked)
-            let st = staged_consts(f, m, emit_memo(m))?
-            assert st.len() == 1 && st[0].slot == 0 && st[0].reg == 0
             let memo = emit_memo(m)
+            let (st, _) = plan_staged_consts(f, m, mut memo)?
+            assert st.len() == 1 && st[0].slot == 0 && st[0].reg == 0
             let flags = RcFlags { needs_zero: false, borrowed: false }
             let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags for _r in 0..f.reg_types.len()], blocks: [] }, strings: static_strings(), staged: st }
             assert staged_reg(c, 0)
@@ -452,10 +455,12 @@ test "staged_consts accepts read-only BufSlice on Temp and Local slots and rejec
     }
     for bad in [SliceAccessMode.WriteWhole, SliceAccessMode.WholeMove, SliceAccessMode.MutatedLocal, SliceAccessMode.WithLendOwn, SliceAccessMode.InteriorMut] {
         let (m, f): (BirModule, BirFunction) = const_slice_fixture(4096, SliceSlotMode.Local, bad, baked)
-        assert staged_consts(f, m, emit_memo(m))?.len() == 0
+        let memo = emit_memo(m)
+        assert plan_staged_consts(f, m, mut memo)?.0.len() == 0
     }
     let (ml, fl): (BirModule, BirFunction) = const_slice_fixture(4096, SliceSlotMode.Lending, SliceAccessMode.ReadWhole, baked)
-    assert staged_consts(fl, ml, emit_memo(ml))?.len() == 0
+    let memo_l = emit_memo(ml)
+    assert plan_staged_consts(fl, ml, mut memo_l)?.0.len() == 0
 }
 
 test "unit emission of read-only const array slices skips alloca and memcpy and GEPs into rodata" {

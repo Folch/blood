@@ -10952,7 +10952,7 @@ test "own_cd: BufPushWithinCap propagates Task taint to place and dst and reject
     assert vo_err(m_dup, thunk_ok) is Option.Some(OwnRule.LinearAtExit)
 }
 
-test "pr4_fannkuch_sym: Vec.with_capacity + BufPush fill + ElemCopyHolder + two-pointer SwapPlaces" {
+test "a two-pointer swap over a pushed buffer proves both symbolic indices and rejects forged bounds" {
     let m = vt_c25_mod()
     let chk = compiler.Bounds.Checked
     let p_n = vt_place_of(0)
@@ -11197,5 +11197,74 @@ test "pr4_fannkuch_sym: Vec.with_capacity + BufPush fill + ElemCopyHolder + two-
     let om4_live = own_memo(m)
     let cfg4_live = build_bir_cfg_structural(m, f_live_ld, mut om4_live, true, true)?
     let cands_live = vb_compute_slot_elem_cand_with_cfg(m, f_live_ld, cfg4_live, mut om4_live)
-    assert cands_live.len() == 0u64 || cands_live[1] is ElemCand.None
+    assert cands_live.len() == cands_dead.len() && cands_live[1] is .None && cands_live[3] is .WrapBuf(_)
+}
+
+test "element helper collection excludes exposed scalar slots and bails on raw address exposure" {
+    let m = vt_c25_mod()
+    let f = vt_fn(
+        [
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 2) },
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(1, 2) },
+        ],
+        [0],
+        [vt_blk(0, [vt_inst(.Const { dst: 0, value: .Unit })], .Return { value: 0, origin: .None })],
+    )
+    f.params = [
+        compiler.BirParam { name: "a", slot: 0, ty: 2, convention: .Read },
+        compiler.BirParam { name: "b", slot: 1, ty: 2, convention: .Read },
+    ]
+    let om = own_memo(m)
+    let cfg = build_bir_cfg_structural(m, f, mut om, true, true)?
+    assert !cfg.flags.has_field_alias_hazard
+    let wi_clean = VbWriteInfo {
+        off: [], slots: [], block_blind: [], block_hazard: [],
+        blind_slots: [], scalar_slots: [], exposed_slots: [],
+    }
+    let (imm_clean, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_clean)
+    assert imm_clean.len() == 2
+    let wi_scalar = VbWriteInfo { scalar_slots: [0], ..wi_clean.clone() }
+    let (imm_scalar, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_scalar)
+    assert imm_scalar.len() == 1 && imm_scalar[0].slot == 1
+    let wi_addr = VbWriteInfo { addr_exposed: [true, false], ..wi_clean }
+    let (imm_addr, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_addr)
+    assert imm_addr.len() == 0
+}
+
+test "swap triple matching shares bounds modes and rejects overflow, ownership, and mismatches" {
+    let fld: compiler.BirProj = .Field { field_idx: 0, field_ty: 1 }
+    let base = compiler.BirPlace { root: 0, projections: [fld] }
+    let sw_a = compiler.BirPlace { root: 0, projections: [fld, .Index { index: 1, elem_ty: 2, bounds: .Checked }] }
+    let sw_b = compiler.BirPlace { root: 0, projections: [fld, .Index { index: 2, elem_ty: 2, bounds: .Proved }] }
+    let cb_a = vt_inst(.CheckBounds { place: base.clone(), index: 1 })
+    let cb_b = vt_inst(.CheckBounds { place: base.clone(), index: 2 })
+    let sw = vt_inst(.SwapPlaces { a: sw_a, b: sw_b })
+    let insts: Vec<compiler.BirInst> = [cb_a.clone(), cb_b.clone(), sw.clone()]
+    assert compiler.bir_swap_triple_bounds(insts, 0) is .Some((.Checked, .Proved))
+    assert vb_is_swap_precheck(insts, 0) && vb_is_swap_precheck(insts, 1) && !vb_is_swap_precheck(insts, 2)
+    assert compiler.bir_swap_triple_bounds([], 0) is .None
+    assert compiler.bir_swap_triple_bounds([cb_a.clone(), cb_b.clone()], 0) is .None
+    assert compiler.bir_swap_triple_bounds(insts, 1) is .None
+    assert compiler.bir_swap_triple_bounds(insts, std.u64.MAX) is .None
+    assert compiler.bir_swap_triple_bounds(insts, std.u64.MAX - 1) is .None
+    assert compiler.bir_swap_triple_bounds([
+        cb_a.clone(),
+        cb_b.clone(),
+        vt_inst(.SwapPlaces {
+            a: compiler.BirPlace { root: 0, projections: [fld, .Index { index: 1, elem_ty: 2, bounds: .IndexMax(7) }] },
+            b: compiler.BirPlace { root: 0, projections: [fld, .Index { index: 2, elem_ty: 2, bounds: .Checked }] },
+        }),
+    ], 0) is .Some((.IndexMax(7), .Checked))
+    assert compiler.bir_swap_triple_bounds([vo_inst(.CheckBounds { place: base.clone(), index: 1 }, .Some(.End(0))), cb_b, sw.clone()], 0) is .None
+    assert compiler.bir_swap_triple_bounds([cb_a, vt_inst(.CheckBounds { place: base, index: 3 }), sw], 0) is .None
+    let deref: compiler.BirProj = .Deref { elem_ty: 1, mutable: true }
+    let deref_base = compiler.BirPlace { root: 0, projections: [deref] }
+    assert compiler.bir_swap_triple_bounds([
+        vt_inst(.CheckBounds { place: deref_base.clone(), index: 1 }),
+        vt_inst(.CheckBounds { place: deref_base, index: 2 }),
+        vt_inst(.SwapPlaces {
+            a: compiler.BirPlace { root: 0, projections: [deref, .Index { index: 1, elem_ty: 2, bounds: .Proved }] },
+            b: compiler.BirPlace { root: 0, projections: [deref, .Index { index: 2, elem_ty: 2, bounds: .Proved }] },
+        }),
+    ], 0) is .None
 }

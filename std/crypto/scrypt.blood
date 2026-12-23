@@ -20,6 +20,11 @@
 /// `wasm32`), callers must keep `max_mem` and `out_len` within the target's address-space and
 /// allocator limits.
 ///
+/// Callers accepting untrusted parameters MUST enforce their own application-level upper bound on
+/// `out_len` on all targets (not just 32-bit): `max_mem` does not cover the output buffer,
+/// validation permits `out_len` up to [[SCRYPT_MAX_OUT_LEN]], and the allocating entry point
+/// [[scrypt]] eagerly allocates `out_len` bytes.
+///
 /// Working buffers `B` (`Vec<u8>`), `V` (`Vec<u32>`), `XY` (`Vec<u32>`), and the caller-owned
 /// 64-byte Salsa20/8 scratch block (`[u32; 16]`) are wiped in place via `defer` using
 /// [[Wipe.wipe_in_place]] and `std.mem.volatile_zero_slice`. Runtime traps skip `defer`, and

@@ -56,7 +56,7 @@ pub enum SlotHome {
     /// H4: a `LendingTemp` slot whose every write is an addressable borrowed `Read(P)` and every
     /// other use is read-only. Stored as `alloca ptr` (`%lptr_<slot>`) holding the lender address.
     BorrowPtr
-    /// Backed directly by an immutable baked constant global (`staged_consts`): no entry `alloca`.
+    /// Backed directly by an immutable baked constant global (`plan_staged_consts`): no entry `alloca`.
     Staged
 }
 

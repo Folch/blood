@@ -2866,3 +2866,66 @@ test "Shell on_close and on_change are ignored before window and across clear" {
         assert !r.sh.items[0u64].has_change
     }
 }
+
+test "Runner clears applied_origin on rejection, height change, or removal so subsequent turns retry" {
+    let p_a = ui.app.Point.new(120.0, 240.0)
+    let p_b = ui.app.Point.new(930.0, -332.0)
+
+    // Windowless Window.headless slot (host_handle == 0): set_panel_origin always returns false.
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec_a = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 200.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        let spec_b = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 200.0)
+                origin: .Some(p_b)
+                visible: true
+            }
+        }
+        let _ = add_headless(mut r, .Main, "Panel", spec_b, false)
+        let tb = std.bytes.of_str("Panel")
+
+        apply_panel_origin(mut r.live[0u64], p_b)
+        assert r.live[0u64].applied_origin is .None
+
+        // Unchanged origin short-circuits without calling set_panel_origin.
+        r.live[0u64].applied_origin = .Some(p_a)
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin == .Some(p_a)
+
+        // Rejected move to p_b clears applied_origin so requesting p_a again retries instead of skipping.
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_b, true, false)
+        assert r.live[0u64].applied_origin is .None
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_tall = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 260.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_tall, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_none = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 260.0)
+                origin: .None
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_none, true, false)
+        assert r.live[0u64].applied_origin is .None
+    }
+}

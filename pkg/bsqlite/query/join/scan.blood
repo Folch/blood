@@ -1108,7 +1108,7 @@ priv fn can_probe_neighbor(q: Query, t: TableRef, schema: Schema, env: Scope, id
             let .Some(k) = equi_key(q, t, u, starts[u], placed.view_of(), conjuncts[ci].expr) else { continue }
             let _ = push_unique_join_key(k, mut keys)
         }
-        if keys.len() > 0 && find_best_join_probe(schema, schema.tables[ti], q.sources[u].hint, keys.view_of()) is .Some {
+        if keys.len() > 0 && find_best_join_probe(schema, schema.tables[ti], q.sources[u].hint, keys.view_of()) is .Some(_) {
             return true
         }
     }

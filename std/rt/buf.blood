@@ -607,7 +607,7 @@ priv fn cache_drain_batch_small(k: u64, table: u64, mut popped: [u64], count: u6
         let ok: bool = if s == last_slab {
             last_slab_ok
         } else {
-            let o: bool = table >= 8u64 && slab_owned(s, table)
+            let o = slab_owned(s, table)
             last_slab = s
             last_slab_ok = o
             o
@@ -777,9 +777,6 @@ priv shareable extern service RtMallocOpt {
     @target(os: "macos") priv fn pthread_is_threaded() -> i32 = "pthread_is_threaded_np";
 }
 
-/// Darwin `RTLD_DEFAULT` (`(void *)-2`); Linux glibc/musl use `(void *)0`.
-priv const DARWIN_RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffeu64;
-
 priv const GLIBC_M_TRIM_THRESHOLD: i32 = -1i32;
 priv const GLIBC_M_MMAP_THRESHOLD: i32 = -3i32;
 /// Trigger size (128 KiB, matching glibc's default `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`) for
@@ -851,7 +848,7 @@ priv fn tune_glibc_mmap(total: u64) {
     if host_multi_threaded() { return () }
     if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
     if env_has_malloc_override(rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())) { return () }
-    let fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "mallopt") };
+    let fp = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "mallopt")
     if fp != 0u64 {
         provide { RtMallocOpt } {
             let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_MMAP_THRESHOLD, GLIBC_MMAP_CAP_I32);
@@ -1377,7 +1374,7 @@ priv fn host_multi_threaded() -> bool {
     if std.os.target_os() == 3u8 { return false }
     if std.os.target_os() == 2u8 { return pool_state() != POOL_IDLE }
     if std.os.linux() {
-        linux_sym_multi_threaded(provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "__libc_single_threaded") })
+        linux_sym_multi_threaded(rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__libc_single_threaded"))
     } else {
         provide { RtMallocOpt } { RtMallocOpt.pthread_is_threaded() != 0i32 }
     }
@@ -1394,11 +1391,8 @@ priv fn host_multi_threaded() -> bool {
 priv fn asan_nocache_flag() -> u64 {
     if std.os.target_os() >= 2u8 { return 0u64 }
     let rtld: u64 = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT };
-    provide { std.rt.RtSys } {
-        if std.rt.RtSys.dlsym(rtld, "__asan_init") != 0u64 { return CACHE_NOCACHE_ON }
-        let _ = std.rt.RtSys.dlerror();
-        0u64
-    }
+    if rt_dlsym_optional(rtld, "__asan_init") != 0 { return CACHE_NOCACHE_ON }
+    0
 }
 
 @cold
@@ -3729,20 +3723,20 @@ priv fn rt_prof_init_retain_with(want_sites: bool, want_live: bool) {
     }
     zero_bytes(ptr, PROF_RETAIN_BYTES);
     if std.os.target_os() < 2u8 {
-        let rtld: u64 = if std.os.target() is .MacOs { 0xffff_ffff_ffff_fffeu64 } else { 0u64 };
+        let rtld = if std.os.target() is .MacOs { DARWIN_RTLD_DEFAULT } else { LINUX_RTLD_DEFAULT }
         if std.os.target() is .MacOs {
-            let fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "proc_pid_rusage") };
+            let fp = rt_dlsym_optional(rtld, "proc_pid_rusage")
             rt_store_u64(ptr, PROF_RET_DARWIN_RUSAGE_FP, fp);
         }
         if want_sites {
-            let bt_fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "backtrace") };
+            let bt_fp = rt_dlsym_optional(rtld, "backtrace")
             if bt_fp != 0u64 {
                 // Warm up once outside allocation paths so glibc loads libgcc_s eagerly.
                 let warm = ProfBtWarm { pcs: [0u64; 1] };
                 let _ = provide { RtProfBacktrace } { RtProfBacktrace.call_backtrace_warm(bt_fp, mut warm, 1i32) };
                 rt_store_u64(ptr, PROF_RET_BACKTRACE_FP, bt_fp);
             }
-            let dl_fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(rtld, "dladdr") };
+            let dl_fp = rt_dlsym_optional(rtld, "dladdr")
             if dl_fp != 0u64 {
                 if false { blood_rt_profile_exit() }
                 let sym: std.ffi.CFn<u64> = provide { RtProfExitSym } { RtProfExitSym.entry() };

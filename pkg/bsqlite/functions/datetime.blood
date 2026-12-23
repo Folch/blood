@@ -66,13 +66,14 @@ priv fn dt_year_in_range(ms: i64) -> bool {
     dt_ms_in_range(ms)
 }
 
+priv fn julian_day_in_range(jd: f64) -> bool {
+    jd >= 0.0 && jd < 5373484.5
+}
+
 priv fn dt_jd_to_ms(jd: f64) -> Option<i64> {
-    if std.f64.is_nan(jd) || std.f64.is_infinite(jd) { return .None }
-    if jd < 0.0 || jd >= 5373484.5 { return .None }
-    let days: f64 = jd - 2440587.5
-    let msf: f64 = std.f64.round(days * 86400000.0)
-    if msf < DT_MS_MIN.to_f64() || msf >= DT_MS_MAX.to_f64() { return .None }
-    .Some(msf.to_i64())
+    if !julian_day_in_range(jd) { return .None }
+    let julian_ms = std.f64.round(jd * DT_MS_DAY.to_f64()).to_i64()
+    .Some(julian_ms + DT_MS_MIN)
 }
 
 priv fn dt_unix_to_ms(sec: f64) -> Option<i64> {
@@ -397,7 +398,6 @@ priv fn dt_apply_modifier(ms0: i64, subsec0: bool, n_floor0: i64, zone_offset_s:
     let mut_ms: i64 = ms0
     let mut_sub: bool = subsec0
     if dt_eq_ci(s, "subsec") { mut_sub = true; return .Some((mut_ms, mut_sub, n_floor0)) }
-    if dt_eq_ci(s, "unixepoch") || dt_eq_ci(s, "auto") { return .Some((mut_ms, mut_sub, n_floor0)) }
     if dt_eq_ci(s, "utc") { mut_ms = dt_to_utc(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub, n_floor0)) }
     if dt_eq_ci(s, "localtime") { mut_ms = dt_to_local(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub, n_floor0)) }
     if dt_eq_ci(s, "start of day") {
@@ -525,42 +525,26 @@ priv fn dt_to_local(ms: i64, offset_s: i64) -> i64 {
     ms + off
 }
 
-/// A numeric time value as Unix ms. `mode`: 0 = julian day, 1 = unixepoch, 2 = auto (julian
-/// day when `0 <= x < 5373484.5`, otherwise unixepoch).
-priv fn dt_numeric_to_ms(x: f64, mode: u8) -> Option<i64> {
-    if mode == 1 { return dt_unix_to_ms(x) }
-    if mode == 2 {
-        if x >= 0.0 && x < 5373484.5 { return dt_jd_to_ms(x) }
-        return dt_unix_to_ms(x)
-    }
-    dt_jd_to_ms(x)
-}
+@derive(Copy)
+priv enum DateInput { Default, JulianDay, UnixEpoch, Auto }
 
-priv fn dt_numeric_to_ms_floor(x: f64, mode: u8) -> Option<(i64, i64)> {
-    let .Some(ms) = dt_numeric_to_ms(x, mode) else { return .None }
-    .Some((ms, 0))
-}
-
-priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: u8) -> Option<(i64, i64)> {
-    // mode: 0 = julian day, 1 = unixepoch, 2 = auto
+priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: DateInput) -> Option<(i64, i64)> {
     if v is .Null { return .None }
-    if v is .Int(i) { return dt_numeric_to_ms_floor(i.to_f64(), mode) }
-    if v is .Real(f) { return dt_numeric_to_ms_floor(f, mode) }
-    let bytes: [u8] = val_bytes(v, buf)
-    let text: str = std.text.from_utf8_slice(until_nul(bytes)) ?? ""
-    if text.len == 0 { return .None }
-    if mode != 1 {
-        if dt_eq_ci_str(text, "now") { return .Some((now_ms, 0)) }
-        if dt_parse_iso_bytes(text, now_ms) is .Some(iso) { return .Some(iso) }
+    let x = if is_num(v) {
+        real_of(v)
+    } else {
+        let text = until_nul(val_bytes(v, buf))
+        if mode is .Default | .Auto {
+            if dt_parse_iso_bytes(text, now_ms) is .Some(iso) { return .Some(iso) }
+        }
+        real_of(parse_numeric(text, true)?)
     }
-    let trimmed: str = text.trim()
-    if trimmed.len == 0 { return .None }
-    let parsed: Option<Val> = parse_numeric(trimmed, true)
-    match parsed {
-        .Some(.Int(i)) => dt_numeric_to_ms_floor(i.to_f64(), mode),
-        .Some(.Real(f)) => dt_numeric_to_ms_floor(f, mode),
-        _ => .None,
+    let ms = match mode {
+        .UnixEpoch => dt_unix_to_ms(x),
+        .Auto if !julian_day_in_range(x) => dt_unix_to_ms(x),
+        .Default | .JulianDay | .Auto => dt_jd_to_ms(x),
     }
+    .Some((ms?, 0))
 }
 
 priv fn dt_raw_hour24(b0: [u8]) -> bool {
@@ -607,9 +591,8 @@ priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tm
     if row.sql.schema && dt_is_now_val(time, tbuf0) { fail Error.Sql { at: 0 } }
     let raw_h24: bool = if is_text(time) { dt_raw_hour24(val_bytes(time, tbuf0)) } else { false }
     let mods: Vec<Vec<u8>> = []
-    let mode: u8 = 0
-    let mi: u64 = first + 1
-    while mi < args.len {
+    let mode: DateInput = .Default
+    for mi in first + 1..args.len() {
         let mv: Val = arg_at(q, row, args, mi, mut tmp)?
         if mv is .Null { return .None }
         let mbuf: Buf = row.buf(q, tmp)
@@ -620,17 +603,20 @@ priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tm
         if row.sql.schema && (dt_eq_ci_str(mt, "localtime") || dt_eq_ci_str(mt, "utc") || dt_eq_ci_str(mt, "subsec")) {
             fail Error.Sql { at: 0 }
         }
-        if dt_eq_ci_str(mt, "unixepoch") {
-            if mi != first + 1 { return .None }
-            mode = 1
+        // SQLite rejects whitespace around "julianday". Keep the existing trimming for "unixepoch" and "auto".
+        if dt_eq_ci(mbytes, "julianday") {
+            mode = .JulianDay
+        } else if dt_eq_ci_str(mt, "unixepoch") {
+            mode = .UnixEpoch
         } else if dt_eq_ci_str(mt, "auto") {
-            if mi != first + 1 { return .None }
-            mode = 2
+            mode = .Auto
+        } else {
+            let owned: Vec<u8> = []
+            owned.push_bytes(mbytes)
+            mods.push(move owned)
+            continue
         }
-        let owned: Vec<u8> = []
-        owned.push_bytes(mbytes)
-        mods.push(move owned)
-        mi += 1
+        if mi != first + 1 { return .None }
     }
     let tbuf: Buf = row.buf(q, tmp)
     let .Some((base, base_floor)) = dt_parse_input(time, tbuf, now_ms, mode) else { return .None }
@@ -641,8 +627,7 @@ priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tm
     for m in mods {
         let mstr: str = std.text.from_utf8_slice(m.view_of()) ?? ""
         let mt: str = mstr.trim()
-        let passthru: bool = dt_eq_ci_str(mt, "subsec") || dt_eq_ci_str(mt, "unixepoch") || dt_eq_ci_str(mt, "auto")
-        if mut_h24 && !passthru {
+        if mut_h24 && !dt_eq_ci_str(mt, "subsec") {
             if dt_eq_ci_str(mt, "start of day") || dt_eq_ci_str(mt, "start of month") || dt_eq_ci_str(mt, "start of year") {
                 mut_ms -= DT_MS_DAY
             }
@@ -964,9 +949,10 @@ priv fn eval_date(q: Query, row: RowView, f: DateFn, args: [ExprId], mut tmp: st
         if strict && (dt_is_now_val(first, b0) || dt_is_now_val(second, b0)) {
             fail Error.Sql { at: 0 }
         }
-        let .Some((am, _)) = dt_parse_input(first, b0, now_ms, 0) else { return Val.Null }
+        let .Some((am, _)) = dt_parse_input(first, b0, now_ms, .Default) else { return .Null }
         let b1: Buf = row.buf(q, tmp)
-        let .Some((bm, _)) = dt_parse_input(second, b1, now_ms, 0) else { return Val.Null }
+        let .Some((bm, _)) = dt_parse_input(second, b1, now_ms, .Default) else { return .Null }
+        if !dt_ms_in_range(am) || !dt_ms_in_range(bm) { return .Null }
         let neg: bool = am < bm
         let lo: i64 = if neg { am } else { bm }
         let hi: i64 = if neg { bm } else { am }

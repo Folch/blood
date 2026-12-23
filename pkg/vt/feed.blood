@@ -214,7 +214,7 @@ priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
             p.str_push(b, DCS_MAX_BYTES)
         }
     } else if b >= 0x20u8 && b != 0x7Fu8 {
-        let limit: u64 = if p.dcs_kind is .Sixel { KITTY_MAX_CHUNK_BYTES } else { DCS_MAX_BYTES }
+        let limit: u64 = if p.dcs_kind is .Sixel { MAX_SIXEL_DCS_BYTES } else { DCS_MAX_BYTES }
         p.str_push(b, limit)
     }
 }

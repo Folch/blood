@@ -40,9 +40,10 @@ priv fn emit_units_per_shard(purpose: blood.drive_core.EmitPurpose) -> u64 {
 }
 
 /// A concrete instantiation's digest, reusing caller scratch `buf`: its key's type args hashed
-/// structurally in `O(N)` over shared type DAGs (`blood.link.inst_args_digest_with`), so every
-/// method of `Map<str, u64>` shares one whatever order its key's arena was built in, and
-/// `Vec<u8>` / `Vec<BirInst>` differ.
+/// structurally via `blood.link.inst_args_digest_with` (`O(N + E + A)` across `N` nodes, `E` child
+/// edges, and `A` root args on acyclic untruncated graphs; `O((N + E) * (CLOSE_TYPE_MAX_DEPTH + 1))`
+/// expected time per root that truncates or reaches a cycle), so every method of `Map<str, u64>`
+/// shares one whatever order its key's arena was built in, and `Vec<u8>` / `Vec<BirInst>` differ.
 priv fn emit_inst_digest_with(k: blood.link.CanonInstKey, mut buf: Vec<u8>) -> blood.Hash {
     let empty_syms: [compiler.SymbolHash; 0] = []
     blood.link.inst_args_digest_with(k, empty_syms, mut buf)

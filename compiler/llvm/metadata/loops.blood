@@ -473,66 +473,12 @@ pub fn function_block_cycles(f: BirFunction) -> BlockCycles {
     if !may_cycle {
         return BlockCycles { ids, on_cycle: std.buf.new() }
     }
-    let on_cycle = std.buf.filled(nb, false)
-    let disc = std.buf.filled<u64>(nb, 0)
-    let low = std.buf.filled<u64>(nb, 0)
-    let on_stack = std.buf.filled(nb, false)
-    let cursor = std.buf.filled<u64>(nb, 0)
-    let parent = std.buf.filled<u64>(nb, nb)
-    let scc_stack: Vec<u64> = Vec.with_capacity(nb)
-    let dfs_stack: Vec<u64> = Vec.with_capacity(nb)
-    let clock: u64 = 0
-    for root in 0..nb {
-        if disc.get(root) != 0 { continue }
-        clock += 1
-        disc.set(root, clock)
-        low.set(root, clock)
-        cursor.set(root, edge_start.get(root))
-        on_stack.set(root, true)
-        scc_stack.push(root)
-        dfs_stack.push(root)
-        while dfs_stack.len() > 0 {
-            let u = dfs_stack[dfs_stack.len() - 1]
-            let cur_e = cursor.get(u)
-            let end_e = edge_start.get(u + 1)
-            if cur_e < end_e {
-                cursor.set(u, cur_e + 1)
-                let v = edge_targets[cur_e]
-                let v_disc = disc.get(v)
-                if v_disc == 0 {
-                    parent.set(v, u)
-                    clock += 1
-                    disc.set(v, clock)
-                    low.set(v, clock)
-                    cursor.set(v, edge_start.get(v))
-                    on_stack.set(v, true)
-                    scc_stack.push(v)
-                    dfs_stack.push(v)
-                } else if on_stack.get(v) && v_disc < low.get(u) {
-                    low.set(u, v_disc)
-                }
-            } else {
-                let _ = dfs_stack.pop() ?? 0
-                let p = parent.get(u)
-                if p < nb && low.get(u) < low.get(p) {
-                    low.set(p, low.get(u))
-                }
-                if low.get(u) == disc.get(u) {
-                    let first = scc_stack.pop() ?? break
-                    on_stack.set(first, false)
-                    if first == u {
-                        if self_edge.get(u) { on_cycle.set(u, true) }
-                    } else {
-                        on_cycle.set(first, true)
-                        while scc_stack.len() > 0 {
-                            let w = scc_stack.pop() ?? break
-                            on_stack.set(w, false)
-                            on_cycle.set(w, true)
-                            if w == u { break }
-                        }
-                    }
-                }
-            }
+    let sccs = csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let on_cycle = move self_edge
+    for b in 0..nb {
+        let c = sccs.comp[b]
+        if sccs.at[c + 1] - sccs.at[c] > 1 {
+            on_cycle.set(b, true)
         }
     }
     BlockCycles { ids, on_cycle }

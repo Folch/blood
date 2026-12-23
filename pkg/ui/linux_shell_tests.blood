@@ -85,7 +85,7 @@ test "present copies strokes and images inside its call, teardown drains the GPU
         let h: str = std.sys.Fs.read_text("pkg/ui/linux/ui_linux.h")?
         assert shell.contains("sh.core.fb.strokes.view_of(),\n        sh.core.fb.images.view_of(),")
         assert h.contains("const StrokeInst *strokes, uint64_t stroke_count,\n    const ImageInst *images, uint64_t image_count,\n    const ClipRect *clips, uint64_t clip_count,\n    uint64_t flags,")
-        assert gpu.contains("wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, strokes, (size_t)sn * sizeof(StrokeInst));")
+        assert gpu.contains("upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), \"strokes\")")
         let destroy: str = gpu[(gpu.find("void ui_gpu_destroy(UiGpu *g) {") ?? 0)..gpu.len].clone()
         assert (destroy.find("wgpuDevicePoll(g->device, true, NULL);") ?? 99999) < (destroy.find("free(g);") ?? 0)
         assert (destroy.find("drop_image(&g->images[i]);") ?? 99999) < (destroy.find("free(g);") ?? 0)
@@ -264,6 +264,7 @@ test "the headless Linux host renders fonts, an uploaded image and moving stroke
         let out = run([bin, "--headless-render", png, "--frames", "180"])?
         assert out.stdout.contains("keys=6 ") && out.stdout.contains("frames=180 ")
         assert out.stdout.contains("unseen_replace=ok ")
+        assert out.stdout.contains("many_instances=ok")
         assert out.stdout.contains("text_shift=ok ") && out.stdout.contains("-> ok")
         assert out.status is std.sys.Exit.Code { code: 0 }
     }
@@ -464,7 +465,7 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
             assert pkg.contains(opt)
         }
         // Compile & execute real push_core_locked (EV_MOVE latest-pos coalescing) and snap_pt_for_buffer_scale!
-        let p_ix = c.find("static bool push_core_locked(") ?? 0
+        let p_ix = c.find("static bool push_ring_locked(") ?? 0
         let p_end = c.find("static bool push_locked(") ?? 0
         assert p_ix > 0 && p_end > p_ix
         let s_ix = c.find("static uint32_t gpu_px_for_pt(") ?? 0
@@ -656,6 +657,821 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     if !(built.status is std.sys.Exit.Code { code: 0 }) { return false }
     let ran = run([bpath])?
     ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static void *writer(void *arg) {
+    struct timespec delay = { .tv_nsec = 25000000 };
+    nanosleep(&delay, NULL);
+    assert(write(*(int *)arg, "a", 1) == 1);
+    return NULL;
+}
+
+int main(void) {
+    static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
+    int sv[2], p[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && pipe(p) == 0);
+    assert(fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    uint64_t h = ui_host_table_alloc(&g_shells, &s);
+    assert(h && !blood_ui_watch_fd(h, -1, 99) && !blood_ui_watch_fd(0, p[0], 99));
+
+    // A real pipe interrupts a blocked Wayland wait. No display input is sent.
+    HostEvent ev;
+    uint64_t w = blood_ui_watch_fd(h, p[0], 99);
+    assert(w && blood_ui_rearm_fd(w));
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, writer, &p[1]) == 0);
+    uint64_t start = mono_ns();
+    assert(blood_ui_poll(h, 2000, &ev, 1) == 1 && mono_ns() - start < 1000000000u);
+    assert(ev.kind == 99 && ev.a == p[0] && !ev.mods && !ev.b && ev.t_ns >= start);
+    pthread_join(thread, NULL);
+    assert(!blood_ui_poll(h, 0, &ev, 1));
+    assert(blood_ui_rearm_fd(w) && blood_ui_rearm_fd(w));
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 99);
+    assert(blood_ui_unwatch_fd(w) && !blood_ui_unwatch_fd(w));
+
+    // Queued input and a persistent fd backlog delay a compositor callback but never starve it.
+    s.w_pt = s.h_pt = 100;
+    s.frame_cb = wl_display_sync(s.wl_dpy);
+    assert(s.frame_cb && wl_callback_add_listener(s.frame_cb, &frame_l, &s) == 0);
+    s.frame_skipped = true;
+    uint32_t done[] = { wl_proxy_get_id((struct wl_proxy *)s.frame_cb), 12u << 16, 0u };
+    assert(write(sv[1], done, sizeof(done)) == sizeof(done));
+    uint64_t a = blood_ui_watch_fd(h, p[0], 91);
+    uint64_t b = blood_ui_watch_fd(h, p[0], 92);
+    assert(a && b && blood_ui_post_event(h, 90, 0, 0, 0));
+    assert(blood_ui_post_event(h, 90, 0, 0, 0));
+    bool repaint = false;
+    for (int i = 0; i < 12; i++) {
+        assert(blood_ui_poll(h, 0, &ev, 1) == 1);
+        if (ev.kind == EV_RESIZE) repaint = true;
+        if (ev.kind == 91 || ev.kind == 92) {
+            assert(blood_ui_rearm_fd(ev.kind == 91 ? a : b));
+            if (i < 5) assert(blood_ui_post_event(h, 90, 0, 0, 0));
+        }
+    }
+    assert(repaint && !s.frame_cb && blood_ui_unwatch_fd(a) && blood_ui_unwatch_fd(b));
+
+    // A wake-only watch consumes no event and stays disarmed with unread input.
+    s.kind = UI_SURFACE_HEADLESS;
+    s.custom_headless = true;
+    uint64_t wake = blood_ui_watch_fd(h, p[0], 0);
+    assert(wake && !blood_ui_rearm_fd(w) && !blood_ui_unwatch_fd(w));
+    assert(!blood_ui_unwatch_fd(wake | (1uLL << 48)));
+    start = mono_ns();
+    assert(!blood_ui_poll(h, 2000, &ev, 1) && mono_ns() - start < 1000000000u);
+    start = mono_ns();
+    assert(!blood_ui_poll(h, 30, &ev, 1) && mono_ns() - start >= 20000000u);
+    assert(blood_ui_unwatch_fd(wake));
+
+    // Readiness must survive a full inbox even if the caller then drains the pipe.
+    uint64_t watches[256];
+    for (unsigned i = 0; i < 256; i++) {
+        watches[i] = blood_ui_watch_fd(h, p[0], 100 + i);
+        assert(watches[i]);
+    }
+    assert(!blood_ui_watch_fd(h, p[0], 99));
+    for (unsigned i = 1; i < INBOX_CAP; i++) assert(blood_ui_post_event(h, 98, 0, 0, 0));
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 98);
+    char byte;
+    assert(read(p[0], &byte, 1) == 1 && byte == 'a');
+    bool seen[256] = { false };
+    unsigned ordinary = 1;
+    for (unsigned i = 0; i < 256 + INBOX_CAP - 2; i++) {
+        assert(blood_ui_poll(h, 0, &ev, 1) == 1);
+        if (ev.kind == 98) { ordinary++; continue; }
+        assert(ev.kind >= 100 && ev.kind < 356 && ev.a == p[0]);
+        assert(!seen[ev.kind - 100]);
+        seen[ev.kind - 100] = true;
+        assert(blood_ui_unwatch_fd(watches[ev.kind - 100]));
+    }
+    assert(ordinary == INBOX_CAP - 1);
+
+    // Cancel a pending event and replace the watch on the same, now empty fd.
+    a = blood_ui_watch_fd(h, p[0], 91);
+    b = blood_ui_watch_fd(h, p[0], 92);
+    assert(a && b && write(p[1], "b", 1) == 1);
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && read(p[0], &byte, 1) == 1);
+    assert(blood_ui_unwatch_fd(a) && blood_ui_unwatch_fd(b));
+    a = blood_ui_watch_fd(h, p[0], 91);
+    assert(a && !blood_ui_poll(h, 0, &ev, 1));
+
+    // Rejected adoption leaves watches intact. Successful adoption retires
+    // both an undelivered wake and a still-armed watch.
+    b = blood_ui_watch_fd(h, p[0], 92);
+    assert(b && write(p[1], "c", 1) == 1);
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1);
+    assert(blood_ui_rearm_fd(ev.kind == 91 ? a : b));
+    tl_linux_in_live_cb = true;
+    assert(!blood_ui_adopt(h));
+    tl_linux_in_live_cb = false;
+    assert(read(p[0], &byte, 1) == 1 && blood_ui_poll(h, 0, &ev, 1) == 1);
+    assert(write(p[1], "d", 1) == 1 && blood_ui_rearm_fd(a) && blood_ui_rearm_fd(b));
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1);
+    assert(blood_ui_rearm_fd(ev.kind == 91 ? a : b));
+    assert(blood_ui_adopt(h) == h && !blood_ui_rearm_fd(a) && !blood_ui_unwatch_fd(b));
+    HostEvent adopted[4];
+    assert(blood_ui_poll(h, 0, adopted, 4) == 2 && adopted[0].kind == EV_RESIZE && adopted[1].kind == EV_FOCUS);
+    assert(read(p[0], &byte, 1) == 1);
+
+    // The duplicate keeps the read end alive and reports EOF once. A reused
+    // window slot must not inherit a watch still owned by the previous window.
+    w = blood_ui_watch_fd(h, p[0], 99);
+    assert(w);
+    close(p[0]);
+    close(p[1]);
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 99 && ev.a == p[0]);
+    assert(!blood_ui_poll(h, 0, &ev, 1) && blood_ui_rearm_fd(w));
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    uint64_t next = ui_host_table_alloc(&g_shells, &s);
+    assert(next && next != h && !blood_ui_poll(next, 0, &ev, 1));
+    assert(blood_ui_unwatch_fd(w));
+    assert(ui_host_table_release(&g_shells, next, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a Linux Wayland poll delivers a nearly full queue of posts before newer compositor events, and drops neither" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void text_done(void *d, struct wl_callback *cb, uint32_t ch) {
+    (void)d;
+    wl_callback_destroy(cb);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = (int32_t)ch, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener text_l = { .done = text_done };
+
+int main(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    uint64_t h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    const uint64_t caps[] = { 1, 8, 254, 255, 256 };
+    for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+        for (int i = 0; i < 254; i++) assert(blood_ui_post_event(h, 90, 0, i, 0));
+        // Two text events arrive in one compositor batch while one slot is free.
+        uint32_t batch[6];
+        for (uint32_t i = 0; i < 2; i++) {
+            struct wl_callback *cb = wl_display_sync(s.wl_dpy);
+            assert(cb && wl_callback_add_listener(cb, &text_l, NULL) == 0);
+            batch[i * 3] = wl_proxy_get_id((struct wl_proxy *)cb);
+            batch[i * 3 + 1] = 12u << 16;
+            batch[i * 3 + 2] = 'a' + i;
+        }
+        assert(write(sv[1], batch, sizeof(batch)) == sizeof(batch));
+        HostEvent ev[256];
+        uint64_t got = 0;
+        for (int turn = 0; turn < 300 && got < 256; turn++) {
+            uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+            assert(n <= caps[c]);
+            for (uint64_t i = 0; i < n; i++, got++) {
+                if (got < 254) assert(ev[i].kind == 90 && ev[i].a == (int32_t)got);
+                else assert(ev[i].kind == EV_TEXT && ev[i].b == (int32_t)('a' + got - 254));
+            }
+        }
+        assert(got == 256 && !blood_ui_poll(h, 0, ev, 256));
+    }
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a producer that never stops posting can neither starve a Linux Wayland window nor crowd out its events" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <poll.h>
+#include <stdatomic.h>
+
+// Runs a producer to completion after a blocked poll wakes and before the shell dispatches.
+static void flood(void);
+static atomic_bool flood_next;
+static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
+    int rc = poll(fds, n, timeout);
+    if (atomic_exchange(&flood_next, false)) flood();
+    return rc;
+}
+#define poll(fds, n, timeout) probe_poll(fds, n, timeout)
+#include "pkg/ui/linux/shell_linux.c"
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 100 };
+static uint64_t h;
+static int sv[2];
+static int32_t sent, seen;
+
+static void text_done(void *d, struct wl_callback *cb, uint32_t ch) {
+    (void)d;
+    wl_callback_destroy(cb);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = (int32_t)ch, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener text_l = { .done = text_done };
+
+static void send_done(struct wl_callback *cb, uint32_t data) {
+    uint32_t msg[] = { wl_proxy_get_id((struct wl_proxy *)cb), 12u << 16, data };
+    assert(write(sv[1], msg, sizeof(msg)) == sizeof(msg));
+}
+
+static void send_text(uint32_t ch) {
+    struct wl_callback *cb = wl_display_sync(s.wl_dpy);
+    assert(cb && wl_callback_add_listener(cb, &text_l, NULL) == 0);
+    send_done(cb, ch);
+}
+
+// EV_UP may evict queued input to make room, so it is the hardest post on the compositor.
+static void refill(void) {
+    while (blood_ui_post_event(h, EV_UP, 0, sent, 0)) sent++;
+}
+
+static void *produce(void *arg) {
+    (void)arg;
+    refill();
+    return NULL;
+}
+
+static void flood(void) {
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, produce, NULL) == 0);
+    pthread_join(thread, NULL);
+}
+
+static void *type_two(void *arg) {
+    struct wl_callback **cb = arg;
+    struct timespec delay = { .tv_nsec = 25000000 };
+    nanosleep(&delay, NULL);
+    uint32_t batch[6];
+    for (uint32_t i = 0; i < 2; i++) {
+        batch[i * 3] = wl_proxy_get_id((struct wl_proxy *)cb[i]);
+        batch[i * 3 + 1] = 12u << 16;
+        batch[i * 3 + 2] = 'a' + i;
+    }
+    assert(write(sv[1], batch, sizeof(batch)) == sizeof(batch));
+    return NULL;
+}
+
+int main(void) {
+    int p[2];
+    HostEvent ev[256];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0 && write(p[1], "a", 1) == 1);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    // Every poll starts with a full post queue and a ready fd. Input and repaints still arrive.
+    const uint64_t caps[] = { 1, 2, 32, 256 };
+    for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+        uint64_t w = blood_ui_watch_fd(h, p[0], 91);
+        assert(w);
+        for (int round = 0; round < 6; round++) {
+            bool frame = round % 2 == 1;
+            if (frame) {
+                s.frame_cb = wl_display_sync(s.wl_dpy);
+                assert(s.frame_cb && wl_callback_add_listener(s.frame_cb, &frame_l, &s) == 0);
+                s.frame_skipped = true;
+                send_done(s.frame_cb, 0);
+            } else {
+                send_text('a');
+                send_text('b');
+            }
+            int got = 0, want = frame ? 1 : 2, turns = 0;
+            while (got < want) {
+                assert(++turns <= 2 * (int)INBOX_CAP + 8);
+                refill();
+                uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+                assert(n > 0 && n <= caps[c]);
+                for (uint64_t i = 0; i < n; i++) {
+                    if (ev[i].kind == EV_UP) assert(ev[i].a == seen++);
+                    else if (ev[i].kind == 91) assert(blood_ui_rearm_fd(w));
+                    else if (frame) { assert(ev[i].kind == EV_RESIZE); got++; }
+                    else { assert(ev[i].kind == EV_TEXT && ev[i].b == 'a' + got); got++; }
+                }
+            }
+        }
+        assert(blood_ui_unwatch_fd(w));
+        while (seen < sent) {
+            uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+            assert(n > 0);
+            for (uint64_t i = 0; i < n; i++) assert(ev[i].kind == EV_UP && ev[i].a == seen++);
+        }
+        assert(!blood_ui_poll(h, 0, ev, 256));
+
+        // A producer fills its queue while the poll is blocked, just before two texts dispatch.
+        struct wl_callback *cb[2];
+        for (int i = 0; i < 2; i++) {
+            cb[i] = wl_display_sync(s.wl_dpy);
+            assert(cb[i] && wl_callback_add_listener(cb[i], &text_l, NULL) == 0);
+        }
+        int32_t before = sent, text = 0;
+        atomic_store(&flood_next, true);
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, type_two, cb) == 0);
+        uint64_t n = blood_ui_poll(h, 2000, ev, caps[c]);
+        pthread_join(thread, NULL);
+        assert(n > 0 && sent - before == (int32_t)INBOX_CAP - 1);
+        for (; n > 0; n = blood_ui_poll(h, 0, ev, caps[c])) {
+            for (uint64_t i = 0; i < n; i++) {
+                if (ev[i].kind == EV_UP) assert(ev[i].a == seen++);
+                else assert(ev[i].kind == EV_TEXT && ev[i].b == 'a' + text++);
+            }
+        }
+        assert(text == 2 && seen == sent);
+    }
+
+    // A quit posted behind a full queue still precedes newer input.
+    refill();
+    assert(blood_ui_post_event(h, EV_QUIT, 0, 0, 0));
+    send_text('a');
+    assert(blood_ui_poll(h, 0, ev, 256) == 256 && ev[254].kind == EV_UP && ev[255].kind == EV_QUIT);
+    assert(blood_ui_poll(h, 0, ev, 256) == 1 && ev[0].kind == EV_TEXT);
+
+    // A quit posted behind a full queue survives adoption. The previous owner's posts do not.
+    refill();
+    assert(blood_ui_post_event(h, EV_QUIT, UI_QUIT_APP, 0, 0) && blood_ui_adopt(h) == h);
+    assert(blood_ui_poll(h, 0, ev, 256) == 3 && ev[0].kind == EV_QUIT && ev[0].mods == UI_QUIT_APP);
+    assert(ev[1].kind == EV_RESIZE && ev[2].kind == EV_BLUR && !blood_ui_poll(h, 0, ev, 256));
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(p[0]);
+    close(p[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a pending Linux repaint still arrives when every one-event poll brings fresh Wayland input and a due tick" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 50 };
+static uint64_t h, watch;
+static int sv[2];
+static int32_t typed, posted, texts, ticks, posts, fds, repaints;
+
+static void text_done(void *d, struct wl_callback *cb, uint32_t ch) {
+    (void)d;
+    wl_callback_destroy(cb);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = (int32_t)ch, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener text_l = { .done = text_done };
+
+static void busy(void) {
+    struct wl_callback *cb = wl_display_sync(s.wl_dpy);
+    assert(cb && wl_callback_add_listener(cb, &text_l, NULL) == 0);
+    uint32_t msg[] = { wl_proxy_get_id((struct wl_proxy *)cb), 12u << 16, (uint32_t)typed++ };
+    assert(write(sv[1], msg, sizeof(msg)) == sizeof(msg));
+    s.animating = true;
+    s.next_tick_ns = 1;
+}
+
+// One poll with room for one event. Returns its kind, or 0 once nothing is left.
+static uint32_t step(void) {
+    HostEvent ev;
+    if (!blood_ui_poll(h, 0, &ev, 1)) return 0;
+    switch (ev.kind) {
+        case EV_TEXT: assert(ev.b == texts++); break;
+        case EV_TICK: ticks++; break;
+        case EV_UP: assert(ev.a == posts++); break;
+        case 91: fds++; assert(blood_ui_rearm_fd(watch)); break;
+        case EV_RESIZE:
+            assert(ev.a == (int32_t)s.w_pt * 16 && ev.b == (int32_t)s.h_pt * 16);
+            repaints++;
+            break;
+        default: assert(false);
+    }
+    return ev.kind;
+}
+
+static bool resized(int32_t w, int32_t height) {
+    HostEvent ev;
+    return blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == EV_RESIZE && ev.a == w * 16 && ev.b == height * 16;
+}
+
+static void settle(void) {
+    s.animating = false;
+    while (step()) {}
+    assert(texts == typed && posts == posted && !s.repaint_pending);
+}
+
+int main(void) {
+    int p[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0 && write(p[1], "a", 1) == 1);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    // Input and ticks alone, then with a busy producer, a ready fd, and both.
+    for (int mode = 0; mode < 4; mode++) {
+        bool post = mode & 1, fd = mode & 2;
+        for (int round = 0; round < 8; round++) {
+            if (fd) assert((watch = blood_ui_watch_fd(h, p[0], 91)));
+            ui_linux_request_repaint(&s);
+            int polls = 0;
+            uint32_t kind;
+            do {
+                assert(++polls <= 12);
+                busy();
+                if (post) assert(blood_ui_post_event(h, EV_UP, 0, posted++, 0));
+                kind = step();
+                assert(kind);
+            } while (kind != EV_RESIZE);
+            if (fd) assert(blood_ui_unwatch_fd(watch));
+            settle();
+        }
+        assert(repaints == 8 * (mode + 1));
+    }
+    assert(ticks > 0 && fds > 0);
+
+    // Repaints requested before every poll starve nothing either.
+    int32_t text = texts, tick = ticks, post = posts, repaint = repaints;
+    for (int i = 0; i < 200; i++) {
+        ui_linux_request_repaint(&s);
+        busy();
+        assert(blood_ui_post_event(h, EV_UP, 0, posted++, 0) && step());
+    }
+    assert(texts > text + 2 && ticks > tick && posts > post + 2 && repaints > repaint + 2);
+    settle();
+
+    // A resize queued behind the deferred repaint stands in for it, in its own place.
+    ui_linux_request_repaint(&s);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_TEXT && s.repaint_pending);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    set_size(&s, 120, 80);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_TEXT && step() == EV_RESIZE && step() == EV_TEXT && !step());
+
+    // So does a posted one, at its own size because it is newer.
+    HostEvent ev[4];
+    assert(blood_ui_post_event(h, EV_TEXT, 0, 0, typed++));
+    ui_linux_request_repaint(&s);
+    assert(step() == EV_TEXT && s.repaint_pending);
+    assert(blood_ui_post_event(h, EV_RESIZE, 0, 16, 16));
+    assert(blood_ui_poll(h, 0, ev, 2) == 1 && ev[0].kind == EV_RESIZE && !s.repaint_pending);
+    assert(ev[0].a == 16 && ev[0].b == 16 && !step());
+
+    // A repaint requested after it brings it to the window's size, even with newer input waiting.
+    assert(blood_ui_post_event(h, EV_RESIZE, 0, 16, 16));
+    ui_linux_request_repaint(&s);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_RESIZE && !s.repaint_pending && step() == EV_TEXT && !step());
+
+    // With one in each queue, both go out at the newer size and no third follows.
+    ui_linux_request_repaint(&s);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_TEXT && s.repaint_pending);
+    assert(blood_ui_post_event(h, EV_UP, 0, posted++, 0) && blood_ui_post_event(h, EV_RESIZE, 0, 16, 16));
+    set_size(&s, 140, 90);
+    assert(step() == EV_UP && step() == EV_RESIZE && step() == EV_RESIZE && !step());
+
+    // A resize delivered while hidden leaves no second repaint for when the window shows again.
+    ui_linux_request_repaint(&s);
+    ui_shell_core_set_visible(&s.core, false);
+    push(&s, (HostEvent){ .kind = EV_RESIZE, .a = 16, .b = 16 });
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(resized(1, 1) && !s.repaint_pending);
+    ui_shell_core_set_visible(&s.core, true);
+    assert(step() == EV_TEXT && !step());
+
+    // A ready fd that takes the only slot still leaves the repaint ahead of newer input.
+    assert((watch = blood_ui_watch_fd(h, p[0], 91)));
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_TEXT);
+    ui_linux_request_repaint(&s);
+    assert(step() == 91);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_RESIZE && blood_ui_unwatch_fd(watch));
+    settle();
+
+    // An adopting owner gets one resize, not the previous owner's repaint as well.
+    ui_linux_request_repaint(&s);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = typed++ });
+    assert(step() == EV_TEXT && s.repaint_pending && blood_ui_adopt(h) == h);
+    assert(!s.repaint_pending && s.repaint_turn == 0);
+    assert(blood_ui_poll(h, 0, ev, 4) == 2 && ev[0].kind == EV_RESIZE && ev[1].kind == EV_BLUR);
+    settle();
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(p[0]);
+    close(p[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "the last Linux resize delivered carries the newest size, whichever of the window and a post sent it" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 50 };
+static uint64_t h;
+
+static void post(uint32_t kind, int32_t w, int32_t height) {
+    assert(blood_ui_post_event(h, kind, 0, w * 16, height * 16));
+}
+
+// Empties both queues cap events at a time. Every resize must already be w by height.
+static void drained(uint64_t cap, int resizes, int others, int32_t w, int32_t height) {
+    HostEvent ev[8];
+    uint64_t n;
+    while ((n = drain_inbox(&s, ev, cap)) > 0) {
+        for (uint64_t i = 0; i < n; i++) {
+            if (ev[i].kind != EV_RESIZE) { others--; continue; }
+            assert(ev[i].a == w * 16 && ev[i].b == height * 16);
+            resizes--;
+        }
+    }
+    assert(resizes == 0 && others == 0 && !s.repaint_pending);
+}
+
+int main(void) {
+    assert(pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    const uint64_t caps[] = { 1, 2, 3, 8 };
+    for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+        for (int repaint = 0; repaint < 2; repaint++) {
+            // The window resizes after the post: text, up, then both resizes at the window's size.
+            s.w_pt = 100;
+            if (repaint) ui_linux_request_repaint(&s);
+            push(&s, (HostEvent){ .kind = EV_TEXT });
+            post(EV_UP, 0, 0);
+            post(EV_RESIZE, 30, 20);
+            set_size(&s, 140, 90);
+            drained(caps[c], 2, 2, 140, 90);
+
+            // The post follows the window's resize, and goes out after it.
+            s.w_pt = 100;
+            if (repaint) ui_linux_request_repaint(&s);
+            set_size(&s, 140, 90);
+            post(EV_RESIZE, 30, 20);
+            drained(caps[c], 2, 0, 30, 20);
+
+            // It goes out first when the window's resize is further back.
+            s.w_pt = 100;
+            if (repaint) ui_linux_request_repaint(&s);
+            push(&s, (HostEvent){ .kind = EV_TEXT });
+            push(&s, (HostEvent){ .kind = EV_TEXT });
+            set_size(&s, 140, 90);
+            push(&s, (HostEvent){ .kind = EV_TEXT });
+            post(EV_RESIZE, 30, 20);
+            post(EV_UP, 0, 0);
+            drained(caps[c], 2, 4, 30, 20);
+
+            // A third resize replaces both.
+            s.w_pt = 100;
+            if (repaint) ui_linux_request_repaint(&s);
+            post(EV_RESIZE, 30, 20);
+            post(EV_UP, 0, 0);
+            set_size(&s, 140, 90);
+            post(EV_RESIZE, 40, 60);
+            drained(caps[c], 3, 1, 40, 60);
+        }
+
+        // A repaint and a new logical size are newer than what is queued.
+        push(&s, (HostEvent){ .kind = EV_TEXT });
+        set_size(&s, 120, 80);
+        post(EV_RESIZE, 30, 20);
+        ui_linux_request_repaint(&s);
+        blood_ui_set_logical_size(h, 160, 70);
+        drained(caps[c], 2, 1, 160, 70);
+    }
+
+    // On one queue alone, each resize keeps its own size.
+    HostEvent ev[3];
+    set_size(&s, 120, 80);
+    push(&s, (HostEvent){ .kind = EV_TEXT });
+    set_size(&s, 140, 90);
+    assert(drain_inbox(&s, ev, 3) == 3 && ev[0].a == 120 * 16 && ev[2].a == 140 * 16);
+
+    // A window resize with no room still reaches the ones already queued, but a refused post does not.
+    post(EV_RESIZE, 30, 20);
+    while (blood_ui_post_event(h, EV_TEXT, 0, 0, 0)) {}
+    assert(!blood_ui_post_event(h, EV_RESIZE, 0, 16, 16));
+    assert(drain_inbox(&s, ev, 1) == 1 && ev[0].kind == EV_RESIZE && ev[0].a == 30 * 16);
+    while (drain_inbox(&s, ev, 3)) {}
+    set_size(&s, 120, 80);
+    do push(&s, (HostEvent){ .kind = EV_TEXT }); while ((s.tail + 1) % INBOX_CAP != s.head);
+    set_size(&s, 140, 90);
+    assert(drain_inbox(&s, ev, 1) == 1 && ev[0].kind == EV_RESIZE && ev[0].a == 140 * 16 && ev[0].b == 90 * 16);
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux fd watches can be registered, rearmed and cancelled while a poll is blocked, even when the fd number is reused" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <poll.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+
+// Holds a finished poll before the shell looks at its result, while another thread swaps the watch.
+static sem_t poll_done, poll_resume;
+static atomic_bool hold;
+static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
+    int rc = poll(fds, n, timeout);
+    if (atomic_exchange(&hold, false)) {
+        sem_post(&poll_done);
+        while (sem_wait(&poll_resume) != 0) {}
+    }
+    return rc;
+}
+#define poll(fds, n, timeout) probe_poll(fds, n, timeout)
+#include "pkg/ui/linux/shell_linux.c"
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
+static uint64_t h, watch, changed_ns;
+static int p[2], q[2];
+
+static void await_blocked_poll(void) {
+    struct timespec tick = { .tv_nsec = 1000000 };
+    for (;;) {
+        pthread_mutex_lock(&g_fd_mu);
+        bool waiting = s.fd_waiting;
+        pthread_mutex_unlock(&g_fd_mu);
+        if (waiting) break;
+        nanosleep(&tick, NULL);
+    }
+    tick.tv_nsec = 20000000;
+    nanosleep(&tick, NULL);
+}
+
+static void *do_register(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    changed_ns = mono_ns();
+    watch = blood_ui_watch_fd(h, p[0], 91);
+    assert(watch);
+    return NULL;
+}
+
+static void *do_rearm(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    changed_ns = mono_ns();
+    assert(blood_ui_rearm_fd(watch));
+    return NULL;
+}
+
+static void *do_replace(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    assert(write(p[1], "b", 1) == 1);
+    while (sem_wait(&poll_done) != 0) {}
+    uint64_t old = watch;
+    int copy = g_fd_watches[(old & 0xffffu) - 1u].fd;
+    assert(blood_ui_unwatch_fd(old));
+    watch = blood_ui_watch_fd(h, q[0], 92);
+    assert(watch && watch != old && (watch & 0xffffu) == (old & 0xffffu));
+    assert(g_fd_watches[(watch & 0xffffu) - 1u].fd == copy);
+    assert(!blood_ui_rearm_fd(old) && !blood_ui_unwatch_fd(old));
+    sem_post(&poll_resume);
+    return NULL;
+}
+
+// The change itself wakes the poll, which may return empty before the next turn delivers.
+static HostEvent next_event(void *(*change)(void *)) {
+    HostEvent ev = { 0 };
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, change, NULL) == 0);
+    while (!blood_ui_poll(h, 2000, &ev, 1)) {}
+    uint64_t end = mono_ns();
+    pthread_join(thread, NULL);
+    assert(end < changed_ns + 1000000000u);
+    return ev;
+}
+
+int main(void) {
+    int sv[2];
+    char byte;
+    HostEvent ev;
+    assert(sem_init(&poll_done, 0, 0) == 0 && sem_init(&poll_resume, 0, 0) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0 && pipe(q) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h && write(p[1], "a", 1) == 1);
+
+    ev = next_event(do_register);
+    assert(ev.kind == 91 && ev.a == p[0]);
+    ev = next_event(do_rearm);
+    assert(ev.kind == 91 && ev.a == p[0]);
+
+    // The old fd is readable in the held snapshot; its replacement is empty and must stay armed.
+    assert(read(p[0], &byte, 1) == 1 && blood_ui_rearm_fd(watch));
+    pthread_t thread;
+    atomic_store(&hold, true);
+    assert(pthread_create(&thread, NULL, do_replace, NULL) == 0);
+    assert(!blood_ui_poll(h, 2000, &ev, 1));
+    pthread_join(thread, NULL);
+    assert(!blood_ui_poll(h, 0, &ev, 1));
+    assert(write(q[1], "c", 1) == 1);
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 92 && ev.a == q[0]);
+
+    assert(blood_ui_unwatch_fd(watch));
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    for (int i = 0; i < 2; i++) { close(p[i]); close(q[i]); close(s.wake_fds[i]); }
+    sem_destroy(&poll_done);
+    sem_destroy(&poll_resume);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
 }
 
 test "present_scene enforces live_frame_limit against failed renders, hidden/offscreen presents, and trailing frames" {
@@ -1796,6 +2612,10 @@ typedef struct LinuxShell {
     bool focused;
     atomic_bool dead;
     bool custom_headless;
+    uint32_t fd_next;
+    bool fd_first;
+    bool repaint_pending;
+    uint32_t repaint_turn;
     bool rep_active;
     pthread_mutex_t mu;
     bool mu_init;
@@ -1871,6 +2691,9 @@ static bool linux_live_is_active(uint64_t host, const LinuxShell *s) {
     return g_live_second != 0 && g_live_calls >= 2;
 }
 static uint64_t mono_ns(void) { return 100u; }
+static void reset_fd_watches(uint64_t host) {
+    if (host != g_adopt_host || g_shell_locked || g_a11y_locked) g_bad_order = 1;
+}
 static bool ui_gpu_post_next(UiGpu *g, void *fn, void *ctx) {
     (void)g; (void)ctx;
     if (g_shell_locked == 0 || g_a11y_locked == 0) g_bad_order = 1;
@@ -1920,6 +2743,9 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
     s->inbox[s->tail] = ev;
     s->tail = next;
     return true;
+}
+static void drop_posts_locked(LinuxShell *s) {
+    if (g_shell_locked == 0 || g_a11y_locked == 0 || s->head != s->tail || g_flush_calls != 0) g_bad_order = 1;
 }
 static bool flush_quit_locked(LinuxShell *s) {
     if (g_shell_locked == 0 || g_a11y_locked == 0) g_bad_order = 1;
@@ -1985,6 +2811,8 @@ static void free_shell(void) {
 }
 static void seed_mutation_sentinels(void) {
     g_s.custom_headless = false;
+    g_s.repaint_pending = true;
+    g_s.repaint_turn = 3u;
     g_s.rep_active = true;
     g_s.ime_preedit_len = 3u;
     g_s.ime_preedit[0] = 'x';
@@ -1995,7 +2823,7 @@ static void seed_mutation_sentinels(void) {
     g_s.ti_commit_pend_len = 5u;
 }
 static bool sentinels_untouched(void) {
-    return !g_s.custom_headless && g_s.rep_active && g_s.ime_preedit_len == 3u &&
+    return !g_s.custom_headless && g_s.repaint_pending && g_s.repaint_turn == 3u && g_s.rep_active && g_s.ime_preedit_len == 3u &&
            g_s.ime_preedit[0] == 'x' && g_s.ime_commits.count == 2u &&
            g_s.ti_pending_preedit && g_s.ti_pending_commit &&
            g_s.ti_preedit_pend_len == 4u && g_s.ti_commit_pend_len == 5u;
@@ -2065,7 +2893,8 @@ int main(void) {
     if (g_ime_sync_calls != 0 || g_wake_calls != 1) return 34;
     if (!g_s.custom_headless || g_s.rep_active || g_s.ime_preedit_len != 0u || g_s.ime_preedit[0] != '\0' ||
         g_s.ime_commits.count != 0u || g_s.ti_pending_preedit || g_s.ti_pending_commit ||
-        g_s.ti_preedit_pend_len != 0u || g_s.ti_commit_pend_len != 0u) return 35;
+        g_s.ti_preedit_pend_len != 0u || g_s.ti_commit_pend_len != 0u ||
+        g_s.repaint_pending || g_s.repaint_turn != 0u) return 35;
     if (g_set_resize_calls != 2 || g_set_resize_vals[0] != 0 || g_set_resize_vals[1] != 1) return 36;
     if (g_s.tail != 3u || g_s.head != 0u || g_s.quit_pending) return 37;
     if (g_s.inbox[0].kind != EV_QUIT || g_s.inbox[0].t_ns != 7u) return 38;
@@ -3042,6 +3871,76 @@ int main(void) {
         assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }
+test "a Linux frame leaves out only the instances it cannot upload, and says so once" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cflags = match pkg_flags("--cflags")? { .Some(value) => value, .None => return }
+        let libs = match pkg_flags("--libs")? { .Some(value) => value, .None => return }
+        if !std.sys.Fs.exists("/usr/local/lib/libwgpu_native.so")? { return }
+        let td = std.r#test.TempDir.with_prefix("ui_linux_upload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = td.join("upload.c")?
+        let bin = td.join("upload.bin")?
+        std.sys.write_text(src, r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <webgpu/webgpu.h>
+
+// Refuses the refuse'th upload from now, by asking wgpu for more than the device allows.
+static int refuse, scopes;
+static WGPUBuffer create_buffer(WGPUDevice d, const WGPUBufferDescriptor *desc) {
+    WGPUBufferDescriptor bd = *desc;
+    if ((bd.usage & WGPUBufferUsage_MapWrite) && refuse && --refuse == 0) bd.size = 1uLL << 60;
+    return wgpuDeviceCreateBuffer(d, &bd);
+}
+static void push_scope(WGPUDevice d, WGPUErrorFilter f) { scopes++; wgpuDevicePushErrorScope(d, f); }
+static WGPUFuture pop_scope(WGPUDevice d, WGPUPopErrorScopeCallbackInfo i) { scopes--; return wgpuDevicePopErrorScope(d, i); }
+#define wgpuDeviceCreateBuffer create_buffer
+#define wgpuDevicePushErrorScope push_scope
+#define wgpuDevicePopErrorScope pop_scope
+#include "pkg/ui/linux/wgpu_linux.c"
+
+static uint8_t px[96 * 32 * 4];
+static bool lit(uint32_t x) { return px[(16 * 96 + x) * 4] > 128; }
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, 96, 32, 1.0f);
+    assert(g);
+    QuadInst quad = { .rect = { 4, 4, 24, 24 }, .fill = { 1, 1, 1, 1 } };
+    TriInst tri = { .a = { 36, 4 }, .b = { 60, 4 }, .c = { 36, 60 }, .ink_a = { 1, 1, 1, 1 }, .ink_b = { 1, 1, 1, 1 },
+                    .ink_c = { 1, 1, 1, 1 }, .meta = { UI_NO_CLIP, 0, 0, 0 } };
+    StrokeInst stroke = { .ctrl = { 68, 16, 78, 16 }, .end_w = { 88, 16, 8, 24 }, .arc = { 0, 1, 0, 0 },
+                          .ink = { 1, 1, 1, 1 }, .meta = { UI_NO_CLIP, 255, 1, 1 } };
+    // 0 refuses nothing: each refused frame is followed by a whole one.
+    static const int refused[] = { 0, 1, 0, 2, 0, 3, 0 };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        refuse = refused[i];
+        assert(ui_gpu_render_scene(g, &tri, 1, &quad, 1, NULL, 0, NULL, 0, &stroke, 1, NULL, 0, NULL, 0, 0.0f) > 0);
+        assert(refuse == 0 && scopes == 0);
+        assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
+        assert(lit(16) == (refused[i] != 1) && lit(40) == (refused[i] != 2) && lit(78) == (refused[i] != 3));
+    }
+    // A sidebar is a quad of its own, in a frame without any.
+    assert(ui_gpu_render_scene(g, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 48.0f) > 0);
+    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
+    assert(px[(16 * 96 + 16) * 4] > px[(16 * 96 + 78) * 4]);
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##)?
+        let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+        for f in cflags { argv.push(f.clone()) }
+        for a in [src, "pkg/ui/linux/text_linux.c", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lwgpu_native"] { argv.push(a.clone()) }
+        for f in libs { argv.push(f.clone()) }
+        for a in ["-lm", "-o", bin.clone()] { argv.push(a.clone()) }
+        let built = run(argv)?
+        assert built.status is .Code { code: 0 }
+        let ran = run([bin])?
+        assert ran.status is .Code { code: 0 }
+        // The driver may add lines of its own.
+        assert ran.stderr.contains("ui wgpu: no memory to upload a frame's quads: drawing it without them")
+        assert !ran.stderr.contains("frame's triangles") && !ran.stderr.contains("frame's strokes") && !ran.stderr.contains("ui wgpu error")
+    }
+}
 test "X11 core keyboard mapping lookup and _XKB_RULES_NAMES parsing handle remapped non-ASCII keysyms" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
@@ -3721,20 +4620,8 @@ static int test_finish_drain(void) {
     if (linux_finish_drain_repaint(&p, false, true, 0u, 50u, true, ev, 1u, 4u, 9u) != 1u || p) return 63;
     p = true;
     if (linux_finish_drain_repaint(&p, false, true, 100u, 0u, true, ev, 1u, 4u, 9u) != 1u || p) return 64;
-    ev[0] = (HostEvent){ .kind = 7u, .a = 3, .b = 4, .t_ns = 5u };
-    ev[1] = (HostEvent){ .kind = EV_RESIZE, .mods = 3u, .a = 5, .b = 6, .t_ns = 7u };
-    ev[2] = (HostEvent){ .kind = 3u, .a = 8, .b = 9, .t_ns = 10u };
-    ev[3] = (HostEvent){ .kind = 0u };
     p = true;
-    if (linux_finish_drain_repaint(&p, false, true, 100u, 50u, false, ev, 3u, 4u, 99u) != 3u || !p) return 65;
-    if (ev[1].kind != EV_RESIZE || ev[1].a != 1600 || ev[1].b != 800 || ev[1].t_ns != 7u || ev[1].mods != 3u) return 66;
-    if (ev[0].a != 3 || ev[2].a != 8 || ev[3].kind != 0u) return 67;
-    ev[0] = (HostEvent){ .kind = 7u, .t_ns = 1u };
-    ev[1] = (HostEvent){ .kind = EV_RESIZE, .a = 1, .b = 2, .t_ns = 2u };
-    ev[2] = (HostEvent){ .kind = 0u };
-    p = true;
-    if (linux_finish_drain_repaint(&p, false, true, 123u, 45u, true, ev, 2u, 4u, 99u) != 2u || p) return 68;
-    if (ev[1].a != 1968 || ev[1].b != 720) return 69;
+    if (linux_finish_drain_repaint(&p, false, true, 100u, 50u, false, ev, 3u, 4u, 99u) != 3u || !p || ev[3].kind != 0u) return 65;
     ev[0] = (HostEvent){ .kind = 7u, .t_ns = 1u };
     ev[1] = (HostEvent){ .kind = 0u };
     p = true;
@@ -3747,10 +4634,8 @@ static int test_finish_drain(void) {
     if (linux_finish_drain_repaint(&p, false, true, 200u, 100u, true, ev, 2u, 2u, 55u) != 2u || !p) return 73;
     p = true;
     if (linux_finish_drain_repaint(&p, false, false, 100u, 50u, true, ev, 0u, 4u, 55u) != 0u || p) return 74;
-    ev[0] = (HostEvent){ .kind = EV_RESIZE, .a = 1, .b = 2, .t_ns = 3u };
     p = true;
     if (linux_finish_drain_repaint(&p, false, false, 100u, 50u, false, ev, 1u, 4u, 55u) != 1u || !p) return 75;
-    if (ev[0].a != 1600 || ev[0].b != 800) return 76;
     p = true;
     if (linux_finish_drain_repaint(&p, false, false, 100u, 50u, true, ev, 1u, 4u, 55u) != 1u || p) return 77;
     p = true;

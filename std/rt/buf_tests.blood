@@ -2270,7 +2270,7 @@ test "host_multi_threaded fails safe when __libc_single_threaded is absent and r
         assert host_multi_threaded() == (pool_state() != POOL_IDLE)
     } else if std.os.target_os() != 3u8 {
         if std.os.linux() {
-            let sym: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "__libc_single_threaded") }
+            let sym = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__libc_single_threaded")
             assert host_multi_threaded() == linux_sym_multi_threaded(sym)
         } else {
             let threaded: bool = provide { RtMallocOpt } { RtMallocOpt.pthread_is_threaded() != 0i32 }

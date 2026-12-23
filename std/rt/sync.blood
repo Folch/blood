@@ -6,10 +6,15 @@
 /// written atomically, because a thief whose claim loses may still be reading a slot the owner has
 /// wrapped around to.
 ///
-/// Runnable tokens (`P`) decouple running from existing: at most [[pool_width]] threads hold one,
-/// and only while they run Blood code. A thread about to park ([[park_point]], [[enter_blocking]],
-/// a [[pool_wait]] out of its own work) gives its token back and a carrier takes it, so a parked
-/// caller never strands a forked job. Slot 0 holds a token like any carrier, not a reserved seat.
+/// Runnable tokens (`P`) decouple running from existing: a thread needs one to run jobs, and the pool hands
+/// out [[pool_width]] of them. A thread about to park ([[park_point]], [[enter_blocking]], a [[pool_wait]]
+/// out of its own work) gives its token back and a carrier takes it, so a parked caller never strands a
+/// forked job. Slot 0 holds a token like any carrier, not a reserved seat.
+///
+/// More than [[pool_width]] may be held at times. A thread back from a block takes its token without
+/// waiting. And a holder that sleeps in a call the runtime was not told about keeps its token, for which the
+/// pool lends another while that holds up the queue ([[pool_lent_due]]). What is over the limit once a loan
+/// ends goes back at the end of a job.
 namespace std.rt;
 
 @derive(Copy)
@@ -38,6 +43,36 @@ priv shareable extern service ThreadSys {
     /// active-scope metadata is corrupt or cyclic.
     @target(os = "linux", os = "macos", os = "windows") fn exit_fatal(code: i32) = "_exit";
 }
+
+/// The CPU clock of a thread, which any thread of the process may read ([[thread_look]]).
+@target(os = "linux", os = "macos")
+priv shareable extern service ThreadClockSys {
+    @target(os = "linux") fn clock_id(thread: u64, mut id: i32) -> i32 = "pthread_getcpuclockid";
+    @target(os = "macos") fn thread_right() -> u32 = "mach_thread_self";
+    @target(os = "macos") fn task_right() -> u32 = "task_self_trap";
+    @target(os = "macos") fn drop_right(task: u32, right: u32) -> i32 = "mach_port_deallocate";
+    @target(os = "macos") fn basic_info(thread: u32, flavor: i32, mut info: ThreadBasicInfo, mut words: u32) -> i32 = "thread_info";
+}
+
+/// Darwin's `thread_basic_info`.
+@derive(Copy)
+@repr(C)
+priv struct ThreadBasicInfo {
+    user_s: i32 = 0,
+    user_us: i32 = 0,
+    system_s: i32 = 0,
+    system_us: i32 = 0,
+    cpu_usage: i32 = 0,
+    policy: i32 = 0,
+    run_state: i32 = 0,
+    flags: i32 = 0,
+    suspend_count: i32 = 0,
+    sleep_s: i32 = 0,
+}
+/// `THREAD_BASIC_INFO`, its size in 32-bit words, and `TH_STATE_RUNNING` in its `run_state`.
+priv const DARWIN_THREAD_BASIC_INFO: i32 = 3;
+priv const DARWIN_THREAD_BASIC_INFO_WORDS: u32 = 10;
+priv const DARWIN_THREAD_RUNNING: i32 = 1;
 
 /// `pthread_attr_*` on an attribute block the caller owns: thread-safe.
 @target(os = "linux", os = "macos")
@@ -161,8 +196,12 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// 64-bit bitmask of slots (`0..POOL_SLOTS`) currently holding a runnable token (`1 << slot`).
 /// Total held count is `popcount(mask)`, so every take, retake, and release updates slot ownership
 /// and the global count in one atomic CAS with no intermediate busy state (immune to step-budget or
-/// `@export` traps mid-transition). Isolated on its own 128-byte cache line (`37632..37760`).
+/// `@export` traps mid-transition). Shares its 128-byte cache line (`37632..37760`) with nothing but
+/// `POOL_LENT_OFF`.
 pub const POOL_P_MASK_OFF: u64 = 37632;
+/// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
+/// shares the token mask's line because whoever reads it reads the mask too.
+priv const POOL_LENT_OFF: u64 = 37640;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
 priv const POOL_SEARCHING_OFF: u64 = 37760;
@@ -195,9 +234,9 @@ priv const POOL_KEEPALIVE_NS_OFF: u64 = 38040;
 /// Shares the cold `38016..38144` line.
 priv const POOL_WIDTH_PROBE_OFF: u64 = 38048;
 /// Per-slot 128-byte cache-line-isolated relaxed telemetry/state lines (`64 * 128 = 8192 B`,
-/// `38144..46336`, inside `POOL_PAGE_BYTES = 49152`). Written solely by the owning slot with
-/// relaxed stores (zero atomic RMWs). Offset `8` holds `ST_COMPLETED` (reserving `0` and `16..128`
-/// so each slot stays isolated on its own 128-byte cache line).
+/// `38144..46336`, inside `POOL_PAGE_BYTES = 49152`), laid out by the `ST_*` offsets. `ST_COMPLETED` and
+/// `ST_TAKEN` are written solely by the owning slot with relaxed stores (zero atomic RMWs). `ST_PREEMPT`
+/// and `ST_CPU_CLOCK` pass between the slot and the rescue thread, which alone writes the rest.
 pub const POOL_SLOT_STATS_OFF: u64 = 38144;
 pub const POOL_SLOT_STATS_STRIDE: u64 = 128;
 /// Contiguous count of initialized 64-slot chunks (`1..=POOL_MAX_CHUNKS`), sitting on its own
@@ -250,6 +289,7 @@ priv const CH_EXEC_LIVES_OFF: u64 = 17408u64;
 priv const CH_SLOT_STATS_OFF: u64 = 33792u64;
 priv const POOL_CHUNK_BYTES: u64 = 41984u64;
 priv const ST_PREEMPT: u64 = 0;
+/// How many queued jobs the slot ended.
 priv const ST_COMPLETED: u64 = 8;
 priv const ST_PREEMPT_LAST_DONE: u64 = 16;
 priv const ST_PREEMPT_SINCE_NS: u64 = 24;
@@ -259,6 +299,21 @@ priv const POOL_PREEMPT_QUANTUM_NS: u64 = 2_000_000u64;
 /// Brief yield slice (100 us) after releasing `P` inside [[pool_preempt_poll]] so waiting probes
 /// can run their turn before this carrier retakes `P`.
 priv const POOL_PREEMPT_YIELD_NS: u64 = 100_000u64;
+/// How many times the slot went to take a token ([[pool_p_count]]).
+priv const ST_TAKEN: u64 = 32;
+/// `ST_COMPLETED + ST_TAKEN`, and the CPU time the slot's thread had used, at the last sample that found
+/// the slot holding a token ([[pool_sample_holders]]).
+priv const ST_MOVES: u64 = 40;
+priv const ST_CPU_NS: u64 = 48;
+/// The CPU clock of the slot's thread ([[thread_cpu_clock]]), or `0` while the rescue thread looks by it.
+priv const ST_CPU_CLOCK: u64 = 56;
+/// How long the rescue thread lets pass between two samples of the token holders ([[pool_lend]]). It may be
+/// a little over twice that while no job is queued, when nobody takes a token that is on loan.
+priv const POOL_LEND_EVERY_NS: u64 = 200_000_000;
+/// The CPU time from which a token holder counts as awake between two samples. A thread that computes
+/// stays below it only when a busy machine gives it no turn, and then it is ready to run
+/// ([[thread_look]]).
+priv const POOL_AWAKE_CPU_NS: u64 = 2_000_000;
 priv const POOL_INJ_POLL_TICK: u64 = 61;
 /// Maximum extra same-scope jobs [[pool_inj_take_batch_on]] moves into an idle detached worker's
 /// empty stamped deque under one `INJ_LOCK_OFF` hold (marked with [[JOB_PAY_MIGRATED_BIT]]).
@@ -277,8 +332,8 @@ priv const POOL_HANDOFF_PENDING_OFF: u64 = 164;
 /// `BLK_BUDGET_USED_OFF`, guaranteeing every slot's shared-budget reservation is released once.
 priv const POOL_BUDGET_HELD_OFF: u64 = 168;
 /// Rescue/retry thread state ([[pool_rescue_main]]): `0` off, `1` booting, `2` alive, `3` stopping.
-/// One lazily started, futex-parked thread per live root pool (counted in the shared OS-thread
-/// budget, never a carrier slot) that turns every passive progress flag (a consumed spawn-dirty
+/// One lazily started, futex-parked thread per live root pool (neither a carrier slot nor a unit of the
+/// shared OS-thread budget) that turns every passive progress flag (a consumed spawn-dirty
 /// recheck, a transient spawn-failure backoff, a wake-only abort that woke nobody, a retired thread
 /// awaiting its join, a budget-deferred blocking spawn) into an active wake/spawn pass.
 priv const POOL_RESCUE_STATE_OFF: u64 = 35200
@@ -315,10 +370,9 @@ priv const POOL_STRANDED_OFF: u64 = 35264
 /// two exiting threads ever join each other. Zero from the page's mapping and never reset: a
 /// `std.rt.OffPoolTasks` worker may hold it on the page before [[pool_start]] runs.
 priv const POOL_EXIT_REAP_OFF: u64 = 35272
-/// Ring of `POOL_RETIRED_SLOTS` retired joinable thread handles (`0` = empty slot). It holds
-/// every pool-owned thread that can be alive at once (64 carriers, 64 blocking workers and the
-/// rescue thread) twice over, and every reservation first takes over a retired unit
-/// ([[shared_budget_try_reserve]]), so it never fills in practice.
+/// Ring of `POOL_RETIRED_SLOTS` retired joinable thread handles (`0` = empty slot). An exiting thread
+/// joins the ones in it before it adds its own ([[pool_thread_exit_hook]]), and every reservation first
+/// takes over a retired unit ([[shared_budget_try_reserve]]), so it never fills in practice.
 priv const POOL_RETIRED_RING_OFF: u64 = 35328
 priv const POOL_RETIRED_SLOTS: u64 = 256
 /// How long a failed rescue thread start waits before the next attempt.
@@ -1404,13 +1458,17 @@ priv fn pool_narrowed_to_one_on(page: u64) -> bool {
 @cold
 @overflow(trap)
 priv fn pool_width_nudge_narrow(page: u64) {
-    if std.os.target_os() >= 3 || !pool_page_is_real(page) || !pool_narrowed_to_one_on(page) { return () }
-    if page != std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) { return () }
+    if std.os.target_os() >= 3 || !pool_page_is_live(page) || !pool_narrowed_to_one_on(page) { return () }
     if std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) == 0u32 {
         std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 1u32, std.sync.Ordering.SeqCst)
     }
     if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) == 0u64 {
-        pool_rescue_start(page);
+        // Under the spawn lock, because [[pool_ensure_first_worker_on]] takes a rescue thread in the making for
+        // one that runs. When the lock is busy, the next [[pool_width]] tries again.
+        if std.rt.mutex_try_lock_at(page + POOL_SPAWN_LOCK_OFF, page + POOL_SPAWN_OWNER_OFF) {
+            let _ = pool_rescue_start(page);
+            pool_spawn_unlock_and_recheck(page, true)
+        }
         return ()
     }
     if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) == CLOTMON_STATE_DISARMED
@@ -1466,7 +1524,8 @@ pub fn cpu_count() -> u64 {
 
 /// Shared OS-thread budget before [[pool_cap_for_budget]]: `max(256, min(cpus, POOL_MAX_SLOTS) * 16)`,
 /// cut to a quarter of any finite soft `RLIMIT_NPROC` and of a Linux cgroup's tightest finite
-/// `pids.max` (or [[CGROUP_PIDS_FALLBACK]] if unreadable/unresolved), at least `1`.
+/// `pids.max` (or [[CGROUP_PIDS_FALLBACK]] if unreadable/unresolved), at least `1`. It covers carriers and
+/// blocking workers. The rescue thread comes on top.
 @overflow(trap)
 pub fn total_os_threads_max(cpus: u64) -> u64 {
     let base = std.num.max(256, std.num.min(cpus, POOL_MAX_SLOTS) * 16)
@@ -1923,6 +1982,14 @@ priv fn pool_target_on(page: u64) -> u64 {
     if t != 0 { t } else { std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) }
 }
 
+/// How many tokens may be held on `page`: the target plus what is on loan. [[pool_width]] answers the
+/// target alone, so no program ever sizes itself by a loan that goes back.
+@inline
+@overflow(wrap)
+priv fn pool_p_limit_on(page: u64) -> u64 {
+    pool_target_on(page) + std.rt.atomic_load_at<u64>(page + POOL_LENT_OFF, .Acquire)
+}
+
 /// Wrapping 64-bit addition for generation counters updated inside `@overflow(trap)` helpers.
 @inline
 @overflow(wrap)
@@ -2069,7 +2136,7 @@ priv fn pool_slot_holds_p_seqcst(page: u64, slot: u64) -> bool {
 /// Runnable tokens no thread holds on `page`.
 @overflow(wrap)
 priv fn pool_p_free(page: u64) -> u64 {
-    sub_sat_u64(pool_target_on(page), pool_p_held_seqcst(page))
+    sub_sat_u64(pool_p_limit_on(page), pool_p_held_seqcst(page))
 }
 
 @overflow(wrap)
@@ -2147,40 +2214,51 @@ priv fn pool_spawn_room_on(page: u64, target: u64, spawned: u64, width: u64) -> 
     room
 }
 
-/// Whether more tokens are held on `page` than its target allows (threads back from blocks).
+/// Whether more tokens are held on `page` than its limit allows (threads back from blocks, or a loan
+/// that ended).
 @overflow(trap)
 priv fn pool_p_over(page: u64) -> bool {
-    pool_p_held_acq(page) > pool_target_on(page)
+    pool_p_held_acq(page) > pool_p_limit_on(page)
 }
 
-/// Slot `me` takes a token while fewer than the target are held. Single-CAS on [[POOL_P_MASK_OFF]]
+/// Slot `me` goes to take a token. Counted before it does, so whoever sees the token sees the count
+/// ([[pool_sample_holders]]). A count without a token does no harm.
+@inline
+@overflow(wrap)
+priv fn pool_p_count(page: u64, me: u64) {
+    let st: u64 = pool_slot_stats_addr(page, me);
+    if st != 0u64 { std.rt.atomic_store_at<u64>(st + ST_TAKEN, pool_ld(st + ST_TAKEN) + 1u64, .Relaxed) }
+}
+
+/// Slot `me` takes a token while fewer than the limit are held. Single-CAS on [[POOL_P_MASK_OFF]]
 /// while only inline chunk 0 is active; once overflow chunks exist, uses a lock-free `SeqCst`
 /// publish-then-count (the last concurrent claimer observes every prior holder's bit and backs off
-/// whenever `held > target`, keeping zero separate counter and zero trap-leak window).
+/// whenever `held > limit`, keeping zero separate counter and zero trap-leak window).
 @overflow(trap)
 priv fn pool_p_take(page: u64, me: u64) -> bool {
     if me >= POOL_MAX_SLOTS { return false }
+    if pool_slot_holds_p(page, me) { return true }
+    pool_p_count(page, me);
     let ci: u64 = me >> 6u64;
     let bit_i: u64 = me & 63u64;
     let bit: u64 = 1u64 << bit_i;
-    let target: u64 = pool_target_on(page);
+    let limit: u64 = pool_p_limit_on(page);
     let cleared: bool = false;
     if ci == 0u64 && std.rt.atomic_load_at<u64>(page + POOL_CHUNKS_ACTIVE_OFF, std.sync.Ordering.Acquire) <= 1u64 {
         let ma: u64 = page + POOL_P_MASK_OFF;
         loop {
             let m: u64 = std.rt.atomic_load_at<u64>(ma, std.sync.Ordering.SeqCst);
-            if (m & bit) != 0u64 { return true }
-            if popcount(m) >= target { return false }
+            if popcount(m) >= limit { return false }
             if std.rt.atomic_cas_at<u64>(ma, m, m | bit, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
                 if std.rt.atomic_load_at<u64>(page + POOL_CHUNKS_ACTIVE_OFF, std.sync.Ordering.SeqCst) <= 1u64
-                    || pool_p_held_seqcst(page) <= target
+                    || pool_p_held_seqcst(page) <= limit
                 {
                     pool_clotmon_nudge_after_seqcst(page);
                     return true
                 }
                 let _ = pool_mark_bit(ma, bit_i, false);
                 cleared = true;
-                if pool_p_held_seqcst(page) >= target { return false }
+                if pool_p_held_seqcst(page) >= limit { return false }
                 pool_spin_pause(bit_i & 7u64);
                 break
             }
@@ -2188,20 +2266,19 @@ priv fn pool_p_take(page: u64, me: u64) -> bool {
     }
     let ma: u64 = page_mask_word_at(page, POOL_P_MASK_OFF, CH_P_MASK_OFF, ci);
     if ma == 0u64 { return false }
-    if (std.rt.atomic_load_at<u64>(ma, std.sync.Ordering.SeqCst) & bit) != 0u64 { return true }
     for attempt: u64 in 0u64..8u64 {
-        if pool_p_held_seqcst(page) >= target { break }
+        if pool_p_held_seqcst(page) >= limit { break }
         if !pool_mark_bit(ma, bit_i, true) { return true }
-        if pool_p_held_seqcst(page) <= target {
+        if pool_p_held_seqcst(page) <= limit {
             pool_clotmon_nudge_after_seqcst(page);
             return true
         }
         let _ = pool_mark_bit(ma, bit_i, false);
         cleared = true;
-        if pool_p_held_seqcst(page) >= target { return false }
+        if pool_p_held_seqcst(page) >= limit { return false }
         pool_spin_pause((bit_i + attempt) & 7u64)
     }
-    if cleared && pool_p_held_seqcst(page) < target && pool_any_work_on(page) {
+    if cleared && pool_p_held_seqcst(page) < limit && pool_any_work_on(page) {
         pool_p_handoff(page)
     }
     false
@@ -2216,6 +2293,8 @@ priv fn pool_p_retake(page: u64, me: u64) {
     if me >= POOL_MAX_SLOTS || !pool_slot_chunk_ready(page, me) { return }
     let d: u64 = page_deque_at(page, me);
     if (pool_ld(d + DQ_BLK_GEN) & 1u64) != 0u64 { blk_gen_invalidate(d) }
+    if pool_slot_holds_p(page, me) { return }
+    pool_p_count(page, me);
     if pool_slot_mark_bit(page, POOL_P_MASK_OFF, CH_P_MASK_OFF, me, true) {
         pool_clotmon_nudge_after_seqcst(page)
     }
@@ -2432,6 +2511,13 @@ priv fn pool_budget_transfer_slot(page: u64, slot: u64) -> bool {
 @overflow(wrap)
 priv fn pool_page_is_real(page: u64) -> bool {
     page != 0 && std.rt.atomic_load_at<u64>(page + POOL_PAGE_GEN_OFF, std.sync.Ordering.Acquire) != 0
+}
+
+/// Whether `page` is the pool of this process, and no page a test made or put in its place.
+@inline
+@overflow(wrap)
+priv fn pool_page_is_live(page: u64) -> bool {
+    pool_page_is_real(page) && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
 }
 
 /// Hands retired joinable thread handle `h` (still holding one budget unit) to `page`'s ring.
@@ -2713,19 +2799,12 @@ priv fn pool_rescue_wake_from_peer(page: u64) {
     pool_rescue_wake(page)
 }
 
-/// Whether `page`'s OS-thread budget has room for the rescue thread on top of every carrier the
-/// pool may advertise and one `std.rt.OffPoolTasks` worker (unlimited, or at least two units above every
-/// carrier slot, slot 0's implicit unit included): the rescue thread never runs a job, so it
-/// checks headroom above the advertised width and one blocking worker (a concurrent widening
-/// replacement under tight budget backs off and retries if the final unit races; a pool
-/// whose carriers fill all but one unit runs its blocking jobs on that one, not on their producers).
-/// A `std.rt.OffPoolTasks` fork that finds no unit never waits for one: its producer runs it, or it
-/// queues behind a busy worker ([[blocking_fork]]), so the rescue unit never strands blocking work
-/// either. Once alive it never leaves (waits parked indefinitely rely on it); a budget too tight
-/// for it runs without one, and every wait is then sliced by the watchdog
+/// Whether a `budget` of OS threads (`0` = unlimited) is wide enough for a rescue thread beside the
+/// `cap` carriers a pool may advertise: at least two units above them (slot 0's implicit unit included).
+/// The thread itself takes no unit: the others may all come to need it, so they must not use up its place,
+/// and it must not keep one of them from starting. Once alive it never leaves (waits parked indefinitely
+/// rely on it). A budget too tight for it runs without one, and every wait is then sliced by the watchdog
 /// ([[pool_host_wait_slice_ns]], [[pool_wait_slice_ns_on]]).
-/// Overflow-safe check for whether `budget` (`0` = unlimited) leaves at least two units above `cap`
-/// (1 rescue/Clotmon thread + 1 blocking headroom), matching [[pool_rescue_budget_ok]].
 @inline
 @overflow(wrap)
 priv fn pool_rescue_budget_has_room(budget: u64, cap: u64) -> bool {
@@ -2758,6 +2837,7 @@ priv fn pool_initial_want(cpus: u64, limit: u64, quota_cpus: u64, eff_budget: u6
     }
 }
 
+/// [[pool_rescue_budget_has_room]] for the budget and the carriers of `page`.
 @overflow(wrap)
 priv fn pool_rescue_budget_ok(page: u64) -> bool {
     let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
@@ -2769,10 +2849,10 @@ priv fn pool_rescue_budget_ok(page: u64) -> bool {
 
 /// Carrier slots a pool may advertise under an OS-thread `budget` (slot 0 included): for tiny
 /// budgets (`<= 5`), keeps every unit so minimal pools (e.g. `1..=4` carriers or a 5-slot server)
-/// do not shrink; for `budget >= 6`, reserves 2 units (1 rescue/Clotmon thread + 1 `std.rt.OffPoolTasks`
-/// headroom, matching [[pool_rescue_budget_ok]]'s `budget > cap + 1`) before capping at [[POOL_MAX_SLOTS]]
-/// so bounded budgets (such as containers with `pids.max` of 64 or 256, or default 1..=16 CPU
-/// budgets of 256) keep Clotmon and quota pacing alive.
+/// do not shrink; for `budget >= 6`, leaves 2 units to `std.rt.OffPoolTasks` workers, the margin
+/// [[pool_rescue_budget_has_room]] asks for, before capping at [[POOL_MAX_SLOTS]], so bounded budgets
+/// (such as containers with `pids.max` of 64 or 256, or default 1..=16 CPU budgets of 256) keep Clotmon
+/// and quota pacing alive.
 @inline
 @overflow(wrap)
 priv fn pool_cap_for_budget(budget: u64) -> u64 {
@@ -2787,41 +2867,16 @@ priv fn pool_rescue_alive(page: u64) -> bool {
     page != 0 && std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) == 2
 }
 
-/// Claims `POOL_RESCUE_STATE_OFF` (`0 -> 1`), reserves one OS-thread budget unit, launches the
-/// rescue thread inside a `JobSys.run` trap firewall, and settles retry deadline / state / budget
-/// rollback using direct intrinsics only. Registered in `compiler.unit_name_is_step_uncounted`
-/// so no step-budget trap can strand state `1` or a reserved budget unit. Returns `true` when a
-/// reserved budget unit was released and the caller should run post-release wake notifications.
+/// Launches `page`'s rescue thread inside a `JobSys.run` trap firewall, unless one is there or another
+/// caller is launching it (`POOL_RESCUE_STATE_OFF`, `0 -> 1`). Answers whether the system refused the
+/// thread, now or less than [[POOL_RESCUE_RETRY_NS]] ago. Direct intrinsics and [[rt_try_run_masked]] only:
+/// registered in `compiler.unit_name_is_step_uncounted` so no step-budget trap can strand state `1`.
 @cold
 @overflow(wrap)
 pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
+    if now_ns < std.rt.atomic_load_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, .SeqCst) { return true }
     if !std.rt.atomic_cas_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
         return false
-    }
-    let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
-    if budget != 0 {
-        let base_cap: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, std.sync.Ordering.Acquire);
-        let w: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
-        let lim: u64 = if base_cap > w { base_cap } else { w };
-        if budget <= lim + 1 {
-            std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-            return false
-        }
-    }
-    let ra: u64 = std.rt.atomic_load_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, std.sync.Ordering.SeqCst);
-    if ra != 0 && now_ns < ra {
-        std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-        return false
-    }
-    loop {
-        let used: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst);
-        if budget != 0 && used + 1 >= budget {
-            std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-            return false
-        }
-        if std.rt.atomic_cas_at<u64>(page + BLK_BUDGET_USED_OFF, used, used + 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
-            break
-        }
     }
     let rc = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 };
     let rc_a: u64 = job_env_addr(rc);
@@ -2834,7 +2889,8 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
         let _ = spawn_worker_raw(page | POOL_RESCUE_ARG_TAG, rc_a)
     });
     let at: u64 = if parts.2 == 0u64 { 0u64 } else { parts.1 };
-    provide { JobSys } { JobSys.run(parts.0, at) };
+    // A trap caught here must leave a caller that holds the spawn lock its lock.
+    rt_try_run_masked(parts.0, at, UNWIND_LOCK_SPAWN, rt_load_u64(tls, TLS_FLAGS) & TLS_FLAG_UNWIND_LOCKS_MASK);
     let _ = std.u64.black_box(parts.1);
     if rt_load_u64(tls, TLS_JOB_TRAP_CODE) != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
@@ -2852,50 +2908,19 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
     };
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, next_retry, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-    loop {
-        let u: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst);
-        if u == 0 { break }
-        if std.rt.atomic_cas_at<u64>(page + BLK_BUDGET_USED_OFF, u, u - 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
-            break
-        }
-    }
-    std.sync.fence(std.sync.Ordering.SeqCst);
-    if std.rt.atomic_load_at<u64>(page + BLK_QUEUED_OFF, std.sync.Ordering.SeqCst) != 0
-        && (std.rt.atomic_load_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, std.sync.Ordering.SeqCst) != 0
-            || std.rt.atomic_load_at<u32>(page + BLK_WAITERS_OFF, std.sync.Ordering.SeqCst) != 0)
-    {
-        let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_DONE_WAKE_OFF, 1u32, std.sync.Ordering.SeqCst);
-        std.rt.wake_all_u32_raw(page + BLK_DONE_WAKE_OFF)
-    }
-    if std.rt.atomic_load_at<u64>(page + POOL_REPLACE_PENDING_OFF, std.sync.Ordering.SeqCst) != 0 {
-        let r: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.SeqCst);
-        if r > 1 { let _ = std.rt.atomic_cas_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, r, 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed) }
-    }
     true
 }
 
-/// Starts `page`'s rescue thread once (on the first carrier spawn of the live root pool, retried
-/// from [[pool_block_hint]] while it is off), only when the shared OS-thread budget has room for it
-/// above every advertised carrier ([[pool_rescue_budget_ok]]): otherwise it stays off and waiters
-/// fall back to bounded slices ([[pool_retry_slice_ns_on]], [[pool_host_wait_slice_ns]]). The
-/// claim, budget reservation, firewalled spawn, and rollback run inside [[pool_rescue_start_commit]]
-/// without holding `POOL_SPAWN_LOCK_OFF`; once the thread exists it owns both state and budget.
+/// Starts `page`'s rescue thread once (before the first carrier spawn of the live root pool, retried
+/// from later ones and [[pool_block_hint]] while it is off), only when the shared OS-thread budget is wide
+/// enough for it ([[pool_rescue_budget_ok]]): otherwise it stays off and waiters fall back to bounded
+/// slices ([[pool_retry_slice_ns_on]], [[pool_host_wait_slice_ns]]). Answers `false` only when the system
+/// refused the thread ([[pool_rescue_start_commit]]). One that another caller is starting counts as there.
 @overflow(trap)
-priv fn pool_rescue_start(page: u64) {
-    if std.os.target_os() >= 3 || !pool_page_is_real(page) { return () }
-    if page != std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) { return () }
-    if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, std.sync.Ordering.SeqCst) != 0 { return () }
-    if !pool_rescue_budget_ok(page) { return () }
-    let retry_at: u64 = std.rt.atomic_load_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, std.sync.Ordering.SeqCst);
-    let now_ns: u64 = std.rt.monotonic_ns();
-    if retry_at != 0 && now_ns < retry_at { return () }
-    if pool_retired_count_on(page) != 0 {
-        let _ = rt_try_run(rt_job_parts_fn(|| -> () { let _ = pool_reap_retired(page) }))
-    }
-    if pool_rescue_start_commit(page, now_ns) {
-        let _ = pool_notify_budget_freed_wake_only(page);
-        pool_rescue_wake(page)
-    }
+priv fn pool_rescue_start(page: u64) -> bool {
+    if std.os.target_os() >= 3 || !pool_page_is_live(page) { return true }
+    if std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, .SeqCst) != 0 { return true }
+    !pool_rescue_budget_ok(page) || !pool_rescue_start_commit(page, std.rt.monotonic_ns())
 }
 
 /// Retries the lazy rescue thread start from outside the spawn path (a host wait's handoff, every
@@ -2904,11 +2929,10 @@ priv fn pool_rescue_start(page: u64) {
 priv fn pool_rescue_try_start(page: u64) {
     if std.os.target_os() >= 3 || !pool_page_is_real(page) { return () }
     if std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire) < 2 { return () }
-    pool_rescue_start(page)
+    let _ = pool_rescue_start(page)
 }
 
-/// Asks `page`'s rescue thread to exit (tests; a live process pool never stops it). The thread
-/// gives its budget unit back through [[pool_thread_exit_hook]] once it has exited.
+/// Asks `page`'s rescue thread to exit (tests; a live process pool never stops it).
 @overflow(wrap)
 pub fn pool_rescue_stop(page: u64) {
     if page == 0 { return () }
@@ -2959,7 +2983,7 @@ priv fn pool_rescue_replace_dead(page: u64) {
         return ()
     }
     if pool_live_detached_count_on(page, sp) + 1 >= sp { return () }
-    if pool_spawn_room_on(page, pool_target_on(page), sp, w) == 0 || pool_need_spawn_on(page, sp) == 0 { return () }
+    if pool_spawn_room_on(page, pool_p_limit_on(page), sp, w) == 0 || pool_need_spawn_on(page, sp) == 0 { return () }
     let _ = pool_try_spawn_replacement_guarded(page, true)
 }
 
@@ -3047,9 +3071,7 @@ priv fn pool_preempt_clear_slot(st_a: u64) {
 priv fn pool_preempt_bind(page: u64, slot: u64, clear_flag: bool) {
     if std.os.target_os() == 3u8 { return () }
     if std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
-    if pool_page_is_real(page)
-        && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
-    {
+    if pool_page_is_live(page) {
         let st_a: u64 = pool_slot_stats_addr(page, slot);
         if st_a != 0u64 {
             if clear_flag { pool_preempt_clear_slot(st_a) }
@@ -3166,22 +3188,14 @@ pub fn pool_preempt_poll() {
 }
 
 /// Increments `slot`'s completed-job counter (owner-only relaxed load/store, zero RMWs) or the
-/// cold external atomic counter when `slot >= POOL_SLOTS`.
+/// cold external atomic counter when the thread has no slot.
 @inline
 @overflow(wrap)
 priv fn pool_stat_completed_inc(page: u64, slot: u64) {
     if page == 0 { return () }
-    if slot < POOL_SLOTS {
-        let a: u64 = page + POOL_SLOT_STATS_OFF + slot * POOL_SLOT_STATS_STRIDE + ST_COMPLETED;
-        std.rt.atomic_store_at<u64>(a, pool_ld(a) + 1, std.sync.Ordering.Relaxed)
-    } else if slot < POOL_MAX_SLOTS {
-        let ch: u64 = pool_chunk_at(page, slot >> 6u64);
-        if ch != 0u64 {
-            let a: u64 = ch + CH_SLOT_STATS_OFF + (slot & 63u64) * POOL_SLOT_STATS_STRIDE + ST_COMPLETED;
-            std.rt.atomic_store_at<u64>(a, pool_ld(a) + 1, std.sync.Ordering.Relaxed)
-        } else {
-            let _ = std.rt.atomic_fetch_add_at<u64>(page + POOL_EXT_COMPLETED_OFF, 1, std.sync.Ordering.Relaxed)
-        }
+    let st: u64 = pool_slot_stats_addr(page, slot);
+    if st != 0u64 {
+        std.rt.atomic_store_at<u64>(st + ST_COMPLETED, pool_ld(st + ST_COMPLETED) + 1, .Relaxed)
     } else {
         let _ = std.rt.atomic_fetch_add_at<u64>(page + POOL_EXT_COMPLETED_OFF, 1, std.sync.Ordering.Relaxed)
     }
@@ -3209,6 +3223,142 @@ priv fn pool_stats_completed_total(page: u64) -> u64 {
         }
     }
     sum
+}
+
+/// The calling thread's CPU clock, by which any thread may look at it ([[thread_look]]): a clock id on
+/// Linux, `0` where there is none. On macOS it is a right to the thread's Mach port. The port's name
+/// cannot pass to something else, even after the thread is gone, until [[thread_clock_drop]].
+@overflow(wrap)
+priv fn thread_cpu_clock() -> u64 {
+    let os: u8 = std.os.target_os();
+    if os == 0u8 {
+        let id: i32 = 0;
+        let rc: i32 = provide { ThreadSys, ThreadClockSys } { ThreadClockSys.clock_id(ThreadSys.self_id(), mut id) };
+        if rc != 0 { 0u64 } else { id.to_u32().to_u64() }
+    } else if os == 1u8 {
+        let right: u32 = provide { ThreadClockSys } { ThreadClockSys.thread_right() };
+        right.to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Nobody looks by `clock` ([[thread_cpu_clock]]) any more.
+priv fn thread_clock_drop(clock: u64) {
+    if clock == 0u64 { return () }
+    if std.os.target_os() == 1u8 {
+        provide { ThreadClockSys } {
+            let task: u32 = ThreadClockSys.task_right();
+            let _ = ThreadClockSys.drop_right(task, clock.to_u32());
+            let _ = ThreadClockSys.drop_right(task, task)
+        }
+    }
+}
+
+/// The CPU time used so far by the thread with CPU clock `clock`, and whether it is running or waits only
+/// for a CPU, which on Linux only [[linux_thread_ready]] can tell: `false` here. The time is `0` when
+/// nobody can say: the target has no such clock, or the thread is gone.
+@overflow(wrap)
+priv fn thread_look(clock: u64) -> (u64, bool) {
+    if clock == 0u64 { return (0u64, false) }
+    let os: u8 = std.os.target_os();
+    if os == 0u8 {
+        let ts = std.os.Timespec { sec: 0, nsec: 0 };
+        let rc: i32 = provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime(clock.to_u32().to_i32(), mut ts) };
+        (if rc != 0 { 0u64 } else { ts.sec.to_u64() * 1_000_000_000u64 + ts.nsec.to_u64() }, false)
+    } else if os == 1u8 {
+        let info = ThreadBasicInfo {};
+        let words: u32 = DARWIN_THREAD_BASIC_INFO_WORDS;
+        let rc: i32 = provide { ThreadClockSys } {
+            ThreadClockSys.basic_info(clock.to_u32(), DARWIN_THREAD_BASIC_INFO, mut info, mut words)
+        };
+        if rc != 0 { return (0u64, false) }
+        let us: u64 = (info.user_s + info.system_s).to_u64() * 1_000_000u64 + (info.user_us + info.system_us).to_u64();
+        (us * 1_000u64, info.run_state == DARWIN_THREAD_RUNNING)
+    } else {
+        (0u64, false)
+    }
+}
+
+/// The second half of [[thread_look]] on Linux. `false` when the system does not say.
+priv fn linux_thread_ready(clock: u64) -> bool {
+    if std.os.target_os() != 0u8 { return false }
+    // Above its three low bits a thread's clock id is the complement of the kernel's thread id.
+    let tid: i32 = (clock.to_u32().to_i32() >> 3) ^ -1;
+    // `tid (name) state ..`, where the name may hold any character.
+    let stat: str = provide { std.os.Libc } { std.sys.telemetry_read_small("/proc/self/task/$tid/stat") };
+    let name_end: u64 = stat.rfind(")") ?? return false;
+    name_end + 2u64 < stat.len() && stat.byte(name_end + 2u64) == 'R'
+}
+
+/// Leaves `clock` in the stats line `st` of the slot its thread now has.
+priv fn pool_slot_leave_clock(st: u64, clock: u64) {
+    thread_clock_drop(std.rt.atomic_swap_at<u64>(st + ST_CPU_CLOCK, clock, .AcqRel))
+}
+
+/// Samples every token holder on `page`. Answers how many are stalled: since the last sample they
+/// ended no queued job and took no token. And how many of those are asleep, in a call the runtime was not
+/// told about: they also used next to no CPU, and are not waiting for one. Only the rescue thread calls it.
+@overflow(wrap)
+priv fn pool_sample_holders(page: u64) -> (u64, u64) {
+    let stalled: u64 = 0;
+    let asleep: u64 = 0;
+    for ci: u64 in 0u64..pool_chunk_count(page) {
+        let ma: u64 = page_mask_word_at(page, POOL_P_MASK_OFF, CH_P_MASK_OFF, ci);
+        if ma == 0u64 { continue }
+        loop (held: u64 = std.rt.atomic_load_at<u64>(ma, .Acquire)) {
+            if held == 0u64 { break }
+            let slot: u64 = (ci << 6u64) + held.trailing_zeros();
+            let st: u64 = pool_slot_stats_addr(page, slot);
+            let moves: u64 = pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN);
+            // A thread new in the slot drops the clock it finds there, so it finds none while this looks by it.
+            let clock: u64 = std.rt.atomic_swap_at<u64>(st + ST_CPU_CLOCK, 0u64, .AcqRel);
+            let (cpu, ready) = thread_look(clock);
+            if clock != 0u64 && !std.rt.atomic_cas_at<u64>(st + ST_CPU_CLOCK, 0u64, clock, .AcqRel, .Relaxed).1 {
+                thread_clock_drop(clock)
+            }
+            if moves == pool_ld(st + ST_MOVES) {
+                stalled = stalled + 1u64;
+                let before: u64 = pool_ld(st + ST_CPU_NS);
+                let idle: bool = !ready && cpu != 0u64 && before != 0u64 && cpu - before < POOL_AWAKE_CPU_NS;
+                // Whoever gave its token away meanwhile may sleep: the runtime knows about that wait.
+                if idle && !linux_thread_ready(clock) && pool_slot_holds_p_seqcst(page, slot)
+                    && moves == pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN)
+                {
+                    asleep = asleep + 1u64
+                }
+            }
+            pool_st(st + ST_MOVES, moves);
+            pool_st(st + ST_CPU_NS, cpu);
+            continue(held & (held - 1u64))
+        }
+    }
+    (stalled, asleep)
+}
+
+/// How many tokens `page` should have on loan beyond its `target`, given how many it has (`lent`) and
+/// whether jobs wait while no token is free (`starved`).
+///
+/// A thread in a blocking call the runtime was not told about keeps its token. When every token sits
+/// in such a call, the job that would end the wait may be queued behind them for ever. So the pool may
+/// hold one token more than it has stalled holders. Each loan stands in for a holder that sleeps, so a
+/// program that computes gets none (where the system hides which threads wait for a CPU, it may get one
+/// while a busy machine gives them no turn). A loan is made only when jobs wait for it, and goes back as
+/// soon as fewer are due.
+@overflow(wrap)
+priv fn pool_lent_due(page: u64, target: u64, lent: u64, starved: bool) -> u64 {
+    let (stalled, asleep) = pool_sample_holders(page);
+    let due: u64 = std.num.min(asleep, sub_sat_u64(stalled + 1u64, target));
+    if starved || due < lent { due } else { lent }
+}
+
+/// Puts on loan what [[pool_lent_due]] says. The rescue thread's next pass, asked for here, puts a new
+/// token to use; one that is no longer on loan goes back at a job boundary ([[pool_p_over]]).
+priv fn pool_lend(page: u64, target: u64, lent: u64, starved: bool) {
+    let due: u64 = pool_lent_due(page, target, lent, starved);
+    if due == lent { return () }
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, due, .SeqCst);
+    if due > lent { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst) }
 }
 
 /// Wakes the rescue thread when Clotmon is explicitly disarmed (`CLOTMON_STATE_DISARMED`) on the
@@ -3347,6 +3497,7 @@ priv fn pool_rescue_loop(page: u64) {
     let single_core_quota = false;
     let last_ka_enc: u64 = 0;
     let sample_backoff_until: u64 = 0;
+    let next_lend_ns: u64 = 0;
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
         if rt_try_run(rt_job_parts_fn(|| -> () {
@@ -3472,6 +3623,18 @@ priv fn pool_rescue_loop(page: u64) {
                         pool_p_handoff(page)
                     }
                 })) != 0 {
+                    unwind_recover_self_locks(page, pool_tid())
+                }
+            }
+            // A carrier in a call the runtime was not told about keeps its `P`, so the pool lends another.
+            let target: u64 = pool_target_on(page);
+            let lent: u64 = pool_ld(page + POOL_LENT_OFF);
+            if p_held < target {
+                if lent != 0 { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst) }
+            } else if (queued || lent != 0) && now_ns >= next_lend_ns {
+                next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS);
+                let starved: bool = queued && p_held >= target + lent;
+                if rt_try_run(rt_job_parts_fn(|| -> () { pool_lend(page, target, lent, starved) })) != 0 {
                     unwind_recover_self_locks(page, pool_tid())
                 }
             }
@@ -3640,9 +3803,9 @@ priv fn pool_rescue_free_snap(page: u64) {
 /// runs [[pool_rescue_loop]] inside an outer [[rt_try_run]] firewall. If Clotmon or telemetry ever
 /// traps, releases self-held locks, frees `POOL_RESCUE_SNAP_OFF`, disables Clotmon/spin suppression,
 /// and degrades in place to [[pool_rescue_minimal_loop]] while keeping `POOL_RESCUE_STATE_OFF == 2`.
-/// On final exit (shutdown or clean minimal-loop return), clears state to `0`, wakes parked
-/// waiters via [[pool_rescue_wake_parked_waiters]], runs [[worker_teardown]], and returns its
-/// OS-thread budget unit.
+/// On final exit (shutdown or clean minimal-loop return), runs [[worker_teardown]] and
+/// [[pool_thread_exit_hook]], and then clears state to `0` and wakes parked waiters via
+/// [[pool_rescue_wake_parked_waiters]].
 @overflow(wrap)
 priv fn pool_rescue_main(page: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() };
@@ -3656,6 +3819,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
         std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
+        std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst);
         // Stay alive in state 2 running minimal reaping/replacement/deferred-spawn until pool
         // shutdown (`POOL_RESCUE_STATE_OFF != 2`) or clean return; exiting on a trap cap would
         // leave channel receivers and mutex contenders parked on independent futexes without a
@@ -3675,14 +3839,15 @@ priv fn pool_rescue_main(page: u64) -> u64 {
     std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
-    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_TID_OFF, 0, std.sync.Ordering.SeqCst);
-    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
-    pool_rescue_wake_parked_waiters(page);
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst);
     let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(true) }));
     if rt_state_get(STATE_ARENA_BASE) != 0 {
         let _ = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(false) }))
     }
-    pool_thread_exit_hook(page, true);
+    pool_thread_exit_hook(page, false);
+    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_TID_OFF, 0, std.sync.Ordering.SeqCst);
+    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
+    pool_rescue_wake_parked_waiters(page);
     0
 }
 
@@ -4462,9 +4627,11 @@ priv fn pool_need_spawn_on(page: u64, spawned: u64) -> u64 {
 }
 
 /// Ensures at least one live detached worker exists on `page` before `pool_fork` or `pool_inject_on`
-/// enqueues work. Checks the shared OS-thread budget atomically before spawning; on transient init
-/// or thread-creation failure, keeps `POOL_RUNNING` and shrinks with exponential backoff (never
-/// permanently storing `POOL_NONE`) so callers run inline until [[pool_spawn_may_recover]] probes.
+/// enqueues work, and before that worker's thread the rescue thread: once every worker sleeps in a call the
+/// runtime was not told about, nobody else can help ([[pool_lent_due]]). Checks the shared OS-thread
+/// budget atomically before spawning; on transient init or thread-creation failure of either, keeps
+/// `POOL_RUNNING` and shrinks with exponential backoff (never permanently storing `POOL_NONE`) so callers
+/// run inline until [[pool_spawn_may_recover]] probes.
 @overflow(trap)
 priv fn pool_ensure_first_worker_on(page: u64) -> bool {
     let sp0: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire);
@@ -4509,7 +4676,7 @@ priv fn pool_ensure_first_worker_on(page: u64) -> bool {
         pool_full_wake_deep_on(page);
         return false
     }
-    if !pool_init_slot_on(page, next_slot) {
+    if !pool_rescue_start(page) || !pool_init_slot_on(page, next_slot) {
         let _ = pool_budget_release_slot(page, next_slot);
         pool_cap_shrink_locked(page, if cur < 2 { 1 } else { cur });
         pool_spawn_unlock_and_recheck_wake_only(page, false);
@@ -4534,7 +4701,6 @@ priv fn pool_ensure_first_worker_on(page: u64) -> bool {
     let ok: bool = sp_after >= 2 && pool_has_live_worker_on(page, sp_after);
     pool_full_wake_deep_on(page);
     pool_spawn_unlock_and_recheck(page, true);
-    if ok { pool_rescue_start(page) }
     ok
 }
 
@@ -4545,7 +4711,7 @@ priv fn pool_ensure_first_worker_on(page: u64) -> bool {
 @overflow(wrap)
 priv fn pool_need_wake_after_seqcst(page: u64) -> bool {
     std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) >= CLOTMON_STATE_DISARMED
-        || pool_p_held_seqcst(page) < pool_target_on(page)
+        || pool_p_held_seqcst(page) < pool_p_limit_on(page)
         || std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.Acquire) != 0
 }
 
@@ -4570,7 +4736,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
     let owner_a: u64 = page + POOL_SPAWN_OWNER_OFF;
     loop (iter: u64 = 0) {
         let held0: u64 = pool_p_held_acq(page);
-        let target0: u64 = pool_target_on(page);
+        let target0: u64 = pool_p_limit_on(page);
         let may_rec: bool = if is_root { pool_spawn_may_recover(page) } else { false };
         if held0 >= target0 && !may_rec { break }
         // An active detached searcher (`slot >= 1`) scans all root tags and wakes a peer on `1 -> 0`
@@ -4596,10 +4762,10 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
         if !is_root { break }
         let eff_target: u64 = if may_rec {
             let bt: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_TARGET_OFF, std.sync.Ordering.Acquire);
-            let ct: u64 = pool_target_on(page);
+            let ct: u64 = pool_p_limit_on(page);
             if bt > ct { bt } else { ct }
         } else {
-            pool_target_on(page)
+            pool_p_limit_on(page)
         };
         let width: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
         let spawned: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst);
@@ -4645,7 +4811,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
         let failed = false;
         let recovered = false;
         if slot < lim_w {
-            let cur_t: u64 = pool_target_on(page);
+            let cur_t: u64 = pool_p_limit_on(page);
             let spawn_t: u64 = if probing && base_target > cur_t { base_target } else { cur_t };
             let want_n: u64 = pool_need_spawn_on(page, slot);
             let budget_room: u64 = shared_budget_room_on(page);
@@ -4695,7 +4861,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
         }
         std.rt.mutex_unlock_at(lock_a, owner_a);
         pool_full_wake_deep_on(page);
-        pool_rescue_start(page);
+        let _ = pool_rescue_start(page);
         std.sync.fence(std.sync.Ordering.SeqCst);
         let dirty: bool = std.rt.atomic_cas_at<u32>(page + POOL_SPAWN_DIRTY_OFF, 1, 0, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1;
         if (dirty || recovered) && (pool_p_free(page) != 0 || pool_spawn_may_recover(page)) && pool_any_work_on(page) {
@@ -4815,6 +4981,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, limit: u64, quota_cpus: u64, 
         }
     } else { false };
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, std.sync.Ordering.SeqCst);
+    pool_st(page + POOL_LENT_OFF, 0);
     let width: u64 = if slot0_ok { cap } else { 1 };
     let base_target: u64 = if slot0_ok { std.num.min(base_want, cap) } else { 1 };
     let target: u64 = if slot0_ok { std.num.min(want, cap) } else { 1 };
@@ -5439,7 +5606,7 @@ priv fn pool_try_spawn_replacement_with(page: u64, rb: u64, force: bool) -> bool
         pool_replace_clear_since(page, e0, healthy)
     }
     pool_spawn_unlock_and_recheck_wake_only(page, true);
-    pool_rescue_start(page);
+    let _ = pool_rescue_start(page);
     true
 }
 
@@ -6176,7 +6343,8 @@ priv fn pool_slot() -> u64 {
     pool_slot_on(page)
 }
 
-/// Records `slot` on `page` as this thread's [[pool_slot]] hint (`slot + 1`), and returns it.
+/// Records `slot` on `page` as this thread's [[pool_slot]] hint (`slot + 1`), with the thread's CPU
+/// clock beside it for the rescue thread ([[pool_sample_holders]]), and returns it.
 /// Invariant: whenever a thread owns slot 0 (`POOL_TIDS_OFF[0] == me`), its `TLS_POOL_SLOT_HINT`
 /// is `1` ([[pool_slot0_release]] bails out early on `hint != 1`).
 @overflow(trap)
@@ -6184,6 +6352,8 @@ priv fn pool_slot_remember(page: u64, slot: u64) -> u64 {
     tls_set(TLS_POOL_SLOT_PAGE, page);
     tls_set(TLS_POOL_SLOT_HINT, slot + 1u64);
     pool_preempt_bind(page, slot, false);
+    let st: u64 = pool_slot_stats_addr(page, slot);
+    if st != 0u64 && pool_page_is_live(page) { pool_slot_leave_clock(st, thread_cpu_clock()) }
     slot
 }
 

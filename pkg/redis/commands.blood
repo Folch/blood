@@ -300,8 +300,8 @@ priv fn client_read_opt_str_fast(mut c: Client) -> Option<str> needs { std.sys.N
         .Null => return .None,
         .Bulk { body_start, body_end } => {
             let bs = c.rx.view_of()
-            // Valid RESP bulk frame is complete; decode UTF-8 and unconditionally
-            // advance `rx_pos` so an InvalidUtf8 error never desynchronizes the stream.
+            // Valid RESP bulk frame is complete; decode UTF-8, unconditionally advance
+            // `rx_pos` past it, and mark `c.closed = true` on `InvalidUtf8` (fail closed).
             let str_res: Result<str, Error> = try {
                 .Ok(std.bytes.to_str(bs[body_start..body_end])?)
             } catch {

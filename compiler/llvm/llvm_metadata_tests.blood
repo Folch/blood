@@ -442,7 +442,8 @@ test "DWARF keeps a small view of an oversized array without overflowing bit siz
     let memo = emit_memo(m)
     let md = module_metadata_lines_at(.Lines, "large.blood", "", 0)
     let types = Map.new<u32, u64>()
-    let id = dwarf_type(mut md, m, mut memo, mut types, 5, 0)
+    let compact = Map.new<u32, u64>()
+    let id = dwarf_type(mut md, m, mut memo, mut types, mut compact, 5, 0)
     assert md.nodes[id].contains("size: 128")
     let text = ""
     push_metadata(mut text, md)
@@ -467,7 +468,8 @@ test "DWARF uses ABI offsets for reordered fields and closes recursive buffer ty
     let plan = struct_plan(m, mut memo.abi, 0) ?? fail NotFound {}
     let md = module_metadata_lines_at(.Lines, "tree.blood", "", 17)
     let types = Map.new<u32, u64>()
-    let id = dwarf_type(mut md, m, mut memo, mut types, 2, 0)
+    let compact = Map.new<u32, u64>()
+    let id = dwarf_type(mut md, m, mut memo, mut types, mut compact, 2, 0)
     let text = ""
     push_metadata(mut text, md)
     assert text.contains("!$id = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"Tree\"")
@@ -5104,5 +5106,284 @@ test "fixed Vec<T> literals fuse BufNew and k BufPushes into one single-allocati
         let budgeted_ir = emit_fn_unit(veclit_probe_unit(0x7510u64, ir_judge_host_target(), 5u64, true)?)?
         assert budgeted_ir.contains("bp_grow_")
         ir_judge(cc, "veclit_budget_fallback", budgeted_ir)?
+    }
+}
+
+priv fn dwarf_test_find_row(nodes: Vec<str>, needle: str) -> str fails { NotFound } {
+    for row in nodes { if row.contains(needle) { return row.clone() } }
+    fail NotFound {}
+}
+
+priv fn dwarf_test_md_line(lines: Vec<str>, id: u64) -> str fails { NotFound } {
+    let prefix = "!$id = "
+    for line in lines { if line.starts_with(prefix) { return line.clone() } }
+    fail NotFound {}
+}
+
+priv fn dwarf_test_ref(row: str, key: str) -> u64 fails { NotFound } {
+    let at = row.find(key)?
+    let (id, _) = parse_md_id_at(row, at + key.len(), row.len()) ?? fail NotFound {}
+    id
+}
+
+priv fn dwarf_test_member(nodes: Vec<str>, scope_id: u64, name: str, bits: u64, offset: u64) -> u64 fails { NotFound } {
+    let row = dwarf_test_find_row(nodes, "tag: DW_TAG_member, name: \"$name\", scope: !$scope_id,")?
+    assert row.contains("size: $bits, offset: $offset)")
+    dwarf_test_ref(row, "baseType: ")?
+}
+
+priv fn dwarf_test_assert_array(nodes: Vec<str>, arr_id: u64, want_elem: u64, want_bits: u64, want_count: u64) fails { NotFound } {
+    let row = nodes[arr_id]
+    assert row.contains("tag: DW_TAG_array_type,") && row.contains("size: $want_bits,")
+    assert dwarf_test_ref(row, "baseType: ")? == want_elem
+    let range_id = dwarf_test_ref(row, "elements: !{")?
+    assert nodes[range_id] == "!DISubrange(count: $want_count)"
+}
+
+priv fn dwarf_test_inst(move op: BirOp, orig: u32) -> BirInst {
+    BirInst { op, origin: .Some(orig), ownership: .None, body_start: 0, body_len: 0 }
+}
+
+priv fn dwarf_test_fill(slot: u32, src: u32, orig: u32) -> BirInst {
+    let p = BirPlace { root: slot, projections: [] }
+    BirInst { op: .StorePlace { place: p.clone(), src }, origin: .Some(orig), ownership: .Some(.Fill { access: .Root { at: p }, src: .Inspect { reg: src } }), body_start: 0, body_len: 0 }
+}
+
+priv fn dwarf_test_drop(slot: u32, orig: u32) -> BirInst {
+    let p = BirPlace { root: slot, projections: [] }
+    BirInst { op: .DropSlot { slot }, origin: .Some(orig), ownership: .Some(.Drop { access: .Root { at: p }, flag: .None, reuse: .None }), body_start: 0, body_len: 0 }
+}
+
+test "DWARF compacts transparent u64 handles and fixed arrays in C/union records on B32 without shrinking standalone handles" {
+    let m = empty_module()
+    m.refs = [tlayout(1), tlayout(2), tlayout(3), tlayout(4)]
+    // 0: u64, 1: u32, 2: Handle, 3: [Handle; 3], 4: [[Handle; 3]; 2], 5: [Handle; 0], 6: [Handle; 2], 7: CRec, 8: CUnion, 9: PlainRec
+    m.types = [
+        ty_scalar(.U64),
+        ty_scalar(.U32),
+        .Struct { def: 0 },
+        .Array { elem: 2, len: 3 },
+        .Array { elem: 3, len: 2 },
+        .Array { elem: 2, len: 0 },
+        .Array { elem: 2, len: 2 },
+        .Struct { def: 1 },
+        .Struct { def: 2 },
+        .Struct { def: 3 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, repr: .Transparent, field_ranges: [.None], fields: [BirField { name: "addr", ty: 0, private: true }], copy: true },
+        BirStructDef {
+            def: 1, repr: .C { nopad: false }, field_ranges: [.None, .None, .None, .None, .None], copy: true,
+            fields: [
+                BirField { name: "first", ty: 2 },
+                BirField { name: "second", ty: 2 },
+                BirField { name: "row", ty: 3 },
+                BirField { name: "grid", ty: 4 },
+                BirField { name: "empty", ty: 5 },
+            ],
+        },
+        BirStructDef {
+            def: 2, repr: .Union, field_ranges: [.None, .None, .None], copy: true,
+            fields: [BirField { name: "ptr", ty: 2 }, BirField { name: "tag", ty: 1 }, BirField { name: "uarr", ty: 6 }],
+        },
+        BirStructDef {
+            def: 3, repr: .Default, field_ranges: [.None], copy: true,
+            fields: [BirField { name: "wide", ty: 2 }],
+        },
+    ]
+    m.struct_order = [0, 1, 2, 3]
+    for c_first in [false, true] {
+        let memo = emit_memo_at(m, .B32)
+        memo.syms.nominal_def_labels.insert(0, "Handle")
+        memo.syms.nominal_def_labels.insert(1, "CRec")
+        memo.syms.nominal_def_labels.insert(2, "CUnion")
+        memo.syms.nominal_def_labels.insert(3, "PlainRec")
+        let md = module_metadata_lines_at(.Lines, "ffi.blood", "", 0)
+        let types = Map.new<u32, u64>()
+        let compact = Map.new<u32, u64>()
+        let (h_id, a_id, c_id) = if c_first {
+            let c = dwarf_type(mut md, m, mut memo, mut types, mut compact, 7, 0)
+            let h = dwarf_type(mut md, m, mut memo, mut types, mut compact, 2, 0)
+            let a = dwarf_type(mut md, m, mut memo, mut types, mut compact, 3, 0)
+            (h, a, c)
+        } else {
+            let h = dwarf_type(mut md, m, mut memo, mut types, mut compact, 2, 0)
+            let a = dwarf_type(mut md, m, mut memo, mut types, mut compact, 3, 0)
+            let c = dwarf_type(mut md, m, mut memo, mut types, mut compact, 7, 0)
+            (h, a, c)
+        }
+        let u_id = dwarf_type(mut md, m, mut memo, mut types, mut compact, 8, 0)
+        let p_id = dwarf_type(mut md, m, mut memo, mut types, mut compact, 9, 0)
+        assert md.nodes[h_id].contains("tag: DW_TAG_structure_type, name: \"Handle\", size: 64,")
+        dwarf_test_assert_array(md.nodes, a_id, h_id, 192, 3)?
+        // CRec on B32: 4 + 4 + 12 + 24 + 0 = 44 bytes (352 bits). CUnion: max(4, 4, 8) = 8 bytes (64 bits).
+        assert md.nodes[c_id].contains("tag: DW_TAG_structure_type, name: \"CRec\", size: 352,")
+        assert md.nodes[u_id].contains("tag: DW_TAG_union_type, name: \"CUnion\", size: 64,")
+        assert md.nodes[p_id].contains("tag: DW_TAG_structure_type, name: \"PlainRec\", size: 64,")
+
+        let ch_id = dwarf_test_member(md.nodes, c_id, "first", 32, 0)?
+        assert ch_id != h_id
+        assert md.nodes[ch_id].contains("tag: DW_TAG_structure_type, name: \"Handle\", size: 32,")
+        let addr_ty = dwarf_test_member(md.nodes, ch_id, "addr", 32, 0)?
+        assert md.nodes[addr_ty] == "!DIBasicType(name: \"u32\", size: 32, encoding: DW_ATE_unsigned)"
+        assert dwarf_test_member(md.nodes, c_id, "second", 32, 32)? == ch_id
+
+        let row_ty = dwarf_test_member(md.nodes, c_id, "row", 96, 64)?
+        assert row_ty != a_id
+        dwarf_test_assert_array(md.nodes, row_ty, ch_id, 96, 3)?
+        let grid_ty = dwarf_test_member(md.nodes, c_id, "grid", 192, 160)?
+        dwarf_test_assert_array(md.nodes, grid_ty, row_ty, 192, 2)?
+        let empty_ty = dwarf_test_member(md.nodes, c_id, "empty", 0, 352)?
+        dwarf_test_assert_array(md.nodes, empty_ty, ch_id, 0, 0)?
+
+        assert dwarf_test_member(md.nodes, u_id, "ptr", 32, 0)? == ch_id
+        let uarr_ty = dwarf_test_member(md.nodes, u_id, "uarr", 64, 0)?
+        dwarf_test_assert_array(md.nodes, uarr_ty, ch_id, 64, 2)?
+        assert dwarf_test_member(md.nodes, p_id, "wide", 64, 0)? == h_id
+    }
+    // B64 keeps CRec members and arrays at their native 64-bit types.
+    let memo64 = emit_memo_at(m, .B64)
+    memo64.syms.nominal_def_labels.insert(0, "Handle")
+    memo64.syms.nominal_def_labels.insert(1, "CRec")
+    let md64 = module_metadata_lines_at(.Lines, "ffi.blood", "", 0)
+    let types64 = Map.new<u32, u64>()
+    let compact64 = Map.new<u32, u64>()
+    let h64 = dwarf_type(mut md64, m, mut memo64, mut types64, mut compact64, 2, 0)
+    let a64 = dwarf_type(mut md64, m, mut memo64, mut types64, mut compact64, 3, 0)
+    let c64 = dwarf_type(mut md64, m, mut memo64, mut types64, mut compact64, 7, 0)
+    assert compact64.len() == 0
+    assert md64.nodes[c64].contains("name: \"CRec\", size: 704,")
+    assert dwarf_test_member(md64.nodes, c64, "first", 64, 0)? == h64
+    assert dwarf_test_member(md64.nodes, c64, "second", 64, 64)? == h64
+    assert dwarf_test_member(md64.nodes, c64, "row", 192, 128)? == a64
+    let grid64 = dwarf_test_member(md64.nodes, c64, "grid", 384, 320)?
+    dwarf_test_assert_array(md64.nodes, grid64, a64, 384, 2)?
+    let empty64 = dwarf_test_member(md64.nodes, c64, "empty", 0, 704)?
+    dwarf_test_assert_array(md64.nodes, empty64, h64, 0, 0)?
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let no_rc = RcFlags { borrowed: false, needs_zero: false }
+        let f = BirFunction {
+            def: 4, always_inline: false, budget: .None, overflow: .None,
+            params: [BirParam { name: "rec", slot: 0, ty: 7, convention: .Read }],
+            return_type: 1,
+            slots: [BirSlot { id: 0, name: "rec", ty: 7, kind: .ParamValue, pres_local: .Some(0) }],
+            reg_types: [1],
+            blocks: [BirBlock {
+                id: 0, label: "",
+                insts: [dwarf_test_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0 } }, 0)],
+                term: .Return { value: 0, origin: .Some(0) },
+                loop_origin: .None,
+            }],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+            counted: .Some(FnOwnership {
+                regs: [no_rc], slots: [no_rc],
+                blocks: [BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }] }],
+            }),
+        }
+        let wm = m.clone()
+        wm.functions = [BirFunctionEntry { def: 4, function: f }]
+        wm.refs.push(tcallee(5))
+        let wire = BirWire { target: "wasm32-unknown-unknown", entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: wm, library: .None }
+        let base = fixture_unit_input_with(wire, 4, .Off, false, [])?
+        let inp = UnitInput {
+            locate: .Lines,
+            source: .Some(UnitSource { file: "ffi.blood", name: "wasm_c_dbg", line: 10, expr_locs: [SourceLineCol { line: 11, col: 5 }], locals: ["rec"], scopes: SourceScopes { parent: [std.u32.MAX], expr: [0] } }),
+            ..base
+        }
+        let body_ir = emit_fn_unit(inp)?
+        let wasm_ir = "target datalayout = \"${shard_layout(.Wasm32Unknown)}\"\ntarget triple = \"wasm32-unknown-unknown\"\n$body_ir"
+        assert ir_judge_triple(wasm_ir) == "wasm32-unknown-unknown"
+        assert wasm_ir.contains("size: 352,") && wasm_ir.contains("size: 32, offset: 32)") && wasm_ir.contains("size: 192, offset: 160)")
+        ir_judge(cc, "dwarf_compact_c_wasm32", wasm_ir)?
+    }
+}
+
+test "DWARF local line keeps first Init on the function header line instead of letting a later Init overwrite it" {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let u64_ty: u32 = 0
+    let syms = test_fn_syms("line_sentinel_dbg", .None)?
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: u64_ty,
+        slots: [
+            BirSlot { id: 0, name: "on_hdr", ty: u64_ty, kind: .Local, pres_local: .Some(0) },
+            BirSlot { id: 1, name: "after_zero", ty: u64_ty, kind: .Local, pres_local: .Some(1) },
+            BirSlot { id: 2, name: "fallback", ty: u64_ty, kind: .Local, pres_local: .Some(2) },
+        ],
+        reg_types: [u64_ty],
+        blocks: [BirBlock {
+            id: 0, label: "",
+            insts: [
+                dwarf_test_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 1 } }, 0),
+                dwarf_test_fill(0, 0, 0),
+                dwarf_test_drop(0, 1),
+                dwarf_test_fill(0, 0, 1),
+                dwarf_test_fill(1, 0, 2),
+                dwarf_test_drop(1, 3),
+                dwarf_test_fill(1, 0, 3),
+                dwarf_test_drop(1, 1),
+                dwarf_test_fill(1, 0, 1),
+            ],
+            term: .Return { value: 0, origin: .Some(3) },
+            loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        counted: .Some(FnOwnership {
+            regs: [no_rc], slots: [no_rc, no_rc, no_rc],
+            blocks: [BlockOwnership {
+                dead_on_entry: [], entry: [.Uninit, .Uninit, .Uninit],
+                insts: [
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 0, state: .Init }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 0, state: .Uninit }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 0, state: .Init }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 1, state: .Init }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 1, state: .Uninit }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 1, state: .Init }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 1, state: .Uninit }] },
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 1, state: .Init }] },
+                ],
+            }],
+        }),
+    }
+    let src = UnitSource {
+        file: "lines.blood", name: "line_sentinel_dbg", line: 42,
+        expr_locs: [
+            SourceLineCol { line: 42, col: 5 },
+            SourceLineCol { line: 99, col: 5 },
+            SourceLineCol { line: 0, col: 0 },
+            SourceLineCol { line: 55, col: 5 },
+        ],
+        locals: ["on_hdr", "after_zero", "fallback"],
+        scopes: SourceScopes { parent: [std.u32.MAX, 0, 1], expr: [0, 1, 1, 1] },
+    }
+    let host_triple = ir_judge_host_target()
+    let host_target = target_from_triple(host_triple) ?? fail NotFound {}
+    let inp = UnitInput {
+        target: host_triple.clone(), self_sym: syms, function: f, steps: .Off,
+        located: false, locate: .Lines, unchecked_bounds: false, recoverable_handles: false,
+        types: [ty_scalar(.U64)], structs: [], enums: [],
+        callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+        source: .Some(src),
+    }
+    let body_ir = emit_fn_unit(inp)?
+    let host_ir = "target datalayout = \"${shard_layout(host_target)}\"\ntarget triple = \"$host_triple\"\n$body_ir"
+    assert ir_judge_triple(host_ir) == host_triple
+    let lines = host_ir.lines()
+    for (vname, want_line) in [("on_hdr", 42u32), ("after_zero", 55u32), ("fallback", 42u32)] {
+        let var_row = dwarf_test_find_row(lines, "!DILocalVariable(name: \"$vname\",")?
+        assert var_row.contains("line: $want_line,")
+        let scope_id = dwarf_test_ref(var_row, "scope: ")?
+        let blk_row = dwarf_test_md_line(lines, scope_id)?
+        assert blk_row.contains("distinct !DILexicalBlock(") && blk_row.contains("line: $want_line, column: 0")
+    }
+    assert !host_ir.contains("line: 99, column: 0")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "dwarf_line_sentinel", host_ir)?
     }
 }

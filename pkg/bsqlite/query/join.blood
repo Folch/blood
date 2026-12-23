@@ -68,14 +68,6 @@ priv enum Residual {
     One(ExprId),
 }
 
-@derive(Copy, Eq)
-priv enum ProbeKind {
-    Rowid,
-    Clustered,
-    UniqueSecondary,
-    Secondary,
-}
-
 /// Per-step metadata for a direct secondary-index or clustered-PK join probe
 /// covering 1..=MAX_INDEX_EQ leading equality columns.
 priv struct IndexProbe {
@@ -423,25 +415,31 @@ priv fn equi_key_from(q: Query, t: TableRef, op: ExprBin, a: u32, b: u32, left: 
 @derive(Copy)
 priv enum ProbeTarget {
     Rowid,
-    Clustered,
-    Index(u64, bool),
+    Clustered { unique_full: bool },
+    Index { idx: u64, unique_full: bool },
+}
+
+priv fn ProbeTarget.is_unique_full(t: ProbeTarget) -> bool {
+    match t {
+        .Rowid => true,
+        .Clustered(unique_full) | .Index { unique_full, .. } => unique_full,
+    }
 }
 
 @derive(Copy)
 priv struct ProbeMatch {
     priv target: ProbeTarget,
-    priv kind: ProbeKind,
     priv eq_count: u8,
     priv key_idxs: [u32; 4],
-    priv unique_full: bool,
 }
 
 priv fn probe_match_score(pm: ProbeMatch) -> u64 {
-    match pm.kind {
+    match pm.target {
         .Rowid => 10_000,
-        .Clustered => if pm.unique_full { 8_000 } else { pm.eq_count.to_u64() * 100 + 50 },
-        .UniqueSecondary => 6_000,
-        .Secondary => pm.eq_count.to_u64() * 100,
+        .Clustered(true) => 8_000,
+        .Clustered(false) => pm.eq_count.to_u64() * 100 + 50,
+        .Index { unique_full: true, .. } => 6_000,
+        .Index { unique_full: false, .. } => pm.eq_count.to_u64() * 100,
     }
 }
 
@@ -503,10 +501,7 @@ priv fn find_best_join_probe(schema: Schema, table: Table, hint: IndexHint, keys
     for j in 0..keys.len {
         let k: JoinKey = keys[j]
         if is_src_rowid_local(table, k.right.to_u64()) && k.coll is .Binary {
-            return .Some(ProbeMatch {
-                target: .Rowid, kind: .Rowid, eq_count: 1u8,
-                key_idxs: [j.to_u32(), 0u32, 0u32, 0u32], unique_full: true,
-            })
+            return .Some(ProbeMatch { target: .Rowid, eq_count: 1, key_idxs: [j.to_u32(), 0, 0, 0] })
         }
     }
     if hint is .Table || hint is .Force { return .None }
@@ -516,11 +511,8 @@ priv fn find_best_join_probe(schema: Schema, table: Table, hint: IndexHint, keys
         if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let (eq, idxs) = match_index_prefix(table, cluster.terms.view_of(), keys)
             if eq > 0u8 {
-                let unique_full: bool = eq.to_u64() == cluster.terms.len()
-                let cand: ProbeMatch = ProbeMatch {
-                    target: .Clustered, kind: .Clustered, eq_count: eq,
-                    key_idxs: idxs, unique_full,
-                }
+                let unique_full = eq.to_u64() == cluster.terms.len()
+                let cand = ProbeMatch { target: .Clustered(unique_full), eq_count: eq, key_idxs: idxs }
                 best_sc = probe_match_score(cand)
                 best = .Some(cand)
             }
@@ -531,12 +523,8 @@ priv fn find_best_join_probe(schema: Schema, table: Table, hint: IndexHint, keys
         if !usable_table_index(ix, table) { continue }
         let (eq, idxs) = match_index_prefix(table, ix.layout.keys.view_of(), keys)
         if eq == 0u8 { continue }
-        let unique_full: bool = ix.unique && eq.to_u64() == ix.layout.keys.len()
-        let kind: ProbeKind = if unique_full { .UniqueSecondary } else { .Secondary }
-        let cand: ProbeMatch = ProbeMatch {
-            target: .Index(i, unique_full), kind, eq_count: eq,
-            key_idxs: idxs, unique_full,
-        }
+        let unique_full = ix.unique && eq.to_u64() == ix.layout.keys.len()
+        let cand = ProbeMatch { target: .Index { idx: i, unique_full }, eq_count: eq, key_idxs: idxs }
         let sc: u64 = probe_match_score(cand)
         if best is .None || sc > best_sc {
             best = .Some(cand)
@@ -573,7 +561,7 @@ priv fn build_index_probe(schema: Schema, table_idx: u64, table: Table, keys: [J
     let paffs: [Affinity; 4] = [Affinity.None; 4]
     match pm.target {
         .Rowid => .None,
-        .Clustered => {
+        .Clustered(unique_full) => {
             let .Some(cluster) = table.cluster else { return .None }
             if !fill_index_probe_keys(table, cluster.terms.view_of(), keys, pm, mut pkeys, mut ikeys, mut paffs) {
                 return .None
@@ -581,11 +569,11 @@ priv fn build_index_probe(schema: Schema, table_idx: u64, table: Table, keys: [J
             .Some(IndexProbe {
                 keys: pkeys, index_keys: ikeys, probe_affs: paffs, eq_count: pm.eq_count,
                 table_idx, root: table.root, arity: cluster.terms.len(),
-                tail: .Clustered(table_idx), unique_single: pm.unique_full,
+                tail: .Clustered(table_idx), unique_single: unique_full,
                 slots: [], primary: [],
             })
         }
-        .Index(idx, _) => {
+        .Index { idx, unique_full } => {
             let ix: DbIndex = schema.indexes[idx]
             if !fill_index_probe_keys(table, ix.layout.keys.view_of(), keys, pm, mut pkeys, mut ikeys, mut paffs) {
                 return .None
@@ -599,7 +587,7 @@ priv fn build_index_probe(schema: Schema, table_idx: u64, table: Table, keys: [J
             .Some(IndexProbe {
                 keys: pkeys, index_keys: ikeys, probe_affs: paffs, eq_count: pm.eq_count,
                 table_idx, root: ix.root, arity: ix.layout.arity,
-                tail, unique_single: pm.unique_full, slots, primary,
+                tail, unique_single: unique_full, slots, primary,
             })
         }
     }
@@ -610,14 +598,14 @@ priv fn should_use_join_probe(pm: ProbeMatch, total_equi: u64, outer_est: u64, i
     // A non-unique index that covers fewer keys than the available equi-join keys
     // risks scanning huge low-cardinality buckets; keep it from preempting a
     // multi-key hash join unless the outer input is tiny.
-    if !pm.unique_full && pm.eq_count.to_u64() < total_equi {
+    if !pm.target.is_unique_full() && pm.eq_count.to_u64() < total_equi {
         return outer_est <= 16 && outer_est.saturating_mul(8) <= inner_est
     }
-    match pm.kind {
+    match pm.target {
         .Rowid => outer_est <= inner_est.saturating_mul(2) || outer_est <= 256,
-        .Clustered => outer_est.saturating_mul(2) <= inner_est || outer_est <= 128,
-        .UniqueSecondary => outer_est.saturating_mul(4) <= inner_est || outer_est <= 128,
-        .Secondary => outer_est.saturating_mul(8) <= inner_est || outer_est <= 128,
+        .Clustered(_) => outer_est.saturating_mul(2) <= inner_est || outer_est <= 128,
+        .Index { unique_full: true, .. } => outer_est.saturating_mul(4) <= inner_est || outer_est <= 128,
+        .Index { unique_full: false, .. } => outer_est.saturating_mul(8) <= inner_est || outer_est <= 128,
     }
 }
 
@@ -1587,6 +1575,17 @@ priv fn index_access_est(table_rows: u64, shape: BoundShape, role: IndexRole, in
     }
 }
 
+/// Sizes, charges, and allocates the flat-chained `head` and `next` arrays (plus bucket mask) for
+/// a specialized integer hash lookup, yielding `.None` when the retained-memory budget is exceeded.
+priv fn alloc_int_lookup_buckets(non_null: u64, count: u64, per_row: u64, mut retained: u64) -> Option<(Vec<u32>, Vec<u32>, u64)> {
+    let max_buckets: u64 = 1 << 30
+    let buckets: u64 = 16
+    let target = non_null * 2
+    while buckets < target && buckets < max_buckets { buckets *= 2 }
+    if (try charge(mut retained, buckets * 4 + count * per_row)) is .Err(_) { return .None }
+    .Some((Vec.filled(buckets, EMPTY_SLOT), Vec.filled(count, EMPTY_SLOT), buckets - 1))
+}
+
 priv fn build_int_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Option<IntLookup> {
     let count: u64 = if use_keep { keep.len } else { rel.rows.len() }
     if !(k.coll is .Binary) || rel.rows.len() >= std.u32.MAX_U64 { return .None }
@@ -1602,17 +1601,10 @@ priv fn build_int_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], u
     if non_null == 0 {
         return .Some(IntLookup { key: k, head: [], next: [], keys: [], rows: [], mask: 0, hash_key })
     }
-    let buckets: u64 = 16
-    let target: u64 = non_null * 2
-    while buckets < target && buckets < (1u64 << 30) { buckets *= 2 }
-    // A specialized table that would break the budget yields to the generic lookup.
     let per_row: u64 = if use_keep { 16 } else { 12 }
-    if (try charge(mut retained, buckets * 4 + count * per_row)) is .Err(_) { return .None }
-    let head: Vec<u32> = Vec.filled(buckets, EMPTY_SLOT)
-    let next: Vec<u32> = Vec.filled(count, EMPTY_SLOT)
+    let .Some((head, next, mask)) = alloc_int_lookup_buckets(non_null, count, per_row, mut retained) else { return .None }
     let keys: Vec<i64> = Vec.filled(count, 0i64)
     let rows: Vec<u32> = if use_keep { Vec.filled(count, 0u32) } else { [] }
-    let mask: u64 = buckets - 1
     let pos: u64 = count
     while pos > 0 {
         pos -= 1
@@ -1644,7 +1636,7 @@ priv fn build_int2_lookup_rows(k0: JoinKey, k1: JoinKey, rel: Relation, keep: [u
         let v0: OwnedVal = rel.rows[at].vals[k0.right]
         let v1: OwnedVal = rel.rows[at].vals[k1.right]
         if v0 is .Null || v1 is .Null { continue }
-        if v0 is .Int && v1 is .Int {
+        if v0 is .Int(_) && v1 is .Int(_) {
             non_null += 1
         } else {
             return .None
@@ -1653,17 +1645,11 @@ priv fn build_int2_lookup_rows(k0: JoinKey, k1: JoinKey, rel: Relation, keep: [u
     if non_null == 0 {
         return .Some(Int2Lookup { k0, k1, head: [], next: [], keys0: [], keys1: [], rows: [], mask: 0, hash_key })
     }
-    let buckets: u64 = 16
-    let target: u64 = non_null * 2
-    while buckets < target && buckets < (1u64 << 30) { buckets *= 2 }
     let per_row: u64 = if use_keep { 24 } else { 20 }
-    if (try charge(mut retained, buckets * 4 + count * per_row)) is .Err(_) { return .None }
-    let head: Vec<u32> = Vec.filled(buckets, EMPTY_SLOT)
-    let next: Vec<u32> = Vec.filled(count, EMPTY_SLOT)
+    let .Some((head, next, mask)) = alloc_int_lookup_buckets(non_null, count, per_row, mut retained) else { return .None }
     let keys0: Vec<i64> = Vec.filled(count, 0i64)
     let keys1: Vec<i64> = Vec.filled(count, 0i64)
     let rows: Vec<u32> = if use_keep { Vec.filled(count, 0u32) } else { [] }
-    let mask: u64 = buckets - 1
     let pos: u64 = count
     while pos > 0 {
         pos -= 1

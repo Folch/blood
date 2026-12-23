@@ -711,7 +711,7 @@ priv fn ownership_slots_within_cap(slots: u64, blocks: u64, limit: u64) -> bool 
 /// slot-state entries across all blocks at `max_total_slots` (defaulting to `MAX_WIRE_BYTES`,
 /// matching the dense v29 per-frame ceiling) before allocating block entries.
 priv fn unpack_fn_ownership(bytes: [u8], mut r: bind.Reader, max_total_slots: u64) -> FnOwnership fails { std.Malformed } {
-    bind.enter_record(mut r, 16u64)?
+    bind.enter_record(mut r, FN_OWNERSHIP_COST)?
     defer bind.leave(mut r)
     let regs: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
     let slots: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
@@ -1318,5 +1318,33 @@ pub fn bir_cast_ok(kind: BirCastKind, a: BirScalar, b: BirScalar) -> bool {
         BirCastKind.FloatToIntSatUnsigned => is_float(a) && is_int(b) && !is_signed_int(b)
         BirCastKind.FloatExtend => is_float(a) && is_float(b) && aw < bw
         BirCastKind.FloatTrunc => is_float(a) && is_float(b) && aw > bw
+    }
+}
+
+/// Whether `op` accepts an operand of type `node` (excluding scalar-count lane rotates on `Simd`).
+/// Shared between the CFG-to-BIR emitter and the BIR verifier; matches `BirTypeNode` and
+/// `BirBinOp` exhaustively so adding a variant forces a review.
+pub fn bir_binary_accepts(op: BirBinOp, node: BirTypeNode) -> bool {
+    match node {
+        .Bool | .Unit => op is .Eq | .Ne
+        .Scalar(scalar) => match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
+            .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => is_float(scalar)
+            .IntMulHigh => is_int(scalar) && !is_signed_int(scalar)
+            .Clmul => scalar is .U64
+            .IntAddChecked | .IntSubChecked | .IntMulChecked
+            | .IntDivChecked | .IntRemChecked | .IntAddWrap
+            | .IntSubWrap | .IntMulWrap | .IntAddNoWrap
+            | .IntSubNoWrap | .IntMulNoWrap | .IntDivNonZero
+            | .IntRemNonZero | .BitAnd | .BitOr | .BitXor
+            | .ShlChecked | .ShrChecked | .ShlInRange
+            | .ShrInRange | .ShlWrap | .ShrWrap
+            | .RotateLeft | .RotateRight => is_int(scalar)
+        }
+        .Struct(_) | .Enum(_) | .Tuple(_)
+        | .Array { .. } | .Slice(_) | .Str
+        | .Buf(_) | .Fn { .. } | .Closure { .. }
+        | .Simd { .. } | .View(_) | .Mut(_)
+        | .RuntimeCell { .. } => false
     }
 }

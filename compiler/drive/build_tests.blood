@@ -1886,3 +1886,67 @@ test "drive build: pkg/image links for wasm32-wasip1 cdylib and verifies PNG, JP
         }
     }
 }
+
+/// Whether any emitted shard defines `sym` strongly (excluding `weak`, `linkonce`,
+/// `available_externally`, `internal`, and `private` definitions). Asserts at least one shard
+/// is listed in `MANIFEST.txt` so negative checks cannot pass vacuously on an empty manifest.
+priv fn bt_shards_define_strong(out: str, sym: str) -> bool needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let shards = tgt_manifest_shards(tgt_read("$out/MANIFEST.txt")?)
+    assert shards.len() > 0u64
+    for shard in shards {
+        let ir = tgt_read("$out/$shard")?
+        for line in std.text.lines(ir) {
+            if line.starts_with("define ")
+                && !line.starts_with("define weak")
+                && !line.starts_with("define linkonce")
+                && !line.starts_with("define available_externally ")
+                && !line.starts_with("define internal ")
+                && !line.starts_with("define private ")
+                && line.contains(" @${sym}(")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@timeout(secs: 180)
+test "drive build: target-dead pruning preserves abnormal-exit hooks when linking std.rt.term_exit" {
+    for h in compiler.RT_IR_CALLED_HOOKS {
+        assert blood.is_internal_export_hook(h)
+    }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted {
+            "Workspace { members: [\"app\", \"plain\", \"win\"] }\n"
+        } else {
+            "Workspace { members: [\"app\", \"plain\", \"win\", \"std\"] }\n"
+        })?
+        tgt_write("$dir/app/package.blood", "Package {\n    name: \"app\"\n    src: \"src\"\n    ffi: .Some { value: Ffi {} }\n}\n")?
+        tgt_write("$dir/app/src/main.blood", "namespace app;\npub fn main() -> u8 {\n    let empty: [u8] = []\n    provide { std.os.Libc, std.os.ExitCleanup } {\n        let _: i32 = try {\n            std.os.ExitCleanup.register(1i32, empty, -1i32, 0i32)?\n        } catch { std.os.Errno { .. } => 1i32 }\n    }\n    0u8\n}\n")?
+        tgt_write("$dir/plain/package.blood", "Package {\n    name: \"plain\"\n    src: \"src\"\n}\n")?
+        tgt_write("$dir/plain/src/main.blood", "namespace plain;\npub fn main() -> u8 { 0u8 }\n")?
+        tgt_write("$dir/win/package.blood", "Package {\n    name: \"win\"\n    src: \"src\"\n    ffi: .Some { value: Ffi {} }\n}\n")?
+        tgt_write("$dir/win/src/main.blood", "namespace win;\npub fn main() -> u8 {\n    provide { std.os.Libc } {\n        let _ = std.os.term_win_exit_arm(0u64, 0u64, 0u32, 0u32, 0u32, 0u32)\n    }\n    0u8\n}\n")?
+
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let out = "$dir/app-ir-${triple}"
+            k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: out.clone(), target: triple.clone(), emit_ir: true }, mut lib, id)?
+            assert bt_shards_define_strong(out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT)?
+            assert bt_shards_define_strong(out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC)?
+        }
+
+        let plain_out = "$dir/plain-ir"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "plain.main", out: plain_out.clone(), target: "x86_64-unknown-linux-gnu", emit_ir: true }, mut lib, id)?
+        assert !bt_shards_define_strong(plain_out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT)?
+        assert !bt_shards_define_strong(plain_out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC)?
+
+        let win_out = "$dir/win-ir"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "win.main", out: win_out.clone(), target: "x86_64-pc-windows-msvc", emit_ir: true }, mut lib, id)?
+        assert bt_shards_define_strong(win_out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT)?
+        assert bt_shards_define_strong(win_out, compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC)?
+    }
+}

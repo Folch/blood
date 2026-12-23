@@ -2710,3 +2710,202 @@ test "State client Extended CONNECT datagram association tracks 1xx, 2xx, and no
     state_note_stream_tx_fin(mut cli, 16u64)
     assert !cli.streams.contains(16u64)
 }
+
+test "State emits Event.Closed once with the first close payload" {
+    let st1 = State.with_key(h3_test_key(), .Client, Config {})
+    state_emit_closed_once(mut st1, true, ERR_EXCESSIVE_LOAD)
+    state_emit_closed_once(mut st1, false, 0u64)
+    if st1.next_event() is .Some(.Closed { is_application: true, code }) {
+        assert code == ERR_EXCESSIVE_LOAD
+    } else {
+        assert false
+    }
+    assert st1.next_event() is .None
+
+    let st2 = State.with_key(h3_test_key(), .Server, Config {})
+    state_emit_closed_once(mut st2, false, 0x0au64)
+    state_emit_closed_once(mut st2, true, ERR_GENERAL_PROTOCOL_ERROR)
+    if st2.next_event() is .Some(.Closed { is_application: false, code }) {
+        assert code == 0x0au64
+    } else {
+        assert false
+    }
+    assert st2.next_event() is .None
+}
+
+test "Client recv helpers clamp wait slices and order ready outcomes" {
+    assert client_recv_wait_ms(100u64, 100u64) is .None
+    assert client_recv_wait_ms(101u64, 100u64) is .None
+    assert client_recv_wait_ms(99u64, 100u64) == .Some(1u64)
+    assert client_recv_wait_ms(100u64, 1_000_000u64) == .Some(1u64)
+    assert client_recv_wait_ms(100u64, 5_500_000u64) == .Some(5u64)
+    assert client_recv_wait_ms(100u64, 20_100_000u64) == .Some(20u64)
+    assert client_recv_wait_ms(100u64, 50_100_000u64) == .Some(20u64)
+
+    let key = h3_test_key()
+    let completed = std.SecureMap.with_key<u64, Response>(key)
+    let oversized = std.SecureMap.with_key<u64, u8>(key)
+    let resets = std.SecureMap.with_key<u64, u64>(key)
+    let active = std.SecureMap.with_key<u64, u8>(key)
+    let partials = std.SecureMap.with_key<u64, PartialResponse>(key)
+
+    let empty_out = client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        0u64,
+    )
+    assert empty_out is .None
+
+    // Completed wins over reset and clears only completed + active; reset survives for next call.
+    completed.insert(0u64, Response { status: 200u16 })
+    resets.insert(0u64, ERR_REQUEST_CANCELLED)
+    active.insert(0u64, 1u8)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        0u64,
+    ) is .Some(.Ok(resp)) {
+        assert resp.status == 200u16
+    } else {
+        assert false
+    }
+    assert !completed.contains(0u64)
+    assert !active.contains(0u64)
+    assert resets.contains(0u64)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        0u64,
+    ) is .Some(.Err(.StreamReset { stream_id, code })) {
+        assert stream_id == 0u64 && code == ERR_REQUEST_CANCELLED
+    } else {
+        assert false
+    }
+    assert !resets.contains(0u64)
+
+    // Completed wins over oversized and clears only completed + active; oversized survives for next call.
+    completed.insert(16u64, Response { status: 201u16 })
+    oversized.insert(16u64, 1u8)
+    active.insert(16u64, 1u8)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        16u64,
+    ) is .Some(.Ok(resp)) {
+        assert resp.status == 201u16
+    } else {
+        assert false
+    }
+    assert !completed.contains(16u64)
+    assert !active.contains(16u64)
+    assert oversized.contains(16u64)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        16u64,
+    ) is .Some(.Err(.ProtocolError { code, .. })) {
+        assert code == ERR_EXCESSIVE_LOAD
+    } else {
+        assert false
+    }
+    assert !oversized.contains(16u64)
+
+    // Oversized wins over reset and clears oversized, reset, and active.
+    oversized.insert(4u64, 1u8)
+    resets.insert(4u64, ERR_REQUEST_CANCELLED)
+    active.insert(4u64, 1u8)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        4u64,
+    ) is .Some(.Err(.ProtocolError { code, .. })) {
+        assert code == ERR_EXCESSIVE_LOAD
+    } else {
+        assert false
+    }
+    assert !oversized.contains(4u64)
+    assert !resets.contains(4u64)
+    assert !active.contains(4u64)
+    assert client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        4u64,
+    ) is .None
+
+    // Oversized folded event cancels the stream and surfaces through the ready-outcome path.
+    let st8 = State.with_key(key, .Client, Config {})
+    let s8 = mk_sid(8u64)?
+    active.insert(8u64, 1u8)
+    let headers_folded = client_fold_event(
+        .Headers { stream_id: s8, headers: [Header.new(":status", "200")], fin: false },
+        4u64,
+        mut st8,
+        mut active,
+        mut partials,
+        mut completed,
+        mut oversized,
+        mut resets,
+    )
+    assert !headers_folded
+    assert partials.contains(8u64)
+    let big = std.bytes.Bytes.new()
+    big.push_bytes(b"12345")
+    let data_folded = client_fold_event(
+        .Data { stream_id: s8, data: move big, fin: false },
+        4u64,
+        mut st8,
+        mut active,
+        mut partials,
+        mut completed,
+        mut oversized,
+        mut resets,
+    )
+    assert data_folded
+    assert oversized.contains(8u64)
+    assert !active.contains(8u64)
+    assert st8.next_action() == .Some(.ResetStream { stream_id: s8, error_code: ERR_EXCESSIVE_LOAD })
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        8u64,
+    ) is .Some(.Err(.ProtocolError { code, .. })) {
+        assert code == ERR_EXCESSIVE_LOAD
+    } else {
+        assert false
+    }
+    assert !oversized.contains(8u64)
+    assert !active.contains(8u64)
+
+    // Reset-only outcome clears reset and active.
+    resets.insert(12u64, ERR_REQUEST_CANCELLED)
+    active.insert(12u64, 1u8)
+    if client_take_ready_outcome(
+        mut completed,
+        mut oversized,
+        mut resets,
+        mut active,
+        12u64,
+    ) is .Some(.Err(.StreamReset { stream_id, code })) {
+        assert stream_id == 12u64 && code == ERR_REQUEST_CANCELLED
+    } else {
+        assert false
+    }
+    assert !resets.contains(12u64)
+    assert !active.contains(12u64)
+}

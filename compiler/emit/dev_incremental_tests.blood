@@ -2337,25 +2337,39 @@ test "dev_partition_with attaches direct leaves, drops add relocation, and drive
 test "dev_resolve_partition_deps drops declined and transitive callers to a fixpoint" {
     for is_macho in [false, true] {
         let pfx = if is_macho { "_" } else { "" }
+        let k_c = di_hash(1)
+        let k_a = di_hash(2)
+        let k_d = di_hash(3)
+        let k_k = di_hash(4)
+        let k_dup1 = di_hash(5)
+        let k_dup2 = di_hash(6)
+        let k_use_dup = di_hash(7)
+        let h_lo = blood.Hash { a: 0x0100, b: 0, c: 0, d: 0 }
+        let h_hi = blood.Hash { a: 0x0002, b: 0, c: 0, d: 0 }
+        assert h_lo.hex() < h_hi.hex() && h_hi.hex() < k_k.hex()
         // C is listed before A so dropping C requires a second fixpoint iteration after A drops on missing L.
-        let entries: Vec<(str, str, Vec<str>)> = [
-            ("key_c", "${pfx}sym_c", ["sym_a"]),
-            ("key_a", "${pfx}sym_a", ["sym_l_declined"]),
-            ("key_d", "${pfx}sym_d", ["sym_k"]),
-            ("key_k", "${pfx}sym_k", []),
-            ("key_dup1", "${pfx}sym_dup", []),
-            ("key_dup2", "${pfx}sym_dup", []),
-            ("key_use_dup", "${pfx}sym_use_dup", ["sym_dup"]),
+        let entries: Vec<(blood.Hash, str, Vec<str>)> = [
+            (k_c, "${pfx}sym_c", ["sym_a"]),
+            (k_a, "${pfx}sym_a", ["sym_l_declined"]),
+            (k_d, "${pfx}sym_d", ["sym_k", "sym_hi", "sym_lo", "sym_hi"]),
+            (k_k, "${pfx}sym_k", []),
+            (k_dup1, "${pfx}sym_dup", []),
+            (k_dup2, "${pfx}sym_dup", []),
+            (k_use_dup, "${pfx}sym_use_dup", ["sym_dup"]),
+            (h_lo, "${pfx}sym_lo", []),
+            (h_hi, "${pfx}sym_hi", []),
         ]
         let out = dev_resolve_partition_deps(entries, is_macho)
-        assert out.len() == 7u64
+        assert out.len() == 9
         assert out[0] is .None
         assert out[1] is .None
-        assert out[2] == .Some(["key_k"])
+        assert out[2] == .Some([h_lo.hex(), h_hi.hex(), k_k.hex()])
         assert out[3] == .Some([])
         assert out[4] == .Some([])
         assert out[5] == .Some([])
         assert out[6] is .None
+        assert out[7] == .Some([])
+        assert out[8] == .Some([])
     }
 }
 
@@ -2591,7 +2605,7 @@ test "selection_provider streams without hex allocs, dev_source_stamp_view_into 
     assert ch_miss.len() == 1u64 && g_miss.callees.len() == 1u64 && g_miss.changes.len() == 1u64
 }
 
-test "dev_delta_fits, dev_bind_symbols, and dev_sym_map_insert preserve semantics and avoid redundant allocs" {
+test "dev_delta_fits, dev_bind_symbols, and dev_sym_hash_insert preserve semantics and avoid redundant allocs" {
     let n: u64 = 120u64
     let prov = di_hash(700u64)
     let dir = DevDirectory { provider: prov }
@@ -2678,26 +2692,6 @@ test "dev_delta_fits, dev_bind_symbols, and dev_sym_map_insert preserve semantic
     assert r1.symbol == "__blood_fn_bound_symbol_long_name_1" && r1.uses == 1u8 && r1.inlined_deps.len() == 0u64
     assert r2.symbol == "__blood_fn_bound_symbol_long_name_2" && r2.uses == 2u8 && r2.inlined_deps == [dep_k]
 
-    // `dev_sym_map_insert`: fresh insert, zero-alloc idempotent repeat, conflict -> "", zero-alloc repeat on "".
-    let s2k = Map.with_capacity<str, str>(8u64)
-    let long_sym = "__blood_fn_workspace_sample_symbol_identifier_${n}"
-    let long_k1 = "workspace_sample_primary_body_key_digest_value_${n}"
-    let long_k2 = "workspace_sample_conflict_body_key_digest_value_${n}"
-    let long_k3 = "workspace_sample_third_body_key_digest_value_${n}"
-    dev_sym_map_insert(mut s2k, long_sym, long_k1)
-    assert s2k.lookup(long_sym) == Option.Some(long_k1.clone())
-    let c0 = std.perf.heap_allocs()
-    dev_sym_map_insert(mut s2k, long_sym, long_k1)
-    let a_same = std.perf.heap_allocs() - c0
-    if std.perf.steps() == 0u64 { assert a_same == 0u64 }
-    dev_sym_map_insert(mut s2k, long_sym, long_k2)
-    assert s2k.lookup(long_sym) == Option.Some("")
-    let c1 = std.perf.heap_allocs()
-    dev_sym_map_insert(mut s2k, long_sym, long_k3)
-    let a_ambig = std.perf.heap_allocs() - c1
-    if std.perf.steps() == 0u64 { assert a_ambig == 0u64 }
-    assert s2k.lookup(long_sym) == Option.Some("")
-
     // `x64_entries` assigns slots by lowered symbol name, independent of `bodies` hash keys
     // (which hold store-allocated `DefId` hashes).
     let h_hex_first = blood.Hash { a: 0x0100u64, b: 0u64, c: 0u64, d: 0u64 }
@@ -2748,7 +2742,8 @@ test "dev_delta_fits, dev_bind_symbols, and dev_sym_map_insert preserve semantic
     assert (try { let _ = blood.codec.unpack_bytes<DevDirectory>(bad_dup.view_of())?; true } catch { _ => false }) == false
 
     // `dev_sym_hash_insert`: fresh, zero-alloc idempotent repeat, conflict -> `.None`, zero-alloc repeat on `.None`.
-    let s2i = Map.with_capacity<str, Option<blood.Hash>>(8u64)
+    let long_sym = "__blood_fn_workspace_sample_symbol_identifier_${n}"
+    let s2i = Map.with_capacity<str, Option<blood.Hash>>(8)
     dev_sym_hash_insert(mut s2i, long_sym, h_hex_first)
     assert s2i.lookup(long_sym) == .Some(.Some(h_hex_first))
     let sh0 = std.perf.heap_allocs()

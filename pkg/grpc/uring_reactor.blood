@@ -24,25 +24,13 @@ priv const UR_FREE_TX_LIMIT: u64 = 64u64
 priv const UR_SYNC_SEND_THRESHOLD: u64 = 16_384u64
 priv const UR_ACCEPT_BACKOFF_NS: u64 = 10_000_000u64
 priv const UR_MIN_TIMEOUT_NS: u64 = 100_000u64
-priv const UR_MAX_CQES_PER_TURN: u32 = http.uring.MAX_CQES_PER_TURN
 priv const UR_SLOT_OUT_HIGH_WATER: u64 = 1_048_576u64
 priv const UR_LINUX_EOPNOTSUPP: i32 = http.uring.LINUX_EOPNOTSUPP
 priv const UR_LINUX_ENOBUFS: i32 = http.uring.LINUX_ENOBUFS
 priv const UR_LINUX_ECANCELED: i32 = http.uring.LINUX_ECANCELED
 
-@inline
-priv fn ur_ud(tag: u64, gen: u64, idx: u64) -> u64 { http.uring.user_data(tag, gen, idx) }
-
-@inline
-priv fn ur_next_gen(mut gen_next: u64) -> u64 { http.uring.next_gen(mut gen_next) }
-
 @derive(Copy, Eq)
 priv enum UringRunOutcome { Unavailable, Stopped }
-
-/// True iff a terminal `RECV`/`SEND`/`POLL` CQE error is transient and should be retried
-/// rather than closing the connection.
-@inline
-priv fn ur_is_transient_cqe(res: i32) -> bool { http.uring.is_transient_cqe(res) }
 
 /// Pure exit classification: `0` = `Unavailable` (fall back to poll), `1` = `Stopped`
 /// (coordinated shutdown), `2` = `Failed` (permanent error after entering service).
@@ -136,7 +124,7 @@ priv fn ur_tx_cancel_live(meta: UringSlotMeta, fd_open: bool, slot_gen: u64, tar
 priv fn ur_meta_request_tx_cancel(mut meta: UringSlotMeta, slot_gen: u64, idx: u64) -> Option<u64> {
     if meta.tx_inflight && !meta.tx_cancel_pending {
         meta.tx_cancel_pending = true
-        return Option.Some { value: ur_ud(UR_TAG_SEND, slot_gen, idx) }
+        return .Some(http.uring.user_data(UR_TAG_SEND, slot_gen, idx))
     }
     Option.None
 }
@@ -147,9 +135,6 @@ priv fn ur_swap_bytes(mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) {
     a = move b
     b = move tmp
 }
-
-@inline
-priv fn ur_take_bytes(mut a: std.bytes.Bytes) -> std.bytes.Bytes { http.uring.take_bytes(mut a) }
 
 priv fn ur_take_tx(mut pool: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
     if pool.len() > 0 {
@@ -254,7 +239,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
     while running {
         if rc_stopping(stop) { break }
         if has_stop_wake && !stop_armed {
-            let sud: u64 = ur_ud(UR_TAG_STOP, 0u64, 0u64)
+            let sud = http.uring.user_data(UR_TAG_STOP, 0, 0)
             if ring.push_poll_wake(stop_wake[0], sud) {
                 stop_armed = true
             } else {
@@ -273,12 +258,12 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                 } else if ctag == UR_TAG_SEND {
                     cidx < slots.len() && ur_tx_cancel_live(metas[cidx], slots[cidx].fd >= 0, slots[cidx].gen, target)
                 } else if ctag == UR_TAG_TIMEOUT {
-                    timeout_armed && target == ur_ud(UR_TAG_TIMEOUT, timeout_gen, 0u64)
+                    timeout_armed && target == http.uring.user_data(UR_TAG_TIMEOUT, timeout_gen, 0)
                 } else {
                     true
                 }
                 if !live { continue }
-                if !http.uring.cancel_once(mut ring, target, ur_ud(UR_TAG_CANCEL, 0u64, 0u64)) {
+                if !http.uring.cancel_once(mut ring, target, http.uring.user_data(UR_TAG_CANCEL, 0, 0)) {
                     next_cancel.push(target)
                 }
             }
@@ -429,12 +414,12 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
             let now_to: u64 = std.sys.Clock.now()
             let want_until: u64 = rc_saturating_add(now_to, want_delay)
             if timeout_armed && timeout_until > UR_MIN_TIMEOUT_NS && want_until < timeout_until - UR_MIN_TIMEOUT_NS {
-                http.uring.push_cancel(mut ring, mut pending_cancel, ur_ud(UR_TAG_TIMEOUT, timeout_gen, 0u64))
+                http.uring.push_cancel(mut ring, mut pending_cancel, http.uring.user_data(UR_TAG_TIMEOUT, timeout_gen, 0))
                 timeout_armed = false
             }
             if !timeout_armed {
-                let _ = ur_next_gen(mut timeout_gen)
-                let tud: u64 = ur_ud(UR_TAG_TIMEOUT, timeout_gen, 0u64)
+                let _ = http.uring.next_gen(mut timeout_gen)
+                let tud = http.uring.user_data(UR_TAG_TIMEOUT, timeout_gen, 0)
                 if ring.push_timeout(want_delay, tud) {
                     timeout_armed = true
                     timeout_until = want_until
@@ -474,7 +459,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
         cqe_more = false
         let cqe_count: u32 = 0u32
         loop {
-            if cqe_count >= UR_MAX_CQES_PER_TURN {
+            if cqe_count >= http.uring.MAX_CQES_PER_TURN {
                 cqe_more = true
                 break
             }
@@ -494,7 +479,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                 stop_armed = false
                 if has_buf { ring.recycle_buf(bid) }
                 if stop.is_set() { running = false; break }
-                if cqe.res < 0 && !ur_is_transient_cqe(cqe.res) && cqe.res != UR_LINUX_ECANCELED {
+                if cqe.res < 0 && !http.uring.is_transient_cqe(cqe.res) && cqe.res != UR_LINUX_ECANCELED {
                     fatal_err = Option.Some { value: std.sys.io_of(-cqe.res, "io_uring wake poll") }
                     running = false
                     break
@@ -544,7 +529,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                 }
                 if armed { accept_armed = true }
                 http.uring.tune_tcp(ring, cfd)
-                let ng: u64 = ur_next_gen(mut gen_next)
+                let ng = http.uring.next_gen(mut gen_next)
                 let ns = unary_slot_new<H>(ng, cfd, make_handler(worker_id))
                 let nm = UringSlotMeta {}
                 let slot_idx: u64 = ur_insert_slot<H>(mut slots, mut metas, mut free_slots, move ns, move nm)
@@ -589,7 +574,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                     }
                     continue
                 }
-                if ur_is_transient_cqe(cqe.res) {
+                if http.uring.is_transient_cqe(cqe.res) {
                     if has_buf { ring.recycle_buf(bid) }
                     if !metas[idx].recv_armed {
                         ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
@@ -667,7 +652,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                     }
                     continue
                 }
-                if ur_is_transient_cqe(cqe.res) {
+                if http.uring.is_transient_cqe(cqe.res) {
                     if !metas[idx].recv_armed {
                         ur_queue_rearm(mut metas[idx], mut pending_rearm, idx)
                     }
@@ -720,7 +705,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                     continue
                 }
                 metas[idx].tx_cancel_pending = false
-                if metas[idx].tx_aborted || (cqe.res <= 0 && !ur_is_transient_cqe(cqe.res)) {
+                if metas[idx].tx_aborted || (cqe.res <= 0 && !http.uring.is_transient_cqe(cqe.res)) {
                     ur_put_tx(mut free_tx, move tx_buf)
                     metas[idx].tx_inflight = false
                     metas[idx].tx_len = 0u64
@@ -735,7 +720,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                         slots[idx].stall_deadline = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
                     }
                     if new_off < buf_len {
-                        let ud: u64 = ur_ud(UR_TAG_SEND, slots[idx].gen, idx)
+                        let ud = http.uring.user_data(UR_TAG_SEND, slots[idx].gen, idx)
                         match http.uring.push_send_retry(mut ring, slots[idx].fd, move tx_buf, new_off, ud) {
                             .Queued => {
                                 metas[idx].tx_off = new_off
@@ -757,7 +742,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
                                 if slots[idx].out_at < slots[idx].output.len() {
                                     rem_buf.push_bytes(slots[idx].output.view_range(slots[idx].out_at, slots[idx].output.len()))
                                 }
-                                let old_so = ur_take_bytes(mut slots[idx].output)
+                                let old_so = http.uring.take_bytes(mut slots[idx].output)
                                 ur_put_tx(mut free_tx, move old_so)
                                 slots[idx].output = move rem_buf
                                 slots[idx].out_at = new_off
@@ -819,7 +804,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler>(
     let cancel_inflight: bool = false
     let cancel_retries: u32 = 0u32
     let no_progress: u32 = 0u32
-    let cancel_ud: u64 = ur_ud(UR_TAG_CANCEL, 0u64, 1u64)
+    let cancel_ud = http.uring.user_data(UR_TAG_CANCEL, 0, 1)
     loop {
         let reaped: bool = false
         let submitted: bool = false
