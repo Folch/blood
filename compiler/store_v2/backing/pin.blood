@@ -178,8 +178,8 @@ priv enum PackCompare {
 
 /// Stream-compare `from` and `to` in `COPY_CHUNK` slices while verifying both
 /// descriptors match their expected stamps and `to` is not multi-linked on host
-/// filesystems. Distinguishes concurrent metadata drift (`.Drift`) from byte or
-/// link-count mismatch (`.Mismatch`).
+/// filesystems. Distinguishes concurrent metadata or post-read link-count drift
+/// (`.Drift`) from byte or pre-read link-count mismatch (`.Mismatch`).
 priv fn compare_private_files(
     from: str,
     to: str,
@@ -211,7 +211,7 @@ priv fn compare_private_files(
     let fds_stable = same_stat_stamp(std.sys.Fs.stat_fd(from_fd)?, before) &&
         same_stat_stamp(std.sys.Fs.stat_fd(to_fd)?, target)
     if !fds_stable { return .Drift }
-    if std.sys.file_link_count(to_fd)? is .Some(n) && n > 1 { return .Drift }
+    if std.sys.file_link_count(to_fd)? is .Some(n) && n != 1 { return .Drift }
     let from_path_ok: bool = match lstat_if_present(from)? {
         .Some(st) => same_stat_stamp(st, before)
         .None => false
@@ -281,9 +281,9 @@ pub fn detach_shared_pack_at(path: str, expected: std.sys.Stat, mode: std.os.Syn
 /// file on a host filesystem with `nlink > 1`, detach it onto a verified
 /// private copy flushed at `mode` and return `true`. Fast O(1) `fstat` no-op
 /// returning `false` when `path` is absent, non-regular, virtual, or already
-/// single-link; fails `DiskFault.Superseded` on concurrent disappearance or
-/// metadata/link-count drift.
-pub fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+/// single-link; fails `DiskFault.Superseded` on concurrent disappearance,
+/// metadata drift, or staged-copy link-count drift.
+priv fn detach_shared_pack_if_linked(path: str, mode: std.os.SyncMode) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(st) = shared_linked_pack_stat(path)? else { return false }
     detach_shared_pack_at(path, st, mode)?
     true
