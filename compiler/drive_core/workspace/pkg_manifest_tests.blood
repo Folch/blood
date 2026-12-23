@@ -47,13 +47,11 @@ test "a native link refuses compiler plugins, response files and paths that leav
     assert mac.ffi is Option.Some(m) && m.macos.ld_flags.len() == 2
 }
 
-test "a native link reads ORIGIN from raw strings and refuses unconfined dollar tokens" {
-    for p in [r"$ORIGIN", r"$ORIGIN/lib", r"$ORIGIN/../lib"] {
-        let m = pkg_decode("Package { name: \"x\", ffi: .Some { value: Ffi { linux: Link { ld_flags: [r\"-Wl,-rpath,${p}\"] } } } }\n")?
-        let .Some(f) = m.ffi else { assert false; return }
-        assert f.linux.ld_flags == ["-Wl,-rpath,${p}"]
-    }
+test "a native link refuses dollar tokens in raw and escaped strings" {
     for p in [
+        r"$ORIGIN",
+        r"$ORIGIN/lib",
+        r"$ORIGIN/../lib",
         r"$ORIGIN/../../tmp",
         r"$FOO",
         r"${ORIGIN}",
@@ -102,9 +100,14 @@ test "a native link reads ORIGIN from raw strings and refuses unconfined dollar 
         _ => ?
     }
     assert interpolated
-    let escaped = pkg_decode("Package { name: \"x\", ffi: .Some { value: Ffi { linux: Link { ld_flags: [\"-Wl,-rpath,$$$$ORIGIN\"] } } } }\n")?
-    let .Some(f) = escaped.ffi else { assert false; return }
-    assert f.linux.ld_flags == [r"-Wl,-rpath,$ORIGIN"]
+    let escaped_refused = try {
+        let _ = pkg_decode("Package { name: \"x\", ffi: .Some { value: Ffi { linux: Link { ld_flags: [\"-Wl,-rpath,$$$$ORIGIN\"] } } } }\n")?
+        false
+    } catch {
+        ManifestError.UnsafeLink { .. } => true
+        _ => ?
+    }
+    assert escaped_refused
 }
 
 /// Model B: a package that writes neither `caps` nor `test_caps` leaves both absent, so the loader
