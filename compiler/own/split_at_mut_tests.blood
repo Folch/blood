@@ -776,3 +776,119 @@ test "check_spliced_call ignores slot-only capture writes during opaque and spli
     if ok_split_saved_copy_rebind_call != "accepted" { errs.push("ok_split_saved_copy_rebind_call=${ok_split_saved_copy_rebind_call}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
+
+test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign noalias" {
+    let errs: Vec<str> = []
+    let sh = "struct H { xs: [u64] }\n@inline fn touch2(mut a: [u64], mut b: [u64], f: () -> ()) { f() }\n@inline fn f_mv(mut a: [u64], b: [u64], f: () -> ()) -> u64 { a[0] = 1; f(); b[0] }\n@inline fn run_u(mut a: [u64], f: () -> u64) -> u64 { a[0] = 1; f() }\n"
+    let fh = "struct H { xs: [u64] }\nextern service C { fn f(mut a: [u64], mut b: [u64]) = \"f\"; fn g(mut a: [u64], b: [u64]) = \"g\"; }\n"
+    let ok_same_split = sp("struct H { xs: [u64] }\nfn probe(move p: H) { let (a, b) = p.xs.split_at_mut(1); take2(mut a, mut b) }", ".probe")?
+    if ok_same_split != "accepted" { errs.push("ok_same_split=${ok_same_split}") }
+    let ok_reads = sp("struct H { xs: [u64] }\nfn probe(move p: H) -> u64 { let x = p.xs; let y = p.xs; x[0] + y[0] }", ".probe")?
+    if ok_reads != "accepted" { errs.push("ok_reads=${ok_reads}") }
+    let ok_ro_caller = sp("struct H { xs: [u64] }\nfn read_h(move p: H) -> u64 { p.xs[0] }\nconst RO: [u64] = [1, 2]\nfn probe() -> u64 { read_h(move H { xs: RO }) }", ".probe")?
+    if ok_ro_caller != "accepted" { errs.push("ok_ro_caller=${ok_ro_caller}") }
+    let bad_ro_caller = sp("struct H { xs: [u64] }\nfn write_h(move p: H) { let x = p.xs; x[0] = 9 }\nconst RO: [u64] = [1, 2]\nfn probe() { write_h(move H { xs: RO }) }", ".probe")?
+    if bad_ro_caller != "cannot_mutate_immutable_borrow" { errs.push("bad_ro_caller=${bad_ro_caller}") }
+    let bad_view_field = sp("struct H { xs: [u64] }\nfn probe(move p: view H) { let x = p.xs; take1(mut x) }", ".probe")?
+    if bad_view_field != "cannot_mutate_immutable_borrow" { errs.push("bad_view_field=${bad_view_field}") }
+    let ok_view_field_ro = sp("struct HV { xs: view [u64] }\nfn probe(move p: HV) { let x: view [u64] = p.xs; let _ = x[0] }", ".probe")?
+    if ok_view_field_ro != "accepted" { errs.push("ok_view_field_ro=${ok_view_field_ro}") }
+    let bad_mv_nosplit = sp("struct H { xs: [u64] }\nfn probe(move p: H) { let x = p.xs; let y = p.xs; take_mv(mut x, y) }", ".probe")?
+    if bad_mv_nosplit != "aliased_call_arguments" { errs.push("bad_mv_nosplit=${bad_mv_nosplit}") }
+    let bad_take2_double = sp("struct H { xs: [u64] }\nfn probe(move p: H) { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); take2(mut a, mut c) }", ".probe")?
+    if bad_take2_double != "live_view" { errs.push("bad_take2_double=${bad_take2_double}") }
+    let bad_mv_double = sp("struct H { xs: [u64] }\nfn probe(move p: H) { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); take_mv(mut a, c) }", ".probe")?
+    if bad_mv_double != "live_view" { errs.push("bad_mv_double=${bad_mv_double}") }
+    let bad_mv_parent = sp("struct H { xs: [u64] }\nfn probe(move p: H) { let x = p.xs; let (a, _) = x.split_at_mut(1); take_mv(mut p.xs, a) }", ".probe")?
+    if bad_mv_parent != "aliased_call_arguments" { errs.push("bad_mv_parent=${bad_mv_parent}") }
+    let bad_tuple = sp("fn probe(move p: ([u64], u64)) { let x = p.0; let y = p.0; take_mv(mut x, y) }", ".probe")?
+    if bad_tuple != "aliased_call_arguments" { errs.push("bad_tuple=${bad_tuple}") }
+    let bad_arr = sp("fn probe(move p: [[u64]; 2]) { let x = p[0]; let y = p[0]; take_mv(mut x, y) }", ".probe")?
+    if bad_arr != "aliased_call_arguments" { errs.push("bad_arr=${bad_arr}") }
+    let bad_opt = sp("fn probe(move p: std.Option<[u64]>) { if p is .Some(s) { let x = s; take_mv(mut s, x) } }", ".probe")?
+    if bad_opt != "aliased_call_arguments" { errs.push("bad_opt=${bad_opt}") }
+    let bad_vec = sp("fn probe(move p: std.Vec<[u64]>) { let x = p.items[0]; let y = p.items[0]; take_mv(mut x, y) }", ".probe")?
+    if bad_vec != "aliased_call_arguments" { errs.push("bad_vec=${bad_vec}") }
+    let bad_nested = sp("fn probe(move p: [[u64]]) { let x = p[0]; let y = p[0]; take_mv(mut x, y) }", ".probe")?
+    if bad_nested != "aliased_call_arguments" { errs.push("bad_nested=${bad_nested}") }
+    let bad_for_mm = sp("${fh}fn probe(move p: H) needs { C } { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); C.f(mut a, mut c) }", ".probe")?
+    if bad_for_mm != "live_view" { errs.push("bad_for_mm=${bad_for_mm}") }
+    let bad_for_mv = sp("${fh}fn probe(move p: H) needs { C } { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); C.g(mut a, c) }", ".probe")?
+    if bad_for_mv != "live_view" { errs.push("bad_for_mv=${bad_for_mv}") }
+    let bad_for_pm = sp("${fh}fn probe(move p: H) needs { C } { let x = p.xs; let (a, _) = x.split_at_mut(1); C.g(mut p.xs, a) }", ".probe")?
+    if bad_for_pm != "aliased_call_arguments" { errs.push("bad_for_pm=${bad_for_pm}") }
+    let bad_for_mp = sp("${fh}fn probe(move p: H) needs { C } { let x = p.xs; let (a, _) = x.split_at_mut(1); C.g(mut a, p.xs) }", ".probe")?
+    if bad_for_mp != "live_view" { errs.push("bad_for_mp=${bad_for_mp}") }
+    let ok_for_same = sp("${fh}fn probe(move p: H) needs { C } { let (a, b) = p.xs.split_at_mut(1); C.f(mut a, mut b); C.g(mut a, b) }", ".probe")?
+    if ok_for_same != "accepted" { errs.push("ok_for_same=${ok_for_same}") }
+    let bad_for_local = sp("${fh}fn probe() needs { C } { let arr: [u64; 4] = [1, 2, 3, 4]; let (a, _) = std.slice.split_at_mut<u64>(mut arr[0..4], 2); C.g(mut a, arr[0..4]) }", ".probe")?
+    if bad_for_local != "live_view" { errs.push("bad_for_local=${bad_for_local}") }
+    let ok_sp_same = sp_exp("${sh}fn probe(move p: H) { let (a, b) = p.xs.split_at_mut(1); touch2(mut a, mut b, { => () }) }", ".probe")?
+    if ok_sp_same != "accepted" { errs.push("ok_sp_same=${ok_sp_same}") }
+    let bad_sp_t2 = sp_exp("${sh}fn probe(move p: H) { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); touch2(mut a, mut c, { => () }) }", ".probe")?
+    if bad_sp_t2 != "aliased_call_arguments" { errs.push("bad_sp_t2=${bad_sp_t2}") }
+    let bad_sp_double_mv = sp_exp("${sh}fn probe(move p: H) -> u64 { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); f_mv(mut a, c, { => () }) }", ".probe")?
+    if bad_sp_double_mv != "aliased_call_arguments" { errs.push("bad_sp_double_mv=${bad_sp_double_mv}") }
+    let bad_sp_double_cap = sp_exp("${sh}fn probe(move p: H) -> u64 { let x = p.xs; let y = p.xs; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); run_u(mut a, { => c[0] }) }", ".probe")?
+    if bad_sp_double_cap != "call_aliases" { errs.push("bad_sp_double_cap=${bad_sp_double_cap}") }
+    let bad_sp_mv = sp_exp("${sh}fn probe(move p: H) -> u64 { let x = p.xs; let (a, _) = x.split_at_mut(1); f_mv(mut a, p.xs, { => () }) }", ".probe")?
+    if bad_sp_mv != "aliased_call_arguments" { errs.push("bad_sp_mv=${bad_sp_mv}") }
+    let bad_sp_cap = sp_exp("${sh}fn probe(move p: H) -> u64 { let x = p.xs; let (a, _) = x.split_at_mut(1); run_u(mut a, { => p.xs[0] }) }", ".probe")?
+    if bad_sp_cap != "call_aliases" { errs.push("bad_sp_cap=${bad_sp_cap}") }
+    std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
+}
+
+test "check_split_overlap gates overlapping split ancestors through check_split_cut_pair" {
+    let tree = own_path_tree_new()
+    let r0 = blood.cfg.Root.Local { local: blood.Ordinal.of(0) }
+    let r1 = blood.cfg.Root.Local { local: blood.Ordinal.of(1) }
+    let p_root = own_path_intern(mut tree, r0, [])
+    let p_b = own_path_intern(mut tree, r1, [])
+    own_path_finish_euler(mut tree)
+    // 0: l_anc; 1: l_w1(->0); 2: l_w2; 3: s0(op1 side 0, ->0,1); 4: s1(op1 side 1, ->0,1);
+    // 5: s0_b(op2 side 0, ->0); 6: s1_b(op2 side 1, ->0);
+    // 7: l_sib1; 8: l_sib2; 9: s0_sib(op3 side 0, ->7,8); 10: s1_sib(op3 side 1, ->7,8);
+    // 11: l_m1; 12: l_m2; 13: s0_m(op4 side 0, ->11); 14: s1_m(op4 side 1, ->11);
+    // 15: s0_mb(op5 side 0, ->12); 16: s1_mb(op5 side 1, ->12).
+    let op1: blood.cfg.OpId = blood.Ordinal.of(1)
+    let op2: blood.cfg.OpId = blood.Ordinal.of(2)
+    let op3: blood.cfg.OpId = blood.Ordinal.of(3)
+    let op4: blood.cfg.OpId = blood.Ordinal.of(4)
+    let op5: blood.cfg.OpId = blood.Ordinal.of(5)
+    let loans = sp_test_table(move [
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(0, move .Static, [0]),
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(1, move .SplitHalf { op: op1, side: 0 }, [0, 1]),
+        sp_test_loan(1, move .SplitHalf { op: op1, side: 1 }, [0, 1]),
+        sp_test_loan(2, move .SplitHalf { op: op2, side: 0 }, [0]),
+        sp_test_loan(2, move .SplitHalf { op: op2, side: 1 }, [0]),
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(3, move .SplitHalf { op: op3, side: 0 }, [7, 8]),
+        sp_test_loan(3, move .SplitHalf { op: op3, side: 1 }, [7, 8]),
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(0, move .Static, []),
+        sp_test_loan(4, move .SplitHalf { op: op4, side: 0 }, [11]),
+        sp_test_loan(4, move .SplitHalf { op: op4, side: 1 }, [11]),
+        sp_test_loan(5, move .SplitHalf { op: op5, side: 0 }, [12]),
+        sp_test_loan(5, move .SplitHalf { op: op5, side: 1 }, [12]),
+    ], [[], [3, 4], [5, 6], [9, 10], [13, 14], [15, 16]])
+    let l_anc: u64 = 0
+    let l_w1: u64 = 1
+    let l_w2: u64 = 2
+    let l_sib1: u64 = 7
+    let l_sib2: u64 = 8
+    let l_m1: u64 = 11
+    let l_m2: u64 = 12
+    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
+    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
+    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 5] }, [])
+    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 1] }, [], SplitLenders { entries: [(p_root, l_w2)], raw: [1u64 << 2] }, [])
+    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [p_root], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
+    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 1] }, [p_b], SplitLenders { entries: [(p_b, l_w2)], raw: [1u64 << 2] }, [p_root])
+    // Sibling ancestors under one split: both halves inherit both unchained siblings and the pair cuts them.
+    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_sib1)], raw: [1u64 << 9] }, [], SplitLenders { entries: [(p_root, l_sib2)], raw: [1u64 << 10] }, [])
+    // Merged distinct splits across branches: no single pair cuts both ancestors, so fail closed.
+    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_m1)], raw: [(1u64 << 13) | (1u64 << 15)] }, [], SplitLenders { entries: [(p_root, l_m2)], raw: [(1u64 << 14) | (1u64 << 16)] }, [])
+}

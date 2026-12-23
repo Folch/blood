@@ -340,6 +340,11 @@ priv fn flow_slot_address(g: blood.cfg.Cfg, loans: LoanTable, li: u64) -> bool {
     meta.role is LoanRole.Result && !(meta.starts is blood.cfg.Point.BlockEntry)
         && (meta.slot_addr || g.ops.rows[blood.Ordinal.index(meta.site)] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend } || flow_slot_arg_loan(loans, li))
 }
+/// Whether an entry loan's lender path can carry a reference handle whose copies share an
+/// allocation identity (shared by `flow_opaque_loan` and `flow_seed_entry_loans`).
+priv fn flow_entry_opaque_path(d: BodyDomains, path: OwnPathId) -> bool {
+    (path_handle(d, path) is .Slice | .Mut) || flow_behind_handle(d, path) || d.catch_all_roots.contains(path)
+}
 /// Copies of a writable handle share a loan id. The lender of a Vec slice names the
 /// buffer, not the places reached through two different copies of its header. Compare
 /// the id there too, just as for lenderless arena and scope-cell slices. A transient
@@ -350,9 +355,8 @@ priv fn flow_opaque_loan(d: BodyDomains, loans: LoanTable, li: u64) -> bool {
         if meta.kind != blood.LoanKind.Mut { return false }
         if meta.role == LoanRole.Result { return true }
         if meta.role != LoanRole.Entry { return false }
-        let lender = loans.lender_pool[meta.lender_off.to_u64()]
         // Nested containers can fold a slice into a storage slot under the input handle.
-        return (path_handle(d, lender) is HandleKind.Slice | HandleKind.Mut) || flow_behind_handle(d, lender) || d.catch_all_roots.contains(lender)
+        return flow_entry_opaque_path(d, loans.lender_pool[meta.lender_off.to_u64()])
     }
     match meta.source {
         LoanSource.ScopedCell | LoanSource.Arena | LoanSource.SplitHalf => true

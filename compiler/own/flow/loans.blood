@@ -347,9 +347,11 @@ priv fn flow_seed_entry_loans(ctx: FlowLoanCtx, zero: blood.cfg.OpId, mut loans:
         if binder == blood.Binder.Move && handle == HandleKind.Storage && !has_steps && !flow_may_borrow(ctx.d, ctx.g.locals.rows[i].ty) { continue }
         // A `mut` handle reached through a viewed parameter or a `view` lends nothing writable.
         let viewed = (binder == blood.Binder.View && has_steps) || flow_behind_view(ctx.d, path)
-        // A slice taken by `move` is the callee's to write: the caller's move checked it was writable.
-        let moved_slice = handle == HandleKind.Slice && binder == blood.Binder.Move && !has_steps
-        let kind = if !viewed && (handle == HandleKind.Mut || moved_slice || (handle != HandleKind.View && binder == blood.Binder.Mut)) { blood.LoanKind.Mut } else { blood.LoanKind.View }
+        // Every writable non-`view`, non-callable handle path inside a `move` parameter (including
+        // nested aggregate fields, paths behind handles, and cut slots) is the callee's to write:
+        // mint it `Mut` so `flow_opaque_loan` tracks copies of it like a top-level slice.
+        let moved_opaque = binder == .Move && handle != .View && handle != .Callable && flow_entry_opaque_path(ctx.d, path)
+        let kind = if !viewed && (handle == .Mut || moved_opaque || (handle != .View && binder == .Mut)) { blood.LoanKind.Mut } else { blood.LoanKind.View }
         // An open position inside a `mut` parameter (`v.items[]` of a `mut v: Vec<V>`) lends
         // what it holds, as a read parameter's does (`own_entry_held`): a shared loan on no
         // place of this frame (`flow_held_entry_slot`). A clone of the element keeps the views

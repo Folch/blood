@@ -324,8 +324,8 @@ priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood
             rows.opaque_writes[i] = check_resolved_paths(d, flow.loans, cur, rows.opaque_writes[i], true)
         }
     }
-    let split_reads: Vec<Vec<OwnPathId>> = []
-    let split_writes: Vec<Vec<OwnPathId>> = []
+    let split_reads: Vec<SplitLenders> = []
+    let split_writes: Vec<SplitLenders> = []
     if flow.has_split_half {
         for i in 0..n {
             split_reads.push(check_split_lender_paths(g, d, flow.loans, cur, rows.reads[i], false))
@@ -348,12 +348,7 @@ priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood
                 }
             }
             if !alias && flow.has_split_half && rw {
-                alias = check_paths_overlap_any(d.tree, split_writes[ai], rows.reads[aj])
-                    || check_paths_overlap_any(d.tree, split_writes[ai], rows.writes[aj])
-                    || check_paths_overlap_any(d.tree, split_reads[ai], rows.writes[aj])
-                    || check_paths_overlap_any(d.tree, split_writes[aj], rows.reads[ai])
-                    || check_paths_overlap_any(d.tree, split_writes[aj], rows.writes[ai])
-                    || check_paths_overlap_any(d.tree, split_reads[aj], rows.writes[ai])
+                alias = check_split_rw_overlap(d.tree, flow.loans, split_reads, split_writes, rows.reads, rows.writes, ai, aj)
             }
             if !alias && ai >= cc && sc.args[ai - cc].binder is blood.Binder.Mut && sc.args[aj - cc].binder is blood.Binder.Mut {
                 let a = spliced_base(g, d, sc.args[ai - cc]) ?? continue
@@ -410,12 +405,21 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
     // Name conflicting arguments before judging either operand alone. Two
     // copies of one writable handle may have different roots; an unread
     // sibling still opens no pair and cannot hide a live view from the write.
+    let split_reads: Vec<SplitLenders> = []
+    let split_writes: Vec<SplitLenders> = []
+    if ctx.flow.has_split_half {
+        for ai in 0..args.len() {
+            split_reads.push(check_split_lender_paths(ctx.g, ctx.domains, ctx.flow.loans, cur, reads[ai], false))
+            split_writes.push(check_split_lender_paths(ctx.g, ctx.domains, ctx.flow.loans, cur, writes[ai], true))
+        }
+    }
     for ai in 0..args.len() {
         let pi = flow_arg_path(ctx.g, ctx.domains, args[ai]) ?? continue
         for aj in (ai + 1)..args.len() {
             let pj = flow_arg_path(ctx.g, ctx.domains, args[aj]) ?? continue
             let rw = (writes[ai].len() > 0 && (reads[aj].len() > 0 || writes[aj].len() > 0)) || (writes[aj].len() > 0 && reads[ai].len() > 0)
-            let shared = rw && check_opaque_overlap(ctx.domains, ctx.flow, cur, pi, pj)
+            let shared = rw && (check_opaque_overlap(ctx.domains, ctx.flow, cur, pi, pj)
+                || (ctx.flow.has_split_half && check_split_rw_overlap(ctx.domains.tree, ctx.flow.loans, split_reads, split_writes, reads, writes, ai, aj)))
             let direct = ai >= capture_count && own_path_overlaps(ctx.domains.tree, pi, pj)
             if shared || (direct && (check_call_aliases(ctx.domains, reads, writes, ai, aj) || check_mut_args_overlap(ctx.g, ctx.domains, ctx.oracle, ctx.flow, cur, id, args, ai, aj))) {
                 out.diags.push(CheckDiag { code: if ai < capture_count { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site: ctx.g.op_site(id), why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
@@ -597,15 +601,21 @@ priv fn check_foreign_noalias(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
     let f = try { blood.check.foreign_signature(env, row, ops[which.to_u64()])? } catch { blood.check.ForeignRefused {} => return false }
     if f.params.len() != args.len() { return false }
     let reach: Vec<Vec<OwnPathId>> = []
+    let split_reach: Vec<SplitLenders> = []
     for arg in args {
-        reach.push(match flow_arg_path(g, d, arg) { Option.Some(p) => check_resolved_paths(d, flow.loans, cur, [p], false), Option.None => [] })
+        let paths = match flow_arg_path(g, d, arg) { .Some(p) => check_resolved_paths(d, flow.loans, cur, [p], false), .None => [] }
+        if flow.has_split_half { split_reach.push(check_split_lender_paths(g, d, flow.loans, cur, paths, false)) }
+        reach.push(paths)
     }
     for (i, j) in blood.check.foreign_noalias_pairs(f) {
-        let scoped = match (flow_arg_path(g, d, args[i.to_u64()]), flow_arg_path(g, d, args[j.to_u64()])) {
-            (Option.Some(pa), Option.Some(pb)) => check_opaque_overlap(d, flow, cur, pa, pb)
+        let iu = i.to_u64()
+        let ju = j.to_u64()
+        let scoped = match (flow_arg_path(g, d, args[iu]), flow_arg_path(g, d, args[ju])) {
+            (.Some(pa), .Some(pb)) => check_opaque_overlap(d, flow, cur, pa, pb)
             _ => false
         }
-        let overlaps = scoped || reach[i.to_u64()].any(|x| reach[j.to_u64()].any(|y| own_path_overlaps(d.tree, x, y)))
+        let overlaps = scoped || check_paths_overlap_any(d.tree, reach[iu], reach[ju])
+            || (flow.has_split_half && check_split_overlap(d.tree, flow.loans, split_reach[iu], reach[ju], split_reach[ju], reach[iu]))
         if overlaps {
             out.diags.push(CheckDiag { code: blood.Code.AliasedCallArguments, site: g.op_site(id), why: Why.Args { first: i, second: j } })
             return true
@@ -757,6 +767,44 @@ priv fn check_reaches_without(loans: LoanTable, n: u64, w: u64, start: u64, targ
     }
     false
 }
+/// Collects `(side 0, side 1)` loan index pairs produced by each `slice_split_at_mut` op.
+priv fn check_split_pairs(loans: LoanTable, n: u64) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    for li in 0..n {
+        let .SplitHalf { op, side: 0 } = loans.metas[li].source else { continue }
+        let oi = blood.Ordinal.index(op)
+        if oi >= loans.op_loans.len() { continue }
+        for other in loans.op_loans[oi] {
+            let ri = blood.Ordinal.index(other)
+            if ri < n && loans.metas[ri].source is .SplitHalf { op: op2, side: 1 } && op2 == op {
+                pairs.push((li, ri))
+                break
+            }
+        }
+    }
+    pairs
+}
+
+/// Whether one `SplitHalf` pair inherits both `sh_a` and `sh_b` and strictly cuts `la` from `lb` without bypass.
+priv fn check_split_cut_pair(loans: LoanTable, n: u64, w: u64, pairs: Vec<(u64, u64)>, la: u64, lb: u64, sh_a: u64, sh_b: u64) -> bool {
+    for (s0, s1) in pairs {
+        if !own_bit(loans.parent_words, s0 * w, sh_a) || !own_bit(loans.parent_words, s1 * w, sh_a) { continue }
+        if sh_b != sh_a && (!own_bit(loans.parent_words, s0 * w, sh_b) || !own_bit(loans.parent_words, s1 * w, sh_b)) { continue }
+        let a0 = check_loan_reaches(loans, w, la, s0)
+        let a1 = check_loan_reaches(loans, w, la, s1)
+        let b0 = check_loan_reaches(loans, w, lb, s0)
+        let b1 = check_loan_reaches(loans, w, lb, s1)
+        let cut01 = a0 && !a1 && b1 && !b0
+            && !check_reaches_without(loans, n, w, la, sh_a, s0)
+            && !check_reaches_without(loans, n, w, lb, sh_b, s1)
+        let cut10 = !cut01 && a1 && !a0 && b0 && !b1
+            && !check_reaches_without(loans, n, w, la, sh_a, s1)
+            && !check_reaches_without(loans, n, w, lb, sh_b, s0)
+        if cut01 || cut10 { return true }
+    }
+    false
+}
+
 /// Whether every shared opaque ancestor reached by both an immediate loan in `ba_raw` and an
 /// immediate loan in `bb_raw` is strictly separated by some `slice_split_at_mut` op whose
 /// `side: 0` and `side: 1` halves both inherit that ancestor, appear on opposite sides, and cut
@@ -765,19 +813,7 @@ priv fn check_reaches_without(loans: LoanTable, n: u64, w: u64, start: u64, targ
 priv fn check_split_disjoint(loans: LoanTable, w: u64, ba_raw: Vec<u64>, bb_raw: Vec<u64>, shared_opaque: Vec<u64>) -> bool {
     let n = loans.metas.len()
     if w == 0 || n == 0 || !check_parent_words_valid(n, w, loans.parent_words.len()) { return false }
-    let pairs: Vec<(u64, u64)> = []
-    for li in 0..n {
-        let LoanSource.SplitHalf { op, side: 0u8 } = loans.metas[li].source else { continue }
-        let oi = blood.Ordinal.index(op)
-        if oi >= loans.op_loans.len() { continue }
-        for other in loans.op_loans[oi] {
-            let ri = blood.Ordinal.index(other)
-            if ri < n && loans.metas[ri].source is LoanSource.SplitHalf { op: op2, side: 1u8 } && op2 == op {
-                pairs.push((li, ri))
-                break
-            }
-        }
-    }
+    let pairs = check_split_pairs(loans, n)
     if pairs.len() == 0 { return false }
     let shared_list = own_bits(shared_opaque, n)
     let left_list = own_bits(ba_raw, n)
@@ -786,25 +822,7 @@ priv fn check_split_disjoint(loans: LoanTable, w: u64, ba_raw: Vec<u64>, bb_raw:
         for lb in right_list {
             for sh in shared_list {
                 if !check_loan_reaches(loans, w, la, sh) || !check_loan_reaches(loans, w, lb, sh) { continue }
-                let separated = false
-                for (s0, s1) in pairs {
-                    if !own_bit(loans.parent_words, s0 * w, sh) || !own_bit(loans.parent_words, s1 * w, sh) { continue }
-                    let a0 = check_loan_reaches(loans, w, la, s0)
-                    let a1 = check_loan_reaches(loans, w, la, s1)
-                    let b0 = check_loan_reaches(loans, w, lb, s0)
-                    let b1 = check_loan_reaches(loans, w, lb, s1)
-                    let cut01 = a0 && !a1 && b1 && !b0
-                        && !check_reaches_without(loans, n, w, la, sh, s0)
-                        && !check_reaches_without(loans, n, w, lb, sh, s1)
-                    let cut10 = !cut01 && a1 && !a0 && b0 && !b1
-                        && !check_reaches_without(loans, n, w, la, sh, s1)
-                        && !check_reaches_without(loans, n, w, lb, sh, s0)
-                    if cut01 || cut10 {
-                        separated = true
-                        break
-                    }
-                }
-                if !separated { return false }
+                if !check_split_cut_pair(loans, n, w, pairs, la, lb, sh, sh) { return false }
             }
         }
     }
@@ -851,22 +869,27 @@ priv fn check_opaque_overlap_any(d: BodyDomains, flow: FlowResult, cur: StateCur
     false
 }
 
+/// Ancestor lenders reachable through `LoanSource.SplitHalf` loans along with the raw
+/// split-reaching loan bits that seeded them, so two split-expanded sets can be checked with
+/// `check_split_cut_pair`.
+priv struct SplitLenders {
+    priv entries: Vec<(OwnPathId, u64)> = []
+    priv raw: Vec<u64> = []
+}
 /// Ancestor lenders reachable through `LoanSource.SplitHalf` loans held by or enclosing `paths`
-/// (`check_resolved_paths` stops at `SplitHalf` because it has no direct lender). Compare only
-/// against the other side's non-split-expanded resolved paths so opposite halves of one split stay
-/// disjoint while a half paired against its backing owner (`mut a, mut p` for
-/// `p.arr[0..4].split_at_mut(2)`) overlaps.
-priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, paths: Vec<OwnPathId>, write: bool) -> Vec<OwnPathId> {
+/// (`check_resolved_paths` stops at `SplitHalf` because it has no direct lender), paired with
+/// each ancestor loan id and the union of raw split-reaching seed bits.
+priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, paths: Vec<OwnPathId>, write: bool) -> SplitLenders {
     let n_loans = loans.metas.len()
     let w = cur.origins.word_stride.to_u64()
-    if w == 0 || n_loans == 0 || paths.len() == 0 || !check_parent_words_valid(n_loans, w, loans.parent_words.len()) { return [] }
+    if w == 0 || n_loans == 0 || paths.len() == 0 || !check_parent_words_valid(n_loans, w, loans.parent_words.len()) { return SplitLenders {} }
     let split_mask = Vec.filled(w, 0u64)
     let any_split = false
     for li in 0..n_loans {
         if loans.metas[li].source is LoanSource.SplitHalf { own_set(mut split_mask, 0, li); any_split = true }
     }
-    if !any_split { return [] }
-    let out: Vec<OwnPathId> = []
+    if !any_split { return SplitLenders {} }
+    let out = SplitLenders {}
     let seed = Vec.filled(w, 0u64)
     for path in paths {
         let steps = d.tree.paths[blood.Ordinal.index(path)].steps
@@ -891,6 +914,8 @@ priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
                 }
                 if has_seed {
                     let seed_raw = seed.clone()
+                    if out.raw.len() == 0 { out.raw = Vec.filled(w, 0) }
+                    live_or(mut out.raw, 0, seed_raw, 0, w)
                     let first = d.tree.paths[blood.Ordinal.index(level)].steps.len()
                     live_expand(loans, mut seed)
                     for li in own_bits(seed, n_loans) {
@@ -903,7 +928,7 @@ priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
                             // Skip a local reborrow handle lender only when its slice header has
                             // actually been rebound away from `loan.parents` (or separated from
                             // `seed_raw` by `check_split_disjoint`); an unrebound non-opaque
-                            // `Reborrow` (e.g. `move p: H` `let x = p.xs`) must stay visible.
+                            // `Reborrow` (e.g. an open generic or read-only reborrow) must stay visible.
                             if loan.source is LoanSource.Reborrow && handle_is_ref(path_handle(d, lender))
                                 && check_split_reborrow_lender_rebound(g, d, loans, cur, w, li, lender, seed_raw) {
                                 continue
@@ -913,7 +938,7 @@ priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
                             if !loan.lender_truncated {
                                 for si in first..steps.len() { value = flow_child(d, value, steps[si]) ?? break }
                             }
-                            if !out.contains(value) { out.push(value) }
+                            if !out.entries.any({ e => e.0 == value && e.1 == li }) { out.entries.push((value, li)) }
                         }
                     }
                 }
@@ -924,18 +949,62 @@ priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
     out
 }
 
+/// Whether two split-expanded lender sets conflict: either side's split ancestors overlap the
+/// other side's unexpanded resolved paths, or both sides reach overlapping split ancestors that
+/// are not strictly cut by one `SplitHalf` pair for every reaching raw seed loan pair.
+priv fn check_split_overlap(tree: OwnPathTree, loans: LoanTable, sa: SplitLenders, rb: Vec<OwnPathId>, sb: SplitLenders, ra: Vec<OwnPathId>) -> bool {
+    if sa.entries.any({ e => rb.any({ y => own_path_overlaps(tree, e.0, y) }) }) { return true }
+    if sb.entries.any({ e => ra.any({ x => own_path_overlaps(tree, e.0, x) }) }) { return true }
+    if sa.entries.len() == 0 || sb.entries.len() == 0 { return false }
+    let n = loans.metas.len()
+    let w = sa.raw.len()
+    if n == 0 || w == 0 || sb.raw.len() != w || !check_parent_words_valid(n, w, loans.parent_words.len()) { return true }
+    let ready = false
+    let pairs: Vec<(u64, u64)> = []
+    let left_list: Vec<u64> = []
+    let right_list: Vec<u64> = []
+    for ea in sa.entries {
+        for eb in sb.entries {
+            if !own_path_overlaps(tree, ea.0, eb.0) { continue }
+            if ea.1 >= n || eb.1 >= n { return true }
+            if !ready {
+                pairs = check_split_pairs(loans, n)
+                if pairs.len() == 0 { return true }
+                left_list = own_bits(sa.raw, n)
+                right_list = own_bits(sb.raw, n)
+                ready = true
+            }
+            let saw = false
+            for la in left_list {
+                if !check_loan_reaches(loans, w, la, ea.1) { continue }
+                for lb in right_list {
+                    if !check_loan_reaches(loans, w, lb, eb.1) { continue }
+                    saw = true
+                    if !check_split_cut_pair(loans, n, w, pairs, la, lb, ea.1, eb.1) { return true }
+                }
+            }
+            if !saw { return true }
+        }
+    }
+    false
+}
+
+/// Pairwise read/write `SplitHalf` ancestor overlap between argument slots `ai` and `aj`.
+priv fn check_split_rw_overlap(tree: OwnPathTree, loans: LoanTable, sr: Vec<SplitLenders>, sw: Vec<SplitLenders>, reads: Vec<Vec<OwnPathId>>, writes: Vec<Vec<OwnPathId>>, ai: u64, aj: u64) -> bool {
+    check_split_overlap(tree, loans, sw[ai], reads[aj], sr[aj], writes[ai])
+        || check_split_overlap(tree, loans, sw[ai], writes[aj], sw[aj], writes[ai])
+        || check_split_overlap(tree, loans, sr[ai], writes[aj], sw[aj], reads[ai])
+}
+
 priv fn check_mut_paths_overlap(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, a: OwnPathId, b: OwnPathId) -> bool {
     if check_opaque_overlap(d, flow, cur, a, b) { return true }
     let ra = check_resolved_paths(d, flow.loans, cur, [a], false)
     let rb = check_resolved_paths(d, flow.loans, cur, [b], false)
     if check_paths_overlap_any(d.tree, ra, rb) { return true }
-    if flow.has_split_half {
-        let sa = check_split_lender_paths(g, d, flow.loans, cur, ra, false)
-        if check_paths_overlap_any(d.tree, sa, rb) { return true }
-        let sb = check_split_lender_paths(g, d, flow.loans, cur, rb, false)
-        if check_paths_overlap_any(d.tree, sb, ra) { return true }
-    }
-    false
+    if !flow.has_split_half { return false }
+    let sa = check_split_lender_paths(g, d, flow.loans, cur, ra, false)
+    let sb = check_split_lender_paths(g, d, flow.loans, cur, rb, false)
+    check_split_overlap(d.tree, flow.loans, sa, rb, sb, ra)
 }
 /// The callee states where formal `ai` goes as a borrow (a result origin), so flow carries it
 /// there, and no copy of it can land where flow does not look: the result's owned text, if any,
