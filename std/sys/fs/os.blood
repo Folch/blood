@@ -79,11 +79,17 @@ pub const std.os.LOCK_EX: i32 = 2;
 pub const std.os.LOCK_NB: i32 = 4;
 pub const std.os.LOCK_UN: i32 = 8;
 
+/// Linux `renameat2(2)` flag that fails `EEXIST` instead of replacing an existing target
+/// (`<linux/fs.h>`).
+pub const std.os.RENAME_NOREPLACE: u32 = 1u32;
 /// Linux `renameat2(2)` flag that atomically exchanges two existing entries (`<linux/fs.h>`).
 pub const std.os.RENAME_EXCHANGE: u32 = 2u32;
 /// Darwin `renamex_np(2)` / `renameatx_np(2)` flag that atomically exchanges two existing entries
 /// (`<sys/stdio.h>`).
 pub const std.os.RENAME_SWAP: u32 = 2u32;
+/// Darwin `renamex_np(2)` / `renameatx_np(2)` flag that fails `EEXIST` instead of replacing an
+/// existing target (`<sys/stdio.h>`).
+pub const std.os.RENAME_EXCL: u32 = 4u32;
 
 /// Returns the current process identifier across all targets: Win32 `GetCurrentProcessId` on
 /// Windows, POSIX `getpid` on Linux/macOS, and `0` on WASM.
@@ -638,7 +644,8 @@ pub enum std.os.SyncMode {
 
 /// Whether a full flush that failed with `code` means the file system has none (`EINVAL`,
 /// `ENOTSUP`), so a plain `fsync` is the right fallback. Any other code (`EIO`) is a disk error.
-/// hand: its own fn only so a test can read the rule; a test layer over std.os.Libc is refused (b1837)
+/// It's a public function so other files can share the rule and tests can check it directly, because
+/// the compiler refuses a test layer over `std.os.Libc`.
 pub fn std.os.full_sync_unsupported(code: i32) -> bool {
     code == std.os.EINVAL || code == std.os.ENOTSUP
 }

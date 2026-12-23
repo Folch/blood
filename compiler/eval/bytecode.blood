@@ -79,7 +79,7 @@ priv const BC_META_HOST: u64 = 53
 priv const BC_LEAF_BIT: u64 = 1u64 << 63
 /// Special hook symbols whose callee must never take the `BC_LEAF_BIT` fast path: the
 /// `std.tasks.fiber_*`, `std.Tape`/`std.tape`, and `std.rt` tables live in `vm_fibers.blood` (SSOT).
-priv const BC_SPECIAL_SYMS: [compiler.SymbolHash; 21] = [FIBER_SYMS[0], FIBER_SYMS[1], FIBER_SYMS[2], FIBER_SYMS[3], FIBER_SYMS[4], FIBER_SYMS[5], FIBER_SYMS[6], TAPE_PICK_SYM, TAPE_UINT_SPAN_SYM, TAPE_INT_SPAN_SYM, TAPE_PICK_ANY_SYM, TAPE_PICK_ANY_MOD_SYM, TAPE_REJECT_SYM, TAPE_MARK_SYM, FFI_CSTR_STATIC_SYM, FFI_CSTR_LEN_SYM, FFI_CSTR_TO_STR_SYM, RT_ALLOC_SYM, RT_FREE_SYM, SLICE_EQ_U8_SYM, STR_WITH_CAPACITY_SYM]
+priv const BC_SPECIAL_SYMS: [compiler.SymbolHash; 22] = [FIBER_SYMS[0], FIBER_SYMS[1], FIBER_SYMS[2], FIBER_SYMS[3], FIBER_SYMS[4], FIBER_SYMS[5], FIBER_SYMS[6], TAPE_PICK_SYM, TAPE_UINT_SPAN_SYM, TAPE_INT_SPAN_SYM, TAPE_PICK_ANY_SYM, TAPE_PICK_ANY_MOD_SYM, TAPE_REJECT_SYM, TAPE_MARK_SYM, FFI_CSTR_STATIC_SYM, FFI_CSTR_LEN_SYM, FFI_CSTR_TO_STR_SYM, RT_ALLOC_SYM, RT_FREE_SYM, SLICE_EQ_U8_SYM, STR_WITH_CAPACITY_SYM, STR_RESERVE_SYM]
 /// Terminators: jump to a, branch on dst to a or b, return a, switch on dst, else `eval_branch` on `BirTerminator`.
 priv const BC_JUMP: u64 = 56
 priv const BC_BRANCH: u64 = 57
@@ -487,12 +487,33 @@ priv fn bc_args_need_u8_clone(mut bc: ByteCode, m: compiler.BirModule, fn_: comp
         return false
     }
     let seen = Set.new<u32>()
+    let dead_set: Set<u32> = Set.new<u32>()
+    let dead_ready = false
     for i in 0..n {
         let r = regs[i]
         let mask = bc_reg_clone_mask(mut bc, m, fn_.reg_types, r)
         if (mask & (BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE)) == 0u8 { continue }
         if !counted && (mask & BC_CLONE_TAPE) == 0u8 { continue }
-        if (counted && !eval_can_move_at(fn_, bb, ip, r)) || !seen.insert(r) { return true }
+        if !seen.insert(r) { return true }
+        if counted {
+            let Option.Some(ct) = fn_.counted else { return true }
+            let ru = r.to_u64()
+            if ru >= ct.regs.len() || bb >= ct.blocks.len() || ip >= ct.blocks[bb].insts.len() { return true }
+            if ct.regs[ru].borrowed { return true }
+            let inst = ct.blocks[bb].insts[ip]
+            let is_dead = if inst.single_use_dead.len() > 8u64 {
+                if !dead_ready {
+                    let ds: Set<u32> = Set.with_capacity(inst.single_use_dead.len())
+                    for d in inst.single_use_dead { let _ = ds.insert(d) }
+                    dead_set = ds
+                    dead_ready = true
+                }
+                dead_set.contains(r)
+            } else {
+                compiler.has_index(inst.single_use_dead, r)
+            }
+            if !is_dead { return true }
+        }
     }
     false
 }

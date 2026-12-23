@@ -65,6 +65,11 @@ pub enum ServiceRefusal {
     ImplOpNeeds { trait_name: str, op: str, service: str, cause: Option<ServiceRefusal> },
     /// a fetched (external) package tried to `provide` a host-reaching trusted bridge layer
     ExternalBridgeLayer { layer: str, services: str },
+    /// `std.sys.Host` (or a bundle wrapping it) provided inside a `par_map` / parallel task closure
+    HostParallel { provider: str },
+    /// a program entry lists in its own `needs` an `extern service` its body may `provide`;
+    /// `needs_unsafe` when that `provide` also takes `provide { std.Unsafe }` around it
+    EntryExtern { service: str, needs_unsafe: bool },
 }
 
 /// Why a captured service cannot cross: the four closure shapes a call can land in.
@@ -280,7 +285,7 @@ pub fn diag_fix(d: Diag) -> str {
         }
         Code.LinearCopy => fix_unless_site(d, "a `linear` value cannot be copied: `move` it, and sink it exactly once (`close(move x)`, `send(move x)`)")
         Code.LinearNotConsumed => fix_unless_site(d, "a `linear` value must be consumed exactly once: pass it on to the function that consumes it (`close(move x)`, `send(move x)`), or return it")
-        Code.ServiceWiring => fix_unless_site(d, "a `provide` cannot hand this capability here, or this call has no provider: list it in `needs { S }`, or `provide { S }` at the root (`main`, a test)")
+        Code.ServiceWiring => fix_unless_site(d, "a `provide` cannot hand this capability here, or this call has no provider: list the service in `needs { S }`, or supply a layer or an `extern service` at the root (`main`, a test)")
         Code.LayerServiceMismatch => fix_unless_site(d, "the layer provides a different service: `provide { S = L }` needs a layer of `S` itself, so declare `layer L: S` or name `S`'s own layer")
         Code.LayerCapturesBorrow => fix_unless_site(d, "a `provide` wiring captures a borrow: give the layer an owned value (`.clone()` or `.to_owned()` before the `provide`)")
         Code.MissingProvider => fix_unless_site(d, "a wired layer needs a service nothing provides: add a layer for that service to the same `provide { .. }`, or name it in the enclosing function's `needs { S }` and provide it one level up")
@@ -314,7 +319,8 @@ pub fn diag_fix(d: Diag) -> str {
         Code.OwnershipUncertified => fix_unless_site(d, "ownership of this place could not be proven: state the copy or move the message names (`.clone()`, `move x`), or keep the value owned")
         Code.Syntax => fix_unless_site(d, "the parser could not read these tokens: fix the form at the caret (a missing `,`, `)`, `=>` or `:` is the usual cause)")
         Code.NotCopyable => fix_unless_site(d, "`.clone()` on a type parameter needs `std.Clone` in its bounds (`<T: std.Clone>`); `.copy()` needs a bitwise-copyable value: use `.clone()` for an owner, `.to_owned()` for a view, or mark the type `@derive(Copy)` when every field copies")
-        Code.ReservedCopy => fix_unless_site(d, "`copy` and `clone` are the language's names: rename this method (`to_copy`, `duplicate`)")
+        // The site attaches only the method's name, so the rule always follows.
+        Code.ReservedCopy => "the language reserves `copy` and `clone` as method names, and `to_owned` in a trait or impl: give this method another name (`to_copy`, `duplicate`)"
         Code.MovedReadParam => if d.args.len() >= 1 && d.args[0] is DiagArg.Num { n } && n < std.u64.MAX { "parameter ${n + 1} is a read borrow; its value is moved into an owned result here — write `move` on that parameter, or `.clone()` it" } else { fix_unless_site(d, "moving out of a read parameter: write `move` on the parameter so it is owned, or `.clone()` the value") }
         Code.InvalidRepr => fix_unless_site(d, "the type cannot take this `@repr`: use `@repr(C)` on a `struct` of scalars with no generics or views, or drop the attribute")
         Code.JumpOutOfDefer => fix_unless_site(d, "a `return`, `break`, `continue` or `?` cannot leave a `defer` body: let the body fall through, then act after the block")
@@ -332,7 +338,11 @@ pub fn diag_fix(d: Diag) -> str {
         Code.TestEngineUnavailable => fix_unless_site(d, "the test cannot run on the requested engine: drop `--engine` to select a compatible engine automatically")
         Code.InvalidPatternGuard => fix_unless_site(d, "a `match` guard must be a pure read-only expression: it cannot assign, mutate (`mut`), `move`, fail, defer, or call functions with `needs` — move the effect into the arm body")
         Code.PrivacyViolation => fix_unless_site(d, "this `priv` or `linear` member is sealed to its defining package and namespace: construct, match or call it through a `pub` helper in the type's own home")
-        Code.SealedFieldRead => fix_unless_site(d, "that field is `priv`: read it through a `pub` method in the type's own namespace (`pub fn T.f(t: T) -> U`), and call that method")
+        Code.SealedFieldRead => match (fix_word(d, 0), fix_word(d, 1)) {
+            (.Some("len"), .Some("std.bytes.Bytes")) => "`len` is private on `std.bytes.Bytes`: use `buf.len()` to get the byte count"
+            (.Some(field), .Some(owner)) => "`$field` is private on `$owner`: read it through a public method"
+            _ => fix_unless_site(d, "that field is `priv`: read it through a `pub` method in the type's own namespace (`pub fn T.f(t: T) -> U`), and call that method")
+        }
         Code.DbgInExternal => fix_unless_site(d, "external dependencies may not call `dbg` or `std.dbg`: remove the debug call, or declare `needs { std.Log }` and log through `std.Log` instead")
     }
 }
@@ -525,6 +535,7 @@ pub fn unsupported_fix(f: Feature) -> str {
     else if f is Feature.Closure { "a closure is second-class: pass a closure literal directly as a call argument (such as `{ x => my_fn(x) }` or `{ (a) -> u64 => a + 1 }`) rather than storing a closure or passing a generic/effectful/fallible named `fn` directly; inside `fork { ... }`, move inline closure calls (such as `Shared.with` or `Shared.with_mutex`) into a named `fn`" }
     else if f is Feature.Construct { what: Construct.TraitObject } { TRAIT_OBJECT_FIX }
     else if f is Feature.Construct { what: Construct.FieldDefault } { "a field or parameter default must be a closed value (a literal, `const`, list, `[x; n]`, `std.buf.new<T>()`, struct/enum initializer, or `fn` call with no `needs` or `fails`): simplify the default, wrap it in a helper `fn`, or supply the value explicitly" }
+    else if f is Feature.Construct { what: Construct.Requires } { "a `requires` or `ensures` clause must be a pure `bool` expression (read-only intrinsics, integer-to-integer casts, and pure calls without `needs`, `fails`, mutation, moves, loops, or `defer`): simplify the clause or precompute constant values in a `const`" }
     else { "" }
 }
 
@@ -740,6 +751,12 @@ pub fn service_refusal_message(r: ServiceRefusal) -> str {
         }
         ServiceRefusal.ExternalBridgeLayer { layer, services: _ } =>
             "a fetched package uses the service its caller installed: only the project itself may wire `$layer`"
+        ServiceRefusal.HostParallel { provider } => {
+            let named = if provider != "" && provider != "std.sys.Host" { "`$provider` (contains `std.sys.Host`)" } else { "`std.sys.Host`" }
+            "cannot provide $named inside a `par_map` / parallel task closure: only a program root grants `std.sys.Host`; wrap the parallel call with `provide { std.sys.Host } { ... }` at the program root (`main` or `test`)"
+        }
+        ServiceRefusal.EntryExtern { service, needs_unsafe: _ } =>
+            "a program entry cannot list `$service` in its own `needs`: no default layer wires an `extern service`, so the entry's body must `provide` it"
     }
 }
 
@@ -747,7 +764,7 @@ priv fn missing_needs_hint(service: str) -> str {
     if service == "std.test.Asserts" {
         "inside a `test \"...\" { ... }` block `std.test.Asserts` is automatic; on a helper `fn`, add `needs { std.test.Asserts }` after the return type"
     } else {
-        "add `needs { $service }` after the return type (`fn f(...) -> R needs { $service }`), or wire it at a root (`main` / `test`) with `provide { $service } { ... }` (or `provide { $service = MyLayer } { ... }`)"
+        "add `needs { $service }` after the return type (`fn f(...) -> R needs { $service }`), or at `main` or `test` provide a layer (`provide { MyLayer } { ... }`) or an `extern service` directly"
     }
 }
 
@@ -798,8 +815,8 @@ pub fn service_refusal_hint(r: ServiceRefusal) -> str {
             "perform the `$service` call outside the closure, or pass a block closure to an `@inline` helper"
         ServiceRefusal.Capture { service, kind } => capture_hint(kind, service)
         ServiceRefusal.MissingNeeds { service } => missing_needs_hint(service)
-        ServiceRefusal.TaskServiceUnbound => "add `needs { std.tasks.Tasks }` after the return type (`fn f(...) -> R needs { std.tasks.Tasks }`), or wire it at a root with `provide { std.tasks.Tasks } { ... }`"
-        ServiceRefusal.ScopeBlock { token: _ } => "wrap the call in `scope { ... }` inside a function with `needs { std.tasks.Tasks }` (or `provide { std.tasks.Tasks } { ... }` at the root)"
+        ServiceRefusal.TaskServiceUnbound => "add `needs { std.tasks.Tasks }` after the return type (`fn f(...) -> R needs { std.tasks.Tasks }`), or wire `provide { std.tasks.PoolTasks } { ... }` at the root"
+        ServiceRefusal.ScopeBlock { token: _ } => "wrap the call in `scope { ... }` inside a function with `needs { std.tasks.Tasks }` (or `provide { std.tasks.PoolTasks } { ... }` at the root)"
         ServiceRefusal.ProgramRoot { name: _ } => "extract the shared logic into a helper `fn` with `needs { ... }` and call that instead of `main`"
         ServiceRefusal.ExportRoot => "call a plain Blood helper with explicit `needs { ... }` instead of the `@export` root"
         ServiceRefusal.ConstProvide => "move the `provide { ... }` into `main` or the function that needs the service"
@@ -810,10 +827,18 @@ pub fn service_refusal_hint(r: ServiceRefusal) -> str {
             }
             Option.None => missing_needs_hint(service)
         }
-        ServiceRefusal.ExternalBridgeLayer { layer, services } => if services != "" {
-            "remove `$layer` from `provide` and use the caller's instance (`needs { $services }` on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project)"
+        ServiceRefusal.ExternalBridgeLayer { layer, services } => {
+            let row = if services != "" { "`needs { $services }`" } else { "declare the service in `needs { ... }`" }
+            "remove `$layer` from `provide` and use the caller's instance ($row on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project); a program that comes with the package, such as an example, goes in a workspace member of its own: projects that fetch the package don't check that member"
+        }
+        ServiceRefusal.HostParallel { provider } => {
+            let item = if provider != "" { provider.clone() } else { "std.sys.Host" }
+            "move `provide { $item } { ... }` outside the parallel closure to wrap the call at the program root (`main` or `test`), and have non-root functions ask for the services they use (`needs { std.sys.Fs }`)"
+        }
+        ServiceRefusal.EntryExtern { service, needs_unsafe } => if needs_unsafe {
+            "remove `$service` from `needs` and wrap the body in `provide { std.Unsafe } { provide { $service } { ... } }` (its `@indirect` ops call raw addresses); `std.sys` services can stay in `needs`"
         } else {
-            "remove `$layer` from `provide` and use the caller's instance (declare the service in `needs { ... }` on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project)"
+            "remove `$service` from `needs` and wrap the body in `provide { $service } { ... }`; `std.sys` services can stay in `needs`"
         }
     }
 }

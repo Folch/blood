@@ -1,4 +1,4 @@
-/// Per-unit scan-flag caching (`k2.emit.scan-table.v15`) for fast incremental builds.
+/// Per-unit scan-flag caching (`EMIT_SCAN_FILE_DOMAIN`) for fast incremental builds.
 namespace blood.emit;
 
 /// Minimum scan misses before scan decode/keying fans out across `PoolTasks`.
@@ -11,6 +11,27 @@ priv fn emit_unit_content_digest(u: blood.Unit) -> blood.Hash {
 // ---------------------------------------------------------------------------
 // Per-unit `emit_scan_flags` cache + parallel miss decode
 // ---------------------------------------------------------------------------
+
+/// Effective inline-affinity attribute recorded during a Release scan for LTO shard classification.
+/// Precedence matches LLVM ThinLTO importing: `@inline(never)` > `@inline(always)` > `@cold` > plain.
+@derive(Eq, bind.Pack, Copy)
+priv enum ScanInlineClass { Plain, Always, Never, Cold }
+
+priv fn emit_scan_inline_class(f: compiler.BirFunction) -> ScanInlineClass {
+    if f.inline_never { ScanInlineClass.Never }
+    else if f.always_inline { ScanInlineClass.Always }
+    else if f.cold { ScanInlineClass.Cold }
+    else { ScanInlineClass.Plain }
+}
+
+/// Record `ic` for `id` with last-wins semantics while keeping `Plain` entries absent from `out`.
+priv fn emit_record_inline_class(mut out: Map<blood.link.UnitId, ScanInlineClass>, id: blood.link.UnitId, ic: ScanInlineClass) {
+    if ic is ScanInlineClass.Plain {
+        if out.len() > 0u64 { let _ = out.remove(id) }
+    } else {
+        out.insert(id, ic)
+    }
+}
 
 @derive(bind.Pack)
 priv struct CachedUnitScan {
@@ -37,6 +58,10 @@ priv struct CachedUnitScan {
     /// Release only: whether `$own` move specialization must decode this unit
     /// (`blood.link.fn_may_sink`, or `true` when a runtime marker was rewritten).
     priv may_sink: bool = false
+    /// Release only: effective inline-affinity attribute (`@inline(never)`, `@inline(always)`, `@cold`).
+    priv inline_class: ScanInlineClass = ScanInlineClass.Plain
+    /// Target-OS reachability summary after `compiler.target_live_blocks`.
+    priv target_reach: TargetReachScan = TargetReachScan {}
 }
 
 @derive(bind.Pack)
@@ -48,8 +73,6 @@ priv struct ScanMissMeta {
     priv at: u64
     priv key: blood.Hash
     priv need_resolved: bool
-    priv const_u8: Vec<(u32, u8)> = []
-    priv alloc_tags: Vec<(u32, u8)> = []
 }
 
 priv enum ScanChunkOutcome {
@@ -70,12 +93,14 @@ priv fn emit_rt_names_digest(rt_by_name: Map<str, blood.link.UnitId>) -> blood.H
     blood.digest("b2.emit.rt-names.v1", buf.view_of())
 }
 
-priv const EMIT_SCAN_UNIT_KEY_DOMAIN: str = "b2.emit.unit-scan-key.v7"
+priv const EMIT_SCAN_UNIT_KEY_DOMAIN: str = "b2.emit.unit-scan-key.v8"
+priv const EMIT_SCAN_UNIT_KEY_CV: [u32; 8] = std.hash.derive_key_cv_short(EMIT_SCAN_UNIT_KEY_DOMAIN)
 
 /// Content-addressed key for one unit's cached scan flags. It folds `cu.content`, the precomputed
 /// `cu.content_digest` from close (falling back to `raw_unit_content_digest` only on unclosed
-/// synthetic test fixtures), the resolved `refs`, `const_u8`, and `alloc_tags` (non-clean nominal
-/// `owns_buf` tags plus static-text const tags), with zero `Unit` or `refs` clones.
+/// synthetic test fixtures), the resolved `refs`, `const_u8`, `alloc_tags` (non-clean nominal
+/// `owns_buf` tags plus static-text const tags), and `os_tag` (target OS tag for target-pruned
+/// reachability), with zero `Unit` or `refs` clones.
 priv fn emit_unit_scan_key_into(
     cu: blood.query.FinalUnit,
     refs: Vec<Option<blood.link.DefRef>>,
@@ -87,6 +112,7 @@ priv fn emit_unit_scan_key_into(
     alloc_tags: [(u32, u8)],
     mut buf: Vec<u8>,
     mut hasher: std.hash.Blake3,
+    os_tag: u8 = 255u8,
 ) -> blood.Hash {
     buf.clear()
     bind.Pack.pack(cu.id, mut buf.items)
@@ -111,6 +137,7 @@ priv fn emit_unit_scan_key_into(
     }
     buf.push(if need_resolved { 1 } else { 0 })
     buf.push(if collect_leaves { 1 } else { 0 })
+    buf.push(os_tag)
     buf.push_bytes(emitter_bytes)
     hasher.reset()
     hasher.update(buf.view_of())
@@ -118,14 +145,14 @@ priv fn emit_unit_scan_key_into(
 }
 
 /// One unit's scan inputs exactly as [[emit_scan_flags_saved]] keys them: its resolved refs,
-/// the `u8` constants and alloc tags those refs name, its [[emit_unit_scan_key_into]], and its
-/// signature-row callee answer ([[emit_scan_sig_answer]]).
+/// its [[emit_unit_scan_key_into]], its signature-row callee answer ([[emit_scan_sig_answer_row]]),
+/// and whether a miss must resolve the callee from its body. The transient `u8` constant and alloc
+/// tag slices live in per-worker scratch during keying and are recomputed only for misses.
 priv struct ScanKeyed {
     priv refs: Vec<Option<blood.link.DefRef>>
-    priv consts: Vec<(u32, u8)>
-    priv alloc_tags: Vec<(u32, u8)>
     priv key: blood.Hash
     priv sig: ScanSigAnswer
+    priv need_resolved: bool
 }
 
 /// A signature-row unit's [[emit_resolve_callee_from_sig]] answer, before its body marks. The scan
@@ -133,24 +160,19 @@ priv struct ScanKeyed {
 /// the serial scan resolved the callee, so a fault still surfaces at the same unit and only when
 /// that unit's ABI is actually cached.
 priv enum ScanSigAnswer {
-    /// The unit needs its body resolved (`need_resolved`) or has no plain signature row.
+    /// The unit is already cached, needs its body resolved (`need_resolved`), or has no plain signature row.
     NoRow
     Resolved { rc: ResolvedCallee }
     Fault { fault: EmitFault }
 }
 
-/// `cu`'s [[ScanSigAnswer]]: [[emit_resolve_callee_from_sig]] over its signature row when
-/// [[emit_sig_row_for_unit]] finds one, its fault kept as data. It only reads `prog.sigs`, so it
-/// runs on a scan key worker with the same answer the merge thread would compute.
-priv fn emit_scan_sig_answer(prog: blood.query.ClosedBundle, cu: blood.query.FinalUnit) -> ScanSigAnswer {
-    match emit_sig_row_for_unit(prog, cu.content) {
-        Option.Some(row) => {
-            match (try emit_resolve_callee_from_sig(prog, cu, row)) {
-                Result.Ok(rc) => ScanSigAnswer.Resolved { rc }
-                Result.Err(error) => ScanSigAnswer.Fault { fault: error }
-            }
-        }
-        Option.None => ScanSigAnswer.NoRow
+/// `cu`'s [[ScanSigAnswer]] for a signature row already found by [[emit_sig_row_for_unit]], with
+/// any fault kept as data. It only reads `prog.sigs`, so it runs on a scan key worker with the
+/// same answer the merge thread would compute.
+priv fn emit_scan_sig_answer_row(prog: blood.query.ClosedBundle, cu: blood.query.FinalUnit, row: u64) -> ScanSigAnswer {
+    match (try emit_resolve_callee_from_sig(prog, cu, row)) {
+        Result.Ok(rc) => ScanSigAnswer.Resolved { rc }
+        Result.Err(error) => ScanSigAnswer.Fault { fault: error }
     }
 }
 
@@ -160,7 +182,7 @@ priv fn emit_scan_key_range(
     deps: ScanKeyDeps,
     rt_bytes: Vec<u8>,
     emitter_bytes: Vec<u8>,
-    need_res: Vec<bool>,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
     collect_leaves: bool,
     span: ChunkSpan,
 ) -> Vec<ScanKeyed> {
@@ -168,12 +190,17 @@ priv fn emit_scan_key_range(
     let hi = span.end.to_u64()
     let out: Vec<ScanKeyed> = Vec.with_capacity(hi - lo)
     let buf: Vec<u8> = Vec.with_capacity_u8(512u64)
-    let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_UNIT_KEY_DOMAIN)
-    for i in lo..hi { out.push(emit_scan_key_one(prog, i, const_by_hash, deps, rt_bytes.view_of(), emitter_bytes.view_of(), need_res[i], collect_leaves, mut buf, mut hasher)) }
+    let consts: Vec<(u32, u8)> = []
+    let alloc_tags: Vec<(u32, u8)> = []
+    let hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SCAN_UNIT_KEY_CV)
+    let cache_empty = cache.len() == 0u64
+    for i in lo..hi {
+        out.push(emit_scan_key_one(prog, i, const_by_hash, deps, rt_bytes.view_of(), emitter_bytes.view_of(), cache, cache_empty, collect_leaves, mut buf, mut consts, mut alloc_tags, mut hasher))
+    }
     out
 }
 
-/// Unit `i`'s [[ScanKeyed]] through a reused key buffer and hasher.
+/// Unit `i`'s [[ScanKeyed]] through reused key, constant, alloc-tag buffers and a pre-keyed hasher.
 priv fn emit_scan_key_one(
     prog: blood.query.ClosedBundle,
     i: u64,
@@ -181,60 +208,62 @@ priv fn emit_scan_key_one(
     deps: ScanKeyDeps,
     rt_view: [u8],
     em_view: [u8],
-    need_resolved: bool,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    cache_empty: bool,
     collect_leaves: bool,
     mut buf: Vec<u8>,
+    mut consts: Vec<(u32, u8)>,
+    mut alloc_tags: Vec<(u32, u8)>,
     mut hasher: std.hash.Blake3,
 ) -> ScanKeyed {
     let cu = prog.units[i]
+    let in_cache = !cache_empty && cache.contains(cu.id)
+    let need_resolved: bool = false
+    let sig = ScanSigAnswer.NoRow
+    if !in_cache {
+        match emit_sig_row_for_unit(prog, cu.content) {
+            Option.Some(row) => { sig = emit_scan_sig_answer_row(prog, cu, row) }
+            Option.None => { need_resolved = true }
+        }
+    }
     let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
     let rview = refs.view_of()
-    let consts: Vec<(u32, u8)> = if deps.const_u8.len() > 0u64 {
-        blood.link.rt_refs_const_u8_map(rview, deps.const_u8)
-    } else {
-        []
-    }
-    let alloc_tags = blood.link.unit_refs_alloc_tags(rview, deps.nom_reach, deps.nom_im, deps.static_text)
-    let key = emit_unit_scan_key_into(cu, refs, rt_view, need_resolved, collect_leaves, em_view, consts.view_of(), alloc_tags.view_of(), mut buf, mut hasher)
-    // A unit that needs no body resolution is a signature-row unit (or already cached, where the
-    // merge never reads this answer): resolve its callee here instead of on the merge thread.
-    let sig = if need_resolved { ScanSigAnswer.NoRow } else { emit_scan_sig_answer(prog, cu) }
-    ScanKeyed { refs, consts, alloc_tags, key, sig }
+    blood.link.rt_refs_const_u8_map_into(rview, deps.const_u8, mut consts)
+    blood.link.unit_refs_alloc_tags_into(rview, deps.nom_reach, deps.nom_im, deps.static_text, mut alloc_tags)
+    let key = emit_unit_scan_key_into(cu, refs, rt_view, need_resolved, collect_leaves, em_view, consts.view_of(), alloc_tags.view_of(), mut buf, mut hasher, emit_target_os_key_byte(prog.target))
+    ScanKeyed { refs, key, sig, need_resolved }
 }
 
-/// Every unit's [[ScanKeyed]], in unit order. From `EMIT_SCAN_PAR_MIN_MISSES` units the ref
-/// resolution, key packing, digest and signature-row callee answer of each unit run across
-/// `PoolTasks` in contiguous ref-weighted spans (`balance_spans`), so the parts concatenate back
-/// in unit order with exactly the keys and answers a serial pass computes; `need_res[i]` is unit
-/// `i`'s `need_resolved`.
+/// Every unit's [[ScanKeyed]], returned as contiguous unit-order chunks without flattening. From
+/// `EMIT_SCAN_PAR_MIN_MISSES` units the ref resolution, single signature-row lookup, key packing,
+/// digest and signature-row callee answer of each unit run across `PoolTasks` in contiguous
+/// ref-weighted spans (`balance_spans`), matching a serial pass in exact unit order. Units already
+/// in `cache` need neither body resolution nor a signature-row answer (the merge skips them).
 priv fn emit_scan_keys(
     prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
     deps: ScanKeyDeps,
     rt_dig: blood.Hash,
-    need_res: Vec<bool>,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
     collect_leaves: bool,
     emitter: compiler.UnitEmitterId,
     workers: u64,
-) -> Vec<ScanKeyed> {
+) -> Vec<Vec<ScanKeyed>> {
     let n = prog.units.len()
     if n == 0u64 { return [] }
     let rt_bytes = blood.codec.pack(rt_dig)
     let emitter_bytes = blood.codec.pack(emitter)
     let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
     if n < EMIT_SCAN_PAR_MIN_MISSES || w_n <= 1u64 {
-        return emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, need_res, collect_leaves, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() })
+        return [emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() })]
     }
     let weights: Vec<u64> = [prog.units[i].unit.refs.len() + 8u64 for i in 0..n]
     let spans = balance_spans(weights, w_n)
-    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<ScanKeyed> {
-            emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, need_res, collect_leaves, span)
+            emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, span)
         })
     }
-    let out: Vec<ScanKeyed> = Vec.with_capacity(n)
-    for part in move parts { for x in move part { out.push(move x) } }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -247,9 +276,14 @@ priv fn emit_scan_keys(
 /// `always_inline` and `inline_hint`, v10 adds each Release row's `may_sink`, and v11 widens
 /// `may_sink` to fallible functions and adds each cached failure set's `fail_exit_owner`, and v12
 /// adds `local_may_alloc` and `has_heap_budget` for cross-shard heap-deadline elision, and v15
-/// raises the cross-shard `@inline(always)` leaf ceiling to 2048 w-ops and 64 KiB packed BIR.
+/// raises the cross-shard `@inline(always)` leaf ceiling to 2048 w-ops and 64 KiB packed BIR, and
+/// v16 adds each Release row's `inline_class` (`ScanInlineClass`) for LTO shard classification,
+/// v17 adds `target_reach` (`TargetReachScan`) for target-pruned reachability, and v18 adds
+/// `switch_arm_inline` to `ResolvedCallee` and `BodyMarks` (invalidating packed `CachedUnitScan`
+/// rows).
 ///
-/// Binary layout (header magic `"BLST"`, version `15`, 3 reserved zero bytes):
+/// Binary layout (header magic `"BLST"`, version byte `EMIT_SCAN_FORMAT_VERSION` in
+/// `unit_ir_cache/file.blood`, 3 reserved zero bytes):
 /// - One or more contiguous base chunks (`kind = 1`), each storing a leading LE `u64` count,
 ///   fixed-width 32-byte LE row keys (cross-checked against every unpacked row key on load and save),
 ///   and the matching `bind.Pack`-encoded `EmitScanTable`.
@@ -258,6 +292,6 @@ priv fn emit_scan_keys(
 /// - Every frame begins with a fixed 41-byte header (`kind: u8`, `body_len: u64` LE, and 32-byte
 ///   LE BLAKE3 derive-key digest under `EMIT_SCAN_FILE_DOMAIN` over `[kind] || body`).
 /// Earlier headerless single-frame caches do not match the `"BLST"` header and rebuild cleanly.
-pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v15"
+pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v18"
 /// Largest scan table a build reads back; a longer file is not a table, and the scan decodes cold.
 pub const EMIT_SCAN_FILE_MAX_BYTES: u64 = 1073741824u64

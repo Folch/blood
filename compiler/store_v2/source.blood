@@ -45,9 +45,77 @@ pub fn membership(assets: bool) -> blood_core.InputKey {
     blood_core.InputKey { subject: .Root(root), kind: .Membership }
 }
 
+/// Decode every non-zero definition form blob digest from one resident `definitions` leaf,
+/// returning the exact [[Demand]] (missing leaf address vs damaged payload on `leaf`) on failure
+/// so the parallel worker path preserves failure fidelity.
+priv fn leaf_definition_blobs(f: Forest, leaf: blood_core.ContentDigest) -> Result<Vec<blood_core.ContentDigest>, Demand> {
+    let raw = match (try f.bytes(leaf)) {
+        .Ok(r) => r
+        .Err(d) => return .Err(d)
+    }
+    let cells = blood_core.unpacked<Vec<Cell>>(raw) ?? return .Err(Demand { address: leaf, damaged: true })
+    let out: Vec<blood_core.ContentDigest> = Vec.with_capacity(cells.len())
+    for cell in cells.view_of() {
+        let h = blood_core.unpacked<blood_core.ContentHash>(cell.value) ?? return .Err(Demand { address: leaf, damaged: true })
+        if !h.blob.is_zero() { out.push(h.blob) }
+    }
+    .Ok(move out)
+}
+
+/// Package-private helper collecting every non-zero definition form blob digest directly from
+/// `s.image.definitions` without diffing `bindings`, unpacking `DefName` strings, or sorting
+/// `DefEntry` rows. Expects all `definitions` tree leaves to be resident in `f` (any missing leaf
+/// surfaces its exact `Demand { address }`; malformed leaf payloads surface
+/// `Demand { address: leaf, damaged: true }`).
+priv fn forest_definition_blobs(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.ContentDigest> fails { Demand } {
+    let root = s.image.definitions
+    if root.is_zero() { return [] }
+    let level: Vec<blood_core.ContentDigest> = [root]
+    for _ in 0..TREE_DEPTH {
+        let next: Vec<blood_core.ContentDigest> = []
+        for node in level.view_of() {
+            let links = forest_links(f, node)?
+            for link in links.view_of() {
+                if !link.address.is_zero() { next.push(link.address) }
+            }
+        }
+        level = move next
+    }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    if width > 1 && level.len() >= 32 {
+        let parts: Vec<Result<Vec<blood_core.ContentDigest>, Demand>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(level.view_of(), 8) { leaf => leaf_definition_blobs(f, leaf) }
+        }
+        let total = 0u64
+        for part in parts.view_of() {
+            match part {
+                .Ok(vs) => { total += vs.len() }
+                .Err(d) => fail d
+            }
+        }
+        let blobs: Vec<blood_core.ContentDigest> = Vec.with_capacity(total)
+        for part in move parts {
+            match move part {
+                .Ok(vs) => blobs.append_move(move vs)
+                .Err(d) => fail d
+            }
+        }
+        return move blobs
+    }
+    let blobs: Vec<blood_core.ContentDigest> = []
+    for leaf in level.view_of() {
+        match leaf_definition_blobs(f, leaf) {
+            .Ok(vs) => blobs.append_move(move vs)
+            .Err(d) => fail d
+        }
+    }
+    move blobs
+}
+
 pub fn Forest.entries(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.DefEntry> fails { Demand } {
-    let content = Map.new<blood_core.DefId, blood_core.ContentHash>()
-    for d in f.diff(blood_core.ContentDigest.zero(), s.image.definitions)? {
+    let defs = f.diff(blood_core.ContentDigest.zero(), s.image.definitions)?
+    let content = Map.with_capacity<blood_core.DefId, blood_core.ContentHash>(defs.len())
+    for d in move defs {
         let .Some(raw) = d.new else { fail damaged() }
         content.insert(unpack<blood_core.DefId>(d.key)?, unpack<blood_core.ContentHash>(raw)?)
     }

@@ -350,20 +350,24 @@ priv fn qv2_run_in_with(raw_inv: CliInvocation, root: str, mut lib: QueryStd, id
 }
 
 priv fn qv2_run_in_resident(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let warnings: Vec<str> = []
+    let result = qv2_run_with_warnings(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut warnings)?
+    build_product_replay_warnings(warnings.view_of())
+    result
+}
+
+priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let active_store_dir = k2_store_dir(db)
-    let result = qv2_run_in_resident_body(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir)?
+    let result = qv2_run_in_resident_body(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
     if result.code != 0u8 && result.text.contains(SUPERSEDED_MSG) {
         return cli_annotate_superseded(move result, fmt, blood.drive_core.system_disk(), db, active_store_dir)
     }
     result
 }
 
-priv fn qv2_has_matching_staged_catalog(request: blood.query.QueryRequest, pre_edit_pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
-    if request.cache_dir == "" || qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .Some(_) {
-        return false
-    }
+priv fn qv2_matching_staged_catalog_entry(request: blood.query.QueryRequest, pre_edit_pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
     match read_staged_catalog(request.cache_dir) {
         .Some(staged) => staged.pin == pre_edit_pin && staged.domains == request.domains &&
             staged.opened.permits(request.ban, request.domains.check.space)
@@ -371,33 +375,60 @@ priv fn qv2_has_matching_staged_catalog(request: blood.query.QueryRequest, pre_e
     }
 }
 
-/// Whether a `checkout_edit` admission ran against an unaccepted staged catalog, avoiding
-/// any extra disk probe on accepted-store reuse. It checks staged-catalog reuse
-/// (`sites.reuse is .Some(_) && sites.reuse_slot is .Staged`) first (zero disk I/O on
-/// accepted-store reuse), and when `sites.reuse is .None && sites.library.catalog is .None`
-/// (such as `catalog_changed == true` in `checkout_edit_finish`, or a `demand = .Source`
-/// fallback in `prepare_readonly.blood`, which remains sound via `seed_std` matching
-/// `test_run/exec/entry.blood`), checks
-/// `k2_head_is_staged_only(db, pre_edit_pin) || qv2_has_matching_staged_catalog(request, pre_edit_pin)`
-/// (the second branch covers a marker-free `staged-catalog` republished by a clean scoped
-/// check after `k2-cache` removal).
-priv fn qv2_edited_from_staged(db: str, pre_edit_pin: blood.query.CacheStamp, request: blood.query.QueryRequest, sites: ImportSites) -> bool needs { std.sys.Fs } {
-    if !(request.index is .BranchGreen) || !(request.mode is .Incremental) || request.upstream is .None {
+priv fn qv2_has_matching_staged_catalog(request: blood.query.QueryRequest, pre_edit_pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
+    if request.cache_dir == "" || pre_edit_pin.fence.generation.value == 0 || qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .Some(_) {
         return false
     }
-    (sites.reuse is .Some(_) && sites.reuse_slot is .Staged) ||
-        (sites.reuse is .None && sites.library.catalog is .None && (k2_head_is_staged_only(db, pre_edit_pin) || qv2_has_matching_staged_catalog(request, pre_edit_pin)))
+    qv2_matching_staged_catalog_entry(request, pre_edit_pin) && qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .None
+}
+
+/// Whether an edit ran against an unaccepted staged catalog, covering both `checkout_edit`
+/// admission and the full-stage `import_query_edits` fallback (for example when adding a
+/// function to an existing file forces `fallback_full_stage`). Staged-catalog reuse
+/// (`sites.reuse is .Some(_) && sites.reuse_slot is .Staged`) returns true first with zero
+/// disk I/O; any other reuse or a mounted library catalog returns false. When
+/// `sites.reuse is .None && sites.library.catalog is .None` (such as `catalog_changed == true`
+/// in `checkout_edit_finish`, a `demand = .Source` fallback in `prepare_readonly.blood`,
+/// which remains sound via `seed_std` matching `test_run/exec/entry.blood`, or the full-stage
+/// `import_query_edits` fallback), it checks `k2_head_is_staged_only` or a matching
+/// `staged-catalog`. For the owning database cache (`same_cache`), a matching accepted seal
+/// short-circuits to false before reading `staged-catalog` (deduplicating the seal probe),
+/// and after a matching catalog entry it re-probes `qv2_read_matching_seal` to close the
+/// TOCTOU window if a concurrent writer sealed `HEAD`, matching `k2_head_is_staged_only`. An
+/// already-sealed unprefixed `HEAD` is never healed.
+priv fn qv2_edited_from_staged(db: str, pre_edit_pin: blood.query.CacheStamp, request: blood.query.QueryRequest, sites: ImportSites) -> bool needs { std.sys.Fs } {
+    if pre_edit_pin.fence.generation.value == 0 || !(request.index is .BranchGreen) || !(request.mode is .Incremental) || request.upstream is .None {
+        return false
+    }
+    if sites.reuse is .Some(_) && sites.reuse_slot is .Staged {
+        return true
+    }
+    if !(sites.reuse is .None) || !(sites.library.catalog is .None) {
+        return false
+    }
+    let same_cache = db != "" && request.cache_dir == k2_cache_dir(db)
+    if same_cache && qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .Some(_) {
+        return false
+    }
+    k2_head_is_staged_only(db, pre_edit_pin) ||
+        (if same_cache {
+            qv2_matching_staged_catalog_entry(request, pre_edit_pin) &&
+                qv2_read_matching_seal(request.cache_dir, pre_edit_pin) is .None
+        } else {
+            qv2_has_matching_staged_catalog(request, pre_edit_pin)
+        })
 }
 
 /// Whether the query wave should attach certified `std` proofs: either a fresh overlay
-/// mounted the library catalog, or `checkout_edit` ran against a disposable `staged-catalog`
-/// (before any `k2-cache/HEAD` seal exists) with a mounted upstream library, so `seed_std`
-/// can reuse `backing_genesis_delta` and seal `StdPrefix` on acceptance.
+/// mounted the library catalog, or a `checkout_edit`/full-stage `import_query_edits` fallback
+/// ran against a disposable `staged-catalog` (before any `k2-cache/HEAD` seal exists) with a
+/// mounted upstream library, so `seed_std` can reuse `backing_genesis_delta` and seal
+/// `StdPrefix` on acceptance. Already-sealed unprefixed `HEAD` is never healed.
 priv fn qv2_wants_std_proofs(sites: ImportSites, upstream_mounted: bool, staged_edit: bool) -> bool {
     sites.library.catalog is .Some(_) || (upstream_mounted && staged_edit)
 }
 
-priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let inv = raw_inv.clone()
     if inv.frozen { lib.frozen = true }
     let phase = blood.drive_core.start_span(mut prof, .Discover)
@@ -424,20 +455,24 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         let refusal = if emit_ir {
             blood.drive_core.apple_target_refusal(triple)
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
-            Option<str>.Some { value: "--emit-header path must differ from the -o output path" }
+            Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
         } else {
             qv2_link_refusal(kind, triple, emit_header)
         }
         if refusal is .Some(why) {
             return qv2_host_refused(HostRefusal { text: why }, fmt, 1u8)
         }
-        if (try blood.drive_core.Target.parse_or_host(triple)).ok() is Option.Some(pt) {
-            if blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {
-                return qv2_host_refused(HostRefusal { text: blood.drive_core.apple_sdk_missing_message(pt) }, fmt, 1u8)
+        let pt = match (try blood.drive_core.Target.parse_or_host(triple)) {
+            .Ok(parsed) => parsed
+            .Err(blood.drive_core.TargetInvalid.Unrecognized { text }) => {
+                return qv2_host_refused(HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }, fmt, 1u8)
             }
-            if !emit_ir && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
-                return qv2_host_refused(HostRefusal { text: blood.drive_core.android_ndk_missing_message() }, fmt, 1u8)
-            }
+        }
+        if blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {
+            return qv2_host_refused(HostRefusal { text: blood.drive_core.apple_sdk_missing_message(pt) }, fmt, 1u8)
+        }
+        if !emit_ir && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
+            return qv2_host_refused(HostRefusal { text: blood.drive_core.android_ndk_missing_message() }, fmt, 1u8)
         }
     }
     match cmd {
@@ -670,6 +705,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
         if qv2_build_product_layer1_ok("${inv.db}/k2-objects", product, inv, lib, disk) {
             if build_product_hit(mut product, mut disk, inv, root, owner) is .Some(answer) {
+                warnings = move product.warnings
                 if read_stats { if policy.write_cap() is .Some(wcap) { admit_save_stats(wcap, mut disk, stat_path, stat_key, stats) } }
                 qv2_record_seal_hit(mut prof)
                 blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
@@ -690,8 +726,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let admit_path = "full"
     let fallback = blood.drive_core.QueryFallback.NoFallback
     let staged_edit = false
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
     if checkout is .Some(ix) {
-        let pre_edit_pin = blood.query.CacheStamp.of(owner)
         patch = checkout_edit_with_disk(mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta, rule, source_request, lib, std_cache, demand, qv2_source_map(program, capture.digests), mut changed, mut prof, mut fallback, mut decls, mut sites)
         if patch is .Some {
             admit_path = "checkout_edit"
@@ -735,6 +771,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let imported = if patch is .Some(edits) { edits } else {
         lib.load(mut disk, std_cache)?
         let full_t0 = qv2_sub_begin(prof)
+        sites = ImportSites {}
         let imported_edits: Vec<blood_core.EditOp> = try { import_query_edits(mut owner, lib, capture.delta, rule, [], workers, program.names, mut decls, mut sites)? }
         catch { fault => {
             qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
@@ -746,6 +783,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             return out
         } }
         qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
+        staged_edit = qv2_edited_from_staged(db, pre_edit_pin, request, sites)
         imported_edits
     }
     let records = imported.len() + sites.library.records()
@@ -792,7 +830,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let prefix = move sites.library.prefix
     sites.library.prefix = .None
     let _ = try { blood.query.ingest_mounted(mut owner, move imported, move prefix)? } catch {
-        fault => return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(fault)}\n", code: 2u8 }
+        fault => return k2_render_query_fault(fault, fmt)
     }
     if stage_only && !inv.frozen && owner.owner().generation.value == 0 && owner.owner() == owner.view().fence() {
         // A valid zero-definition cold stage with no mounted std produces zero edits. Stage an
@@ -801,16 +839,16 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         let empty_edits: Vec<blood_core.EditOp> = []
         let base = owner.current()
         let prepared = try { owner.prepare(base, move empty_edits)? } catch {
-            blood.store_v2.DiskFault.Superseded => return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(.Source(.Superseded))}\n", code: 2u8 }
-            blood.store_v2.DiskFault.Corrupt => return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(.Source(.Corrupt))}\n", code: 2u8 }
-            blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(.Unavailable)}\n", code: 2u8 }
+            blood.store_v2.DiskFault.Superseded => return k2_render_query_fault(.Source(.Superseded), fmt)
+            blood.store_v2.DiskFault.Corrupt => return k2_render_query_fault(.Source(.Corrupt), fmt)
+            blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => return k2_render_query_fault(.Unavailable, fmt)
             std.sys.IoError { kind, path } => return blood.diag.Rendered { text: "error: $path: ${kind.message()}\n", code: 2u8 }
         }
         match prepared {
             .Ok(next) => if next != owner.current() {
-                return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(.Invalid)}\n", code: 2u8 }
+                return k2_render_query_fault(.Invalid, fmt)
             }
-            .Err(conflict) => return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(.Conflict(conflict.clone()))}\n", code: 2u8 }
+            .Err(conflict) => return k2_render_query_fault(.Conflict(conflict.clone()), fmt)
         }
     }
     let prepare_ns = blood.drive_core.advance_span(mut prof, mut phase, .Select)
@@ -968,6 +1006,56 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         let digest = blood.digest("b2.drive.roots.v1", blood_core.packed(labels))
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("v2 roots=${labels.len()} digest=${digest.hex()}") }
     }
+    // A cold generation-0 scoped `check` commits an uncertified generation-1 staged head and a
+    // disposable `staged-catalog` while keeping `k2-cache/HEAD` absent (like `load --stage-only`
+    // and `blood test`), so repeat scoped checks and edits reuse `checkout_edit`.
+    let seed_commit_ns: u64 = 0
+    let seed_publish_ns: u64 = 0
+    let seeded_cold_staged = false
+    if !inv.frozen && !use_stats && !borrowed && !accept_head &&
+        request.mode is .Incremental && request.index is .BranchGreen &&
+        cmd is .Check { names, .. } && names.len() != 0 &&
+        pre_edit_pin.fence.generation.value == 0 && sites.reuse is .None &&
+        request.cache_dir != cache_root &&
+        policy.store_cap() is .Some(scap) && policy.write_cap() is .Some(wcap) &&
+        qv2_root_matches_recorded(mut disk, db, branch, root) {
+        let cold_pin = blood.query.CacheStamp.of(owner)
+        if owner.owner().generation.value == 0 && owner.owner() != cold_pin.fence {
+            if checkout_content_digest(lib.key, capture.delta, capture.digests, program) is .Some(staged_digest) {
+                let staged_genesis: Option<blood.query.StagedGenesis> = if request.upstream is .Some(up) {
+                    match owner.genesis_delta(up) {
+                        .Some((base, delta)) => .Some(blood.query.StagedGenesis {
+                            upstream: up,
+                            target: owner.current().id(),
+                            base,
+                            delta,
+                        })
+                        .None => .None
+                    }
+                } else { .None }
+                let (pub_err, cns) = admit_commit_staged_checkout(scap, db, mut owner, cold_pin, staged_digest, request.upstream, request.sync, mut prof, mut phase)
+                if pub_err is .None {
+                    seed_commit_ns = cns
+                    seeded_cold_staged = true
+                    if staged_genesis is .Some(_) { request.staged_genesis = move staged_genesis }
+                    let cold_table: Option<CatalogImage> = if checkout is .Some {
+                        let moved_decls = std.mem.replace<Vec<V2Decl>>(mut decls, [])
+                        let moved_runtime = std.mem.replace<Vec<blood.query.RuntimeRoot>>(mut closed.runtime, [])
+                        .Some(pack_catalog_with(sites.library, CheckoutCatalog { declarations: move moved_decls, runtime: move moved_runtime }))
+                    } else { .None }
+                    seed_publish_ns = admit_publish_staged(
+                        wcap, mut disk, db, branch, root, cache_root,
+                        mut owner, cold_pin, request, checkout, move cold_table, .None,
+                        [], sites, program, capture.digests, changed, lib,
+                        stat_path, stat_key, stats, mut prof, mut phase, true,
+                    )
+                    decls = []
+                    admit_remember_root(scap, mut disk, db, branch, root)
+                }
+                let _ = blood.drive_core.advance_span(mut prof, mut phase, .Select)
+            }
+        }
+    }
     // An accepted head carries its path map even when no incremental
     // seal will be written. Only the mapper needs to know about files.
     let staged_pin = blood.query.CacheStamp.of(owner)
@@ -978,7 +1066,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         owner.owner() == staged_pin.fence &&
         qv2_root_matches_recorded(mut disk, db, branch, root) &&
         qv2_read_matching_seal(cache_root, staged_pin) is .None &&
-        !(staged_checkout_check(db, staged_pin, lib, capture, program) is .Differs)
+        !(staged_checkout_check(db, staged_pin, lib, capture, program) is .Differs) &&
+        !seeded_cold_staged
     let evidence_members: Option<Vec<(blood_core.DefName, blood_core.DefId)>> = if fmt is .Json && !(cmd is .Build) && request.mode is .Incremental && request.index is .BranchGreen && blood.query.workspace_roots(request.scope) {
         qv2_evidence_members(mut owner, request, decls.view_of(), sites, lib, program)
     } else { .None }
@@ -998,7 +1087,10 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         if checkout is .Some && !can_stage_catalog { request.catalog = .Some(table.key) }
         catalog = .Some(move table)
     }
-    if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) { lib.proofs(disk, std_cache, sites.library.prefetch.clone(), mut request) }
+    if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) {
+        if staged_edit && sites.library.catalog is .None && request.cache_dir == cache_root { request.staged_from = .Some(pre_edit_pin) }
+        lib.proofs(disk, std_cache, sites.library.prefetch.clone(), mut request)
+    }
 
     // K2 owns the forms. Rendering uses the original presentations; a
     // partial edit may still need other files from the same observation.
@@ -1037,7 +1129,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         Result.Err { error } => {
             if error is .Cache(_) { blood.drive_core.RunProfile.add_receipt_stats(mut prof, 0, 1, 1) }
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
-            return blood.diag.Rendered { text: "error: ${qv2_query_fault_text(error)}\n", code: 2u8 }
+            return k2_render_query_fault(error, fmt)
         }
     }
     let cs_guard = Qv2SessionGuard {}
@@ -1051,7 +1143,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let engine = cs.result.stats
     let nested = engine.wave_ns + engine.commit_ns + engine.install_ns
     let dispatch_ns = blood.drive_core.advance_excluding(mut prof, mut phase, next, nested)
-    let saved_stats = wcap is .Some
+    let saved_stats = (wcap is .Some) || seeded_cold_staged
     if wcap is .Some || cert is .Some || publish_staged {
         if publish_staged {
             if policy.write_cap() is .Some(staged_cap) && catalog is .Some(table) && checkout is .Some(ix) {
@@ -1093,7 +1185,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         let s = cs.result.stats
         qv2_profile_dump(s, program.files.len(), records, cs.result.issues.view_of())
         provide { std.sys.SystemStdio } {
-            std.sys.Stdio.eprintln("ns discover=$discover_ns read=$read_ns open_index=$open_ns import=$import_ns prepare=$prepare_ns select_catalog=$select_ns dispatch=$dispatch_ns checkout_publish=$publish_ns wave=${s.wave_ns} commit=${s.commit_ns} install=${s.install_ns}")
+            std.sys.Stdio.eprintln("ns discover=$discover_ns read=$read_ns open_index=$open_ns import=$import_ns prepare=$prepare_ns select_catalog=$select_ns dispatch=$dispatch_ns checkout_publish=${seed_publish_ns + publish_ns} wave=${s.wave_ns} commit=${seed_commit_ns + s.commit_ns} install=${s.install_ns}")
         }
     }
     if cmd is .Build && cs.is_clean() {
@@ -1142,6 +1234,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             if qv2_build_product_layer1_ok("${db}/k2-objects", product, inv, lib, disk) {
                 match build_product_second_chance(mut product, mut cs, mut disk, inv, root, lib, identity, request, bp_store, selected, shape, source_request, sites, program, capture.digests, records) {
                     .Hit(answer) => {
+                        warnings = move product.warnings
                         blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
                         blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
                         blood.drive_core.advance_span(mut prof, mut phase, .Render)
@@ -1149,6 +1242,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                         return answer
                     }
                     .HitNeedJson => {
+                        warnings = product.warnings.clone()
                         blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
                         blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
                         blood.drive_core.advance_span(mut prof, mut phase, .Render)
@@ -1196,10 +1290,12 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 return qv2_host_refused(reason, fmt, 1u8)
             }
             .Ok(.Ir(report)) => {
+                warnings = move product.warnings
                 qv2_return_query_session(move cs_guard, mut resident, move cs)
                 return qv2_emit_ir(report, fmt)
             }
             .Ok(.Built { text }) => {
+                warnings = product.warnings.clone()
                 if fmt is .Json {
                     let out = qv2_json_with_output(mut cs, records, request, Map.new(), [], .Some(("${db}/k2-objects", move product)), record)
                     qv2_return_query_session(move cs_guard, mut resident, move cs)

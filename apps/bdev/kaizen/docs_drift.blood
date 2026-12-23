@@ -15,7 +15,10 @@ priv struct DdScan {
     priv is_blood: bool,
 }
 
+/// Maximum cumulative include bytes and `<!-- include: ... -->` directives per guide card,
+/// shared by docs-drift and `gen-guide` include readers.
 priv const DD_MAX_INCLUDE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DD_MAX_INCLUDES_PER_CARD: u64 = 1_024u64
 
 /// Whether `p` is one of the pages check #18 covers: the root docs, direct `docs/` pages except
 /// `docs/identity.md`, direct `docs/features/` and `docs/guide/` pages, `pkg/README.md`, and any
@@ -176,30 +179,33 @@ priv fn dd_include_target(line: str) -> Option<str> {
     .Some(inner[i..j].clone())
 }
 
-/// Reads an include target under `root`, or `.None` when the path is invalid, escapes `root`,
-/// crosses a symlink, is not a regular file, is over 16 MiB, is unreadable, or is not valid
-/// UTF-8. Rejects empty, `..`, trailing `/.`, and `.`-only targets lexically. Fails closed while walking
-/// `target`'s segments under `root` (never inspecting `root` or its ancestors): every
-/// intermediate segment must pass non-following `stat_os` as a directory and the final segment
-/// as a regular file, returning `.None` on any `IoError` (including intermediate metadata
-/// errors, symlinks, and non-directories). The final read uses
-/// `std.sys.Fs.read_regular_bounded_nofollow` (bounded at 16 MiB,
-/// `OpenHow.ReadNonBlockNoFollow` + `fstat`), closing the final-component TOCTOU/FIFO-swap
-/// window; intermediate directories retain the usual `stat_os`-to-open window because
-/// `std.sys.Fs` has no `openat`. An empty regular file returns `.Some("")` (matching `awk`'s
-/// `getline == 0`).
-priv fn dd_read_include(root: str, target: str) -> Option<str> needs { std.sys.Fs } {
+priv enum DdIncludeError {
+    InvalidPath,
+    Symlink { path: str },
+    NotRegular,
+    TooLarge { size: u64, bytes_read: u64 },
+    Io { kind: std.sys.IoKind },
+    NotUtf8 { bytes_read: u64 },
+}
+
+/// Reads a regular UTF-8 include file at `root/target` bounded by `max_bytes`, rejecting
+/// traversal, invalid path segments, symlinks (at any walked component via `stat_os` and at
+/// open via `read_regular_bounded_nofollow`), non-regular files, and oversized payloads.
+/// Walks only segments under `root` (never `root` or its ancestors); intermediate directories
+/// retain the usual `stat_os`-to-open window because `std.sys.Fs` has no `openat`. An empty
+/// regular file returns `.Ok("")`.
+priv fn dd_read_include_checked(root: str, target: str, max_bytes: u64) -> Result<str, DdIncludeError> needs { std.sys.Fs } {
     if target.len() == 0u64 || !guide_valid_include_rel(target) || dd_has_nul(target)
         || dg_has_replacement(target) || target.ends_with("/.")
     {
-        return .None
+        return .Err(.InvalidPath)
     }
     for seg in target.split("/") {
-        if seg.len() == 0u64 || seg == ".." { return .None }
+        if seg.len() == 0u64 || seg == ".." { return .Err(.InvalidPath) }
     }
     let segs: Vec<str> = guide_split_segments(target)
     let n: u64 = segs.len()
-    if n == 0u64 { return .None }
+    if n == 0u64 { return .Err(.InvalidPath) }
     let cur: str = root.clone()
     let i: u64 = 0u64
     for seg in segs {
@@ -208,25 +214,54 @@ priv fn dd_read_include(root: str, target: str) -> Option<str> needs { std.sys.F
         let st: std.sys.Stat = try {
             std.sys.Fs.stat_os(std.path.OsPath.from_str(cur))?
         } catch {
-            std.sys.IoError { .. } => return .None,
+            std.sys.IoError { kind, .. } => return .Err(.Io { kind }),
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err(.Symlink { path: move cur })
         }
         i += 1u64
         if i < n {
-            if st.kind != std.sys.FileKind.Dir { return .None }
+            if st.kind != std.sys.FileKind.Dir { return .Err(.Io { kind: std.sys.IoKind.NotDir }) }
         } else {
-            if st.kind != std.sys.FileKind.File { return .None }
+            if st.kind != std.sys.FileKind.File { return .Err(.NotRegular) }
+            if st.len > max_bytes { return .Err(.TooLarge { size: st.len, bytes_read: 0u64 }) }
         }
     }
     let bytes: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(cur, DD_MAX_INCLUDE_BYTES)?
+        std.sys.Fs.read_regular_bounded_nofollow(cur, max_bytes)?
     } catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { kind, .. } => return .Err(.Io { kind }),
     }
+    if bytes.len() > max_bytes { return .Err(.TooLarge { size: bytes.len(), bytes_read: bytes.len() }) }
     // An empty regular file is a valid include (awk's `getline == 0`).
     try {
-        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
     } catch {
-        std.Malformed { .. } => .None,
+        std.Malformed { .. } => .Err(.NotUtf8 { bytes_read: bytes.len() }),
+    }
+}
+
+/// Reads an include target under `root`, or `.None` when `dd_read_include_checked` rejects it.
+priv fn dd_read_include(root: str, target: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    match dd_read_include_checked(root, target, max_bytes) {
+        .Ok(text) => .Some(move text),
+        .Err(_) => .None,
+    }
+}
+
+/// Like `dd_read_include`, also deducting bytes already read on `NotUtf8` or post-read `TooLarge`
+/// failures from `remaining` (successful reads are deducted by the caller).
+priv fn dd_read_include_budgeted(root: str, target: str, mut remaining: u64) -> Option<str> needs { std.sys.Fs } {
+    match dd_read_include_checked(root, target, remaining) {
+        .Ok(text) => .Some(move text),
+        .Err(err) => {
+            match err {
+                .NotUtf8 { bytes_read } => remaining = remaining.saturating_sub(bytes_read),
+                .TooLarge { bytes_read, .. } => remaining = remaining.saturating_sub(bytes_read),
+                .InvalidPath | .Symlink { .. } | .NotRegular | .Io { .. } => (),
+            }
+            .None
+        },
     }
 }
 
@@ -358,6 +393,10 @@ priv fn dd_guide_key(id: str) -> str {
 /// Check #18: docs drift. Returns `.None` when git fails, a stat/read fails closed, a tracked
 /// path carries U+FFFD, or a page or required file is not valid UTF-8.
 pub fn kaizen_check_docs_drift(mut t: KaizenTally, root: str) -> Option<()> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    kaizen_check_docs_drift_with_limits(mut t, root, DD_MAX_INCLUDE_BYTES, DD_MAX_INCLUDES_PER_CARD)
+}
+
+priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_include_bytes: u64, max_includes_per_card: u64) -> Option<()> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let st: Option<bool> = try {
         dd_stat_file("${root}/docs/README.md")?
     } catch {
@@ -534,6 +573,8 @@ pub fn kaizen_check_docs_drift(mut t: KaizenTally, root: str) -> Option<()> need
             let card: bool = pg_path.starts_with("docs/guide/") && pg_path != "docs/guide/README.md"
             let sc: DdScan = DdScan { text: "", fence: "", from_line: 0u64, block: "", is_blood: false }
             let fnr: u64 = 0u64
+            let include_remaining: u64 = max_include_bytes
+            let include_count: u64 = 0u64
             for line in kaizen_raw_lines(pg_content) {
                 fnr += 1u64
                 if !card {
@@ -542,7 +583,14 @@ pub fn kaizen_check_docs_drift(mut t: KaizenTally, root: str) -> Option<()> need
                 }
                 if dd_include_target(line) is .Some(target) {
                     dd_check_retired(esc_page, line, fnr, mut fails)
-                    if dd_read_include(root, target) is .Some(inc_text) {
+                    let included: Option<str> = if include_count < max_includes_per_card {
+                        include_count += 1u64
+                        dd_read_include_budgeted(root, target, mut include_remaining)
+                    } else {
+                        .None
+                    }
+                    if included is .Some(inc_text) && inc_text.len() <= include_remaining {
+                        include_remaining -= inc_text.len()
                         for inc_line in kaizen_raw_lines(inc_text) {
                             dd_scan_line(mut sc, esc_page, inc_line, fnr, haystack, mut fails)
                         }

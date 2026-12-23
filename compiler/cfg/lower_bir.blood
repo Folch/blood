@@ -73,7 +73,7 @@ priv fn lower_local_declarations(source: Cfg, g: Cfg, mut env: WriteEnv) fails {
             else if local.binder is blood.Binder.View && compiler.reads_by_value(env.module, ty) { compiler.BirSlotKind.ParamValue }
             else { lower_slot_kind(local.binder) }
         let lname = lower_local_name(i)
-        env.header.slots.push(compiler.BirSlot { id: i.to_u32(), name: lname.clone(), ty, kind, ownership: compiler.BirSlotOwn.Ordinary })
+        env.header.slots.push(compiler.BirSlot { id: i.to_u32(), name: lname.clone(), ty, kind, pres_local: local.pres_local, ownership: compiler.BirSlotOwn.Ordinary })
         if i < params { env.header.params.push(compiler.BirParam { slot: i.to_u32(), name: lname, ty, convention: blood.binder_convention(local.binder) }) }
     }
     for pi in 0..g.places.rows.len() {
@@ -273,7 +273,7 @@ pub fn lower_switch_tags(g: Cfg, temps: TempPlan, mut env: WriteEnv) -> u32 fail
             if viewed.to_u64() >= env.module.types.len() { fail cfg_malformed() }
             if env.module.types[viewed.to_u64()] is compiler.BirTypeNode.Enum { def } {
                 let ei = compiler.enum_at(env.module, def) ?? fail cfg_malformed()
-                let scalar = compiler.enum_tag_scalar(env.module.enums[ei.to_u64()])
+                let scalar = compiler.enum_tag_reg_scalar(env.module.enums[ei.to_u64()])
                 let tag_ty = env.module.types.len().to_u32()
                 env.module.types.push(compiler.BirTypeNode.Scalar { scalar })
                 let bid: BlockId = blood.Ordinal.of(bi)

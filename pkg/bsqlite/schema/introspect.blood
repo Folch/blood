@@ -52,6 +52,7 @@ priv fn fallback_default(c: ColSpec) -> OwnedVal {
             fmt_real(f, mut b)
             ss_text(b.to_str() ?? "")
         }
+        .Expr(e) => ss_text(e),
         .Unsupported => .Null,
     }
 }
@@ -64,7 +65,7 @@ priv fn default_value(c: ColSpec) -> OwnedVal {
 
 
 priv fn table_def_for_with_key(t: Table, hash_key: std.crypto.SipKey) -> Option<WriteDef> {
-    try { .Some(write_table_with_key(t.sql, hash_key)?) } catch {
+    try { .Some(write_table_with_key_mode(t.sql, hash_key, .DeferUnsupported)?) } catch {
         Error.Io => .None,
         Error.Truncated => .None,
         Error.Corrupt => .None,
@@ -142,7 +143,7 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
     }
     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
     let src = q.sources[0]
-    if src.sql.len != 0 { return [] }
+    if src.sql.len != 0 || !(src.tvf_kind is .None) { return [] }
     let .Some(ti) = cat.schema.table_index(src.name) else { return [] }
     let tcols = cat.schema.tables[ti].cols.view_of()
     let out: Vec<str> = Vec.with_capacity(count)

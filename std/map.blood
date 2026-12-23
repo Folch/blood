@@ -1,5 +1,5 @@
-/// A map of keys and values in two parallel dense buffers (preserving insertion order), indexed
-/// by an aligned 16-way SIMD SwissTable (`simd<u8, 16>` + `simd_movemask` / `vpmovmskb`): 1-byte
+/// A map of keys and values in two parallel dense buffers, indexed by an aligned 16-way
+/// SIMD SwissTable (`simd<u8, 16>` + `simd_movemask` / `vpmovmskb`): 1-byte
 /// `h2` control tags packed 8-per-`u64` (`ctrl`, two `u64` words per aligned 16-slot group),
 /// 4-byte dense indices (`idx`) and each entry's cached hash (`hash_lo`) at 75% (87.5% >= 256K slots) max load.
 ///
@@ -9,8 +9,11 @@
 /// Writes live in `map/writes.blood`; table maintenance, `Eq`/`Show` and `std.Set` in `map/table.blood`.
 namespace std;
 
-/// Insertion-ordered hash map backed by a fast deterministic unseeded hash (`std.Hash` +
-/// `swar_mix`), well suited to trusted compiler/CLI keys and `const` VM evaluation. Not
+/// Iteration follows insertion order until [[std.Map.remove]] moves the last entry into the
+/// hole. Use [[std.Map.shift_remove]] to preserve order on removal.
+///
+/// The map uses a fast deterministic unseeded hash (`std.Hash` + `swar_mix`), well suited to
+/// trusted compiler/CLI keys and `const` VM evaluation. Not
 /// HashDoS-safe: use `std.SecureMap` for untrusted keys. The same goes for `std.Set<T>`, which
 /// wraps `std.Map<T, ()>`.
 @prelude
@@ -47,8 +50,8 @@ priv const SWAR_MIX_MULT: u64 = 0xd134_2543_de82_ef95;
 priv const NO_ENTRY: u64 = 0xffff_ffff_ffff_ffff;
 /// High bit of `growth_left` set when [[erase_slot]] writes a `0xFE` tombstone and cleared by
 /// [[reindex_index]]. While clear (`growth_left.to_i64() > 0`), every non-occupied control byte
-/// is `0x80`, so [[std.Map.insert]] and [[std.Map.put]] mask `w & SWAR_HI` on the target half-word
-/// instead of checking for `0xFE` tombstones.
+/// is `0x80` and no group with a free `0x80` lane has ever overflowed, so [[std.Map.insert]] and
+/// [[std.Map.put]] place directly into any `0x80` lane of the 16-slot home group.
 priv const TOMB_BIT: u64 = 0x8000_0000_0000_0000;
 priv const GROWTH_MASK: u64 = 0x7fff_ffff_ffff_ffff;
 /// Initial low 8-slot control word with lane 0 cleared for `h2` and lanes 1..7 empty (`0x80`).
@@ -61,6 +64,7 @@ priv const MAP_LARGE_SLOTS: u64 = 262144;
 /// Strict upper bound on entry count: 87.5% of 2^32 slots, the largest table whose slot indices fit in `u32`.
 priv const MAP_MAX_LOAD: u64 = 0xE000_0000u64;
 
+@inline(always)
 @overflow(wrap)
 priv fn map_max_load(slots: u64) -> u64 {
     if slots >= MAP_LARGE_SLOTS { slots - (slots >> 3) } else { slots - (slots >> 2) }
@@ -130,6 +134,7 @@ priv fn ctrl_occ16(v: simd<u8, 16>) -> u32 {
 }
 
 /// Initializes an empty map's 16-slot control table and entry rows with its first entry.
+@cold
 @overflow(wrap)
 priv fn map_init_first<K, V>(mut m: std.Map<K, V>, move k: K, move v: V, mixed: u64) {
     grow(mut m.keys, 0, FIRST_RESERVE); m.keys.truncate(0)
@@ -367,18 +372,18 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
 }
 
 /// The entry index of `k`, or [[NO_ENTRY]]: checks the first matching lane (or empty-lane miss)
-/// in the key's home group inline with zero loops, keeping `bcmp`/loop LICM register spills out
-/// of hot callers with wide keys; `h2` collisions and full-group overflows continue in
-/// [[seek_slow_inline]] for compact keys (`<= 8` bytes, so LLVM hoists `m`'s buffer headers out
-/// of lookup loops instead of emitting a cross-shard call) or out-of-line [[seek_slow]] otherwise.
+/// in the key's home group inline with zero loops; `h2` collisions and full-group overflows
+/// continue in out-of-line [[seek_slow]] so `seek` and [[std.Map.get]] stay small enough for LLVM
+/// to inline their home-group probe automatically (including under ThinLTO) without duplicating
+/// the cold probe loop or forcing `@inline(always)`.
 @inline
 @overflow(wrap) priv fn seek<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> u64 {
     if m.keys.len() == 0 { return NO_ENTRY }
     let nw: u64 = m.ctrl.len()
     if nw < 2 { return NO_ENTRY }
-    // For compact keys where `seek_slow_inline` is inlined, prove `idx.len != 0` up front so
-    // it hoists out of loops and `SimplifyCFG` does not merge it into the `ms == 0` miss check.
-    // Wide keys keep `seek_slow` `@cold noinline`, deferring `m.idx` past `Hash` and `ms != 0`.
+    // For compact keys, prove `idx.len != 0` up front so LLVM can hoist it out of lookup loops
+    // (dropping this guard regresses compact-key `--release` lookups even with `seek_slow` out of
+    // line). Wide keys defer `m.idx` past `Hash` and `ms != 0`.
     if std.mem.size_of<K>() <= 8 {
         if m.idx.len() == 0 { return NO_ENTRY }
     }
@@ -394,27 +399,17 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
     } else if ctrl_empty16(v0) != 0u32 {
         return NO_ENTRY
     }
-    if std.mem.size_of<K>() <= 8 {
-        seek_slow_inline<K, V>(m, k, mixed)
-    } else {
-        seek_slow<K, V>(m, k, mixed)
-    }
+    seek_slow<K, V>(m, k, mixed)
 }
 
-/// Out-of-line multi-match / multi-group continuation for [[seek]] and [[std.Map.get]] on keys
-/// wider than 8 bytes, forwarding to [[seek_slow_inline]] so the probe loop lives in one place.
-/// Marked `@cold` so LLVM keeps it `cold noinline` and out of cross-shard leaf pools, preventing
-/// wide-key `seek` and `get` from inlining the loop or spilling its state onto probe group 0.
+/// Out-of-line multi-match / multi-group continuation for [[seek]] and [[std.Map.get]]
+/// (expects `m.ctrl.len() >= 2`, re-checked defensively). Marked `@cold` so the emitter attaches
+/// `cold noinline` and keeps it out of cross-shard leaf pools, preventing `seek` and `get` from
+/// absorbing the probe loop (raising inlining cost and inflating `Map.get` or callers that inline
+/// `seek`). On `step2 == 0` the lowest set bit of `raw_ms` was already rejected by the caller
+/// (and `0 & (0 - 1) == 0`), so clearing it skips re-comparing that entry with zero extra args.
 @cold
 @overflow(wrap) priv fn seek_slow<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K, mixed: u64) -> u64 {
-    seek_slow_inline<K, V>(m, k, mixed)
-}
-
-/// Multi-match / multi-group continuation for [[seek]] (requires `m.ctrl.len() >= 2`).
-/// On `step == 0` the lowest set bit of `raw_ms` was already rejected by `seek` (and
-/// `0 & (0 - 1) == 0`), so clearing it skips re-comparing that entry with zero extra arguments.
-@inline
-@overflow(wrap) priv fn seek_slow_inline<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K, mixed: u64) -> u64 {
     let nw: u64 = m.ctrl.len()
     if nw < 2 { return NO_ENTRY }
     let idx_len: u64 = m.idx.len()
@@ -440,7 +435,6 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
         continue((g2 + ns2) & nmask, ns2)
     }
 }
-
 
 /// Returns a clone of the value at `k`, or `NotFound`. Checks the home group inline instead of
 /// forwarding through [[seek]], avoiding the `NO_ENTRY` merge jump on hit and saving one generic
@@ -471,11 +465,7 @@ pub fn std.Map.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -
     } else if ctrl_empty16(v0) != 0u32 {
         fail std.NotFound {}
     }
-    let i: u64 = if std.mem.size_of<K>() <= 8 {
-        seek_slow_inline<K, V>(m, k, mixed)
-    } else {
-        seek_slow<K, V>(m, k, mixed)
-    }
+    let i: u64 = seek_slow<K, V>(m, k, mixed)
     if i != NO_ENTRY && i < vals_len {
         return m.values.get(i).clone()
     }
@@ -486,7 +476,7 @@ pub fn std.Map.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -
 @inline
 pub fn std.Map.get_str<V: std.Clone>(m: std.Map<str, V>, key: str) -> V fails { std.NotFound } {
     let i: u64 = seek_str<V>(m, key)
-    if i == NO_ENTRY { fail std.NotFound {} } else { m.values.get(i).clone() }
+    if i < m.values.len() { m.values.get(i).clone() } else { fail std.NotFound {} }
 }
 
 /// An owned clone of the value at `k`, or `None` when the map does not hold it.
@@ -522,7 +512,7 @@ pub fn std.Map.lookup_str<V: std.Clone>(m: std.Map<str, V>, key: str) -> std.Opt
 @inline
 pub fn std.Map.lookup_bytes<V: std.Clone>(m: std.Map<str, V>, key: [u8]) -> std.Option<V> {
     let i: u64 = seek_bytes<V>(m, key)
-    if i == NO_ENTRY { std.Option<V>.None } else { std.Option<V>.Some { value: m.values.get(i).clone() } }
+    if i < m.values.len() { std.Option<V>.Some { value: m.values.get(i).clone() } } else { std.Option<V>.None }
 }
 
 /// An owned clone of the value at `k`, or `None` when the map does not hold it. The clone is
@@ -530,7 +520,7 @@ pub fn std.Map.lookup_bytes<V: std.Clone>(m: std.Map<str, V>, key: [u8]) -> std.
 @inline
 pub fn std.Map.get_cloned<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -> std.Option<V> {
     let i: u64 = seek<K, V>(m, k)
-    if i == NO_ENTRY { std.Option<V>.None } else { std.Option<V>.Some { value: m.values.get(i).clone() } }
+    if i < m.values.len() { std.Option<V>.Some { value: m.values.get(i).clone() } } else { std.Option<V>.None }
 }
 
 /// An owned clone of the value at `key` in a `Map<str, V>`, probed by borrowed `view str` so the
@@ -538,21 +528,21 @@ pub fn std.Map.get_cloned<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, 
 @inline
 pub fn std.Map.get_cloned_str<V: std.Clone>(m: std.Map<str, V>, key: str) -> std.Option<V> {
     let i: u64 = seek_str<V>(m, key)
-    if i == NO_ENTRY { std.Option<V>.None } else { std.Option<V>.Some { value: m.values.get(i).clone() } }
+    if i < m.values.len() { std.Option<V>.Some { value: m.values.get(i).clone() } } else { std.Option<V>.None }
 }
 
 /// Borrows the value at `k` in place as `view V` without copying, or `None` when absent.
 @inline
 pub fn std.Map.get_view<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> std.Option<view V> {
     let i: u64 = seek<K, V>(m, k)
-    if i == NO_ENTRY { std.Option<view V>.None } else { std.Option<view V>.Some { value: m.values.get(i) } }
+    if i < m.values.len() { std.Option<view V>.Some { value: m.values.get(i) } } else { std.Option<view V>.None }
 }
 
 /// Borrows the value at `key` in a `Map<str, V>` as `view V` by borrowed `view str` with zero copies.
 @inline
 pub fn std.Map.get_view_str<V>(m: std.Map<str, V>, key: str) -> std.Option<view V> {
     let i: u64 = seek_str<V>(m, key)
-    if i == NO_ENTRY { std.Option<view V>.None } else { std.Option<view V>.Some { value: m.values.get(i) } }
+    if i < m.values.len() { std.Option<view V>.Some { value: m.values.get(i) } } else { std.Option<view V>.None }
 }
 
 @inline

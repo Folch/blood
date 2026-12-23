@@ -29,7 +29,6 @@ priv fn uic_final(id: blood.Hash, content: blood.Hash, move unit: blood.Unit) ->
 
 @derive(Copy)
 priv struct ScanHeaderStats {
-    inode: ScanInode
     file_len: u64
     base_frames: u64
     delta_frames: u64
@@ -37,19 +36,9 @@ priv struct ScanHeaderStats {
 }
 
 priv fn emit_scan_file_header_stats(path: str) -> Option<ScanHeaderStats> needs { std.os.Libc } {
-    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)? } catch {
-        std.os.Errno { .. } => return Option.None
-    }
+    let (fd, _, file_len) = emit_scan_open_bounded(path, EMIT_SCAN_FILE_MAX_BYTES)?
     let raw_fd: i32 = fd.raw
     defer { std.os.close_quiet(move fd) }
-    let st: std.sys.CStat = try { fd.fstat()? } catch {
-        std.os.Errno { .. } => return Option.None
-    }
-    let meta = std.sys.stat_meta(st)
-    if !(meta.kind is std.sys.FileKind.File) || meta.len < EMIT_SCAN_FILE_HEADER_LEN || meta.len > EMIT_SCAN_FILE_MAX_BYTES {
-        return Option.None
-    }
-    let file_len = meta.len
     let fhdr = emit_scan_read_fd_exact(raw_fd, 0u64, EMIT_SCAN_FILE_HEADER_LEN) ?? return Option.None
     if !emit_scan_header_ok(fhdr.view_of()) { return Option.None }
     let off = EMIT_SCAN_FILE_HEADER_LEN
@@ -68,7 +57,6 @@ priv fn emit_scan_file_header_stats(path: str) -> Option<ScanHeaderStats> needs 
     }
     Option.Some {
         value: ScanHeaderStats {
-            inode: ScanInode { dev: meta.dev, inode: meta.inode, inode_hi: meta.inode_hi },
             file_len,
             base_frames,
             delta_frames,
@@ -530,28 +518,89 @@ test "emit_scan_key_range matches emit_unit_scan_key_into" {
         let rt_bytes = blood.codec.pack(rt_dig)
         let em_bytes = blood.codec.pack(emitter)
         let key_deps = emit_scan_key_deps(prog)
-        let need_res: Vec<bool> = [emit_sig_row_for_unit(prog, cu.content) is Option.None for cu in prog.units]
+        let empty_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
         let spans = partition_chunks(prog.units.len(), 4u64)
         let buf: Vec<u8> = []
         let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_UNIT_KEY_DOMAIN)
         let idx: u64 = 0u64
         for sp in spans {
-            let chunk = emit_scan_key_range(prog, const_by_hash, key_deps, rt_bytes, em_bytes, need_res, true, sp)
+            let chunk = emit_scan_key_range(prog, const_by_hash, key_deps, rt_bytes, em_bytes, empty_cache, true, sp)
             for item in chunk {
                 let cu = prog.units[idx]
                 let ic = blood.link.rt_refs_const_u8_map(item.refs.view_of(), key_deps.const_u8)
                 let at = blood.link.unit_refs_alloc_tags(item.refs.view_of(), key_deps.nom_reach, key_deps.nom_im, key_deps.static_text)
-                let want = emit_unit_scan_key_into(cu, item.refs, rt_bytes.view_of(), need_res[idx], true, em_bytes.view_of(), ic.view_of(), at.view_of(), mut buf, mut hasher)
-                assert item.consts.len() == ic.len()
+                let has_row = emit_sig_row_for_unit(prog, cu.content) is Option.Some
+                let want = emit_unit_scan_key_into(cu, item.refs, rt_bytes.view_of(), !has_row, true, em_bytes.view_of(), ic.view_of(), at.view_of(), mut buf, mut hasher, emit_target_os_key_byte(prog.target))
+                assert item.need_resolved == !has_row
                 assert item.key.eq(want)
                 // Every signature-row unit carries its callee answer from the key worker.
-                let has_row = emit_sig_row_for_unit(prog, cu.content) is Option.Some
                 let resolved = item.sig is ScanSigAnswer.Resolved
                 assert resolved == has_row
                 idx = idx + 1u64
             }
         }
         assert idx == prog.units.len()
+
+        // Already-cached units skip both body resolution and signature-row callee resolution.
+        let cached = Map.new<blood.link.UnitId, ResolvedCallee>()
+        for i in 0..prog.units.len() {
+            if i % 2u64 == 0u64 { cached.insert(prog.units[i].id, uic_resolved(prog.units[i].id, false)) }
+        }
+        let cached_chunk = emit_scan_key_range(prog, const_by_hash, key_deps, rt_bytes, em_bytes, cached, true, ChunkSpan { worker: 0u32, start: 0u32, end: prog.units.len().to_u32() })
+        for i in 0..prog.units.len() {
+            let cu = prog.units[i]
+            if i % 2u64 == 0u64 {
+                assert !cached_chunk[i].need_resolved && cached_chunk[i].sig is ScanSigAnswer.NoRow
+                let ic = blood.link.rt_refs_const_u8_map(cached_chunk[i].refs.view_of(), key_deps.const_u8)
+                let at = blood.link.unit_refs_alloc_tags(cached_chunk[i].refs.view_of(), key_deps.nom_reach, key_deps.nom_im, key_deps.static_text)
+                let want = emit_unit_scan_key_into(cu, cached_chunk[i].refs, rt_bytes.view_of(), false, true, em_bytes.view_of(), ic.view_of(), at.view_of(), mut buf, mut hasher, emit_target_os_key_byte(prog.target))
+                assert cached_chunk[i].key.eq(want)
+            } else {
+                let has_row = emit_sig_row_for_unit(prog, cu.content) is Option.Some
+                assert cached_chunk[i].need_resolved == !has_row
+                assert (cached_chunk[i].sig is ScanSigAnswer.Resolved) == has_row
+            }
+        }
+
+        // `*_into` scratch helpers clear stale entries, match the allocating wrappers, and do not
+        // allocate once their buffers hold enough capacity.
+        let u_c = blood.link.unit_id_content(uic_hash(7001u64))
+        let u_s = blood.link.unit_id_content(uic_hash(7002u64))
+        let l_clean = blood.link.layout_id_content(uic_hash(7003u64))
+        let l_owns = blood.link.layout_id_content(uic_hash(7004u64))
+        let refs_a: Vec<Option<blood.link.DefRef>> = [
+            Option.Some(blood.link.DefRef.Unit { id: u_c }),
+            Option.Some(blood.link.DefRef.Layout { id: l_clean }),
+            Option.Some(blood.link.DefRef.Layout { id: l_owns }),
+            Option.Some(blood.link.DefRef.Unit { id: u_s }),
+            Option.None,
+        ]
+        let refs_b: Vec<Option<blood.link.DefRef>> = [Option.Some(blood.link.DefRef.Layout { id: l_clean })]
+        let const_u8 = Map.new<blood.link.UnitId, u8>()
+        const_u8.insert(u_c, 9u8)
+        let nom_reach = Map.new<blood.link.LayoutId, compiler.ValueReach>()
+        nom_reach.insert(l_clean, compiler.ValueReach.No)
+        nom_reach.insert(l_owns, compiler.ValueReach.Yes)
+        let nom_im = Set.new<blood.link.LayoutId>()
+        let _ = nom_im.insert(l_owns)
+        let static_text = Set.new<blood.link.UnitId>()
+        let _ = static_text.insert(u_s)
+        let want_c_a = blood.link.rt_refs_const_u8_map(refs_a.view_of(), const_u8)
+        let want_t_a = blood.link.unit_refs_alloc_tags(refs_a.view_of(), nom_reach, nom_im, static_text)
+        let sc_c: Vec<(u32, u8)> = Vec.with_capacity(8u64)
+        let sc_t: Vec<(u32, u8)> = Vec.with_capacity(8u64)
+        sc_c.push((99u32, 255u8))
+        sc_t.push((99u32, 255u8))
+        let h0 = std.perf.heap_bytes()
+        blood.link.rt_refs_const_u8_map_into(refs_a.view_of(), const_u8, mut sc_c)
+        blood.link.unit_refs_alloc_tags_into(refs_a.view_of(), nom_reach, nom_im, static_text, mut sc_t)
+        assert sc_c.len() == want_c_a.len() && sc_t.len() == want_t_a.len()
+        for i in 0..want_c_a.len() { assert sc_c[i].0 == want_c_a[i].0 && sc_c[i].1 == want_c_a[i].1 }
+        for i in 0..want_t_a.len() { assert sc_t[i].0 == want_t_a[i].0 && sc_t[i].1 == want_t_a[i].1 }
+        blood.link.rt_refs_const_u8_map_into(refs_b.view_of(), const_u8, mut sc_c)
+        blood.link.unit_refs_alloc_tags_into(refs_b.view_of(), nom_reach, nom_im, static_text, mut sc_t)
+        assert sc_c.len() == 0u64 && sc_t.len() == 0u64
+        if std.perf.steps() == 0u64 { assert std.perf.heap_bytes() == h0 }
     }
 }
 
@@ -571,6 +620,7 @@ priv fn uic_scan_bytes(prog: blood.query.ClosedBundle, keys: Vec<blood.Hash>, sc
         bind.Pack.pack(sc.hints.wops.lookup(id), mut out.items)
         bind.Pack.pack(sc.hints.calls.lookup(id), mut out.items)
         bind.Pack.pack(sc.hints.sites.lookup(id), mut out.items)
+        bind.Pack.pack(sc.hints.inline_class.lookup(id), mut out.items)
     }
     out
 }
@@ -583,7 +633,7 @@ priv fn uic_same_scan(prog: blood.query.ClosedBundle, keys: Vec<blood.Hash>, a: 
     let b_proc = b.flags.process is blood.link.ProcessUse.Used
     if a_arena != b_arena || a_proc != b_proc || a.flags.arena_pre_adopt != b.flags.arena_pre_adopt { return false }
     if !(a.flags.step_cone == b.flags.step_cone && a.flags.arena_cone == b.flags.arena_cone && a.flags.frame_cone == b.flags.frame_cone && a.flags.alloc_cone == b.flags.alloc_cone && a.flags.heap_budget_units == b.flags.heap_budget_units) { return false }
-    if a.hints.calls.len() != b.hints.calls.len() || a.hints.sites.len() != b.hints.sites.len() { return false }
+    if a.hints.calls.len() != b.hints.calls.len() || a.hints.sites.len() != b.hints.sites.len() || a.hints.inline_class.len() != b.hints.inline_class.len() { return false }
     uic_scan_bytes(prog, keys, a, ca, ra) == uic_scan_bytes(prog, keys, b, cb, rb)
 }
 
@@ -621,8 +671,12 @@ test "emit_scan_flags_with_held answers bit-identical scans on one and four work
         let pm4 = "$dir/m4.scan"
         let rt_dig = emit_rt_names_digest(prog.rt_by_name)
         let key_deps = emit_scan_key_deps(prog)
-        let need_res: Vec<bool> = [emit_sig_row_for_unit(prog, cu.content) is Option.None for cu in prog.units]
-        let keys: Vec<blood.Hash> = [sk.key for sk in emit_scan_keys(prog, const_by_hash, key_deps, rt_dig, need_res, true, emitter, 1u64)]
+        let empty_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let keys: Vec<blood.Hash> = Vec.with_capacity(n)
+        let key_parts = emit_scan_keys(prog, const_by_hash, key_deps, rt_dig, empty_cache, true, emitter, 1u64)
+        for part in move key_parts {
+            for sk in move part { keys.push(sk.key) }
+        }
 
         // Cold: every unit misses on both widths.
         let c1 = Map.new<blood.link.UnitId, ResolvedCallee>()
@@ -773,8 +827,14 @@ test "emit_scan_file_save falls back to atomic replacement on read-only table" {
             std.os.Errno { .. } => true
         }
         if ro_enforced {
-            let ino0 = ScanInode { dev: st0.0, inode: st0.1, inode_hi: st0.2 }
-            assert emit_scan_file_append(path, ino0, st0.3, []) is ScanAppendResult.Stale
+            let Option.Some((rfd, rst, _)) = emit_open_regular_file(path) else { assert false; return }
+            let Option.Some(snap0) = emit_scan_snapshot_id(std.sys.stat_meta(rst)) else {
+                std.os.close_quiet(move rfd)
+                assert false
+                return
+            }
+            std.os.close_quiet(move rfd)
+            assert emit_scan_file_append(path, snap0, []) is ScanAppendResult.Stale
         }
         // Small delta (+1 row <= 20 / 4) tries append first, hits EACCES, and atomically replaces.
         rows.push(uic_scan_row(201u64, 201u64, true))
@@ -891,7 +951,7 @@ test "emit_scan_read_candidate rejects frames truncated between the header and i
         assert emit_scan_file_save_rows(path, rows, EMIT_SCAN_FILE_MAX_BYTES)
         let full_raw = obj_receipt_read_bounded(path, EMIT_SCAN_FILE_MAX_BYTES) ?? fail NotFound {}
         assert full_raw.len() > base_raw.len() + EMIT_SCAN_FRAME_HEADER_LEN + 8u64
-        assert emit_scan_read_candidate(path, 21u64, EMIT_SCAN_FILE_MAX_BYTES) is Option.Some((_, flen, got)) && flen == full_raw.len() && got.len() == full_raw.len()
+        assert emit_scan_read_candidate(path, 21u64, EMIT_SCAN_FILE_MAX_BYTES) is Option.Some((snap, got)) && snap.len == full_raw.len() && got.len() == full_raw.len()
 
         // Truncations inside [41, 49) bytes of frame 0 and of the trailing delta frame must all reject.
         let cuts: Vec<u64> = [
@@ -939,15 +999,23 @@ test "emit_scan_miss_range and parallel decode report the lowest-index fault reg
         for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
         let rt_dig = emit_rt_names_digest(prog.rt_by_name)
         let key_deps = emit_scan_key_deps(prog)
-        let need_res: Vec<bool> = [true for _ in 0..n]
-        let keyed = emit_scan_keys(prog, const_by_hash, key_deps, rt_dig, need_res, false, emitter, 1u64)
-        let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = [sk.refs.clone() for sk in keyed]
+        let empty_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let keys: Vec<blood.Hash> = Vec.with_capacity(n)
+        let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = Vec.with_capacity(n)
+        let key_parts = emit_scan_keys(prog, const_by_hash, key_deps, rt_dig, empty_cache, false, emitter, 1u64)
+        for part in move key_parts {
+            for sk in move part {
+                let ScanKeyed { refs, key, .. } = move sk
+                keys.push(key)
+                all_refs.push(refs)
+            }
+        }
         let misses: Vec<ScanMissMeta> = [
-            ScanMissMeta { idx: low_idx, at: 0u64, key: keyed[low_idx].key, need_resolved: true, const_u8: [] },
-            ScanMissMeta { idx: high_idx, at: 1u64, key: keyed[high_idx].key, need_resolved: true, const_u8: [] },
+            ScanMissMeta { idx: low_idx, at: 0u64, key: keys[low_idx], need_resolved: true },
+            ScanMissMeta { idx: high_idx, at: 1u64, key: keys[high_idx], need_resolved: true },
         ]
         let rev_order: Vec<u64> = [1u64, 0u64]
-        let oc = emit_scan_miss_range(prog, all_refs, misses, rev_order, ChunkSpan { worker: 0u32, start: 0u32, end: 2u32 }, false)
+        let oc = emit_scan_miss_range(prog, all_refs, key_deps, misses, rev_order, ChunkSpan { worker: 0u32, start: 0u32, end: 2u32 }, false)
         assert oc is ScanChunkOutcome.Fault { idx, .. } && idx == low_idx
         let dir = std.os.temp_dir("/tmp", "scan-fault")?
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
@@ -1112,7 +1180,7 @@ test "emit_scan_file_load_verified and save_rows_with append deltas, match byte-
         // Strict verified load returns metadata matching the base frame.
         let loaded = emit_scan_file_load_verified(p_fast)
         let Option.Some(m0) = loaded.meta else { assert false; return }
-        assert m0.base_live == 20u64 && m0.delta_frames == 0u64 && m0.delta_ops == 0u64 && m0.file_len == st0.3
+        assert m0.base_live == 20u64 && m0.delta_frames == 0u64 && m0.delta_ops == 0u64 && m0.snapshot.len == st0.3
 
         // 1-row replacement via verified prior matches the unprimed save byte-for-byte (same inode, 1 delta frame).
         let next: Vec<CachedUnitScan> = [uic_scan_row(i, i * 10u64, i % 2u64 == 0u64) for i in 1u64..20u64]
@@ -1279,7 +1347,7 @@ test "emit_scan_file_load_verified and save_rows_with append deltas, match byte-
         let l5 = emit_scan_file_load_verified(p_sm)
         assert l5.rows.len() == 69u64 && !l5.rows.contains(uic_hash(1u64)) && !l5.rows.contains(uic_hash(62u64)) && l5.rows.contains(uic_hash(71u64))
         // Guard checks: mismatched `was_hit.len()` skips the prior and inspects disk; `max_bytes`
-        // below `meta.file_len` skips the prior and fails cleanly without touching disk.
+        // below `meta.snapshot.len` skips the prior and fails cleanly without touching disk.
         let Option.Some(sm5) = l5.meta else { assert false; return }
         let r6: Vec<CachedUnitScan> = [uic_scan_row(i, i * 10u64, false) for i in 2u64..62u64]
         for k in 63u64..73u64 { r6.push(uic_scan_row(k, k * 10u64, false)) }
@@ -1345,11 +1413,11 @@ test "emit_scan_table_unpack pre-sizes decode and matches derived bind.Pack budg
         may_sink: false,
     }
     assert blood.codec.pack(min_row).len() == EMIT_SCAN_ROW_MIN_WIRE_BYTES
-    assert emit_scan_rows_reserve_cap(0u64, 1000u64) == 0u64
-    assert emit_scan_rows_reserve_cap(4u64, 4u64 * EMIT_SCAN_ROW_MIN_WIRE_BYTES) == 4u64
-    assert emit_scan_rows_reserve_cap(std.u64.MAX, 10u64 * EMIT_SCAN_ROW_MIN_WIRE_BYTES + 26u64) == 10u64
-    assert emit_scan_rows_reserve_cap(std.u64.MAX, EMIT_SCAN_FILE_MAX_BYTES) == EMIT_SCAN_ROWS_RESERVE_MAX
-    assert emit_scan_rows_reserve_cap(EMIT_SCAN_ROWS_RESERVE_MAX + 1u64, EMIT_SCAN_FILE_MAX_BYTES) == EMIT_SCAN_ROWS_RESERVE_MAX
+    assert blood.codec.vec_reserve_cap(0u64, 1000u64, EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX) == 0u64
+    assert blood.codec.vec_reserve_cap(4u64, 4u64 * EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX) == 4u64
+    assert blood.codec.vec_reserve_cap(std.u64.MAX, 10u64 * EMIT_SCAN_ROW_MIN_WIRE_BYTES + (EMIT_SCAN_ROW_MIN_WIRE_BYTES - 1u64), EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX) == 10u64
+    assert blood.codec.vec_reserve_cap(std.u64.MAX, EMIT_SCAN_FILE_MAX_BYTES, EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX) == EMIT_SCAN_ROWS_RESERVE_MAX
+    assert blood.codec.vec_reserve_cap(EMIT_SCAN_ROWS_RESERVE_MAX + 1u64, EMIT_SCAN_FILE_MAX_BYTES, EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX) == EMIT_SCAN_ROWS_RESERVE_MAX
 
     let empty_body = blood.codec.pack(EmitScanTable { rows: [] })
     let n: u64 = EMIT_SCAN_CHUNK_ROWS
@@ -1406,7 +1474,7 @@ test "emit_scan_table_unpack pre-sizes decode and matches derived bind.Pack budg
     trunc.truncate(one_body.len() - 1u64)
     assert emit_scan_unpack_table(trunc.view_of(), 1u64) is Option.None
 
-    // Budget-passing inflated count (`500` rows, below the 1 MiB budget floor) with only 27 bytes
+    // Budget-passing inflated count (`500` rows, below the 1 MiB budget floor) with only 1 min-row
     // of payload is clamped to 1 reserved slot by `rem / EMIT_SCAN_ROW_MIN_WIRE_BYTES` and then
     // rejected as truncated (without allocating all 500 slots).
     let clamped: Vec<u8> = []
@@ -1535,4 +1603,308 @@ test "emit_scan_merge consumes rows in order, keeps local_alloc monotone, preser
         other => fail other
     }
     assert got_gap == "#777:missing scan row"
+}
+
+test "emit_scan_snapshot_id rejects absent file IDs and guards against timestamp drift" {
+    let base = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 128u64,
+        dev: 7u64,
+        inode: 42u64,
+        inode_hi: 0u64,
+        modified: std.time.Timestamp { ns: 1000 },
+        changed: std.time.Timestamp { ns: 2000 },
+    }
+    let Option.Some(s_base) = emit_scan_snapshot_id(base) else { assert false; return }
+    assert emit_scan_snapshot_id(std.sys.Stat { inode: 0u64, inode_hi: 0u64, ..base }) is Option.None
+    assert emit_scan_snapshot_id(std.sys.Stat { dev: 0u64, inode: 0u64, inode_hi: 0u64, ..base }) is Option.None
+    assert emit_scan_snapshot_id(std.sys.Stat { dev: 0u64, inode: 1u64, inode_hi: 0u64, ..base }) is Option.Some(_)
+    assert emit_scan_snapshot_id(std.sys.Stat { inode: 0u64, inode_hi: 1u64, ..base }) is Option.Some(_)
+    assert emit_scan_snapshot_id(std.sys.Stat { kind: std.sys.FileKind.Dir, ..base }) is Option.None
+    assert emit_scan_snapshot_id(std.sys.Stat { kind: std.sys.FileKind.Symlink, ..base }) is Option.None
+    assert emit_scan_snapshot_id(std.sys.Stat { len: 129u64, ..base }) != Option.Some(s_base)
+    assert emit_scan_snapshot_id(std.sys.Stat { modified: std.time.Timestamp { ns: 1001 }, ..base }) != Option.Some(s_base)
+    assert emit_scan_snapshot_id(std.sys.Stat { changed: std.time.Timestamp { ns: 2001 }, ..base }) != Option.Some(s_base)
+
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("b2-uic-snap")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = "$dir/scan.blst"
+        let rows: Vec<CachedUnitScan> = [uic_scan_row(i, i, false) for i in 1u64..10u64]
+        assert emit_scan_file_save_rows(path, rows, EMIT_SCAN_FILE_MAX_BYTES)
+        let loaded = emit_scan_file_load_verified(path)
+        let Option.Some(meta) = loaded.meta else { assert false; return }
+        let snap = meta.snapshot
+        assert emit_scan_file_same_snapshot(path, snap)
+        let bad_mtime = ScanSnapshotId { modified_ns: snap.modified_ns - 1, ..snap }
+        let bad_ctime = ScanSnapshotId { changed_ns: snap.changed_ns - 1, ..snap }
+        let bad_zero = ScanSnapshotId { file_id: std.sys.FileId { dev: snap.file_id.dev, low: 0u64, high: 0u64 }, ..snap }
+        assert !emit_scan_file_same_snapshot(path, bad_mtime)
+        assert !emit_scan_file_same_snapshot(path, bad_ctime)
+        assert !emit_scan_file_same_snapshot(path, bad_zero)
+        assert emit_scan_file_append(path, bad_mtime, []) is ScanAppendResult.Stale
+        assert emit_scan_file_append(path, bad_ctime, []) is ScanAppendResult.Stale
+        assert emit_scan_file_append(path, bad_zero, []) is ScanAppendResult.Stale
+        // Symlinked path is rejected by `emit_open_regular_file` (`O_NOFOLLOW`).
+        let sym = "$dir/scan-link.blst"
+        if std.os.target_os() < 2u8 && (try std.os.symlink(path, sym)).ok() is Option.Some(_) {
+            assert !emit_scan_file_same_snapshot(sym, snap)
+            assert emit_scan_read_file_exact(sym, EMIT_SCAN_FILE_MAX_BYTES) is Option.None
+            assert emit_scan_read_candidate(sym, 9u64, EMIT_SCAN_FILE_MAX_BYTES) is Option.None
+        }
+        // Matching snapshot succeeds; an out-of-date modified time (same inode and length) rejects.
+        assert emit_scan_file_append(path, snap, []) is ScanAppendResult.Ok
+        let ts = std.time.Timestamp { ns: if snap.modified_ns > 2_000_000_000 { snap.modified_ns - 2_000_000_000 } else { snap.modified_ns + 2_000_000_000 } }
+        let _ = (try std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })).ok()
+        let Option.Some((fd2, st2, _)) = emit_open_regular_file(path) else { assert false; return }
+        let snap2_opt = emit_scan_snapshot_id(std.sys.stat_meta(st2))
+        std.os.close_quiet(move fd2)
+        if snap2_opt is Option.Some(snap2) && snap2.modified_ns != snap.modified_ns {
+            assert !emit_scan_file_same_snapshot(path, snap)
+            assert emit_scan_file_append(path, snap, []) is ScanAppendResult.Stale
+        }
+    }
+}
+
+test "emit_scan_file rejects hard-linked and unlinked inodes for snapshot matching and append" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("b2-uic-nlink")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = "$dir/scan.blst"
+        let hard = "$dir/scan-hard.blst"
+        let rows: Vec<CachedUnitScan> = [uic_scan_row(i, i, false) for i in 1..10]
+        assert emit_scan_file_save_rows(path, rows, EMIT_SCAN_FILE_MAX_BYTES)
+        let before_bytes = std.sys.Fs.read(path)?
+
+        // Open while `nlink == 1`, then add a hard link before the stability re-`fstat`.
+        {
+            let .Some((rfd, st_before, rlen)) = emit_scan_open_bounded(path, EMIT_SCAN_FILE_MAX_BYTES) else {
+                assert false
+                return
+            }
+            defer { std.os.close_quiet(move rfd) }
+            std.os.link(path, hard)?
+            assert emit_scan_read_fd_stable(rfd, st_before, rlen) is .Some((.None, _))
+        }
+
+        let st_linked = std.os.lstat(path)?
+        assert std.sys.stat_nlink(st_linked) == 2
+        assert std.sys.stat_nlink(std.os.lstat(hard)?) == 2
+        // Build `snap_linked` from the post-link `stat_meta` so rejection proves `nlink != 1`
+        // rather than `ctime` drift from `link()`.
+        let .Some(snap_linked) = emit_scan_snapshot_id(std.sys.stat_meta(st_linked)) else {
+            assert false
+            return
+        }
+        assert emit_scan_cstat_snapshot_id(st_linked) is .None
+        assert !emit_scan_file_same_snapshot(path, snap_linked)
+        let payload: Vec<u8> = [1, 2, 3, 4]
+        assert emit_scan_file_append(path, snap_linked, payload.view_of()) is .Stale
+        assert emit_scan_read_file_exact(path, EMIT_SCAN_FILE_MAX_BYTES) is .Some((.None, _))
+        let loaded_linked = emit_scan_file_load_verified(path)
+        assert loaded_linked.rows.len() == 9 && loaded_linked.meta is .None
+        assert emit_scan_read_candidate(path, 9, EMIT_SCAN_FILE_MAX_BYTES) is .None
+        assert std.sys.Fs.read(hard)? == before_bytes
+
+        // A small +1 save (within the `9 / 4` delta budget) replaces `path` atomically instead of
+        // appending in place, leaving the hard-linked peer byte-for-byte untouched.
+        let hard_ino = uic_file_inode(hard)?
+        rows.push(uic_scan_row(10, 10, true))
+        assert emit_scan_file_save_rows(path, rows, EMIT_SCAN_FILE_MAX_BYTES)
+        assert std.sys.Fs.read(hard)? == before_bytes
+        assert std.sys.stat_nlink(std.os.lstat(hard)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat(path)?) == 1
+        let new_ino = uic_file_inode(path)?
+        assert new_ino.0 != hard_ino.0 || new_ino.1 != hard_ino.1 || new_ino.2 != hard_ino.2
+        let .Some(hs) = emit_scan_file_header_stats(path) else {
+            assert false
+            return
+        }
+        assert hs.tail_clean && hs.base_frames == 1 && hs.delta_frames == 0
+        assert emit_scan_file_load(path).len() == 10
+
+        // Unlinking an already-open descriptor drops `stat_nlink` to 0: `emit_scan_read_fd_stable`
+        // keeps the read bytes but drops `ScanSnapshotId` for both 1->0 and 0->0 transitions.
+        let unlinked = "$dir/scan-unlinked.blst"
+        let u_rows: Vec<CachedUnitScan> = [uic_scan_row(i, i, false) for i in 1..4]
+        assert emit_scan_file_save_rows(unlinked, u_rows, EMIT_SCAN_FILE_MAX_BYTES)
+        let .Some((fd, st0, file_len)) = emit_scan_open_bounded(unlinked, EMIT_SCAN_FILE_MAX_BYTES) else {
+            assert false
+            return
+        }
+        defer { std.os.close_quiet(move fd) }
+        std.os.unlink(unlinked)?
+        let st_zero = fd.fstat()?
+        assert std.sys.stat_nlink(st_zero) == 0
+        assert emit_scan_snapshot_id(std.sys.stat_meta(st_zero)) is .Some(_)
+        assert emit_scan_cstat_snapshot_id(st_zero) is .None
+        let .Some((stable, raw)) = emit_scan_read_fd_stable(fd, st0, file_len) else {
+            assert false
+            return
+        }
+        assert stable is .None && raw.len() == file_len
+        assert emit_scan_read_fd_stable(fd, st_zero, file_len) is .Some((.None, _))
+    }
+}
+
+test "scan-table v18 round-trips ScanInlineClass and emit_record_inline_class keeps Plain absent" {
+    assert emit_scan_file_path("/tmp/objs", false).ends_with("scan-table.v18")
+    assert emit_scan_file_path("/tmp/objs", true).ends_with("scan-table.v18.release")
+    let classes: Vec<ScanInlineClass> = [ScanInlineClass.Plain, ScanInlineClass.Always, ScanInlineClass.Never, ScanInlineClass.Cold]
+    let rows: Vec<CachedUnitScan> = [
+        CachedUnitScan { inline_class: classes[i], ..uic_scan_row(990_000u64 + i, i, false) }
+        for i in 0u64..classes.len()
+    ]
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "scan-inline-cls")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let path = emit_scan_file_path(dir, true)
+        assert emit_scan_file_save_rows(path, rows, EMIT_SCAN_FILE_MAX_BYTES)
+        let loaded = emit_scan_file_load_verified(path)
+        for i in 0u64..classes.len() {
+            let Option.Some(got) = loaded.rows.lookup(uic_hash(990_000u64 + i)) else { assert false; break }
+            assert got.inline_class == classes[i]
+        }
+    }
+    let m = Map.new<blood.link.UnitId, ScanInlineClass>()
+    let id = blood.link.unit_id_content(uic_hash(1u64))
+    emit_record_inline_class(mut m, id, ScanInlineClass.Plain)
+    assert m.len() == 0u64
+    emit_record_inline_class(mut m, id, ScanInlineClass.Always)
+    assert m.lookup(id) == Option.Some(ScanInlineClass.Always)
+    emit_record_inline_class(mut m, id, ScanInlineClass.Plain)
+    assert m.len() == 0u64
+
+    // Effective attribute precedence: `Never > Always > Cold > Plain` (including overlapping flags).
+    let base_fn = spt_bir_fn([])
+    assert emit_scan_inline_class(base_fn) == ScanInlineClass.Plain
+    assert emit_scan_inline_class(compiler.BirFunction { cold: true, ..base_fn.clone() }) == ScanInlineClass.Cold
+    assert emit_scan_inline_class(compiler.BirFunction { always_inline: true, cold: true, ..base_fn.clone() }) == ScanInlineClass.Always
+    assert emit_scan_inline_class(compiler.BirFunction { inline_never: true, always_inline: true, cold: true, ..base_fn }) == ScanInlineClass.Never
+
+    // Decoded `@inline(always)`, `@inline(never)`, `@cold` flow identically through uncached, saved
+    // (cold + warm), and `$own`-specialized scans, while `collect_leaves = false` leaves `inline_class` empty.
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 9922u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
+        let rt_src = "namespace std.rt;\nfn buf_copy_val_aligned(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64, u64) { (a, c, b + d + e + f) }\nfn buf_flush() {}\nfn buf_free_sized(a: u64, b: u64) { let _ = a; let _ = b }\nfn str_clone_val(a: u64, b: u64, c: u64) -> (u64, u64, u64) { (a, b, c) }\nfn str_free_val(a: u64, b: u64) { let _ = a; let _ = b }\n"
+        let src = "namespace oic;\nfn keep(s: str) -> str { s.clone() }\n@inline(never)\nfn user(move x: str) -> str { keep(x) }\n@inline(always)\nfn fast(x: u8) -> u8 { x }\n@cold\nfn rare(x: u8) -> u8 { x }\nfn main() -> u8 { let a: str = \"hi\".clone(); let b = user(move a); if b.len == 2 { fast(0u8) + rare(0u8) } else { 1u8 } }\n"
+        let (prog, by_name) = ed_k2_close_files([("std/rt.blood", rt_src), ("src/oic.blood", src)], "oic.main", target)?
+        let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+        for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+        let (by_def, _) = emit_direct_node_maps(ShardPlan.of(prog))
+        let id_keep = by_def.lookup(by_name.lookup("oic.keep") ?? fail NotFound {}) ?? fail NotFound {}
+        let id_user = by_def.lookup(by_name.lookup("oic.user") ?? fail NotFound {}) ?? fail NotFound {}
+        let id_fast = by_def.lookup(by_name.lookup("oic.fast") ?? fail NotFound {}) ?? fail NotFound {}
+        let id_rare = by_def.lookup(by_name.lookup("oic.rare") ?? fail NotFound {}) ?? fail NotFound {}
+
+        let c_dev = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let (_, _, h_dev) = emit_scan_flags(prog, const_by_hash, false, mut c_dev)?
+        assert h_dev.inline_class.len() == 0u64
+
+        let c_raw = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let (_, _, h_raw) = emit_scan_flags(prog, const_by_hash, true, mut c_raw)?
+        assert h_raw.inline_class.lookup(id_keep) is Option.None
+        assert h_raw.inline_class.lookup(id_user) == Option.Some(ScanInlineClass.Never)
+        assert h_raw.inline_class.lookup(id_fast) == Option.Some(ScanInlineClass.Always)
+        assert h_raw.inline_class.lookup(id_rare) == Option.Some(ScanInlineClass.Cold)
+
+        let dir = std.os.temp_dir("/tmp", "scan-oic")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let path = emit_scan_file_path(dir, true)
+        let p_cold = prog.clone()
+        let c_cold = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let sc_cold = emit_scan_flags_specialized(Map.new(), mut p_cold, const_by_hash, emitter, 1u64, mut c_cold, true, dir, path)?
+        assert p_cold.units.len() > prog.units.len()
+        assert sc_cold.hints.inline_class.lookup(id_keep) is Option.None
+        assert sc_cold.hints.inline_class.lookup(id_user) == Option.Some(ScanInlineClass.Never)
+        assert sc_cold.hints.inline_class.lookup(id_fast) == Option.Some(ScanInlineClass.Always)
+        assert sc_cold.hints.inline_class.lookup(id_rare) == Option.Some(ScanInlineClass.Cold)
+
+        let saved = emit_scan_file_load(path)
+        let p_warm = prog.clone()
+        let c_warm = Map.new<blood.link.UnitId, ResolvedCallee>()
+        let sc_warm = emit_scan_flags_specialized(move saved, mut p_warm, const_by_hash, emitter, 1u64, mut c_warm, true, dir, path)?
+        assert sc_warm.hits == prog.units.len()
+        assert sc_warm.hints.inline_class.len() == sc_cold.hints.inline_class.len()
+        assert sc_warm.hints.inline_class.lookup(id_keep) is Option.None
+        assert sc_warm.hints.inline_class.lookup(id_user) == Option.Some(ScanInlineClass.Never)
+        assert sc_warm.hints.inline_class.lookup(id_fast) == Option.Some(ScanInlineClass.Always)
+        assert sc_warm.hints.inline_class.lookup(id_rare) == Option.Some(ScanInlineClass.Cold)
+    }
+}
+
+priv fn uic_edge(uid: blood.link.UnitId, cs: Vec<blood.link.UnitId>) -> blood.link.UnitEdges {
+    blood.link.UnitEdges { id: uid, step_budget: blood.link.UnitStepBudget.None, callees: cs.clone(), indirect_calls: blood.link.IndirectCallUse.None, make_fn_targets: [] }
+}
+
+test "scan-table v17 separates os_tag keys, round-trips TargetReachScan, and prunes only target-dead units" {
+    let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 9920u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
+    let rt_bytes = blood.codec.pack(uic_hash(19u64))
+    let em_bytes = blood.codec.pack(emitter)
+    let cu = uic_final(uic_hash(20u64), uic_hash(21u64), uic_unit(uic_hash(22u64), uic_body(3u8, 4u8)))
+    let buf: Vec<u8> = []
+    let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_UNIT_KEY_DOMAIN)
+    let ec: Vec<(u32, u8)> = []
+    let et: Vec<(u32, u8)> = []
+    let k_linux = emit_unit_scan_key_into(cu, [], rt_bytes.view_of(), false, true, em_bytes.view_of(), ec.view_of(), et.view_of(), mut buf, mut hasher, 0u8)
+    let k_wasm = emit_unit_scan_key_into(cu, [], rt_bytes.view_of(), false, true, em_bytes.view_of(), ec.view_of(), et.view_of(), mut buf, mut hasher, 3u8)
+    assert !k_linux.eq(k_wasm)
+
+    let u_root = blood.link.UnitId.Content { hash: uic_hash(995_001u64) }
+    let u_live = blood.link.UnitId.Content { hash: uic_hash(995_002u64) }
+    let u_dead_a = blood.link.UnitId.Content { hash: uic_hash(995_003u64) }
+    let u_dead_b = blood.link.UnitId.Content { hash: uic_hash(995_004u64) }
+    let u_csym_live = blood.link.UnitId.Content { hash: uic_hash(995_005u64) }
+    let u_csym_dead = blood.link.UnitId.Content { hash: uic_hash(995_006u64) }
+    let units: Vec<blood.query.FinalUnit> = [
+        uic_merge_unit(995_001u64, 1u64),
+        uic_merge_unit(995_002u64, 2u64),
+        uic_merge_unit(995_003u64, 3u64),
+        uic_merge_unit(995_004u64, 4u64),
+        uic_merge_unit(995_005u64, 5u64),
+        uic_merge_unit(995_006u64, 6u64),
+    ]
+    let prog = blood.query.ClosedBundle { entry: blood.query.BundleEntry.Main { lineage: blood.ingest.Lineage { hi: 0u64, lo: 1u64 }, name: "root", entry_unit: 0u64 }, ..uic_empty_bundle(units) }
+    let tr_root = TargetReachScan {
+        pruned_callees: Option.Some([u_live]),
+        pruned_any: true,
+        c_syms: ["live_cb"],
+        export_name: Option.None,
+    }
+    let tr_live = TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms: [], export_name: Option.None }
+    let tr_dead_a = TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms: ["dead_cb"], export_name: Option.None }
+    let tr_dead_b = TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms: [], export_name: Option.None }
+    let tr_csym_live = TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms: [], export_name: Option.Some("live_cb") }
+    let tr_csym_dead = TargetReachScan { pruned_callees: Option.None, pruned_any: false, c_syms: [], export_name: Option.Some("dead_cb") }
+    let rows: Vec<CachedUnitScan> = [
+        CachedUnitScan { edges: uic_edge(u_root, [u_live, u_dead_a]), target_reach: tr_root.clone(), ..uic_merge_row(995_001u64, false, Option.None, Option.None) },
+        CachedUnitScan { edges: uic_edge(u_live, []), target_reach: tr_live, ..uic_merge_row(995_002u64, false, Option.None, Option.None) },
+        CachedUnitScan { edges: uic_edge(u_dead_a, [u_dead_b]), target_reach: tr_dead_a, ..uic_merge_row(995_003u64, true, Option.None, Option.None) },
+        CachedUnitScan { edges: uic_edge(u_dead_b, []), target_reach: tr_dead_b, ..uic_merge_row(995_004u64, true, Option.None, Option.None) },
+        CachedUnitScan { edges: uic_edge(u_csym_live, []), target_reach: tr_csym_live, ..uic_merge_row(995_005u64, false, Option.None, Option.None) },
+        CachedUnitScan { edges: uic_edge(u_csym_dead, []), target_reach: tr_csym_dead, ..uic_merge_row(995_006u64, false, Option.None, Option.None) },
+    ]
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "scan-tr")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let path = emit_scan_file_path(dir, false)
+        assert emit_scan_file_save_rows(path, rows.clone(), EMIT_SCAN_FILE_MAX_BYTES)
+        let loaded = emit_scan_file_load_verified(path)
+        let Option.Some(got_root) = loaded.rows.lookup(uic_hash(995_001u64)) else { assert false; return }
+        assert got_root.target_reach.pruned_any
+        assert got_root.target_reach.pruned_callees == Option.Some([u_live])
+        assert got_root.target_reach.c_syms == ["live_cb"]
+    }
+    let cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+    let merged = emit_scan_merge(prog, false, ScanRows { rows, sigs: [], all_refs: [], hits: 6u64, misses: 0u64 }, mut cache)?
+    assert !merged.flags.target_dead_units.contains(u_root)
+    assert !merged.flags.target_dead_units.contains(u_live)
+    assert !merged.flags.target_dead_units.contains(u_csym_live)
+    assert merged.flags.target_dead_units.contains(u_dead_a)
+    assert merged.flags.target_dead_units.contains(u_dead_b)
+    assert merged.flags.target_dead_units.contains(u_csym_dead)
+    // Dead helpers do not pollute alloc_cone.
+    assert !merged.flags.alloc_cone.contains(u_dead_a) && !merged.flags.alloc_cone.contains(u_dead_b)
 }

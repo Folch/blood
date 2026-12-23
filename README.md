@@ -8,6 +8,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
+
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
@@ -51,9 +53,9 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 | Linux arm64 | glibc 2.27+, Clang 16+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer |
 | Windows 10/11 x86-64 | Experimental, see the [Windows guide](docs/windows-bootstrap.md) |
 
-To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`.
+To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`. See [`docs/targets.md`](docs/targets.md) for all `--target` values.
 
-`blood update` installs the latest release. If a project pins a compiler version you don't have, Blood downloads it. Blood sends no usage data and never checks for updates by itself.
+On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
 
 ## Examples
 
@@ -158,7 +160,7 @@ On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs 
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",

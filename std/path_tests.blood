@@ -104,6 +104,30 @@ test "path normalize and relative cover clean fast paths, dots, and shared escap
     assert std.path.relative("a", "../b") == "../../b"
 }
 
+test "relative returns an empty path when it would need an unknown directory name" {
+    assert std.path.relative("../b", "c/d") == ""
+    assert std.path.relative("..", "b") == ""
+    assert std.path.relative("../x", "a") == ""
+    assert std.path.relative("../../x", "..") == ""
+    assert std.path.relative("..", ".") == ""
+    assert std.path.relative("a/../../x", "b/../c") == ""
+
+    // Shared parents cancel, and the target can still climb further.
+    assert std.path.relative("../../x", "../../y") == "../y"
+    assert std.path.relative("../x", "../../y") == "../../y"
+    assert std.path.relative("../x", "a/../../y") == "../y"
+    assert std.path.relative("/../x", "/y") == "../y"
+    assert std.path.relative("../x", "/y") == "/y"
+
+    let w = std.path.PathFlavor.Windows
+    assert std.path.relative_in(w, "..\\b", "c\\d") == ""
+    assert std.path.relative_in(w, "C:a/../../x", "c:y") == ""
+    assert std.path.relative_in(w, "C:..\\x", "c:../y") == "..\\y"
+    assert std.path.relative_in(w, "C:..\\x", "c:../../y") == "..\\..\\y"
+    assert std.path.relative_in(w, "C:\\..\\x", "c:/y") == "..\\y"
+    assert std.path.relative_in(w, "C:..\\x", "D:a/../y") == "D:y"
+}
+
 test "ResolveWalk walks components, resets on absolute symlink, and fails ELOOP past MAX_SYMLINKS" {
     let empty: std.path.ResolveWalk = std.path.resolve_start("", "")
     assert std.path.resolve_next(mut empty) is Option.None
@@ -193,6 +217,7 @@ priv fn ref_relative(base: str, path: str) -> str {
     let t: Vec<str> = ref_fold(target, ba)
     let c: u64 = 0u64
     while c < b.len() && c < t.len() && b[c] == t[c] { c = c + 1u64 }
+    if c < b.len() && b[c] == ".." { return "" }
     ref_join(false, t, c, b.len() - c)
 }
 
@@ -945,7 +970,9 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
     let wn = std.path.PathFlavor.Windows
     // Inline SSO path (<= 23 bytes) stays zero-alloc.
     assert with_extension_sso_probe("a/b.txt", "rs")? == "a/b.rs"
+    assert with_extension_sso_probe("a/b.txt", ".rs")? == "a/b.rs"
     assert with_extension_sso_probe("a/b.txt", "")? == "a/b"
+    assert with_extension_sso_probe("a/b.txt", ".")? == "a/b"
 
     let posix_cases: [(str, str, str)] = [
         ("foo.txt", "rs", "foo.rs"),
@@ -964,9 +991,18 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
         (".bashrc", "", ".bashrc"),
         ("/dir/.env.local", "prod", "/dir/.env.prod"),
         ("/dir/.env.local", "", "/dir/.env"),
-        ("foo.txt", ".rs", "foo..rs"),
+        ("foo.txt", ".rs", "foo.rs"),
+        ("a.txt", ".md", "a.md"),
+        ("foo", ".rs", "foo.rs"),
+        (".bashrc", ".bak", ".bashrc.bak"),
+        ("/dir/.env.local", ".", "/dir/.env"),
+        ("foo.txt", ".", "foo"),
+        ("foo.txt", "..rs", "foo..rs"),
+        ("foo.txt", ".tar.gz", "foo.tar.gz"),
         // Heap path (> 23 bytes).
         ("/very/long/directory/name/file.blood", "o", "/very/long/directory/name/file.o"),
+        ("/very/long/directory/name/file.blood", ".o", "/very/long/directory/name/file.o"),
+        ("/very/long/directory/name/file.blood", ".", "/very/long/directory/name/file"),
         ("/very/long/directory/name/file.blood", "", "/very/long/directory/name/file"),
         ("/very/long/directory/name/file", "tar.zst", "/very/long/directory/name/file.tar.zst"),
         // Backslash is an ordinary filename character on POSIX.
@@ -980,6 +1016,7 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
 
     let win_cases: [(str, str, str)] = [
         ("C:\\dir\\foo.txt", "rs", "C:\\dir\\foo.rs"),
+        ("C:\\dir\\foo.txt", ".rs", "C:\\dir\\foo.rs"),
         ("C:\\dir\\foo.txt", "", "C:\\dir\\foo"),
         ("C:\\dir.d\\foo", "rs", "C:\\dir.d\\foo.rs"),
         ("C:/dir.d/foo", "rs", "C:/dir.d/foo.rs"),

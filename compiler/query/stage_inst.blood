@@ -683,7 +683,7 @@ fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
     let tree = blood.detach_ty(row.sig.types, ty)
     if !bake_direct_shape(tree.types) { return Option<BakedWire>.None }
     let key = DevKey { id }
-    let body = decode_answer<InstanceBody>(required(mut ctx, .Output(output_key(key.instance(), .CheckedUnit)))?)?
+    let body = decode_instance_body(required(mut ctx, .Output(output_key(key.instance(), .CheckedUnit)))?)?
     let named = for t in tree.types.nodes { if t is .Named { break true } } else { false }
     let glue = if named { blood.link.rt_str_flush_bits() | blood.link.rt_buf_flush_bits() } else { blood.link.rt_str_flush_bits() }
     if body.id != close_identity(id) || (bake_bir_type_bits(body.unit.types) & ~glue) != 0u64 { return Option<BakedWire>.None }
@@ -746,7 +746,7 @@ fn inst_is_plain(key: blood.link.CanonInstKey) -> bool {
 /// Lift every closure a planned unit references, so the frontier can compile its thunk body. The
 /// enclosing cfg and the environment that closed it travel with each entry; nothing here reads
 /// another definition's form.
-fn inst_lift_closures(parent_id: blood.Hash, owner_def: blood.Hash, cfg: blood.cfg.Cfg, env: blood.Sigs, unit: blood.Unit) -> Vec<InstCallbackEntry> fails { blood.Unsupported } {
+fn inst_lift_closures(parent_id: blood.Hash, parent_source: blood.Hash, owner_def: blood.Hash, cfg: blood.cfg.Cfg, env: blood.Sigs, unit: blood.Unit) -> Vec<InstCallbackEntry> fails { blood.Unsupported } {
     let out: Vec<InstCallbackEntry> = []
     let seen = Set.new<u32>()
     for r in unit.refs {
@@ -757,6 +757,7 @@ fn inst_lift_closures(parent_id: blood.Hash, owner_def: blood.Hash, cfg: blood.c
             out.push(InstCallbackEntry {
                 owner_def: owner_def
                 parent_id: parent_id
+                parent_source: parent_source
                 ordinal: index
                 target: lit.target
                 sig: lit.sig
@@ -772,9 +773,89 @@ fn inst_lift_closures(parent_id: blood.Hash, owner_def: blood.Hash, cfg: blood.c
     out
 }
 
+/// Source-derived `SymbolHash` for each closed definition in `defs`, demanding every missing
+/// `.Binding` row before failing so a cold wave admits the full dependency frontier in one retry.
+priv fn inst_def_syms<R: blood_core.Reads + FrontReads>(mut ctx: R, defs: [blood.DefSubject]) -> Vec<compiler.SymbolHash> fails { blood_core.ReadFault } {
+    let n = defs.len()
+    if n == 0u64 { return [] }
+    let waiting: Option<blood_core.ReadFault> = .None
+    let names: Vec<Option<blood_core.DefName>> = Vec.with_capacity(n)
+    let any_std = false
+    for d in defs {
+        match d {
+            .Definition { hi, lo } => {
+                let got: Option<blood_core.DefName> = .None
+                try { got = .Some(inst_binding(mut ctx, blood_core.DefId { hi, lo })?) } catch {
+                    fault => record_need(mut ctx, mut waiting, fault)?
+                }
+                if got is .Some(nm) && nm.pkg == "std" { any_std = true }
+                names.push(move got)
+            }
+            .Lifted { .. } | .Instance { .. } => names.push(.None)
+        }
+    }
+    let std_trusted = false
+    if any_std {
+        try { std_trusted = std_pkg_trusted(mut ctx)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let out: Vec<compiler.SymbolHash> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        match names[i] {
+            .Some(nm) => {
+                let disp = display_name(nm)
+                let qual = if nm.pkg == "std" && std_trusted { disp } else { "${nm.pkg}:$disp" }
+                out.push(compiler.symbol_hash(compiler.public_symbol(qual)))
+            }
+            .None => {
+                let h = blood.DefSubject.id(defs[i])
+                out.push(compiler.SymbolHash { a: h.a, b: h.b, c: h.c, d: h.d })
+            }
+        }
+    }
+    out
+}
+
+/// Source-derived specialization hash (`spec`, present iff `key.specialization` is `Some`)
+/// and instantiation type-arg shard digest (`inst_digest`, present iff `origin` is `Instance`).
+priv fn inst_source_digests<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    key: DevKey,
+    qualified: str,
+    lifted: Option<(blood.Hash, u32)>,
+    origin: InstOriginWire,
+) -> (Option<blood.Hash>, Option<blood.Hash>) fails { blood_core.ReadFault } {
+    match origin {
+        .Instance { key: okey } => {
+            let def_syms = inst_def_syms(mut ctx, okey.defs.view_of())?
+            let buf: Vec<u8> = Vec.with_capacity_u8(128u64)
+            let inst_dig = blood.link.inst_args_digest_with(okey, def_syms.view_of(), mut buf)
+            let spec: Option<blood.Hash> = if key.specialization is .Some(_) {
+                .Some(blood.link.inst_key_spec_hash(qualified, okey, def_syms.view_of()))
+            } else {
+                .None
+            }
+            (spec, .Some(inst_dig))
+        }
+        .Lifted { .. } | .Plain => {
+            let spec: Option<blood.Hash> = if key.specialization is .Some(_) {
+                match lifted {
+                    .Some((psrc, ord)) => .Some(blood.link.inst_lifted_spec_hash(psrc, ord))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            (spec, .None)
+        }
+    }
+}
+
 /// Domain tag for the packed specialization request digest (inst_memo_of), shared by the
 /// query cache proofs, reach certificate, and wave replay checks.
-priv const INSTANCE_DOMAIN: str = "b2.query.instance.v2"
+priv const INSTANCE_DOMAIN: str = "b2.query.instance.v3"
 
 /// Digest of a packed specialization request. A closed argument list is immutable, including the
 /// signatures checked while closing it; distinct from the symbol's lineage-only id. A producer
@@ -795,6 +876,14 @@ struct InstanceBody {
     refs: Vec<Option<blood.Hash>>
     origin: InstOriginWire
     nominals: Vec<blood.link.CanonInstKey>
+    spec: Option<blood.Hash> = .None
+    inst_digest: Option<blood.Hash> = .None
+}
+
+/// Decode a checked unit with the query frame limit, not the 16 MiB default for small answers.
+/// Derived bodies can legitimately carry more BIR than that default permits.
+pub fn decode_instance_body(raw: [u8]) -> InstanceBody fails { blood_core.ReadFault } {
+    blood_core.unpacked_within<InstanceBody>(raw, QUERY_UNPACK_LIMIT) ?? fail blood_core.ReadFault.Inconsistent
 }
 
 fn instance_calls<R: blood_core.Reads>(mut ctx: R, product: blood_core.Product) -> Vec<UnitCall> fails { blood_core.ReadFault } {
@@ -1183,37 +1272,36 @@ priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
     }
 }
 
-/// Checks whether a unit whose `FactsSig.deterministic` is `false` actually executes a local
-/// non-deterministic `BirOp`. A caller of a `needs { Svc }` template inherits `deterministic = false`
-/// from the template's unspecialized `Evidence.Bound` summary even when it wires a deterministic
-/// layer; `close_build_test_cones` folds the specialized callee and layer-op flags directly.
-/// Reads `planned`, the function this stage just packed into `lu`'s body, when it has one;
-/// otherwise decodes the body and fails closed (`true`) if the unit body cannot be decoded.
-/// Returns the decoded (or planned) `BirFunction` alongside the verdict, or `None` on decode
-/// failure, so `prepare_unit` reuses it instead of decoding `lu` twice while keeping its exact
-/// `std.Malformed` / `blood.Unsupported` error reporting.
-priv fn inst_unit_has_nondet_op(lu: blood.link.LinkUnit, move planned: Option<compiler.BirFunction>) -> (bool, Option<compiler.BirFunction>) {
-    if move planned is .Some(f) {
-        let nondet = inst_fn_has_nondet_op(f)
-        return (nondet, .Some(f))
-    }
+/// The specialized body may be deterministic even when an unspecialized service call
+/// wasn't. Callees contribute their own tiers when the test cone closes.
+priv fn inst_unit_tier(lu: blood.link.LinkUnit, move planned: Option<compiler.BirFunction>) -> (TestTier, Option<compiler.BirFunction>) {
     let f = try {
-        blood.link.decode_unit_body(lu)?
+        blood.link.unit_body_or_decode(lu, move planned)?
     } catch {
-        blood.Unsupported { .. } | std.Malformed { .. } => return (true, .None)
+        blood.Unsupported { .. } | std.Malformed { .. } => return (.HostEffectful, .None)
     }
-    let nondet = inst_fn_has_nondet_op(f)
-    (nondet, .Some(f))
+    let tier = inst_fn_tier(f)
+    (tier, .Some(f))
 }
 
-priv fn inst_fn_has_nondet_op(f: compiler.BirFunction) -> bool {
+/// Native sort kernels use raw loads, stores and slice views behind a `steps() == 0`
+/// guard. The VM answers these operations from guest cells or raises a Gap if
+/// reached. Any other nondeterministic operation still requires native execution.
+priv fn inst_fn_tier(f: compiler.BirFunction) -> TestTier {
+    let tier = TestTier.Pure
     for block in f.blocks {
-        if block.term is compiler.BirTerminator.Interrupt { return true }
+        if block.term is .Interrupt { return .HostEffectful }
         for inst in block.insts {
-            if inst_bir_op_nondet(inst.op) { return true }
+            if !inst_bir_op_nondet(inst.op) { continue }
+            match inst.op {
+                .PerfCounter { counter: .Steps, .. }
+                | .RtSlicePtr | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64
+                | .RtMemcpy | .RtMemcmp | .AtomicAddr | .CellLoad => tier = .RunDependent
+                _ => return .HostEffectful
+            }
         }
     }
-    false
+    tier
 }
 
 /// Declared formal parameter count of a written `Layer` op or `Service` default op (`body_idx`),
@@ -1287,6 +1375,13 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         let unit_bytes = required(mut ctx, .Output(output_key(member_product(id, .Access), .CheckedUnit)))?
         .Some(decode_answer<AccessUnit>(unit_bytes)?)
     }
+    let lifted_spec_in: Option<(blood.Hash, u32)> = match req.lifted {
+        .Some((cb, _)) => {
+            let psrc = if cb.parent_source == blood.zero_hash() { cb.parent_id } else { cb.parent_source }
+            .Some((psrc, cb.ordinal))
+        }
+        .None => .None
+    }
     let flags = if req.lifted is .Some((_, tier)) { tier.flags() } else { 0u8 }
     let req_op = req.key.op
     let (solved, origin, scanned) = try { inst_access(mut ctx, row, move req, move access)? } catch {
@@ -1296,7 +1391,10 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         error => return [inst_failed(label, error)]
     }
     let SolvedInstance { unit, cfg, env, deterministic, host_reach, function } = move solved
-    let lifted = try { inst_lift_closures(inst_id, row.def_hash, cfg, env, unit)? }
+    let (spec, inst_digest) = inst_source_digests(mut ctx, key, label, lifted_spec_in, origin)?
+    let own_sh = compiler.symbol_hash(close_symbol(key, label, spec ?? inst_id))
+    let own_source = blood.Hash { a: own_sh.a, b: own_sh.b, c: own_sh.c, d: own_sh.d }
+    let lifted = try { inst_lift_closures(inst_id, own_source, row.def_hash, cfg, env, unit)? }
         catch { gap => return [inst_failed(label, inst_unsupported(gap))] }
     let scan = match move scanned {
         .Some(done) => done
@@ -1316,20 +1414,27 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         flags = flags | UNIT_FLAG_PROCESS
     }
     let (raw_unit, raw_refs, planned_fn) = if !deterministic && (flags & UNIT_FLAG_PROCESS) == 0u8 {
-        if unit.body.len() == 0 || scan_calls.len() == 0 {
+        if unit.body.len() == 0 || (scan_calls.len() == 0 && name.pkg != "std") {
             flags = flags | UNIT_FLAG_PROCESS
             (move unit, move refs, move function)
         } else {
             // Temporarily wrap `unit` and `refs` in `LinkUnit` so `decode_unit_body` borrows them without cloning.
             let lu = blood.link.LinkUnit { id: inst_id, unit: move unit, refs: move refs }
-            let (nondet, reused) = inst_unit_has_nondet_op(lu, move function)
-            if nondet { flags = flags | UNIT_FLAG_PROCESS }
+            let (tier, reused) = inst_unit_tier(lu, move function)
+            if tier is .RunDependent && !(name.pkg == "std" && FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std) {
+                flags = flags | UNIT_FLAG_PROCESS
+            } else if tier is .Pure && scan_calls.len() == 0 {
+                // A nondeterministic leaf with no visible reason is still unproved.
+                flags = flags | UNIT_FLAG_PROCESS
+            } else {
+                flags = flags | tier.flags()
+            }
             (move lu.unit, move lu.refs, reused)
         }
     } else {
         (move unit, move refs, move function)
     }
-    let raw = InstanceBody { id: inst_id, unit: raw_unit, refs: raw_refs, nominals, origin }
+    let raw = InstanceBody { id: inst_id, unit: raw_unit, refs: raw_refs, nominals, origin, spec, inst_digest }
     let out = Vec.with_capacity<blood_core.Output>(4)
     let target = decode_answer<InstanceTarget>(required(mut ctx, .Input(instance_target_key()))?)?
     let checked_bytes = blood_core.packed(raw)

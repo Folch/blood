@@ -109,6 +109,22 @@ pub fn rt_print_roots() -> Vec<str> {
     [r.name.clone() for r in RT_HELPERS if rt_is_print_need(r.need)]
 }
 
+/// Scalar-ABI runtime helpers (defined under `namespace std.rt;` in `std/tape.blood`) called by
+/// `entry.ll`'s `-p` property-test loop. Kept outside `RT_HELPERS` and `RtNeed` so non-property
+/// bundles and minimal `std/` sysroot fixtures do not require or bind them unconditionally.
+pub const RT_PROP_TAPE_OPEN: str = "std.rt.prop_tape_open"
+pub const RT_PROP_TAPE_CLOSE: str = "std.rt.prop_tape_close"
+pub const RT_PROP_SLOT_OPEN: str = "std.rt.prop_slot_open"
+pub const RT_PROP_SLOT_WRITE: str = "std.rt.prop_slot_write"
+pub const RT_PROP_SLOT_CLOSE: str = "std.rt.prop_slot_close"
+pub const RT_PROP_HELPERS: [str; 5] = [
+    RT_PROP_TAPE_OPEN,
+    RT_PROP_TAPE_CLOSE,
+    RT_PROP_SLOT_OPEN,
+    RT_PROP_SLOT_WRITE,
+    RT_PROP_SLOT_CLOSE,
+]
+
 /// Whether a variant field that is the enum itself, another enum of its group, or a struct of its
 /// group makes the whole value one heap cell.
 priv fn enum_cells(m: compiler.BirModule, def: u32) -> bool {
@@ -478,10 +494,11 @@ pub fn rt_refs_const_u8_slices(refs: [Option<DefRef>], const_by_id: Map<UnitId, 
     out
 }
 
-/// Collect `(ref_index, u8_value)` entries for unit refs present in a pre-extracted `UnitId -> u8` map.
-pub fn rt_refs_const_u8_map(refs: [Option<DefRef>], const_u8_by_id: Map<UnitId, u8>) -> Vec<(u32, u8)> {
-    let out: Vec<(u32, u8)> = []
-    if const_u8_by_id.len() == 0u64 { return out }
+/// Clear `out` and fill it with `(ref_index, u8_value)` entries for unit refs present in a
+/// pre-extracted `UnitId -> u8` map.
+pub fn rt_refs_const_u8_map_into(refs: [Option<DefRef>], const_u8_by_id: Map<UnitId, u8>, mut out: Vec<(u32, u8)>) {
+    out.clear()
+    if const_u8_by_id.len() == 0u64 { return }
     for i in 0..refs.len() {
         if refs[i] is Option.Some(DefRef.Unit { id }) {
             if const_u8_by_id.lookup(id) is .Some(slot) {
@@ -489,6 +506,12 @@ pub fn rt_refs_const_u8_map(refs: [Option<DefRef>], const_u8_by_id: Map<UnitId, 
             }
         }
     }
+}
+
+/// Collect `(ref_index, u8_value)` entries for unit refs present in a pre-extracted `UnitId -> u8` map.
+pub fn rt_refs_const_u8_map(refs: [Option<DefRef>], const_u8_by_id: Map<UnitId, u8>) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
+    rt_refs_const_u8_map_into(refs, const_u8_by_id, mut out)
     out
 }
 

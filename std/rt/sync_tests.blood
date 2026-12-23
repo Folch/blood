@@ -109,8 +109,7 @@ test "the pool starts once, sized from the CPUs this process may use, and keeps 
     let width = pool_width()
     let cpus = cpu_count()
     let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire)
-    let ceiling = if limit == 0 { POOL_MAX_SLOTS } else { limit }
-    let max_width = std.num.min(std.num.min(cpus, ceiling), pool_carrier_cap(cpus))
+    let max_width = std.num.min(pool_base_want(cpus, limit), pool_carrier_cap(cpus))
     assert width >= 1 && width <= max_width
     if pool_state() == POOL_RUNNING {
         let me: u64 = std.os.current_pid().to_u64()
@@ -2089,13 +2088,9 @@ fn lend_to_thief(state: u64, stop: u64, jump: u64) needs { std.tasks.Tasks } {
 }
 
 fn trap_in_steal(state: u64, stop: u64, jump: u64) {
-    // Isolated child: exactly three slots, including on narrower or wider hosts; defer
-    // rescue/Clotmon startup so a 1-CPU host `cpu.max` cannot narrow target `3 -> 1` mid-test.
+    // Isolated child: exactly three slots, including on narrower or wider hosts.
     let _ = rt_sanitize_flags()
     let _ = fixed_pool_start(3)
-    if pool_running() {
-        std.rt.atomic_store_at<u64>(pool_at(POOL_RESCUE_RETRY_NS_OFF), std.u64.MAX, std.sync.Ordering.SeqCst)
-    }
     provide { std.tasks.PoolTasks } {
         scope {
             let lender = fork { lend_to_thief(state, stop, jump) }
@@ -2199,12 +2194,7 @@ fn wait_in_export(state: u64, live: u64, inject: bool) -> bool needs { std.tasks
 fn producer_recovery(state: u64, kind: Producer, inject: bool) -> i32 {
     let _ = rt_sanitize_flags()
     // Exactly two carrier slots: a third carrier would take the job kept queued for slot 0.
-    // Defer rescue/Clotmon startup so a 1-CPU host `cpu.max` cannot narrow target `2 -> 1` mid-test,
-    // without lowering `BLK_BUDGET_OFF` (needed by `inject`'s `OffPoolTasks` worker).
     let _ = fixed_pool_start(2)
-    if pool_running() {
-        std.rt.atomic_store_at<u64>(pool_at(POOL_RESCUE_RETRY_NS_OFF), std.u64.MAX, std.sync.Ordering.SeqCst)
-    }
     tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
     let saved = rt_state_get(STATE_ACTIVE_SCOPE)
     let ok = provide { std.tasks.PoolTasks } {
@@ -3287,17 +3277,22 @@ test "pool_scope_unlink unlinks non-LIFO nodes in place without dropping interme
     }
 }
 
-/// Resets `ROOT_POOL_PAGE` to a fresh zeroed page inside a forked child and starts a pool of exact
-/// width `width` so neither compute slots nor `OffPoolTasks` state inherit from the parent process.
-priv fn sync02_fresh_pool(width: u64) -> u64 {
+/// Resets `ROOT_POOL_PAGE` to a fresh zeroed page inside a forked child and starts a pool with
+/// `cpus` available CPUs and `BLOOD_THREADS` override `limit` (`0` = unset) so neither compute
+/// slots nor `OffPoolTasks` state inherit from the parent process.
+priv fn sync02_fresh_pool_with(cpus: u64, limit: u64) -> u64 {
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst)
     tls_set(TLS_POOL_SLOT_PAGE, 0u64)
     tls_set(TLS_POOL_SLOT_HINT, 0u64)
     let _ = rt_sanitize_flags()
-    pool_st(root_at(ROOT_POOL_CPUS), width)
-    pool_st(root_at(ROOT_POOL_LIMIT), width)
+    pool_st(root_at(ROOT_POOL_CPUS), cpus)
+    pool_st(root_at(ROOT_POOL_LIMIT), limit)
     pool_start()
 }
+
+/// Resets `ROOT_POOL_PAGE` to a fresh zeroed page inside a forked child and starts a pool of exact
+/// width `width` so neither compute slots nor `OffPoolTasks` state inherit from the parent process.
+priv fn sync02_fresh_pool(width: u64) -> u64 { sync02_fresh_pool_with(width, width) }
 
 /// Starts this process's pool with `width` runnable tokens and exactly `width` carrier slots, so
 /// once every slot has a thread its waiters steal as a fixed-size pool's do ([[pool_wait_local]]).
@@ -3333,8 +3328,12 @@ priv fn sync02_run_child(mode: u64) -> i32 needs { std.test.Asserts } fails { st
                 sync02_pick_and_forward_scenario()
             } else if mode <= 4u64 {
                 sync02_wait_forward_scenario(mode - 1u64)
-            } else {
+            } else if mode == 5u64 {
                 sync02_inject_e2e_scenario()
+            } else if mode == 6u64 {
+                sync02_full_place_scenario()
+            } else {
+                sync02_grandchild_place_scenario()
             }
             A17WaitUnwindChild.exit_now(code)
         }
@@ -3580,6 +3579,64 @@ priv fn sync02_wait_forward_scenario(mode: u64) -> i32 needs { std.test.Asserts 
     code
 }
 
+/// Two threads in all, the owner's and one carrier's. Whether the child blocked on the carrier met
+/// its sibling, which only the owner is left to run.
+priv fn sync02_full_place_scenario() -> i32 {
+    if sync02_fixed_pool(2u64) != 2u64 { return 80 }
+    let second = std.sync.WaitFlag.new()
+    let met: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope(max_concurrency = 2) {
+            let a = fork { second.wait_timeout(5_000_000_000u64) }
+            let b = fork { second.notify_all() }
+            let c = fork { 1u64 }
+            let _ = std.tasks.Task.join(move c)
+            let _ = std.tasks.Task.join(move b)
+            a.join_ok()
+        }
+    }
+    std.sync.WaitFlag.close(move second)
+    if met { 0 } else { 81 }
+}
+
+/// Waits until two children run, then for `flag`, which a child of its own sets.
+priv fn sync02_ask_grandchild(running: std.sync.Atomic<u32>, flag: std.sync.WaitFlag) -> bool needs { std.tasks.Tasks } {
+    while running.load(std.sync.Ordering.Acquire) < 2u32 { nap_ms(1u64) }
+    scope {
+        let set = fork { flag.notify_all() }
+        let met = flag.wait_timeout(5_000_000_000u64)
+        let _ = std.tasks.Task.join(move set)
+        met
+    }
+}
+
+/// Three threads in all. Both carriers wait for a flag that a child of the first child sets, and only
+/// the owner is left to run it, though it is neither the owner's own nor in its queue. Whether both
+/// saw the flag.
+priv fn sync02_grandchild_place_scenario() -> i32 {
+    if sync02_fixed_pool(3u64) != 3u64 { return 82 }
+    let running = std.sync.Atomic.new<u32>(0u32)
+    let flag = std.sync.WaitFlag.new()
+    let met: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope(max_concurrency = 2) {
+            let a = fork {
+                let _ = running.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                sync02_ask_grandchild(running, flag)
+            }
+            let b = fork {
+                let _ = running.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                flag.wait_timeout(5_000_000_000u64)
+            }
+            let c = fork { 1u64 }
+            let _ = std.tasks.Task.join(move c)
+            let met_a = a.join_ok()
+            b.join_ok() && met_a
+        }
+    }
+    std.sync.WaitFlag.close(move flag)
+    let _ = std.sync.Atomic.into_inner<u32>(move running)
+    if met { 0 } else { 83 }
+}
+
 /// Runs on a `OffPoolTasks` worker (foreign root tag >= 2): injects one `PoolTasks` job recording
 /// the slot that executed it, then parks on `done` outside `pool_wait` before joining.
 priv fn sync02_foreign_inject(runner: std.sync.Atomic<u32>, done: std.sync.WaitFlag) -> u64 {
@@ -3776,6 +3833,53 @@ test "SYNC-02: pool_wait forwards externally cleared wake on exit without waking
     for mode: u64 in 1u64..5u64 {
         assert sync02_run_child(mode)? == 0
     }
+}
+
+/// A fork waiting for a `max_concurrency` place runs its scope's queued child when no thread is left
+/// to: the pool's only carrier holds the first child, which ends once the second has run.
+test "a fork waiting for a place runs a queued child itself once the only carrier is blocked" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return () }
+    assert sync02_run_child(6u64)? == 0
+}
+
+test "a fork waiting for a place runs another scope's job once every carrier waits for it" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return () }
+    assert sync02_run_child(7u64)? == 0
+}
+
+/// How long an owner parked for a place sleeps once a child ends, at most three seconds.
+priv fn place_wake_ns() -> u64 {
+    let live: u64 = rt_alloc(8u64)
+    if live == 0u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    std.rt.atomic_store_at<u64>(live, 2u64 | LIVE_PLACE_BIT, std.sync.Ordering.SeqCst)
+    let parks = std.sync.WaitFlag.new()
+    let slept: u64 = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let owner = fork {
+                parks.notify_all()
+                std.rt.park_u32_timeout(live, 2u32, 3_000_000_000u64)
+                std.rt.monotonic_ns()
+            }
+            let parked = parks.wait_timeout(3_000_000_000u64)
+            nap_ms(20u64)
+            let t0 = std.rt.monotonic_ns()
+            pool_done(live)
+            let t1 = owner.join_ok()
+            if parked && t1 > t0 { t1 - t0 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+        }
+    }
+    std.sync.WaitFlag.close(move parks)
+    let left: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst)
+    rt_free(live)
+    if left == 1u64 | LIVE_PLACE_BIT { slept } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+/// The owner parks a slice at a time, so a wake that never came would only show as a slow program.
+/// Without one it sleeps a second or more here. A few rounds allow for a busy machine.
+test "a child that ends wakes an owner parked for a place" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return () }
+    let woken: bool = for _ in 0u64..5u64 { if place_wake_ns() < 500_000_000u64 { break true } } else { false }
+    assert woken
 }
 
 /// Regression (SYNC-02): on a 3-slot pool, a foreign `OffPoolTasks` thread injecting a `PoolTasks`
@@ -4154,6 +4258,7 @@ test "pool_done_trap_at wakes CancelToken.wait on first trap before live reaches
     assert SCOPE_META_LOCK_OFF + 128u64 <= SCOPE_META_BUCKETS_OFF
     assert SCOPE_META_BUCKETS_OFF + SCOPE_META_BUCKETS * 8u64 <= POOL_PAGE_BYTES
     assert (LIVE_META_BIT & (LIVE_COUNT | LIVE_TAG_MASK | LIVE_TRAP_MASK)) == 0u64
+    assert (LIVE_PLACE_BIT & (LIVE_COUNT | LIVE_TAG_MASK | LIVE_TRAP_MASK | LIVE_META_BIT)) == 0u64
 
     // Only the first trap signals the cancellation domain.
     let mpage: u64 = unwind_zero_buf(POOL_PAGE_BYTES)
@@ -5249,6 +5354,39 @@ test "carrier token release and slot retirement re-run the wake predicate for qu
     pool_st(page + POOL_DEAD_OFF, 0)
     assert pool_carrier_retire_on(page, 2, 0xABCDFFFF)
     assert std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst) == 2
+}
+
+test "par_map retries the first worker after backoff without a separate fork" {
+    provide { std.test.TrapChild } {
+        std.test.expect_clean() {
+            assert sync02_fixed_pool(2) == 2
+            let page = pool_at(0)
+            let items: [u64; 2] = [3, 5]
+            pool_st(page + POOL_FAULT_SPAWN_OFF, 2)
+            assert !pool_ensure_first_worker_on(page)
+            assert pool_ld(page + POOL_SPAWNED_OFF) == 1
+            assert pool_ld(page + POOL_SPAWN_BACKOFF_OFF) == POOL_SPAWN_BACKOFF_MIN_NS
+
+            // Hold the deadline in the future, then expire it without sleeping.
+            pool_st(page + POOL_SPAWN_RETRY_NS_OFF, std.u64.MAX)
+            let serial = wave(items)
+            assert serial[0] == 9 && serial[1] == 25
+            assert pool_ld(page + POOL_FAULT_SPAWN_OFF) == 1
+            pool_st(page + POOL_SPAWN_RETRY_NS_OFF, 1)
+            assert wave(items)[0] == 9
+            assert pool_ld(page + POOL_FAULT_SPAWN_OFF) == 0
+            assert pool_ld(page + POOL_SPAWN_BACKOFF_OFF) == 2 * POOL_SPAWN_BACKOFF_MIN_NS
+
+            pool_st(page + POOL_SPAWN_RETRY_NS_OFF, 1)
+            let recovered = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map_dynamic(items, 1, wave_square)
+            }
+            assert recovered[0] == 9 && recovered[1] == 25
+            assert pool_ld(page + POOL_SPAWNED_OFF) == 2
+            assert pool_ld(page + POOL_SPAWN_RETRY_NS_OFF) == 0
+            assert pool_width() == 2
+        }
+    }
 }
 
 /// Regression: after a carrier spawn fails (EAGAIN/ENOMEM), shrinking clears
@@ -7767,26 +7905,40 @@ priv fn pr2937_await_u64(a: u64, want: u64, ms: u64) -> bool {
     std.rt.atomic_load_at<u64>(a, std.sync.Ordering.Acquire) == want
 }
 
-/// Regression (PR #2937 net-new P0, P0-4/P0-7, P1-2): the rescue thread. It starts with the first
+/// Waits up to three seconds until a detached carrier of `page` is parked.
+priv fn pr2937_await_parked(page: u64) -> bool {
+    for _ in 0..3000 {
+        if (pool_ld(page + POOL_PARKED_OFF) & 0xFFFF_FFFF_FFFF_FFFE) != 0 { return true }
+        pr2937_sleep_ms(1)
+    }
+    false
+}
+
+/// Regression (PR #2937 net-new P0, P0-4/P0-7, P1-2): the rescue thread. It starts before the first
 /// carrier of the live root pool, parks at 0% CPU, and a bare [[pool_rescue_wake]] (what every
 /// passive progress flag now raises: a consumed spawn-dirty recheck, a backoff, a wake-only abort
 /// that woke nobody) turns queued work B, which no thread was woken for, into a completed job.
-/// Stopping it hands its joinable handle to the retired ring, whose reaper joins it and only then
-/// releases its budget unit.
+/// It holds no unit of the thread budget, so stopping it gives none back.
 priv fn pr2937_rescue_child() -> i32 {
     if sync02_fresh_pool(2) != 2 { return 160 }
     let page = pool_at(0)
     if !pool_running() || pool_ld(page + POOL_WIDTH_OFF) < 2 { return 0 }
+    // While the system refuses the rescue thread no carrier starts, and a fork runs its job itself.
+    if pool_rescue_budget_ok(page) {
+        std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, std.u64.MAX, .SeqCst)
+        if pool_ensure_first_worker_on(page) || pool_width() != 1 { return 158 }
+        let ran_by = provide { std.tasks.PoolTasks } { scope { let t = fork { pool_tid() }; t.join_ok() } }
+        if ran_by != pool_tid() { return 159 }
+        std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, 0, .SeqCst)
+        std.rt.atomic_store_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, 1, .SeqCst)
+    }
     if !pool_ensure_first_worker_on(page) { return 161 }
     // A host budget too tight for a rescue thread above every carrier runs without one
     // ([[pool_rescue_budget_ok]]): nothing here to check.
     if !pool_rescue_budget_ok(page) { return 0 }
     if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, 3000) { return 162 }
     // Let every carrier park, then queue B with no wake at all.
-    for _ in 0..3000 {
-        if (pool_ld(page + POOL_PARKED_OFF) & 0xFFFF_FFFF_FFFF_FFFE) != 0 { break }
-        pr2937_sleep_ms(1)
-    }
+    if !pr2937_await_parked(page) { return 168 }
     let live = r5_zero_buf(8)
     let ran = r5_zero_buf(8)
     std.rt.atomic_store_at<u64>(live, 1, std.sync.Ordering.SeqCst)
@@ -7796,19 +7948,14 @@ priv fn pr2937_rescue_child() -> i32 {
     pool_rescue_wake(page)
     if !pr2937_await_u64(ran, 1, 5000) { return 164 }
     if !pr2937_await_u64(live, 0, 5000) { return 165 }
-    // Stop: the thread exits, pushes its own handle, and a reaper's join releases its unit.
-    let used0: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst)
+    let used0: u64 = pool_ld(page + BLK_BUDGET_USED_OFF)
     pool_rescue_stop(page)
     if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 0, 3000) { return 166 }
-    if !pr2937_await_u64(page + POOL_RETIRED_COUNT_OFF, 1, 3000) { return 167 }
-    if std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) != used0 { return 168 }
-    if pool_reap_retired(page) != 1 { return 169 }
-    if pool_retired_count_on(page) != 0 { return 170 }
-    if used0 != 0 && std.rt.atomic_load_at<u64>(page + BLK_BUDGET_USED_OFF, std.sync.Ordering.SeqCst) != used0 - 1 { return 171 }
+    if pool_retired_count_on(page) != 0 || pool_ld(page + BLK_BUDGET_USED_OFF) != used0 { return 167 }
     0
 }
 
-test "PR #2937 rescue thread completes unwoken queued work and is joined before its budget is released" {
+test "PR #2937 rescue thread completes unwoken queued work and takes no unit of the budget" {
     if std.os.target_os() >= 2 { return () }
     assert (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0
     provide { A17WaitUnwindChild } {
@@ -8315,9 +8462,8 @@ priv fn pr2937_r4_invariants_child() -> i32 {
     std.rt.atomic_store_at<u64>(sp + POOL_REPLACE_PENDING_OFF, 0, std.sync.Ordering.SeqCst)
     if pool_rescue_sleep_ns(sp) != 0 || pr2937_ld(sp + POOL_SPAWN_RETRY_NS_OFF) != 0 { return 354 }
 
-    // P0-5: the cap keeps every unit for slot 0 and carriers (`min(POOL_SLOTS, budget)`, what
-    // `PoolTasks.width` advertises), and the rescue thread takes a unit only above every carrier
-    // slot, so it never holds one a carrier needs (a blocking fork that finds no unit runs inline).
+    // P0-5: up to a budget of five the cap keeps every unit for slot 0 and carriers (what `PoolTasks.width`
+    // advertises). Above that it leaves two units, without which there is no rescue thread.
     if pool_cap_for_budget(1) != 1 || pool_cap_for_budget(2) != 2 || pool_cap_for_budget(3) != 3 { return 360 }
     if pool_cap_for_budget(4) != 4 || pool_cap_for_budget(1000) != 998 || pool_cap_for_budget(10000) != POOL_MAX_SLOTS { return 361 }
     let bp: u64 = r5_zero_buf(POOL_PAGE_BYTES)
@@ -8471,10 +8617,7 @@ priv fn pr2937_r4_rescue_child() -> i32 {
     // ([[pool_rescue_budget_ok]]): nothing here to check.
     if !pool_rescue_budget_ok(page) { return 0 }
     if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, 3000) { return 392 }
-    for _ in 0..3000 {
-        if (pool_ld(page + POOL_PARKED_OFF) & 0xFFFF_FFFF_FFFF_FFFE) != 0 { break }
-        pr2937_sleep_ms(1)
-    }
+    if !pr2937_await_parked(page) { return 402 }
     // Arm a 400 ms deadline (the arm itself asks for a pass, after which the rescue thread
     // re-parks until the deadline), then queue B unwoken well before it.
     std.rt.atomic_store_at<u64>(page + POOL_SPAWN_BACKOFF_OFF, 200_000_000, std.sync.Ordering.SeqCst)
@@ -8490,11 +8633,18 @@ priv fn pr2937_r4_rescue_child() -> i32 {
     let _ = std.u64.black_box(env)
     if !pr2937_await_u64(ran, 1, 5000) { return 394 }
     if !pr2937_await_u64(live, 0, 5000) { return 395 }
-    // P0-6: stop the rescue thread (it hands its handle to the retired ring), fill the budget,
-    // and reserve: the retired unit transfers, with no dip in the used count.
+    // P0-6: with the rescue thread stopped, narrow the pool so that its carrier retires (it hands its
+    // handle to the retired ring), fill the budget, and reserve: the retired unit transfers, with no dip
+    // in the used count.
     pool_rescue_stop(page)
     if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 0, 3000) { return 396 }
-    if !pr2937_await_u64(page + POOL_RETIRED_COUNT_OFF, 1, 3000) { return 397 }
+    std.rt.atomic_store_at<u64>(page + POOL_WIDTH_OFF, 1, .SeqCst)
+    // Woken again every round: the carrier may have read the old width and park only after a wake.
+    for _ in 0..300 {
+        let _ = unwind_wake_all_any(page, 2, POOL_MAX_SLOTS)
+        if pr2937_await_u64(page + POOL_RETIRED_COUNT_OFF, 1, 10) { break }
+    }
+    if pr2937_ld(page + POOL_RETIRED_COUNT_OFF) != 1 { return 397 }
     let used0: u64 = pr2937_ld(page + BLK_BUDGET_USED_OFF)
     std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, used0 + 1, std.sync.Ordering.SeqCst)
     if !shared_budget_try_reserve(page) { return 398 }
@@ -10587,30 +10737,27 @@ priv fn r06_nested_rt_try_run_locks_child() {
     pool_st(page + INJ_TAIL_OFF, 0u64)
     rt_host_free(other_ring)
 
-    // `pool_rescue_try_start` and `pool_rescue_start_commit` arbitrate via `CAS(0 -> 1)` without
-    // acquiring `POOL_SPAWN_LOCK_OFF`. With `POOL_PAGE_GEN_OFF = 1`, `retry = 0`, `budget = 10`
-    // (> 2 + 1), and `used = 9` (`used + 1 >= budget`), commit claims `0 -> 1`, declines without
-    // spawning, and resets state to `0` while leaving the foreign spawn-lock holder intact.
+    // `pool_rescue_try_start` and `pool_rescue_start_commit` neither take nor wait for
+    // `POOL_SPAWN_LOCK_OFF`. With `budget = 3` (too tight above two carriers) the first declines, and
+    // with a retry deadline ahead the second does, saying so.
     std.rt.atomic_store_at<u64>(page + POOL_PAGE_GEN_OFF, 1u64, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(page + POOL_BASE_CAP_OFF, 2u64, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 10u64, std.sync.Ordering.SeqCst)
-    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_USED_OFF, 9u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(page + BLK_BUDGET_OFF, 3u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u32>(page + POOL_SPAWN_LOCK_OFF, 1u32, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(page + POOL_SPAWN_OWNER_OFF, 0xDEADu64, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2u64, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0u64, std.sync.Ordering.SeqCst)
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, 0u64, std.sync.Ordering.SeqCst)
     pool_rescue_try_start(page)
-    if pool_rescue_start_commit(page, 100u64)
-        || pr2937_ld(page + POOL_SPAWN_OWNER_OFF) != 0xDEADu64
+    if pr2937_ld(page + POOL_SPAWN_OWNER_OFF) != 0xDEADu64
         || pr2937_ld(page + POOL_RESCUE_STATE_OFF) != 0u64
         || pr2937_ld(page + POOL_RESCUE_RETRY_NS_OFF) != 0u64
-        || pr2937_ld(page + BLK_BUDGET_USED_OFF) != 9u64
     {
         r5_child_exit(27i32)
     }
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, 200u64, std.sync.Ordering.SeqCst)
-    if pool_rescue_start_commit(page, 100u64)
+    if !pool_rescue_start_commit(page, 100u64)
+        || pr2937_ld(page + POOL_SPAWN_OWNER_OFF) != 0xDEADu64
         || pr2937_ld(page + POOL_RESCUE_STATE_OFF) != 0u64
         || pr2937_ld(page + POOL_RESCUE_RETRY_NS_OFF) != 200u64
     {
@@ -10736,8 +10883,9 @@ priv fn spawn_lock_no_hint_child() -> i32 needs { A17WaitUnwindChild } {
     if sync02_fresh_pool(2) != 2 { return 0 }
     if !pool_running() || pool_ld(pool_at(POOL_WIDTH_OFF)) < 3u64 { return 0 }
     let page: u64 = pool_at(0)
-    // Keep the rescue thread dormant so it cannot independently flag POOL_SPAWN_DIRTY_OFF during phase 1.
-    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, std.u64.MAX, std.sync.Ordering.SeqCst)
+    // Leave the budget no room for the rescue thread ([[pool_rescue_budget_ok]]), which could independently
+    // flag POOL_SPAWN_DIRTY_OFF during phase 1.
+    pool_st(page + BLK_BUDGET_OFF, std.num.max(pool_ld(page + POOL_BASE_CAP_OFF), pool_ld(page + POOL_WIDTH_OFF)) + 1)
     if !pool_ensure_first_worker_on(page) { return retakep_exit_now(70) }
     // Shared words: [0]=live_w, [8]=live_d, [16]=w_slot (slot+1), [24]=go_spawn, [32]=go_meta, [40]=meta_ready, [48]=meta_done, [56]=nap_word (u32, never woken).
     let st: u64 = r5_zero_buf(64u64)
@@ -10920,18 +11068,17 @@ test "cpu_max_parse, keepalive encoding, and pool_apply_ctl_target clamping" {
         assert pool_initial_want(4u64, 3u64, 1u64, 6u64, pool_cap_for_budget(6u64)) == 3u64
     }
     // pool_start_init_body honors a pre-existing tighter BLK_BUDGET_OFF when deciding quota narrowing.
-    let saved_lim: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire)
-    if saved_lim == 0u64 && std.os.target_os() < 3u8 {
+    if std.os.target_os() < 3u8 {
         let sp: u64 = r5_zero_buf(POOL_PAGE_BYTES)
         let out_b: u64 = r5_zero_buf(32u64)
         defer {
             let r0: u64 = rt_load_u64(page_deque_at(sp, 0u64), DQ_RING)
-            if r0 != 0u64 { rt_host_free(r0) }
+            if r0 != 0u64 { pool_ring_free(r0, RING_BLOCK_BYTES) }
             rt_free(out_b)
             rt_free(sp)
         }
         std.rt.atomic_store_at<u64>(sp + BLK_BUDGET_OFF, 4u64, std.sync.Ordering.Release)
-        pool_start_init_body(sp, 4u64, 1u64, 6u64, 4u64, out_b)
+        pool_start_init_body(sp, 4u64, 0u64, 1u64, 6u64, 4u64, out_b)
         assert rt_load_u64(out_b, 0u64) == 4u64 && pool_target_on(sp) == 4u64
     }
 
@@ -11243,7 +11390,7 @@ test "b1024 unwind_pool_quiesced rejects cross-chunk wake-and-park relay and ABA
     defer {
         // `DQ_STAMPS` is an interior pointer into the single `DQ_RING` allocation (`RING_BLOCK_BYTES`).
         let r0: u64 = rt_load_u64(page_deque_at(s_page, 0u64), DQ_RING)
-        if r0 != 0u64 { rt_host_free(r0) }
+        if r0 != 0u64 { pool_ring_free(r0, RING_BLOCK_BYTES) }
     }
     let started: u64 = pool_start_commit_with(s_page, 2u64, 0u64, 16u64, 16u64, my_tid, none, 0u64)
     assert started >= 1u64 && std.rt.atomic_load_at<u32>(s_page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING
@@ -11376,7 +11523,7 @@ test "pool_exit_push_self pushes self_id on POSIX, creation handle on Windows, a
     }
 }
 
-test "wasm32 emit prunes pthread_self for Mutex and Stdio entries" {
+test "wasm32 emit prunes pthread_self for Mutex and Stdio entries and reads Clock.Live from WASI" {
     if std.os.target_os() >= 2u8 { return () }
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
         let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
@@ -11401,7 +11548,8 @@ test "wasm32 emit prunes pthread_self for Mutex and Stdio entries" {
             "    provide { std.sys.Stdio.Capture } {",
             "        let _ = try std.sys.Stdio.write_out(\"ok\\n\")",
             "    }",
-            "    std.sys.Stdio.write_out(\"hello\\n\")?",
+            "    let read = provide { std.sys.Clock.Live } { std.sys.Clock.now() + std.sys.Clock.wall().ns.to_u64() }",
+            "    if read != 0 { std.sys.Stdio.write_out(\"hello\\n\")? }",
             "}",
         ], "\n")
         std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(main_src))?
@@ -11423,6 +11571,249 @@ test "wasm32 emit prunes pthread_self for Mutex and Stdio entries" {
             assert built.status is std.sys.Exit.Code { code: 0 }
             assert built.stdout.starts_with("emit-ir: ")
             assert std.sys.Fs.exists("$out_dir/MANIFEST.txt")?
+            // The runtime's own clock answers 0 on wasm32, so `now` and `wall` must not lower to it.
+            let wasi_clock: bool = for entry in std.sys.Fs.list(out_dir)? {
+                if entry.name.ends_with(".ll") && std.sys.Fs.read_text("$out_dir/${entry.name}")?.contains("call i32 (i32, i64, ptr) @__wasi_clock_time_get(") { break true }
+            } else { false }
+            assert wasi_clock
         }
+    }
+}
+
+test "pool_preempt_scan, bind, wake guard, and flag bits satisfy Track C4 invariants" {
+    assert TLS_FLAG_PREEMPT_ACTIVE == (1u64 << 39u64)
+    assert (TLS_FLAG_PREEMPT_ACTIVE & CACHE_PROF_LIVE_ON) == 0u64
+    assert (TLS_FLAG_PREEMPT_ACTIVE & TLS_FLAG_EXT_512) == 0u64
+    assert (TLS_FLAG_PREEMPT_ACTIVE & TLS_FLAG_UNWIND_LOCKS_MASK) == 0u64
+
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 3u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 7u64, std.sync.Ordering.Release)
+    let st0: u64 = pool_slot_stats_addr(page, 0u64)
+    let st1: u64 = pool_slot_stats_addr(page, 1u64)
+    let st2: u64 = pool_slot_stats_addr(page, 2u64)
+    std.rt.atomic_store_at<u64>(page_deque_at(page, 1u64) + DQ_BLK_GEN, 1u64, std.sync.Ordering.Release)
+    // Pre-seed stale flag on blocked slot 1; scan must clear it immediately.
+    std.rt.atomic_store_at<u64>(st1 + ST_PREEMPT, 1u64, std.sync.Ordering.Release)
+    pool_preempt_scan(page, 10_000_000u64, true)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(st1 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    // Before quantum: still 0.
+    pool_preempt_scan(page, 11_000_000u64, true)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    // After 2 ms quantum with unchanged ST_COMPLETED: slots 0 and 2 flagged, blocked slot 1 stays 0.
+    pool_preempt_scan(page, 12_000_000u64, true)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 1u64
+    assert std.rt.atomic_load_at<u64>(st1 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(st2 + ST_PREEMPT, std.sync.Ordering.Acquire) == 1u64
+    // Advancing ST_COMPLETED clears stale ST_PREEMPT even while backlog persists.
+    std.rt.atomic_store_at<u64>(st0 + ST_COMPLETED, 1u64, std.sync.Ordering.Relaxed)
+    // Dropping P on slot 2 clears its stale ST_PREEMPT and timestamp.
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 3u64, std.sync.Ordering.Release)
+    pool_preempt_scan(page, 12_500_000u64, true)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(st2 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    assert pool_ld(st2 + ST_PREEMPT_SINCE_NS) == 0u64
+    // Re-flag slot 0, then verify idle drain clears flag and timestamp.
+    pool_preempt_scan(page, 14_500_000u64, true)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 1u64
+    pool_preempt_scan(page, 15_000_000u64, false)
+    assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 0u64
+    assert pool_ld(st0 + ST_PREEMPT_SINCE_NS) == 0u64
+
+    // pool_need_wake_after_seqcst wakes Clotmon for both DISARMED (2) and ARMED_IDLE (3),
+    // and stays silent for unstarted (0) and ARMED (1) when all runnable tokens are held.
+    std.rt.atomic_store_at<u64>(page + POOL_TARGET_OFF, 2u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 3u64, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0u32, std.sync.Ordering.SeqCst)
+    assert !pool_need_wake_after_seqcst(page)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED, std.sync.Ordering.SeqCst)
+    assert !pool_need_wake_after_seqcst(page)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_DISARMED, std.sync.Ordering.SeqCst)
+    assert pool_need_wake_after_seqcst(page)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, CLOTMON_STATE_ARMED_IDLE, std.sync.Ordering.SeqCst)
+    assert pool_need_wake_after_seqcst(page)
+
+    // Passive tokens are rejected by block_token_held; pool_preempt_bind never caches synthetic pages.
+    assert !block_token_held(BlockToken { page_id: 1u64, slot: 1u64 | BLK_TOKEN_PASSIVE_BIT, gen: 1u64 })
+    assert block_token_held(BlockToken { page_id: 1u64, slot: 1u64, gen: 1u64 })
+    if std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512() {
+        let saved_pp: u64 = tls_get(TLS_PREEMPT_PTR)
+        let saved_root: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
+        defer {
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), saved_root, std.sync.Ordering.Release)
+            tls_set(TLS_PREEMPT_PTR, saved_pp)
+        }
+        tls_set(TLS_PREEMPT_PTR, 0x1234u64)
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), page, std.sync.Ordering.Release)
+        // Even while installed as ROOT_POOL_PAGE, POOL_PAGE_GEN_OFF == 0 => synthetic => cleared to 0.
+        pool_preempt_bind(page, 0u64, false)
+        assert tls_get(TLS_PREEMPT_PTR) == 0u64
+        // poll also skips a synthetic root page without clearing ST_PREEMPT.
+        std.rt.atomic_store_at<u64>(st0 + ST_PREEMPT, 1u64, std.sync.Ordering.Release)
+        tls_set(TLS_PREEMPT_PTR, st0 + ST_PREEMPT)
+        pool_preempt_poll()
+        assert std.rt.atomic_load_at<u64>(st0 + ST_PREEMPT, std.sync.Ordering.Acquire) == 1u64
+        std.rt.atomic_store_at<u64>(st0 + ST_PREEMPT, 0u64, std.sync.Ordering.Release)
+    }
+}
+
+/// Runs a fresh root pool in a forked child with explicit `cpus` and `BLOOD_THREADS` (`limit`),
+/// verifies the resolved `pool_start()` / `pool_width()`, and when `spin_n > 0` proves `spin_n`
+/// non-yielding tasks run concurrently without lending their runnable token (which deadlocks if
+/// `BLOOD_THREADS > cpus` were clamped back down to `cpus`).
+priv fn blood_threads_width_child(cpus: u64, limit: u64, spin_n: u64) -> i32 fails { std.os.Errno } {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return 0i32 }
+    assert (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64
+    provide { A17WaitUnwindChild } {
+        let pid: i32 = A17WaitUnwindChild.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = A17WaitUnwindChild.alarm(30u32)
+            let got: u64 = sync02_fresh_pool_with(cpus, limit)
+            let cap: u64 = pool_carrier_limit()
+            let code: i32 = if limit != 0u64 {
+                let expected: u64 = std.num.min(limit, cap)
+                if got != expected || pool_width() != expected {
+                    72i32
+                } else if spin_n > 0u64 && cap >= spin_n && got >= spin_n {
+                    let arrived = std.sync.Atomic.new<u64>(0u64)
+                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                        scope {
+                            let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                            for _: u64 in 1u64..spin_n {
+                                handles.push_linear(fork {
+                                    let _ = arrived.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                    while arrived.load(std.sync.Ordering.Acquire) < spin_n {
+                                        pool_spin_pause(0u64)
+                                    }
+                                })
+                            }
+                            let _ = arrived.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            while arrived.load(std.sync.Ordering.Acquire) < spin_n {
+                                pool_spin_pause(0u64)
+                            }
+                            for h in move handles { std.tasks.Task.join_ok(move h) }
+                        }
+                    }
+                    if std.sync.Atomic.into_inner<u64>(move arrived) == spin_n { 0i32 } else { 73i32 }
+                } else {
+                    0i32
+                }
+            } else {
+                let max_w: u64 = std.num.min(cpus, cap)
+                if got >= 1u64 && got <= max_w && pool_width() == got { 0i32 } else { 74i32 }
+            }
+            A17WaitUnwindChild.exit_now(code)
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                .Done(A17WaitUnwindChild.waitpid(pid, mut st, 0)?)
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            }
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+        assert (st.value & 127) == 0
+        (st.value >> 8) & 255
+    }
+}
+
+test "BLOOD_THREADS sets PoolTasks width above cpu_count up to carrier_limit and clamps above cap" {
+    assert pool_base_want(3u64, 0u64) == 3u64
+    assert pool_base_want(10u64, 1u64) == 1u64
+    assert pool_base_want(10u64, 4u64) == 4u64
+    assert pool_base_want(3u64, 64u64) == 64u64
+    assert pool_base_want(3u64, POOL_MAX_SLOTS) == POOL_MAX_SLOTS
+    assert pool_base_want(3u64, POOL_MAX_SLOTS + 999u64) == POOL_MAX_SLOTS
+    assert pool_base_want(POOL_MAX_SLOTS + 99u64, 0u64) == POOL_MAX_SLOTS
+
+    if std.os.target_os() == 3u8 {
+        assert pool_width() == 1u64
+        return ()
+    }
+
+    assert pool_initial_want(3u64, 64u64, 1u64, 256u64, 254u64) == 64u64
+    assert pool_initial_want(1u64, 8u64, 1u64, 256u64, 254u64) == 8u64
+    assert pool_initial_want(3u64, 500u64, 1u64, 256u64, 254u64) == 500u64
+
+    if std.perf.steps() == 0u64 {
+        let sp: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+        let out_b: u64 = r5_zero_buf(32u64)
+        defer {
+            let r0: u64 = rt_load_u64(page_deque_at(sp, 0u64), DQ_RING)
+            if r0 != 0u64 { pool_ring_free(r0, RING_BLOCK_BYTES) }
+            rt_free(out_b)
+            rt_free(sp)
+        }
+        pool_start_init_body(sp, 3u64, 64u64, 1u64, 256u64, 254u64, out_b)
+        assert rt_load_u64(out_b, 0u64) == 64u64
+        assert pool_target_on(sp) == 64u64 && pool_ld(sp + POOL_BASE_TARGET_OFF) == 64u64
+        assert !pool_apply_ctl_target_with(sp, 3u64, 64u64, false)
+        assert pool_target_on(sp) == 64u64
+        std.rt.atomic_store_at<u64>(sp + POOL_TARGET_OFF, 1u64, std.sync.Ordering.Release)
+        assert pool_apply_ctl_target_with(sp, 3u64, 64u64, false)
+        assert pool_target_on(sp) == 64u64
+
+        let r_prev: u64 = rt_load_u64(page_deque_at(sp, 0u64), DQ_RING)
+        if r_prev != 0u64 { pool_ring_free(r_prev, RING_BLOCK_BYTES) }
+        rt_store_u64(page_deque_at(sp, 0u64), DQ_RING, 0u64)
+
+        pool_start_init_body(sp, 3u64, 500u64, 1u64, 256u64, 254u64, out_b)
+        assert rt_load_u64(out_b, 0u64) == 254u64
+        assert pool_target_on(sp) == 254u64 && pool_ld(sp + POOL_BASE_TARGET_OFF) == 254u64
+
+        let r_prev2: u64 = rt_load_u64(page_deque_at(sp, 0u64), DQ_RING)
+        if r_prev2 != 0u64 { pool_ring_free(r_prev2, RING_BLOCK_BYTES) }
+        rt_store_u64(page_deque_at(sp, 0u64), DQ_RING, 0u64)
+
+        std.rt.atomic_store_at<u64>(sp + BLK_BUDGET_OFF, 0u64, std.sync.Ordering.Release)
+        pool_start_init_body(sp, 3u64, 64u64, 1u64, 4u64, 4u64, out_b)
+        assert rt_load_u64(out_b, 0u64) == 4u64
+        assert pool_target_on(sp) == 4u64 && pool_ld(sp + POOL_BASE_TARGET_OFF) == 4u64
+
+        assert blood_threads_width_child(10u64, 1u64, 0u64)? == 0i32
+        assert blood_threads_width_child(10u64, 4u64, 0u64)? == 0i32
+        assert blood_threads_width_child(3u64, 8u64, 8u64)? == 0i32
+        assert blood_threads_width_child(3u64, 64u64, 0u64)? == 0i32
+        assert blood_threads_width_child(3u64, POOL_MAX_SLOTS, 0u64)? == 0i32
+        assert blood_threads_width_child(10u64, 0u64, 0u64)? == 0i32
+    }
+}
+
+test "spin_loop_hint, pool_spin_pause, and once_spin_or_park advance cleanly" {
+    spin_loop_hint()
+    pool_spin_pause(0u64)
+    pool_spin_pause(3u64)
+    assert once_spin_or_park(0u64, 1u32, 0u64) == 1u64
+    assert once_spin_or_park(0u64, 1u32, ONCE_SPIN_BEFORE_PARK - 1u64) == ONCE_SPIN_BEFORE_PARK
+}
+
+@budget(max_steps: 22)
+priv fn spin_hint_budget_exact() {
+    spin_loop_hint();
+    spin_loop_hint();
+    spin_loop_hint();
+}
+
+@budget(max_steps: 21)
+priv fn spin_hint_budget_under() {
+    spin_loop_hint();
+    spin_loop_hint();
+    spin_loop_hint();
+}
+
+test "spin_loop_hint step-budget parity: exact budget passes across VM, LLVM, and direct native" {
+    let s0: u64 = std.perf.steps();
+    spin_hint_budget_exact();
+    let s1: u64 = std.perf.steps();
+    assert s0 == 0u64 || s1 > s0
+}
+
+test "spin_loop_hint step-budget parity: budget - 1 traps StepBudgetExceeded on LLVM and direct native" {
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.StepBudgetExceeded) { spin_hint_budget_under() }
     }
 }

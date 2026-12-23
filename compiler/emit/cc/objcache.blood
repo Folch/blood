@@ -3,8 +3,16 @@
 namespace blood.emit;
 
 /// Content-addressed object key folding the compiler identity and emitted unit bytes.
+/// On `-Os`/`-Oz` builds (both Clang and libLLVM), folds [[EMIT_SIZE_RECIPE]] into the key so
+/// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
+/// without moving `-O0`..`-O3` keys.
 priv fn emit_obj_key(cc: CcIdentity, bytes_hex: str) -> compiler.DefHash {
-    compiler.derive_key("blood.unit.obj.v4", cc, bytes_hex)
+    if libllvm_level_is_size(emit_flags_opt_level(cc.flags.view_of())) {
+        let tagged = CcIdentity { version: "${cc.version} $EMIT_SIZE_RECIPE", ..cc.clone() }
+        compiler.derive_key("blood.unit.obj.v4", tagged, bytes_hex)
+    } else {
+        compiler.derive_key("blood.unit.obj.v4", cc, bytes_hex)
+    }
 }
 
 /// Path for one object file in `objs_dir` (`blob_path`'s `o<hex>.o`).
@@ -150,7 +158,7 @@ priv fn emit_write_obj_bytes(dst: str, bytes: [u8]) -> Option<blood.Hash> needs 
         }
         return Option.None
     }
-    if !emit_obj_present(dst)? { fail EmitFault.Io { code: err, path: dst.clone() } }
+    if !emit_obj_present(dst)? { fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() } }
     Option.None
 }
 
@@ -401,25 +409,25 @@ priv fn emit_make_stage_dir(objs_dir: str, pid: i32, seed: u64) -> str needs { s
             std.os.mkdir(cand, 448u32)?
             true
         } catch {
-            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail EmitFault.Io { code, path: cand } }
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail EmitFault.Io { op: .Mkdir, code, path: cand } }
         }
         if ok { break cand }
     } else {
-        fail EmitFault.Io { code: std.os.EEXIST, path: "$objs_dir/tmp-${pid.to_i64()}-$seed" }
+        fail EmitFault.Io { op: .Mkdir, code: std.os.EEXIST, path: "$objs_dir/tmp-${pid.to_i64()}-$seed" }
     }
 }
 
 priv fn emit_write_exclusive(path: str, text: str) needs { std.os.Libc } fails { EmitFault } {
     let fd = try { std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 438)? } catch {
-        std.os.Errno { code } => fail EmitFault.Io { code, path: path.clone() }
+        std.os.Errno { code } => fail EmitFault.Io { op: .Open, code, path: path.clone() }
     }
     let write_err: Option<i32> = try { std.os.write_all(fd, text)?; Option<i32>.None } catch {
         std.os.Errno { code } => Option<i32>.Some { value: code }
     }
     match write_err {
-        Option.Some { value: code } => { std.os.close_quiet(move fd); std.os.unlink_quiet(path); fail EmitFault.Io { code, path: path.clone() } }
+        Option.Some { value: code } => { std.os.close_quiet(move fd); std.os.unlink_quiet(path); fail EmitFault.Io { op: .Write, code, path: path.clone() } }
         Option.None => try { std.os.close(move fd)? } catch {
-            std.os.Errno { code } => { std.os.unlink_quiet(path); fail EmitFault.Io { code, path: path.clone() } }
+            std.os.Errno { code } => { std.os.unlink_quiet(path); fail EmitFault.Io { op: .Close, code, path: path.clone() } }
         }
     }
 }

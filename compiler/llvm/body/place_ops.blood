@@ -29,7 +29,11 @@ priv fn push_store_place(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
             _ => ()
         }
     }
-    let (ptr, _): (str, u32) = walk_place(mut out, mut fe, ctx.c, ctx.m, mut memo, place, true)?
+    let (ptr, _, compact) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, place, true)?
+    if compact is .Some(count) {
+        copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", src.to_u64()))
+        return
+    }
     let ty = body_reg_ty(ctx.c, src)
     if !owns_buf(ctx.m, ty, mut memo.abi) || ctx.c.ownership.slots[place.root.to_u64()].borrowed {
         push_store(mut out, mut fe, ctx.c, ctx.m, mut memo, src, ptr)?
@@ -93,15 +97,54 @@ priv fn push_slice_len(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo:
 }
 
 priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, base_ty: u32, base: u32, field_idx: u64) fails { BodyGap } {
-    let n = fresh_tmp(mut fe)
-    let at = ir_id("%areg_", base.to_u64())
-    let fp = field_gep(mut out, fe, ctx.m, mut memo, base_ty, field_idx, ir_id("%exf_", n), at)
-    if ty_is_union(ctx.m, memo.abi, base_ty) {
-        push_frozen_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
-        if owns_buf(ctx.m, body_reg_ty(ctx.c, dst), mut memo.abi) { glue_retain(mut out, mut fe, ctx.c, ctx.m, mut memo, body_reg_ty(ctx.c, dst), ir_id("%areg_", dst.to_u64()))? }
+    if staged_const_reg_of(ctx.c, dst) is Option.Some { return }
+    let (fp, base_at): (str, Option<str>) = match staged_const_reg_of(ctx.c, base) {
+        .Some(sr) => {
+            let sym = memo_const_symbol(ctx.m, memo, sr.def)?
+            let n = fresh_tmp(mut fe)
+            let ptr: str = match field_offset(ctx.m, mut memo.abi, base_ty, field_idx) {
+                .Some(off) => match checked_add(sr.offset, off) {
+                    .Some(total) => byte_gep(mut out, fe, ir_id("%exf_", n), sym, total)
+                    .None => {
+                        let bp = byte_gep(mut out, fe, ir_id("%exfb_", n), sym, sr.offset)
+                        byte_gep(mut out, fe, ir_id("%exf_", n), bp, off)
+                    }
+                }
+                .None => {
+                    let bp = byte_gep(mut out, fe, ir_id("%exfb_", n), sym, sr.offset)
+                    field_gep(mut out, fe, ctx.m, mut memo, base_ty, field_idx, ir_id("%exf_", n), bp)
+                }
+            }
+            (ptr, .None)
+        }
+        .None => {
+            let n = fresh_tmp(mut fe)
+            let reg_at = ir_id("%areg_", base.to_u64())
+            let ptr = field_gep(mut out, fe, ctx.m, mut memo, base_ty, field_idx, ir_id("%exf_", n), reg_at)
+            (ptr, .Some(reg_at))
+        }
+    }
+    let dst_ty = body_reg_ty(ctx.c, dst)
+    if compact_field(ctx.m, memo.abi, base_ty, dst_ty) is .Some(count) {
+        copy_c_words(mut out, mut fe, .Load, count, fp, ir_id("%areg_", dst.to_u64()))
         return
     }
-    if !owns_buf(ctx.m, body_reg_ty(ctx.c, dst), mut memo.abi) { push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
+    let .Some(at) = base_at else {
+        if !owns_buf(ctx.m, dst_ty, mut memo.abi) {
+            push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        } else if ctx.m.types[dst_ty.to_u64()] is BirTypeNode.Str {
+            emit_staged_const_str_load(mut out, mut fe, ctx.m, mut memo, dst, fp, dst_ty)
+        } else {
+            retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        }
+        return
+    }
+    if ty_is_union(ctx.m, memo.abi, base_ty) {
+        push_frozen_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        if owns_buf(ctx.m, dst_ty, mut memo.abi) { glue_retain(mut out, mut fe, ctx.c, ctx.m, mut memo, dst_ty, ir_id("%areg_", dst.to_u64()))? }
+        return
+    }
+    if !owns_buf(ctx.m, dst_ty, mut memo.abi) { push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
     if !moving(fe, ctx.c, ctx.m, mut memo.abi, base) { retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
     match ctx.m.types[base_ty.to_u64()] {
         BirTypeNode.Struct { def } => match memo_struct_row(memo.abi, def) {
@@ -122,7 +165,43 @@ priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut m
     }
 }
 
+priv fn place_inst_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
+    let .Some(pos) = fe.at else { return .None }
+    let idx: Option<u64> = if fe.cycles.ids is BlockIdMap.Identity { len: 0 } {
+        let dense = pos.block.to_u64()
+        if dense < c.f.blocks.len() && c.f.blocks[dense].id == pos.block {
+            .Some(dense)
+        } else {
+            for b in 0..c.f.blocks.len() {
+                if c.f.blocks[b].id == pos.block { break .Some(b) }
+            } else { .None }
+        }
+    } else {
+        match block_dense_index(fe.cycles.ids, pos.block) {
+            .Some(i) if i < c.f.blocks.len() && c.f.blocks[i].id == pos.block => .Some(i)
+            _ => .None
+        }
+    }
+    let .Some(bi) = idx else { return .None }
+    if pos.index >= c.f.blocks[bi].insts.len() { return .None }
+    .Some((bi, pos.index))
+}
+
+priv fn place_with_proved_leaf_index(p: BirPlace) -> BirPlace {
+    let n = p.projections.len()
+    if n == 0u64 { return p.clone() }
+    let BirProj.Index { index, elem_ty, .. } = p.projections[n - 1u64] else { return p.clone() }
+    let projs = p.projections.clone()
+    projs[n - 1u64] = BirProj.Index { index, elem_ty, bounds: Bounds.Proved }
+    BirPlace { root: p.root, projections: projs }
+}
+
 priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, place: BirPlace, index: u32) fails { BodyGap } {
+    if place_inst_pos(ctx.c, fe) is .Some((bi, ii)) {
+        let insts = ctx.c.f.blocks[bi].insts
+        if bir_swap_triple_bounds(insts, ii) is .Some((.Proved, _)) { return }
+        if ii >= 1 && bir_swap_triple_bounds(insts, ii - 1) is .Some((_, .Proved)) { return }
+    }
     invalidate_union_caps(mut out, fe, place)
     if place_is_whole_or_deref(place) {
         if fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr: _, len } {
@@ -131,7 +210,7 @@ priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut me
             return
         }
     }
-    let (ptr, ty): (str, u32) = place_ptr(mut out, mut fe, ctx.c, ctx.m, mut memo, place)?
+    let (ptr, ty, _) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, place, false)?
     let len: str = match ctx.m.types[ty.to_u64()] {
         BirTypeNode.Array { elem: _, len } => ir_id("", len.to_u64())
         BirTypeNode.Slice { elem: _ } | BirTypeNode.Buf { elem: _ } => {
@@ -148,11 +227,20 @@ priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut me
 priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, a: BirPlace, b: BirPlace) fails { BodyGap } {
     invalidate_union_caps(mut out, fe, a)
     invalidate_union_caps(mut out, fe, b)
-    let (pa, ty_a): (str, u32) = walk_place(mut out, mut fe, ctx.c, ctx.m, mut memo, a, true)?
-    let (pb, _): (str, u32) = walk_place(mut out, mut fe, ctx.c, ctx.m, mut memo, b, true)?
-    let sa = type_size_align(ctx.m, mut memo.abi, ty_a)
+    let pre_checked = match place_inst_pos(ctx.c, fe) {
+        .Some((bi, ii)) if ii >= 2 => bir_swap_triple_bounds(ctx.c.f.blocks[bi].insts, ii - 2) is .Some(_)
+        _ => false
+    }
+    let wa = if pre_checked { place_with_proved_leaf_index(a) } else { a.clone() }
+    let wb = if pre_checked { place_with_proved_leaf_index(b) } else { b.clone() }
+    let (pa, ty_a, ca) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wa, true)?
+    let (pb, _, cb) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wb, true)?
+    if ca != cb { fail BodyGap { reason: "cannot swap C pointer storage with a Blood handle; use a local copy" } }
+    let (sa, lty) = match ca {
+        .Some(count) => (SizeAlign { size: count * 4, align: 4 }, "[$count x i32]")
+        .None => (type_size_align(ctx.m, mut memo.abi, ty_a), mem_ty(ctx.m, mut memo, ty_a))
+    }
     if sa.size == 0 { return }
-    let lty = mem_ty(ctx.m, mut memo, ty_a)
     let n = fresh_tmp(mut fe)
     let fa = place_has_union_field(a) || place_targets_union_slice(fe, a)
     let fb = place_has_union_field(b) || place_targets_union_slice(fe, b)
@@ -248,7 +336,7 @@ priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
         // `zeroinitializer` covers inactive bytes; freeze the stored member's span in place
         // when its type can carry unwritten padding or inactive variant bytes.
         let reg_ty = body_reg_ty(ctx.c, fields[0])
-        if ty_may_have_padding(ctx.m, mut memo.abi, reg_ty, 0) {
+        if compact_field(ctx.m, memo.abi, dty, reg_ty) is .None && ty_may_have_padding(ctx.m, mut memo.abi, reg_ty, 0) {
             let reg_sa = type_size_align(ctx.m, mut memo.abi, reg_ty)
             if reg_sa.size > 0 {
                 let cell = ir_id("%areg_", dst.to_u64())

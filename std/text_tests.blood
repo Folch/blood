@@ -3,6 +3,30 @@
 /// views.
 namespace std.text_tests;
 
+priv fn check_repeated_string(mut random: std.Tape) needs { std.test.Asserts } {
+    let n = random.pick(10)
+    let s = std.text.repeat("a", n)
+    assert s.len() == n
+    let count = 24 + random.pick(128)
+    let out = std.text.with_capacity(count)
+    out.push(std.text.repeat("a", count))
+    out.reserve(n)
+    out.push(s)
+    let tail = random.pick(10)
+    assert random.at == 3
+    out.push(std.text.repeat("a", tail))
+    assert out == std.text.repeat("a", count + n + tail)
+}
+
+test "tape builds inline and heap strings" (seed: u64, mut random: std.Tape) {
+    check_repeated_string(mut random)
+}
+
+test "seed builds inline and heap strings" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    check_repeated_string(mut random)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn check_push_u64_i64_range_zero_alloc() -> (u64, i64) needs { std.r#test.Asserts } {
     for n in 0u64..1000u64 {
@@ -1306,6 +1330,46 @@ test "with_capacity makes room so a build of that size allocates nothing more" {
     for i in 0..60 { s.push("abc") }
     assert std.perf.heap_allocs() == before && s.len == 182
     assert s.starts_with("n=abcabc") && s.ends_with("abc")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_pair_no_alloc(s: str, needle: str) -> u64 {
+    s.count(needle)
+}
+
+test "two-byte count covers every final pair and skips overlapping matches" {
+    for n in 0..132u64 {
+        let prefix = std.text.repeat("x", n)
+        assert count_pair_no_alloc(prefix, "\r\n") == 0
+        assert count_pair_no_alloc(prefix.concat("\r\n"), "\r\n") == 1
+        assert count_pair_no_alloc(prefix.concat("éé"), "é") == 2
+        assert count_pair_no_alloc(std.text.repeat("a", n), "aa") == n / 2
+    }
+    let dense = std.text.repeat("ab", 257)
+    assert count_pair_no_alloc(dense, "ab") == 257
+    assert count_pair_no_alloc(dense, "ba") == 256
+}
+
+test "two-byte count matches a scalar scan on mixed UTF-8" {
+    let rng = std.rand.seeded(417)
+    let pieces: [str; 6] = ["a", "b", "é", "è", "界", "🌊"]
+    for n in 0..100u64 {
+        let s: str = ""
+        for _i in 0..n { s.push(pieces[rng.range_u64(0, pieces.len())]) }
+        for needle in ["ab", "é", "aa"] {
+            let expected: u64 = 0
+            let at: u64 = 0
+            while at + 1 < s.len() {
+                if s.byte(at) == needle.byte(0) && s.byte(at + 1) == needle.byte(1) {
+                    expected += 1
+                    at += 2
+                } else {
+                    at += 1
+                }
+            }
+            assert count_pair_no_alloc(s, needle) == expected
+        }
+    }
 }
 
 /// Covers SWAR word boundaries and UTF-8 edge cases for rfind, eq_ignore_ascii_case, lower/upper,

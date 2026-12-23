@@ -28,12 +28,17 @@ service MeasureTextHost {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32
 }
 
+/// Calls `ui.WindowHost.measure_text` with an empty family slice so the host resolves `ui.FACE_*` (shared within `ui.engine`).
+priv fn measure_host_text(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    let empty: [u8] = text[0u64..0u64]
+    ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
+}
+
 /// Internal to `pkg/ui` (bare visibility because `priv` is file-scoped in Blood): live `MeasureTextHost` backed directly by `ui.WindowHost.measure_text`
 /// with an empty family slice so the host resolves the `ui.FACE_*` slot `face`.
 layer LiveMeasureTextHost: MeasureTextHost needs { ui.WindowHost } {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 {
-        let empty: [u8] = text[0u64..0u64]
-        ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
+        measure_host_text(handle, text, size_pt, face)
     }
 }
 

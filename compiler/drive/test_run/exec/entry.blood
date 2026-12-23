@@ -445,42 +445,46 @@ fn k2_reach_cache_mode(frozen: bool, move reach_dir: str, verify: blood.drive_co
 /// Whether `pin` is an unaccepted cold-staged head (`k2-staged-checkout` written by
 /// `load --stage-only` or a cold incremental `blood test`) with no matching
 /// `BranchGreen` seal. Missing, unreadable, non-regular, corrupt, or mismatched
-/// markers return `false` so callers fail closed to treating `pin` as an accepted prior.
+/// markers return `false` without probing `HEAD`, so callers fail closed to treating
+/// `pin` as an accepted prior.
 priv fn k2_head_is_staged_only(db: str, pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
     if db == "" || pin.fence.generation.value == 0 { return false }
-    let cache_dir = k2_cache_dir(db)
-    if qv2_read_matching_seal(cache_dir, pin) is .Some(_) { return false }
     let raw = staged_checkout_file(db).read() ?? return false
     let .Some((stamp, _)) = (try blood.store_v2.open_envelope<(blood_core.ContentDigest, blood_core.ContentDigest)>(STAGED_CHECKOUT_TAG, raw.view_of())).ok() else { return false }
     if stamp != blood.query.CacheStamp.digest(pin) { return false }
-    // Re-check `BranchGreen` once so a concurrent acceptance that wrote the seal
-    // right before clearing `k2-staged-checkout` is observed as accepted.
-    qv2_read_matching_seal(cache_dir, pin) is .None
+    // Check `BranchGreen` after reading `k2-staged-checkout` so a concurrent acceptance that
+    // wrote the seal right before clearing the marker is observed as accepted, without
+    // duplicating the `HEAD` probe when no matching seal exists.
+    qv2_read_matching_seal(k2_cache_dir(db), pin) is .None
 }
 
-/// Whether `cache_dir` already carries a sealed `HEAD` (either the singleton cache or the
-/// `cohort` subcache test execution publishes into), so opening it installs `cache.parent`
-/// and `seed_std` returns early without consulting `request.proofs`.
-priv fn k2_cache_has_head(cache_dir: str) -> bool needs { std.sys.Fs } {
+/// Whether every subcache `k2_execute` can open under `cache_dir` already carries a sealed
+/// `HEAD` (`$cache_dir/HEAD` when `cohort_enabled` is false, and both `$cache_dir/HEAD` and
+/// `$cache_dir/cohort/HEAD` when `cohort_enabled` is true, since cohort execution may still fall
+/// back to singleton picks), so opening it installs `cache.parent` and `seed_std` returns early
+/// without consulting `request.proofs`.
+priv fn k2_cache_has_head(cache_dir: str, cohort_enabled: bool) -> bool needs { std.sys.Fs } {
     if cache_dir == "" { return false }
-    (std.sys.Fs.exists("$cache_dir/HEAD") ?? false) || (std.sys.Fs.exists("$cache_dir/cohort/HEAD") ?? false)
+    if !(std.sys.Fs.exists("$cache_dir/HEAD") ?? false) { return false }
+    !cohort_enabled || (std.sys.Fs.exists("$cache_dir/cohort/HEAD") ?? false)
 }
 
 /// Whether a `test` admission wants `std` proofs for execution and cold reach. `reach_want`
 /// mirrors `qv2_wants_std_proofs` over the same admission sites and staged-edit predicate as
 /// `check`, including marker-free `.Staged` reuse. `exec_want` also attaches proofs when the
-/// execution cache is empty (a fresh scratch `--frozen` directory, or a reopened accepted
-/// `gen >= 1` store with no `k2-tests` `HEAD`), because `seed_std` returns early only when
-/// `cache.parent` comes from `HEAD`; a warm `k2-tests` cache therefore skips the proof disk
-/// probe altogether.
+/// execution cache is not fully sealed: `frozen` always sets it conservatively, even when
+/// `k2_execute` inspects an existing workspace or cohort seal, because `seed_std` returns early
+/// only when `cache.parent` comes from `HEAD`. `k2_cache_has_head` checks every subcache
+/// `k2_execute` can open (`$cache_dir/HEAD`, plus `$cache_dir/cohort/HEAD` when
+/// `cohort_enabled`), so a warm `k2-tests` cache skips the proof disk probe altogether.
 priv fn k2_test_wants_std_proofs(
     inv_db: str, frozen: bool, pre_edit_pin: blood.query.CacheStamp, q: blood.query.QueryRequest,
-    sites: ImportSites, staged_only: bool, exec_cache_dir: str
+    sites: ImportSites, staged_only: bool, exec_cache_dir: str, cohort_enabled: bool
 ) -> (bool, bool) needs { std.sys.Fs } {
     if q.mode is .Cold || q.upstream is .None { return (false, false) }
     let staged_edit = staged_only || q.staged_genesis is .Some(_) || qv2_edited_from_staged(inv_db, pre_edit_pin, q, sites)
     let reach_want = qv2_wants_std_proofs(sites, true, staged_edit)
-    let exec_cache_empty = frozen || !k2_cache_has_head(exec_cache_dir)
+    let exec_cache_empty = frozen || !k2_cache_has_head(exec_cache_dir, cohort_enabled)
     let exec_want = reach_want || exec_cache_empty
     (exec_want, reach_want)
 }
@@ -499,11 +503,11 @@ priv fn k2_test_resolve_std_proofs(
     staged_only: bool, direct: bool, prior_none: bool, unaccepted_reach: bool, generation: u64
 ) -> K2TestStdProofs needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let exec_cache_dir = if frozen { k2_exec_cache_dir(dir, direct) } else if inv_db == "" { "" } else { k2_exec_cache_dir(inv_db, direct) }
-    let (exec_want, reach_want) = k2_test_wants_std_proofs(inv_db, frozen, pre_edit_pin, q, sites, staged_only, exec_cache_dir)
+    let (exec_want, reach_want) = k2_test_wants_std_proofs(inv_db, frozen, pre_edit_pin, q, sites, staged_only, exec_cache_dir, k2_test_cohort_enabled())
     let exec_proofs: Option<blood.query.StdSource> = if exec_want {
         let probe = blood.query.QueryRequest {
             scope: .Roots([]), index: .BranchGreen, copy_answers: false,
-            cache_dir: if frozen { dir.clone() } else { k2_exec_cache_dir(inv_db, direct) }, ..q.clone()
+            cache_dir: if frozen { dir.clone() } else { exec_cache_dir }, ..q.clone()
         }
         lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
         move probe.proofs
@@ -652,6 +656,14 @@ priv fn k2_finalize_and_record_receipt(mut receipt: K2Receipt, disk: blood.drive
     test_run_log_maybe_record(db, frozen, listing, failed_only, filter, receipt)
 }
 
+priv fn k2_render_and_replay_warnings(receipt: K2Receipt, fmt: blood.diag.RenderFormat, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    build_product_replay_warnings(receipt.warnings.view_of())
+    let render = blood.drive_core.start_span(mut prof, .Render)
+    let rendered = k2_render(receipt, fmt)
+    let _ = blood.drive_core.finish_span(mut prof, render)
+    rendered
+}
+
 pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
     if inv.cmd is .Test { req: TestRequest { last: true, .. } } {
         return exec_test_last(inv.db, inv.format)
@@ -702,8 +714,5 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         receipt.slowest = .Some([])
     }
     k2_finalize_and_record_receipt(mut receipt, disk, inv.db, inv.frozen, base_req.list, failed_only, k2_request_filter_label(base_req))
-    let render = blood.drive_core.start_span(mut prof, .Render)
-    let rendered = k2_render(receipt, inv.format)
-    let _ = blood.drive_core.finish_span(mut prof, render)
-    rendered
+    k2_render_and_replay_warnings(receipt, inv.format, mut prof)
 }

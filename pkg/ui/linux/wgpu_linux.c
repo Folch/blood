@@ -28,6 +28,7 @@ static void ui_measure_forget_text(const UiText *t);
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +41,10 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
-#define MAX_QUADS       4096u
-#define MAX_TRIS        4096u
-#define MAX_STROKES     4096u
+// Instances each buffer starts with; reserve_instances grows it for a larger frame.
+#define INITIAL_QUADS   4096u
+#define INITIAL_TRIS    4096u
+#define INITIAL_STROKES 4096u
 #define MAX_GLYPHS      32768u
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
@@ -50,6 +52,10 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 #define MAX_IMAGE_DIM   16384u
+// Image bytes that may wait for a frame's submit before an upload submits on its own, and what each
+// upload counts beyond its pixels, for the texture and buffer it makes.
+#define MAX_UNSUBMITTED (16uLL * 1024uLL * 1024uLL)
+#define UPLOAD_OVERHEAD (64uLL * 1024uLL)
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -92,15 +98,21 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
+    uint64_t            unsubmitted;
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
+    // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
+    uint32_t            quad_cap, tri_cap, stroke_cap;
+    uint64_t            max_storage;
+    bool                short_reported, upload_reported;
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
+    WGPUCompositeAlphaMode panel_alpha_mode;
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
@@ -269,6 +281,12 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
+// Every submit also sends the queued writes and frees what earlier, finished submits still held.
+static void submit(UiGpu *g, size_t count, const WGPUCommandBuffer *cbs) {
+    wgpuQueueSubmit(g->queue, count, cbs);
+    g->unsubmitted = 0;
+}
+
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
     if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
     if (f == WGPUTextureFormat_RGBA8Unorm) return WGPUTextureFormat_RGBA8UnormSrgb;
@@ -276,8 +294,8 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
 }
 
 // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
-// an opaque alpha mode, before any pipeline is made for that format.
-static void choose_surface_format(UiGpu *g) {
+// the supported alpha modes before any pipeline is made for that format.
+static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
@@ -293,8 +311,18 @@ static void choose_surface_format(UiGpu *g) {
         g->view_fmt = srgb_of(pick);
     }
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
+    g->panel_alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
-        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
+        WGPUCompositeAlphaMode mode = caps.alphaModes[i];
+        if (mode == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = mode;
+        // Vulkan on X11 often exposes only Opaque and Inherit. Inherit lets
+        // the compositor use the ARGB visual's premultiplied pixels.
+        if (mode == WGPUCompositeAlphaMode_Premultiplied) {
+            g->panel_alpha_mode = mode;
+        } else if (kind == UI_SURFACE_XCB && mode == WGPUCompositeAlphaMode_Inherit &&
+                   g->panel_alpha_mode == WGPUCompositeAlphaMode_Auto) {
+            g->panel_alpha_mode = mode;
+        }
     }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
@@ -399,13 +427,140 @@ static bool make_pipelines(UiGpu *g) {
     return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
 }
 
+static WGPUBindGroup make_frame_group(UiGpu *g) {
+    WGPUBindGroupEntry be[9];
+    memset(be, 0, sizeof(be));
+    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+    for (uint32_t b = 0; b < 6; b++) {
+        be[b].binding = b;
+        be[b].buffer = bufs[b];
+        be[b].size = wgpuBufferGetSize(bufs[b]);
+    }
+    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
+    be[6].binding = 6; be[6].textureView = g->atlas_view;
+    be[7].binding = 7; be[7].sampler = g->nearest;
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+    return wgpuDeviceCreateBindGroup(g->device, &bgd);
+}
+
+static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
+    (void)msg; (void)u2;
+    if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) *(bool *)u1 = true;
+}
+
+// wgpu returns a handle even when it could not make the object, and submitting one aborts; only the
+// error scopes tell. It may report running out of memory as either kind.
+static void push_scopes(UiGpu *g) {
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+}
+
+// Sets *failed if anything since push_scopes failed. wgpu-native answers each pop before it returns.
+static void pop_scopes(UiGpu *g, bool *failed) {
+    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    pop.mode = WGPUCallbackMode_AllowSpontaneous;
+    pop.callback = on_scope;
+    pop.userdata1 = failed;
+    wgpuDevicePopErrorScope(g->device, pop);
+    wgpuDevicePopErrorScope(g->device, pop);
+}
+
+// Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
+// and returns a CPU copy of the same size, which the caller owns. Returns NULL with nothing changed
+// when they already fit or there is no memory; past the device's limit it grows as far as that.
+// Call it before this frame writes to *buf: the contents are not kept. A submitted frame may still
+// read the old buffer, which wgpu keeps alive for it.
+static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_t need, size_t stride) {
+    if (need <= *cap) return NULL;
+    uint64_t limit = g->max_storage / stride;
+    if (limit > UINT32_MAX) limit = UINT32_MAX;
+    uint64_t next = *cap;
+    while (next < need && next < limit) next *= 2u;
+    if (next > limit) next = limit;
+    if (next <= *cap) return NULL;
+    void *items = calloc((size_t)next, stride);
+    if (!items) return NULL;
+
+    bool failed = false;
+    push_scopes(g);
+    WGPUBuffer old = *buf;
+    WGPUBuffer grown = make_buffer(g, WGPUBufferUsage_Storage, next * stride);
+    WGPUBindGroup group = NULL;
+    if (grown) {
+        *buf = grown;
+        group = make_frame_group(g);
+    }
+    pop_scopes(g, &failed);
+    if (failed || !group) {
+        *buf = old;
+        if (group) wgpuBindGroupRelease(group);
+        if (grown) wgpuBufferRelease(grown);
+        free(items);
+        return NULL;
+    }
+    wgpuBindGroupRelease(g->frame_bg);
+    g->frame_bg = group;
+    wgpuBufferRelease(old);
+    *cap = (uint32_t)next;
+    return items;
+}
+
+// Makes room for the frame's quads, triangles and strokes. What still does not fit is not drawn, and
+// the first such frame says so.
+static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
+    void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
+    if (items) { free(g->quads); g->quads = items; }
+    items = reserve_instances(g, &g->tri_buf, &g->tri_cap, tris, sizeof(TriInst));
+    if (items) { free(g->tris); g->tris = items; }
+    items = reserve_instances(g, &g->stroke_buf, &g->stroke_cap, strokes, sizeof(StrokeInst));
+    if (items) { free(g->strokes); g->strokes = items; }
+    if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap || strokes > g->stroke_cap)) {
+        g->short_reported = true;
+        fprintf(stderr, "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, %u of %llu triangles, %u of %llu strokes\n",
+            g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris, g->stroke_cap, (unsigned long long)strokes);
+    }
+}
+
+// Records a copy of a frame's instances into dst, ahead of the pass that draws them. False when there
+// is no memory for it: the caller must not draw them, and the first such frame says so.
+// wgpuQueueWriteBuffer cannot do this. It allocates the same staging memory, but running out there
+// loses the device, and wgpu-native aborts on the next submit.
+static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, const void *items, size_t size, const char *what) {
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+    bd.size = size;
+    bd.mappedAtCreation = true;
+    bool failed = false;
+    push_scopes(g);
+    WGPUBuffer staging = wgpuDeviceCreateBuffer(g->device, &bd);
+    pop_scopes(g, &failed);
+    void *mapped = staging && !failed ? wgpuBufferGetMappedRange(staging, 0, size) : NULL;
+    if (mapped) {
+        memcpy(mapped, items, size);
+        wgpuBufferUnmap(staging);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, staging, 0, dst, 0, size);
+    } else if (!g->upload_reported) {
+        g->upload_reported = true;
+        fprintf(stderr, "ui wgpu: no memory to upload a frame's %s: drawing it without them\n", what);
+    }
+    if (staging) wgpuBufferRelease(staging);
+    return mapped != NULL;
+}
+
 static bool make_resources(UiGpu *g) {
+    WGPULimits lim = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(g->device, &lim) != WGPUStatus_Success) return false;
+    g->max_storage = lim.maxStorageBufferBindingSize < lim.maxBufferSize ? lim.maxStorageBufferBindingSize : lim.maxBufferSize;
+    g->quad_cap = INITIAL_QUADS;
+    g->tri_cap = INITIAL_TRIS;
+    g->stroke_cap = INITIAL_STROKES;
     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
-    g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_QUADS * sizeof(QuadInst));
+    g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_QUADS * sizeof(QuadInst));
     g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
     g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
-    g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_TRIS * sizeof(TriInst));
-    g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_STROKES * sizeof(StrokeInst));
+    g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_TRIS * sizeof(TriInst));
+    g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_STROKES * sizeof(StrokeInst));
     g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
     if (!g->tri_buf || !g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->stroke_buf || !g->image_buf) return false;
 
@@ -425,26 +580,40 @@ static bool make_resources(UiGpu *g) {
     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
     if (!g->atlas_view || !g->nearest || !g->linear) return false;
 
-    WGPUBindGroupEntry be[9];
-    memset(be, 0, sizeof(be));
-    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
-    for (uint32_t b = 0; b < 6; b++) {
-        be[b].binding = b;
-        be[b].buffer = bufs[b];
-        be[b].size = wgpuBufferGetSize(bufs[b]);
-    }
-    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
-    be[6].binding = 6; be[6].textureView = g->atlas_view;
-    be[7].binding = 7; be[7].sampler = g->nearest;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
-    g->frame_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
+    g->frame_bg = make_frame_group(g);
 
-    g->quads = calloc(MAX_QUADS, sizeof(QuadInst));
+    g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
+}
+
+// Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
+// calls a null pointer when a window presents after another window's instance is gone.
+static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
+static WGPUInstance    g_instance;
+static uint32_t        g_instance_refs;
+
+static WGPUInstance acquire_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (!g_instance) {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        g_instance = wgpuCreateInstance(&idesc);
+    }
+    WGPUInstance instance = g_instance;
+    if (instance) g_instance_refs++;
+    pthread_mutex_unlock(&g_instance_mu);
+    return instance;
+}
+
+static void release_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (--g_instance_refs == 0u) {
+        wgpuInstanceRelease(g_instance);
+        g_instance = NULL;
+    }
+    pthread_mutex_unlock(&g_instance_mu);
 }
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -457,8 +626,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    g->instance = wgpuCreateInstance(&idesc);
+    g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -537,14 +705,20 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     if (!g->device) { ui_gpu_destroy(g); return NULL; }
     g->queue = wgpuDeviceGetQueue(g->device);
 
-    if (!g->headless) choose_surface_format(g);
+    if (!g->headless) choose_surface_format(g, surf->kind);
     g->text = ui_text_create(g->scale);
-    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
+    // Windowed targets are configured on first render, after the shell has
+    // selected the compositing mode. Headless readback needs its target now.
+    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || (g->headless && !configure_targets(g))) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
         ui_gpu_destroy(g);
         return NULL;
     }
     return g;
+}
+
+void ui_gpu_enable_transparency(UiGpu *g) {
+    if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -601,6 +775,10 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         slot = image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
+    // A covered window draws nothing, so no frame submits: without one, wgpu keeps every replaced
+    // texture and its staged pixels.
+    uint64_t cost = (((uint64_t)w * 4u + 255u) & ~255uLL) * h + UPLOAD_OVERHEAD;
+    if (g->unsubmitted && g->unsubmitted + cost > MAX_UNSUBMITTED) submit(g, 0, NULL);
     // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -615,6 +793,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     lay.rowsPerImage = h;
     WGPUExtent3D ext = { w, h, 1 };
     wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
+    g->unsubmitted += cost;
     im.view = wgpuTextureCreateView(im.tex, NULL);
     WGPUBindGroupEntry be[2];
     memset(be, 0, sizeof(be));
@@ -865,6 +1044,8 @@ uint64_t ui_gpu_render_scene(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!g->device || !configure_targets(g)) return 0;
+    bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
+    reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
     ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -875,7 +1056,7 @@ uint64_t ui_gpu_render_scene(
     // Quads in two layers, the base window then the modal overlay, behind a sidebar backing where
     // the Mac would show its vibrancy view (band 0).
     uint32_t qn = 0u;
-    if (isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f) {
+    if (sidebar) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
         bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
@@ -889,7 +1070,7 @@ uint64_t ui_gpu_render_scene(
     if (fb_cn > 0u) memcpy(g->clips, clips, (size_t)fb_cn * sizeof(ClipRect));
 
     uint32_t part_base_q = 0u, ov_q = 0u, base_q_max = 0u, ov_q_max = 0u;
-    uint32_t q_cap = (MAX_QUADS > qn) ? (MAX_QUADS - qn) : 0u;
+    uint32_t q_cap = (g->quad_cap > qn) ? (g->quad_cap - qn) : 0u;
     ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads + qn, q_cap,
         &part_base_q, &base_q_max, prim_base_mask, &ov_q, &ov_q_max, prim_ov_mask);
     uint32_t base_q = qn + part_base_q;
@@ -912,11 +1093,11 @@ uint64_t ui_gpu_render_scene(
     // paint_live already emits base strokes before overlay strokes, each naming one of the frame's
     // clips, so when bands are also non-decreasing we upload directly; otherwise fall back to
     // ui_partition_strokes_banded into a lazily allocated split buffer.
-    uint32_t sn = strokes ? (stroke_count < MAX_STROKES ? stroke_count : MAX_STROKES) : 0u;
+    uint32_t sn = strokes ? (stroke_count < g->stroke_cap ? stroke_count : g->stroke_cap) : 0u;
     uint32_t base_s = 0u, ov_s = 0u, base_s_max = 0u, ov_s_max = 0u;
     bool strokes_sorted = true;
     if (sn > 0u) {
-        strokes_sorted = strokes_direct_banded(strokes, sn, stroke_count, MAX_STROKES, fb_cn,
+        strokes_sorted = strokes_direct_banded(strokes, sn, stroke_count, g->stroke_cap, fb_cn,
             &base_s, &base_s_max, prim_base_mask, &ov_s_max, prim_ov_mask);
         if (strokes_sorted) {
             ov_s = sn - base_s;
@@ -925,9 +1106,9 @@ uint64_t ui_gpu_render_scene(
             if (base_s_max > base_max_band) base_max_band = base_s_max;
             if (ov_s_max > ov_max_band) ov_max_band = ov_s_max;
         } else {
-            if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
+            if (!g->strokes) g->strokes = calloc(g->stroke_cap, sizeof(StrokeInst));
             if (g->strokes) {
-                ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, MAX_STROKES,
+                ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, g->stroke_cap,
                     &base_s, &base_s_max, prim_base_mask, &ov_s, &ov_s_max, prim_ov_mask);
                 sn = base_s + ov_s;
                 ui_band_mask_or(base_mask, prim_base_mask);
@@ -944,16 +1125,15 @@ uint64_t ui_gpu_render_scene(
 
     uint32_t tn = 0u, base_t = 0u, ov_t = 0u, base_t_max = 0u, ov_t_max = 0u;
     if (tris && tri_count > 0u) {
-        if (!g->tris) g->tris = calloc(MAX_TRIS, sizeof(TriInst));
+        if (!g->tris) g->tris = calloc(g->tri_cap, sizeof(TriInst));
         if (!g->tris) return 0;
-        ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
+        ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, g->tri_cap,
             &base_t, &base_t_max, prim_base_mask, &ov_t, &ov_t_max, prim_ov_mask);
         tn = base_t + ov_t;
         ui_band_mask_or(base_mask, prim_base_mask);
         ui_band_mask_or(ov_mask, prim_ov_mask);
         if (base_t_max > base_max_band) base_max_band = base_t_max;
         if (ov_t_max > ov_max_band) ov_max_band = ov_t_max;
-        if (tn) wgpuQueueWriteBuffer(g->queue, g->tri_buf, 0, g->tris, (size_t)tn * sizeof(TriInst));
     }
 
     uint32_t base_ig_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1040,25 +1220,24 @@ uint64_t ui_gpu_render_scene(
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-    if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
-    if (sn) {
-        if (strokes_sorted) {
-            wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, strokes, (size_t)sn * sizeof(StrokeInst));
-        } else {
-            wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, g->strokes, (size_t)sn * sizeof(StrokeInst));
-        }
-    }
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
+    // After the small fixed-size writes above, which cannot fail safely, so these never starve them.
+    const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
+    if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
+    if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
+    if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
 
-    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
+    bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                       g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+    ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
+        : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1069,7 +1248,6 @@ uint64_t ui_gpu_render_scene(
         return 0;
     }
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
-    const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
         base_g + ov_g, base_ig, 0u, base_g,
         base_max_band, base_mask, base_ig_mask,
@@ -1097,7 +1275,7 @@ uint64_t ui_gpu_render_scene(
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
@@ -1367,7 +1545,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     if (!cb) { drop_readback_buf(g); return 0uLL; }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
 
     MapWait *mw = calloc(1, sizeof(*mw));
@@ -1511,20 +1689,20 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
-    if (g->instance) wgpuInstanceRelease(g->instance);
+    if (g->instance) release_instance();
     free(g);
 }
 
 #else
 #include <errno.h>
-#include <stdio.h>
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)surf; (void)width_pt; (void)height_pt; (void)scale;
-    fprintf(stderr, "ui linux: built without webgpu headers; wgpu renderer unavailable\n");
     errno = ENOSYS;
     return NULL;
 }
+
+void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;

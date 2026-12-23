@@ -28,8 +28,10 @@ pub enum std.rt.CStrPtr {
 }
 
 /// The libc calls the runtime makes. `std.rt` is the only namespace that may name them.
-/// `shareable`: every one is MT-Safe in POSIX (the `malloc` family, the page calls, `clock_gettime`,
-/// `clock_gettime_nsec_np`, `strlen`, `dlsym`), and a worker that grows a buffer reaches them.
+/// `shareable`: the `malloc` family, page calls, `clock_gettime`, `clock_gettime_nsec_np`, `strlen`,
+/// `dlsym`, and `dlerror` are all thread-safe on the supported hosts (`dlerror` is
+/// implementation-defined in POSIX and uses per-thread error state on glibc, musl, and Darwin), and
+/// a worker that grows a buffer or probes an optional symbol reaches them.
 pub shareable extern service std.rt.RtSys {
     priv fn strlen(p: std.rt.CStrPtr) -> u64 = "strlen";
     /// Reads clock `clock` into `ts`, returning 0 on success.
@@ -63,6 +65,8 @@ pub shareable extern service std.rt.RtSys {
     @target(os: "linux", os: "macos") priv fn madvise(addr: u64, bytes: u64, advice: i32) -> i32 = "madvise";
     /// Looks up optional libc symbol `name` in `handle`, returning its address or `0`.
     @target(os: "linux", os: "macos") priv fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+    /// Takes this thread's pending dynamic-linker error message (`0` when there is none), clearing it.
+    @target(os: "linux", os: "macos") priv fn dlerror() -> u64 = "dlerror";
     /// Calls glibc `int malloc_trim(size_t pad)` resolved via [[dlsym]], so macOS and musl links
     /// carry zero undefined `malloc_trim` symbol.
     @target(os: "linux") @indirect priv fn call_malloc_trim(fp: u64, pad: u64) -> i32;
@@ -748,8 +752,23 @@ pub fn std.rt.ReadView.close(v: std.rt.ReadView) fails { std.os.Errno } {
     rv_close(v.slot, v.gen)?
 }
 
-/// Linux `RTLD_DEFAULT` (`(void *)0` on glibc and musl); Darwin reuses `DARWIN_RTLD_DEFAULT`.
+/// Linux `RTLD_DEFAULT` (`(void *)0` on glibc and musl); Darwin uses `DARWIN_RTLD_DEFAULT`.
 priv const LINUX_RTLD_DEFAULT: u64 = 0u64;
+/// Darwin `RTLD_DEFAULT` (`(void *)-2`); Linux glibc/musl use `LINUX_RTLD_DEFAULT`.
+priv const DARWIN_RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffe
+
+/// Looks up an optional symbol via `dlsym(handle, name)` and drains `dlerror()` on miss so later
+/// host or FFI callers never observe a stale dynamic-linker error. Returns `0` when absent or
+/// outside Linux and macOS.
+@cold
+priv fn rt_dlsym_optional(handle: u64, name: str) -> u64 {
+    if std.os.target_os() >= 2 { return 0 }
+    provide { std.rt.RtSys } {
+        let fp = std.rt.RtSys.dlsym(handle, name)
+        if fp == 0 { let _ = std.rt.RtSys.dlerror() }
+        fp
+    }
+}
 
 /// Uncached `dlsym(RTLD_DEFAULT, ...)` lookup for the host allocator's optional heap-trim symbol:
 /// glibc `malloc_trim` on Linux, or `malloc_zone_pressure_relief` on Darwin (`0` when absent).
@@ -759,14 +778,10 @@ priv fn malloc_trim_resolve() -> u64 {
         0u64
     } else if std.os.target_os() == 3u8 {
         0u64
+    } else if std.os.linux() {
+        rt_dlsym_optional(LINUX_RTLD_DEFAULT, "malloc_trim")
     } else {
-        provide { std.rt.RtSys } {
-            if std.os.linux() {
-                std.rt.RtSys.dlsym(LINUX_RTLD_DEFAULT, "malloc_trim")
-            } else {
-                std.rt.RtSys.dlsym(DARWIN_RTLD_DEFAULT, "malloc_zone_pressure_relief")
-            }
-        }
+        rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "malloc_zone_pressure_relief")
     }
 }
 

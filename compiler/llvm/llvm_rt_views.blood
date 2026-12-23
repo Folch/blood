@@ -115,17 +115,9 @@ pub fn emit_load_le_word(mut out: str, fe: FnEmitter, n: u64, dst_ssa: view str,
     }
 }
 
-/// One element `%gep` at the unsigned byte or item offset `idx`. `PtrWidth.B32` narrows the
-/// offset into `idx32` and emits `getelementptr nuw`, because LLVM reads an `inbounds` `i32`
-/// index as signed: a valid offset `>= 2 GiB` would be `poison`. `PtrWidth.B64` keeps the
-/// `i64` `inbounds` GEP every host target has always written.
+/// Advance by a checked i64 byte or element offset. Only 32-bit targets use `idx32`.
 pub fn emit_unsigned_gep(mut out: str, fe: FnEmitter, gep: str, idx32: str, elem_llvm: str, base: str, idx: str) {
-    if fe.ptr_width is PtrWidth.B32 {
-        inst_push(mut out, fe, "  $idx32 = trunc i64 $idx to i32")
-        inst_push(mut out, fe, "  $gep = getelementptr nuw $elem_llvm, ptr $base, i32 $idx32")
-    } else {
-        inst_push(mut out, fe, "  $gep = getelementptr inbounds $elem_llvm, ptr $base, i64 $idx")
-    }
+    push_ir_unsigned_gep(mut out, fe, gep, elem_llvm, base, .Wide { value: idx, tmp: idx32 })
 }
 
 /// The `nonnull`, `<ea>`-aligned object an empty slice of `<ea>`-aligned items points at:
@@ -374,6 +366,14 @@ priv struct StrPushSlowOperands {
 
 /// Cold append tail shared by static-literal and dynamic `StrPush`: copies `*p` into a fresh
 /// entry alloca so `ptrtoint` never captures the caller's `str` slot and blocks SROA on the fast path.
+///
+/// When `forward_len` is `true`, emits `%sp_outl_~n` at `sp_done_~n` as a two-predecessor `phi`
+/// merging `%sp_sum_~n` (from `%sp_fast_~n`) and `%sp_slen_~n` (from `%sp_slow_~n`). Callers
+/// passing `true` must already be emitting inside `%sp_slow_~n` without splitting it beforehand,
+/// define `%sp_sum_~n` dominating the end of `%sp_fast_~n`, and branch to `%sp_done_~n` exclusively
+/// from `%sp_fast_~n` (no zero-length or guard shortcut directly to `%sp_done_~n`, and do not emit
+/// `sp_done_~n:` before calling). Callers with extra predecessors (such as the dynamic zero-length
+/// bypass) or no `%sp_fast_~n` block (such as oversized literals) must leave `forward_len` `false`.
 priv fn emit_str_push_slow(mut out: str, mut fe: FnEmitter, n: u64, ops: StrPushSlowOperands, forward_len: bool = false) {
     let tmp = ir_id("%sptmp_", n)
     c_push_entry_alloca(mut fe, tmp, str_handle_ty(fe.ptr_width), 8)
@@ -553,7 +553,10 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
                         let src_s = ir_id("", src.to_u64())
                         let ci = str_cap_idx(fe.ptr_width)
                         emit_str_push_len_cap(mut out, fe, n, p)
-                        emit_ir2(mut out, fe, "  %sp_dc_~n = or i64 %sp_n_~n, %sp_c_~n\n  %sp_dz_~n = icmp eq i64 %sp_dc_~n, 0\n  br i1 %sp_dz_~n, label %sp_emp_~n, label %sp_app_~n\nsp_emp_~:  %sp_sv_~n = load ~s, ptr %areg_~1, align 8\n  %sp_sc_~n = extractvalue ~s %sp_sv_~n, $ci\n  %sp_sso_~n = icmp slt i64 %sp_sc_~n, ${sso_ceil_word()}\n  %sp_iz_~n = icmp sge i64 %sp_sc_~n, 0\n  %sp_mv_~n = or i1 %sp_sso_~n, %sp_iz_~n\n  br i1 %sp_mv_~n, label %sp_eset_~n, label %sp_app_~n~E\nsp_eset_~:  store ~s %sp_sv_~n, ptr ~0, align 8\n  br label %sp_keep_~n\nsp_app_~:", n, p, src_s)
+                        // Both the zero header and the inline UTF-8 packer's empty tag own no block.
+                        // A reserved empty string has positive capacity and must keep its block.
+                        let empty_tag = (SSO_TAG_BASE << SSO_TAG_SHIFT).to_i64()
+                        emit_ir2(mut out, fe, "  %sp_dc_~n = or i64 %sp_n_~n, %sp_c_~n\n  %sp_zero_~n = icmp eq i64 %sp_dc_~n, 0\n  %sp_inline_~n = icmp eq i64 %sp_c_~n, ${empty_tag}\n  %sp_dz_~n = or i1 %sp_zero_~n, %sp_inline_~n\n  br i1 %sp_dz_~n, label %sp_emp_~n, label %sp_app_~n\nsp_emp_~:  %sp_sv_~n = load ~s, ptr %areg_~1, align 8\n  %sp_sc_~n = extractvalue ~s %sp_sv_~n, $ci\n  %sp_sso_~n = icmp slt i64 %sp_sc_~n, ${sso_ceil_word()}\n  %sp_iz_~n = icmp sge i64 %sp_sc_~n, 0\n  %sp_mv_~n = or i1 %sp_sso_~n, %sp_iz_~n\n  br i1 %sp_mv_~n, label %sp_eset_~n, label %sp_app_~n~E\nsp_eset_~:  store ~s %sp_sv_~n, ptr ~0, align 8\n  br label %sp_keep_~n\nsp_app_~:", n, p, src_s)
                         let s = rt_str_parts(mut out, mut fe, src)
                         emit_str_push_chk_head(mut out, fe, n, p, s.len)
                         emit_str_push_tail(mut out, mut fe, n, p, push, s, stack_handle)

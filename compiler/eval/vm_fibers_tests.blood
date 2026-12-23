@@ -635,10 +635,11 @@ priv fn fib_rows(states: Vec<FiberState>) -> Fibers {
 }
 
 test "fiber_park_timeout refuses bad arguments and answers at once on a changed cell or a zero timeout" {
-    let fib = Fibers { now_ns: 40u64 }
+    let fib = Fibers { now_ns: 40 }
     let h = heap_new()
     let clk = t_clk()
     let addr = heap_rt_block(mut h, 8)?
+    let cells0 = heap_cell_count(h)
     let refused: Vec<(Vec<Val>, str)> = [
         ([], "fiber_park_timeout takes three arguments"),
         ([fib_bits(addr), fib_bits(0)], "fiber_park_timeout takes three arguments"),
@@ -647,8 +648,9 @@ test "fiber_park_timeout refuses bad arguments and answers at once on a changed 
         // A zero timeout still validates the address and the expected value first.
         ([fib_bits(0), fib_bits(0), fib_bits(0)], "null atomic address"),
         ([fib_bits(3), fib_bits(0), fib_bits(0)], "invalid atomic cell address 3"),
-        ([fib_bits(addr), Val.Unit, fib_bits(0)], "expected scalar or bool for atomic"),
-        ([fib_bits(addr), fib_bits(1), Val.Unit], "expected scalar"),
+        ([fib_bits(addr), .Unit, fib_bits(0)], "expected scalar or bool for atomic"),
+        ([fib_bits(addr), .Unit, fib_bits(5)], "expected scalar or bool for atomic"),
+        ([fib_bits(addr), fib_bits(1), .Unit], "expected scalar"),
     ]
     for case in refused {
         let (args, want) = case
@@ -661,6 +663,7 @@ test "fiber_park_timeout refuses bad arguments and answers at once on a changed 
             Trap { .. } => "unexpected trap"
         }
         assert got == want
+        assert fib.all.len() == 0 && fib.gens.len() == 0 && fib.free.len() == 0 && clk.fiber_tid == 0 && heap_cell_count(h) == cells0
     }
     let at_once: Vec<Vec<Val>> = [
         [fib_bits(addr), fib_bits(1), fib_bits(5)],
@@ -672,7 +675,7 @@ test "fiber_park_timeout refuses bad arguments and answers at once on a changed 
         assert eval_reg(f, 0)? is Val.Unit
     }
     assert fib.all.len() == 1 && fib.all[0].state is FiberState.Ready
-    assert fib.now_ns == 40u64 && clk.fiber_tid == 0
+    assert fib.now_ns == 40 && clk.fiber_tid == 0
 }
 
 test "a lone timed park wakes at its deadline, which saturates at u64.MAX" {
@@ -809,4 +812,307 @@ test "a linked fiber_park_timeout call expires on the virtual clock unless anoth
         assert fib_raced_timed_park(10, seed)? == 10
         assert fib_raced_timed_park(5000, seed)? == 1000
     }
+}
+
+priv fn fib_host_gap(m: compiler.BirModule, mut fib: Fibers, op: FiberOp, vals: Vec<Val>, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> str {
+    try {
+        let _ = fiber_host(m, mut fib, op, 0, vals, [], mut f, mut h, mut clk)?
+        "no gap"
+    } catch {
+        Gap { what } => what
+        Trap { .. } => "unexpected trap"
+    }
+}
+
+priv fn fib_finish_gap(m: compiler.BirModule, mut fib: Fibers, f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> str {
+    try {
+        fiber_finish(m, mut fib, f, mut h, mut clk)?
+        "no gap"
+    } catch {
+        Gap { what } => what
+        Trap { .. } => "unexpected trap"
+    }
+}
+
+test "fiber_host rejects an out-of-frame dst without touching fibers, heap, or clock" {
+    let h = heap_new()
+    let clk = t_clk()
+    let fib = fib_rows([.Ready, .Done])
+    fib.free = [1]
+    let f = eval_frame_with([], [], 0, 0)
+    let cases: Vec<(FiberOp, Vec<Val>)> = [
+        (.Spawn, [.Fn { func: 0 }]), (.Yield, []),
+        (.Sleep, [fib_bits(5)]), (.Join, [fib_bits(1)]),
+    ]
+    for case in cases {
+        let (op, vals) = case
+        assert fib_host_gap(compiler.empty_module(), mut fib, op, vals, mut f, mut h, mut clk) == "register outside frame"
+        assert fib.all.len() == 2 && fib.free.len() == 1 && fib.free[0] == 1
+        assert clk.fiber_tid == 0 && clk.bytes == 0 && clk.lent_bytes == 0 && heap_cell_count(h) == 0 && h.banks.len() == 0
+    }
+}
+
+test "fiber_host Spawn keeps free slots when fiber_entry or the byte cap fails" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let f = eval_frame_with(Vec.filled(6, .Unit), [], 0, 0)
+    let fib = fib_rows([.Ready, .Done])
+    fib.free = [1]
+    let clk = t_clk()
+    assert fib_host_gap(m, mut fib, .Spawn, [.Unit], mut f, mut h, mut clk) == "fiber_spawn of a non-closure"
+    assert fib.free.len() == 1 && fib.free[0] == 1 && fib.all.len() == 2 && fib.all[1].state is .Done && fib.gens[1] == 0
+    assert clk.fiber_tid == 0 && clk.bytes == 0
+    assert fib_host_gap(m, mut fib, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "function 0 outside module"
+    assert fib.free.len() == 1 && fib.free[0] == 1 && fib.all.len() == 2 && fib.all[1].state is .Done && fib.gens[1] == 0
+    assert clk.fiber_tid == 0 && clk.bytes == FIBER_SPAWN_BYTES
+    let tight = eval_clock(m, Budget { max_steps: 100, max_bytes: FIBER_SPAWN_BYTES - 1 }, .None, Reach {})
+    let tight_gap = fib_host_gap(m, mut fib, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut tight)
+    assert tight_gap.contains("VM byte cap spent") && tight.bytes == 0
+    assert fib.free.len() == 1 && fib.free[0] == 1 && fib.all.len() == 2 && fib.gens[1] == 0 && fib.all[1].state is .Done
+}
+
+test "fiber_host Spawn rejects a zero cap, generation overflow, and corrupt free slots" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let f = eval_frame_with(Vec.filled(6, .Unit), [], 0, 0)
+    let clk = t_clk()
+    let zero_cap = Fibers { cap: 0 }
+    assert fib_host_gap(m, mut zero_cap, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "fiber cap spent (0 fibers)"
+    assert zero_cap.all.len() == 0
+    let gen_overflow = fib_rows([.Ready, .Done])
+    gen_overflow.gens = [0, std.u32.MAX]; gen_overflow.free = [1]
+    assert fib_host_gap(m, mut gen_overflow, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "fiber slot generation overflow"
+    let dup = fib_rows([.Ready, .Done])
+    dup.free = [1, 1]
+    assert fib_host_gap(m, mut dup, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "corrupt fiber free slot 1"
+    let bad_state = fib_rows([.Ready, .Ready])
+    bad_state.free = [1]
+    assert fib_host_gap(m, mut bad_state, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "corrupt fiber free slot 1"
+    let self_slot = fib_rows([.Ready, .Done])
+    self_slot.free = [1]; self_slot.cur = 1
+    assert fib_host_gap(m, mut self_slot, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "corrupt fiber free slot 1"
+    let zero_slot = fib_rows([.Ready, .Done])
+    zero_slot.free = [0]
+    assert fib_host_gap(m, mut zero_slot, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "corrupt fiber free slot 0"
+    let oob_slot = fib_rows([.Ready, .Done])
+    oob_slot.free = [2]
+    assert fib_host_gap(m, mut oob_slot, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "corrupt fiber free slot 2"
+    assert self_slot.free.len() == 1 && gen_overflow.free.len() == 1 && dup.free.len() == 2 && bad_state.free.len() == 1
+    assert zero_slot.free.len() == 1 && oob_slot.free.len() == 1 && clk.bytes == 0
+}
+
+test "fiber_host rejects wrong argument counts without creating a fiber" {
+    let h = heap_new()
+    let clk = t_clk()
+    let f = eval_frame_with(Vec.filled(2, .Unit), [], 0, 0)
+    let fib = Fibers {}
+    let cases: Vec<(FiberOp, Vec<Val>, str)> = [
+        (.Spawn, [], "fiber_spawn takes one closure"),
+        (.Spawn, [.Unit, .Unit], "fiber_spawn takes one closure"),
+        (.Join, [], "fiber_join takes one handle"),
+        (.Join, [fib_bits(1), fib_bits(1)], "fiber_join takes one handle"),
+        (.Join, [.Unit], "expected scalar"),
+        (.Yield, [fib_bits(1)], "fiber_yield takes no arguments"),
+        (.Sleep, [], "fiber_sleep takes one duration"),
+        (.Sleep, [fib_bits(1), fib_bits(1)], "fiber_sleep takes one duration"),
+        (.Sleep, [.Unit], "expected scalar"),
+        (.Now, [fib_bits(1)], "fiber_now takes no arguments"),
+        (.Seed, [], "fiber_seed takes one seed"),
+        (.Seed, [fib_bits(1), fib_bits(1)], "fiber_seed takes one seed"),
+        (.Seed, [.Unit], "expected scalar"),
+        (.ParkTimeout, [], "fiber_park_timeout takes three arguments"),
+    ]
+    for case in cases {
+        let (op, vals, want) = case
+        assert fib_host_gap(compiler.empty_module(), mut fib, op, vals, mut f, mut h, mut clk) == want
+        assert fib.all.len() == 0 && fib.gens.len() == 0 && fib.free.len() == 0 && clk.fiber_tid == 0
+    }
+}
+
+test "fiber_host rejects zero caps and mismatched generation tables without mutating fibers" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let clk = t_clk()
+    let f = eval_frame_with(Vec.filled(6, .Unit), [], 0, 0)
+    let zero_cap = fib_rows([.Ready, .Done])
+    zero_cap.cap = 0; zero_cap.free = [1]; zero_cap.now_ns = 40
+    let zero_cap_cases: Vec<(FiberOp, Vec<Val>)> = [
+        (.Yield, []),
+        (.Seed, [fib_bits(42)]),
+        (.Spawn, [.Fn { func: 0 }]),
+    ]
+    for case in zero_cap_cases {
+        let (op, vals) = case
+        assert fib_host_gap(m, mut zero_cap, op, vals, mut f, mut h, mut clk) == "fiber cap spent (0 fibers)"
+        assert zero_cap.all.len() == 2 && zero_cap.all[0].state is .Ready && zero_cap.all[1].state is .Done
+        assert zero_cap.gens.len() == 2 && zero_cap.free.len() == 1 && zero_cap.free[0] == 1 && zero_cap.now_ns == 40
+        assert clk.fiber_tid == 0 && clk.bytes == 0
+    }
+    let cap_one = Fibers { cap: 1 }
+    assert fib_host_gap(m, mut cap_one, .Spawn, [.Fn { func: 0 }], mut f, mut h, mut clk) == "fiber cap spent (1 fibers)"
+    assert cap_one.all.len() == 0 && cap_one.gens.len() == 0 && cap_one.free.len() == 0 && clk.bytes == 0
+    let empty_bad_gens = Fibers { gens: [0] }
+    let nonempty_bad_gens = fib_rows([.Ready, .Done])
+    nonempty_bad_gens.gens = [0]
+    let mismatch_cases: Vec<(FiberOp, Vec<Val>)> = [
+        (.Yield, []),
+        (.Join, [fib_bits(1)]),
+        (.Spawn, [.Fn { func: 0 }]),
+    ]
+    for case in mismatch_cases {
+        let (op, vals) = case
+        assert fib_host_gap(m, mut empty_bad_gens, op, vals, mut f, mut h, mut clk) == "corrupt fiber generation table"
+        assert empty_bad_gens.all.len() == 0 && empty_bad_gens.gens.len() == 1 && empty_bad_gens.free.len() == 0 && clk.fiber_tid == 0 && clk.bytes == 0
+        assert fib_host_gap(m, mut nonempty_bad_gens, op, vals, mut f, mut h, mut clk) == "corrupt fiber generation table"
+        assert nonempty_bad_gens.all.len() == 2 && nonempty_bad_gens.gens.len() == 1 && nonempty_bad_gens.free.len() == 0
+        assert nonempty_bad_gens.all[0].state is .Ready && nonempty_bad_gens.all[1].state is .Done
+        assert clk.fiber_tid == 0 && clk.bytes == 0
+    }
+}
+
+test "fiber_host rejects an out-of-range running fiber index on empty and populated tables" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let clk = t_clk()
+    let f = eval_frame_with(Vec.filled(6, .Unit), [], 0, 0)
+    let empty = Fibers { cur: 1 }
+    assert fib_host_gap(m, mut empty, .Yield, [], mut f, mut h, mut clk) == "fiber index 1 out of range"
+    assert empty.all.len() == 0 && empty.gens.len() == 0 && clk.fiber_tid == 0 && clk.bytes == 0
+    let fib = fib_rows([.Ready, .Done])
+    fib.cur = 2
+    let cases: Vec<(FiberOp, Vec<Val>)> = [
+        (.Yield, []),
+        (.Join, [fib_bits(1)]),
+        (.Spawn, [.Fn { func: 0 }]),
+    ]
+    for case in cases {
+        let (op, vals) = case
+        assert fib_host_gap(m, mut fib, op, vals, mut f, mut h, mut clk) == "fiber index 2 out of range"
+        assert fib.all.len() == 2 && fib.gens.len() == 2 && fib.free.len() == 0 && clk.fiber_tid == 0 && clk.bytes == 0
+    }
+}
+
+test "fiber_host Spawn rejects non-closure and out-of-heap cells without charging" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let clk = t_clk()
+    let f = eval_frame_with(Vec.filled(6, .Unit), [], 0, 0)
+    let rec = heap_put(mut h, .Record { fields: [] })
+    let cells0 = heap_cell_count(h)
+    let fib = fib_rows([.Ready, .Done])
+    fib.free = [1]
+    assert fib_host_gap(m, mut fib, .Spawn, [rec], mut f, mut h, mut clk) == "fiber_spawn of a non-closure"
+    assert clk.bytes == 0 && fib.all.len() == 2 && fib.all[1].state is .Done && fib.gens[1] == 0
+    assert fib.free.len() == 1 && fib.free[0] == 1 && heap_cell_count(h) == cells0
+    assert fib_host_gap(m, mut fib, .Spawn, [.Cell { id: CellId { raw: 99 } }], mut f, mut h, mut clk) == "cell 99 outside heap"
+    assert clk.bytes == 0 && fib.all.len() == 2 && fib.all[1].state is .Done && fib.gens[1] == 0
+    assert fib.free.len() == 1 && fib.free[0] == 1 && heap_cell_count(h) == cells0
+}
+
+test "fiber_host Join treats an out-of-range or stale handle as a no-op" {
+    let h = heap_new()
+    let m = compiler.empty_module()
+    let clk = t_clk()
+    let f = eval_frame_with([.Unit], [], 0, 0)
+    let fib = fib_rows([.Ready, .Ready])
+    fib.gens[1] = 2
+    let stale: u64 = (1 << FIBER_GEN_SHIFT) | 1
+    assert !fiber_host(m, mut fib, .Join, 0, [fib_bits(5)], [], mut f, mut h, mut clk)?
+    assert fib.all[0].state is .Ready && fib.all[1].state is .Ready && fib.free.len() == 0 && clk.fiber_tid == 0
+    assert !fiber_host(m, mut fib, .Join, 0, [fib_bits(stale)], [], mut f, mut h, mut clk)?
+    assert fib.all[0].state is .Ready && fib.all[1].state is .Ready && fib.free.len() == 0 && clk.fiber_tid == 0
+    assert eval_reg(f, 0)? is .Unit
+}
+
+test "fiber_finish rejects a missing slot and accounts for the running frame's lent bytes" {
+    let h = heap_new()
+    let clk0 = t_clk()
+    let empty = Fibers {}
+    assert fib_finish_gap(compiler.empty_module(), mut empty, eval_frame_with([], [], 0, 0), mut h, mut clk0) == "fiber index 0 out of range"
+    let short = fib_rows([.Ready])
+    short.cur = 1
+    assert fib_finish_gap(compiler.empty_module(), mut short, eval_frame_with([], [], 0, 0), mut h, mut clk0) == "fiber index 1 out of range"
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 0)], [
+        compiler.BirParam { name: "cap", slot: 0, ty: 0, convention: .Inout },
+    ])])
+    // Write-back peaks at 10 (target's paused slot) + 50 (active returning child on spare.lent_bytes)
+    // + 50 (incoming write-back) = 110 bytes and leaves the paused total at 60 (10 + 50); 109 fails
+    // before mutation and 110 fits exactly.
+    for cap in [109u64, 110] {
+        let target = eval_frame_with([], [.Unit, .Unit], 0, 0)
+        target.id = 7
+        eval_slot_lent_set(mut target, 1, 10)
+        let child = eval_frame_with([], [fib_bits(99)], 0, 0)
+        eval_slot_lent_set(mut child, 0, 50)
+        let se = StackEnvResume { owner_depth: 0, frame: 7, captures: [
+            .ByPlace { place: interp_root(0), convention: .Inout },
+        ] }
+        let clk = eval_clock(m, Budget { max_steps: 100, max_bytes: cap }, .None, Reach {})
+        clk.lent_bytes = 10
+        let fib = Fibers {
+            all: [
+                VmFiber { state: .Ready, f: target },
+                VmFiber { state: .Ready, f: eval_frame_with([], [], 0, 0), base: .Some(se) },
+            ],
+            gens: Vec.filled(2, 0),
+            cur: 1,
+        }
+        if cap == 109 {
+            assert fib_finish_gap(m, mut fib, child, mut h, mut clk) == "VM byte cap spent (109)"
+            assert clk.lent_bytes == 10 && fib.all[0].f.lent_bytes == 10
+            assert fib.all[0].f.slots[0] is .Unit
+            assert fib.all[1].state is .Ready && fib.free.len() == 0
+        } else {
+            fiber_finish(m, mut fib, child, mut h, mut clk)?
+            assert fib.all[1].state is .Done && fib.free.len() == 1 && fib.free[0] == 1
+            assert eval_bits(fib.all[0].f.slots[0])? == 99
+            assert fib.all[0].f.lent_bytes == 60 && clk.lent_bytes == 60
+        }
+    }
+}
+
+test "fiber_finish rejects an out-of-module capture write-back before ending its scopes" {
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 0)], [
+        compiler.BirParam { name: "cap", slot: 0, ty: 0, convention: .Inout },
+    ])])
+    let h = heap_new()
+    let clk = t_clk()
+    clk.alloc_chain = [0]; clk.step_chain = [1]
+    let se = StackEnvResume { owner_depth: 0, frame: 7, captures: [
+        .ByPlace { place: interp_root(0), convention: .Inout },
+    ] }
+    let fib = fib_rows([.Ready, .Ready])
+    fib.cur = 1
+    fib.all[1].base = .Some(se)
+    let child = eval_frame_with([], [fib_bits(99)], 1, 0)
+    assert fib_finish_gap(m, mut fib, child, mut h, mut clk) == "function 1 outside module"
+    assert clk.alloc_chain == [0] && clk.step_chain == [1]
+    assert fib.all[1].state is .Ready && fib.free.len() == 0
+}
+
+test "fiber_finish writes mut captures back through a const initializer function" {
+    let init = interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 0)], [
+        compiler.BirParam { name: "cap", slot: 0, ty: 0, convention: .Inout },
+    ])
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [], [])])
+    m.consts = [compiler.BirConstDef { def: 0, ty: 0, init_fn: init.function, value: .None, blob: .None, baked: .None }]
+    let h = heap_new()
+    let clk = t_clk()
+    let target = eval_frame_with([], [.Unit], 0, 0)
+    target.id = 7
+    let se = StackEnvResume { owner_depth: 0, frame: 7, captures: [
+        .ByPlace { place: interp_root(0), convention: .Inout },
+    ] }
+    let fib = Fibers {
+        all: [
+            VmFiber { state: .Ready, f: target },
+            VmFiber { state: .Ready, f: eval_frame_with([], [], 0, 0), base: .Some(se) },
+        ],
+        gens: Vec.filled(2, 0),
+        cur: 1,
+    }
+    let child = eval_frame_with([], [fib_bits(99)], 1, 0)
+    fiber_finish(m, mut fib, child, mut h, mut clk)?
+    assert eval_bits(fib.all[0].f.slots[0])? == 99
+    assert fib.all[1].state is .Done && fib.free.len() == 1 && fib.free[0] == 1
 }

@@ -386,10 +386,58 @@ test "checker aggregate refuses other generic nominals as nominal indexing" {
     let nominal = ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [word] }, blood.Site.Whole)?
     as_param(mut s, nominal)
     assert try { expr(env, mut s, as_root())?; false } catch {
-        blood.Unsupported { feature, site: at } => fx_site_is(at, 0) && blood.feature_name(feature) == "construct: index_nominal"
+        blood.Rejected { diags } => fx_site_is(diags[0].site, 0)
+            && diags[0].code is blood.Code.TypeMismatch
+            && diags[0].args.len() == 2
+            && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("cannot index this type with `[]`")
+            && diags[0].args[1] is blood.DiagArg.Ty
         _ => ?
     }
     assert !s.seen[2]
+}
+
+test "checker aggregate refuses std.Map and non-nominal indexing with type_mismatch" {
+    let map_sig = blood.Sig {
+        hash: blood.zero_hash()
+        generics: [blood.SigGeneric { bounds: [] }, blood.SigGeneric { bounds: [] }]
+        types: blood.Types { nodes: [] }
+        node: blood.SigNode.Struct {
+            origin: sn_origin(blood.resolve.origin("std", "Map", 0))
+            fields: []
+            ownership: blood.DeclOwnership.Affine
+        }
+    }
+    let env = fx_env([std.meta.ExprNode.Index { base: fx_e(1), index: fx_e(2) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.LitU64 { value: 3 }], map_sig)
+    let s = fx_state(env)
+    let word = ty(mut s, blood.TyNode.Int { bits: 64, signed: false }, blood.Site.Whole)?
+    let map_ty = ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [word, word] }, blood.Site.Whole)?
+    as_param(mut s, map_ty)
+    assert try { expr(env, mut s, as_root())?; false } catch {
+        blood.Rejected { diags } => fx_site_is(diags[0].site, 0)
+            && diags[0].code is blood.Code.TypeMismatch
+            && diags[0].args.len() == 2
+            && diags[0].args[0] is blood.DiagArg.Word { text }
+                && text.contains("`std.Map` does not support `[]` indexing")
+                && text.contains("m.get(k)")
+                && text.contains("m.get_view(k)")
+                && text.contains("m.insert(k, v)")
+            && diags[0].args[1] is blood.DiagArg.Ty
+        _ => ?
+    }
+    assert !s.seen[2]
+
+    let scalar = fx_state(env)
+    let scalar_word = ty(mut scalar, blood.TyNode.Int { bits: 64, signed: false }, blood.Site.Whole)?
+    as_param(mut scalar, scalar_word)
+    assert try { expr(env, mut scalar, as_root())?; false } catch {
+        blood.Rejected { diags } => fx_site_is(diags[0].site, 0)
+            && diags[0].code is blood.Code.TypeMismatch
+            && diags[0].args.len() == 2
+            && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("cannot index this type with `[]`")
+            && diags[0].args[1] is blood.DiagArg.Ty
+        _ => ?
+    }
 }
 
 pub fn as_type_argument(env: Env) -> bool {
@@ -1466,6 +1514,36 @@ test "checker aggregate update rejects view base, linear struct, and sealed omit
 test "checker aggregate names a variant written on a struct" {
     let env: Env = fx_env([std.meta.ExprNode.EnumInit { ty: std.meta.Def { id: 0 }, type_args: [], variant: "nope", fields: [] }], as_pair())
     assert as_rejected(env, blood.Code.TypeMismatch)
+}
+
+test "checker aggregate fills refined fields with proved defaults" {
+    let head = "namespace t;\ntype Small = u8 where self <= 5\n"
+    let decl = "${head}struct R { most: Small = 0, limit: Small = Small(5) }\n"
+    let _ = seal_check_last(decl)?
+    let made = seal_check_last("${decl}fn make() -> R { R {} }")?
+    assert made.cfg.ops.rows.any(|op| op is blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Lit { bits: 0 } })
+    assert made.cfg.ops.rows.any(|op| op is blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Lit { bits: 5 } })
+    assert !made.cfg.ops.rows.any(|op| op is blood.cfg.Op.Call)
+}
+
+test "checker aggregate preserves signed literal defaults on refined fields" {
+    let _ = seal_check_last("namespace t;\ntype Positive = i64 where self > 0\nstruct R { limit: Positive = 5i64 }")?
+}
+
+test "checker aggregate rejects invalid refined defaults at the field even without a constructor" {
+    let head = "namespace t;\ntype Small = u8 where self <= 5\n"
+    let opaque = "namespace t;\ntype Even = u8 where self % 2 == 0\nstruct R { most: Even = 3 }"
+    assert pv_status(opaque).starts_with("rej:type_mismatch")
+    for value in ["6", "6u8", "Small(6)", "Small(6u8)"] {
+        assert try { let _ = seal_check_last("${head}struct R { most: Small = $value }")?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.ContractViolationStatic && diags[0].site is blood.Site.Expr
+            _ => ?
+        }
+    }
+    assert try { let _ = seal_check_last("${head}struct R { most: Small = 256 }")?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.LiteralOutOfRange
+        _ => ?
+    }
 }
 
 /// Pain #175 end to end: a struct literal and an enum variant literal that leave out a field

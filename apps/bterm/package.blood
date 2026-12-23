@@ -5,11 +5,11 @@ Package {
     src: "."
     entry: "bterm.main"
     deps: [
-        Dep { name: "ui.terminal", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.desktop", allow_ffi: true }
         Dep { name: "ui.tokens" }
-        Dep { name: "vt", caps: [.Env] }
+        Dep { name: "vt" }
         Dep { name: "pty", allow_ffi: true }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", caps: [.Clock, .Env, .Fs, .Stdio] }
@@ -28,8 +28,10 @@ Package {
         Batch { name: "redact", include: ["apps/bterm/redact.blood"] }
         Batch { name: "config_io", include: ["apps/bterm/config_io.blood"] }
         Batch { name: "keymap", include: ["apps/bterm/keymap.blood"] }
+        Batch { name: "cli_cmds", include: ["apps/bterm/cli_cmds.blood"] }
         Batch { name: "transport", include: ["apps/bterm/transport.blood"] }
         Batch { name: "chrome", include: ["apps/bterm/chrome.blood"] }
+        Batch { name: "inspector", include: ["apps/bterm/inspector.blood"] }
         Batch { name: "worker", include: ["apps/bterm/worker.blood"] }
         Batch { name: "bterm", marks: [.Leaf], include: ["apps/bterm/main.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/bterm/*_tests.blood"] }

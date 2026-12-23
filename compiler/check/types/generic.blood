@@ -111,8 +111,12 @@ pub fn infer_start(env: Env, mut s: State, sig: blood.Sig, written: Vec<std.meta
 }
 
 pub fn infer_hint(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, inf: Infer, p: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
+    infer_hint_with_paths(env, mut s, sig, path, inf, p, at, .Rebase)?
+}
+
+priv fn infer_hint_with_paths(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, inf: Infer, p: blood.TyId, at: blood.Site, paths: TyPathMap) -> Option<blood.TyId> fails { blood.Unsupported } {
     let self_map = if inf.self_mode is MatchSelf.Open { TySelfMap.Replace { target: inf.self_ty } } else { TySelfMap.Keep }
-    let spec = TyImportSpec { params: TyParamMap.Subst { binds: inf.fixed() }, self_map, paths: TyPathMap.Rebase, bounds: TyImportBounds.Strict, at }
+    let spec = TyImportSpec { params: TyParamMap.Subst { binds: inf.fixed() }, self_map, paths, bounds: TyImportBounds.Strict, at }
     sig_type_import(env.sigs, path, sig.types, p, spec, mut s.b.g.types, mut s.ty_index)?
 }
 
@@ -181,6 +185,36 @@ pub struct MatchState { binds: Vec<Option<blood.TyId>>, self_ty: Option<blood.Ty
 @derive(Copy)
 pub struct InferBindPolicy { rel: Rel, origin: ExpectOrigin, array_slice: ArraySliceMatch = ArraySliceMatch.Reject }
 
+/// A call result can already have been shortened to a dot candidate by the time
+/// it becomes an argument. Recover a path through a written signature to the same
+/// row for the diagnostic only. Each hop of a deep diagnostic key fits in a byte.
+priv fn infer_evidence_slot(env: Env, slot: blood.SlotPath) -> Option<blood.SlotPath> {
+    let direct = env.d.slots.len()
+    if slot.slots.len() != 1 || slot.slots[0].to_u64() < direct { return .None }
+    let .Some(target) = blood.row_at(env.sigs, slot) else { return .None }
+    for i in 0..std.num.min(direct, 256u64) {
+        let row = env.sigs.slot[i]
+        if row.to_u64() >= env.sigs.edges.len() { continue }
+        for j in 0..std.num.min(env.sigs.edges[row].len(), 256u64) {
+            if blood.sig_hop(env.sigs, row, j) is .Some(r) && r == target {
+                return .Some(blood.SlotPath { slots: [i.to_u16(), j.to_u16()] })
+            }
+        }
+    }
+    .None
+}
+
+priv fn infer_evidence_ty(env: Env, types: blood.Types, id: blood.TyId) -> blood.TyTree {
+    let tree = blood.detach_ty(types, id)
+    if env.sigs.slot.len() <= env.d.slots.len() { return tree }
+    for node in mut tree.types.nodes {
+        if node is .Named { slot, args } && infer_evidence_slot(env, slot) is .Some(path) {
+            node = .Named { slot: path, args: args.clone() }
+        }
+    }
+    tree
+}
+
 pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, path: blood.SlotPath, pattern: blood.TyId, actual: blood.TyId, policy: InferBindPolicy) fails { blood.Rejected, blood.Unsupported } {
     let at = ExpectOrigin.site(policy.origin)
     if blood.Ordinal.index(actual) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
@@ -196,10 +230,9 @@ pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, pa
         infer_sync_vars(mut s, mut inf)?
         return
     }
-    // The hint is `pattern` imported into the body's table: the one id a body-side reader takes.
-    let hint = infer_hint(env, mut s, sig, path, inf, pattern, at)?
+    let hint = infer_hint_with_paths(env, mut s, sig, path, inf, pattern, at, .Evidence { direct: env.d.slots.len() })?
     let expected: blood.TyTree = match hint {
-        Option.Some(value) => blood.detach_ty(s.b.g.types, value)
+        Option.Some(value) => infer_evidence_ty(env, s.b.g.types, value)
         Option.None => blood.detach_ty(sig.types, pattern)
     }
     let args: Vec<blood.DiagArg> = []
@@ -212,7 +245,7 @@ pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, pa
         }
     }
     args.push(blood.DiagArg.Ty { ty: expected })
-    args.push(blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, actual) })
+    args.push(blood.DiagArg.Ty { ty: infer_evidence_ty(env, s.b.g.types, actual) })
     fail reject(at, blood.Code.TypeMismatch, args)
 }
 
@@ -690,7 +723,7 @@ pub fn vec_items(env: Env, mut s: State, base: u32, origin: std.meta.Expr) -> Ve
     let at = site(origin)
     if base.to_u64() >= s.vals.len() { fail missing(at, blood.Construct.Malformed) }
     let got = known_ty(mut s, base, at)?
-    let elem: blood.TyId = std_vec(env, s, got, at)? ?? fail missing(at, blood.Construct.IndexNominal)
+    let elem: blood.TyId = std_vec(env, s, got, at)? ?? fail not_indexable(env, s, got, at)?
     let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, at)?
     VecItems { buffer: agg_project(mut s, base, VStep.Field { index: 0, ty: buf_ty }, buf_ty, origin), elem }
 }

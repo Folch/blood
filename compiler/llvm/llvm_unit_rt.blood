@@ -98,6 +98,7 @@ pub struct EmitSyms {
     unit_name: str,
     const_syms: Map<u32, str>,
     baked_arrays: Set<u32> = Set.new(),
+    baked_structs: Set<u32> = Set.new(),
     const_texts: Map<u32, str>,
     const_bufs: Map<str, u64>,
     /// The scalar constants this unit's `LoadConstDef`s spell as immediates, keyed by def.
@@ -112,6 +113,7 @@ pub struct EmitSyms {
     /// Raw sanitized nominal labels keyed by unit-local `def` (merged into `nominal_labels` by
     /// `populate_nominal_layouts` or on fallback lookup when `nominal_layouts` was not pre-populated).
     nominal_def_labels: Map<u32, str> = Map.new(),
+    debug_labels: Map<u32, str> = Map.new(),
     /// Whether a late `record_unit_nominal_label` wrote a `nominal_def_labels` entry after
     /// `nominal_layouts_ready` became `true` without matching `nominal_layouts[def]`.
     priv nominal_def_labels_dirty: bool = false,
@@ -294,11 +296,74 @@ pub fn dev_program_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     out
 }
 
+/// One Preview 1 iovec is a wasm32 pointer followed by a 32-bit byte count.
+/// Return the actual transfer count: std.os.write_raw_all handles short writes,
+/// and the std.os read/write loops retry EINTR. A linked libc can override both.
+priv fn push_wasi_stdio(mut out: str) {
+    for op in ["read", "write"] {
+        out.push("declare i32 @__wasi_fd_${op}(i32, ptr, i32, ptr) nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_${op}\"\n")
+        push_ir_fn(mut out, "define weak i32 @${op}(i32 %fd, ptr %buf, i32 %n) #0", [
+            ("entry", [
+                "%iov = alloca { ptr, i32 }, align 4",
+                "%count = alloca i32, align 4",
+                "%len = getelementptr inbounds { ptr, i32 }, ptr %iov, i32 0, i32 1",
+                "store ptr %buf, ptr %iov, align 4",
+                "store i32 %n, ptr %len, align 4",
+                "%err = call i32 @__wasi_fd_${op}(i32 %fd, ptr %iov, i32 1, ptr %count)",
+                "%ok = icmp eq i32 %err, 0",
+                "br i1 %ok, label %success, label %failure",
+            ]),
+            ("success", ["%done = load i32, ptr %count, align 4", "ret i32 %done"]),
+            ("failure", [
+                "%code = call i32 @__blood_wasi_io_errno(i32 %err)",
+                "%slot = call ptr @__errno_location()",
+                "store i32 %code, ptr %slot, align 4",
+                "ret i32 -1",
+            ]),
+        ])
+    }
+    // std/os/errno_gen.blood uses the Darwin column for .Wasm. Never pass
+    // through an unrelated Preview 1 number (e.g. 4 would spuriously retry).
+    push_ir_fn(mut out, "define private i32 @__blood_wasi_io_errno(i32 %err) #0", [
+        ("entry", [
+            "switch i32 %err, label %io [",
+            "  i32 2, label %access   i32 6, label %again   i32 8, label %badf",
+            "  i32 22, label %fbig    i32 27, label %intr   i32 28, label %inval",
+            "  i32 31, label %isdir   i32 48, label %nomem  i32 51, label %nospc",
+            "  i32 58, label %notsup  i32 63, label %perm   i32 64, label %pipe",
+            "  i32 73, label %timeout i32 76, label %badf",
+            "]",
+        ]),
+        ("access", ["ret i32 13"]), ("again", ["ret i32 35"]), ("badf", ["ret i32 9"]),
+        ("fbig", ["ret i32 27"]), ("intr", ["ret i32 4"]), ("inval", ["ret i32 22"]),
+        ("isdir", ["ret i32 21"]), ("nomem", ["ret i32 12"]), ("nospc", ["ret i32 28"]),
+        ("notsup", ["ret i32 45"]), ("perm", ["ret i32 1"]), ("pipe", ["ret i32 32"]),
+        ("timeout", ["ret i32 60"]), ("io", ["ret i32 5"]),
+    ])
+}
+
+/// Exported TLS address accessors emitted into a Darwin `RtMode.HostExport` runtime so Mach-O
+/// `--emit dylib` (`RtMode.Shared`) images read host-owned thread-locals through ordinary
+/// function calls instead of external `TLVP_LOAD` / `TLV` relocations (rejected by `ld64` and
+/// `ld64.lld` against `-undefined dynamic_lookup`).
+priv fn push_darwin_shared_tls_accessors(mut out: str) {
+    ensure_rt_decl(mut out, "@llvm.threadlocal.address.p0", DECL_TLS_ADDR)
+    for sym in rt_shared_tls_syms() {
+        let acc = rt_tls_accessor_sym(sym)
+        out.push("define ptr $acc() nounwind #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  ret ptr %p\n}\n\n")
+    }
+}
+
 priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGap } {
     let mode = rt.mode
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
-    if target is LlvmTarget.Wasm32Unknown { return rt.emit_wasm_rt_ir()? }
+    if target_is_freestanding(target) {
+        return match target {
+            LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
+        }
+    }
     let exports = mode is RtMode.Library || mode is RtMode.HostExport
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
@@ -313,10 +378,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
             "SetUnhandledExceptionFilter", "RtlCaptureStackBackTrace", "TerminateProcess",
             "GetCurrentProcess",
         ], pw)
-    } else if target_is_wasm(target) {
-        // WASI runtime defines weak 32-bit C ABI libc/allocator fallbacks below so standalone
-        // wasm-ld links work out of the box while external wasi-libc still overrides cleanly.
-        ()
+    } else if target is LlvmTarget.Wasm32Wasi {
+        // Define write before the stderr helper would declare it as an external.
+        push_wasi_stdio(mut out)
     } else {
         push_c_decls_for(mut decls, ["printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free", "dup2", "snprintf", "_longjmp", "getenv", "write", "sigaltstack", "sigaction", "sigprocmask", "raise", target_errno_fn(target)], pw)
         if target_is_darwin(target) {
@@ -402,6 +466,12 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         let suffix = target_cpu_attr_suffix(rt.target_attrs)
         out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     } else {
+        if target_is_windows(target) {
+            push_windows_f16_libcalls(mut out)
+        }
+        if mode is .HostExport && target_is_darwin(target) {
+            push_darwin_shared_tls_accessors(mut out)
+        }
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
     }

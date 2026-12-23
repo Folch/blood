@@ -429,18 +429,17 @@ priv fn map_tls_err(err: tls.Error) -> Error {
     Error.Tls(std.text.show(err))
 }
 
-priv fn draw_tls_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+/// Fills the seed in place, wiping the temporary random buffer on every exit.
+priv fn fill_tls_seed(mut seed: [u8; 32]) needs { std.sys.Random } fails { Error } {
     let raw_vec: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
         _ => fail Error.Tls("failed to generate TLS random seed")
     }
     let buf = std.bytes.Bytes.from_vec(move raw_vec)
+    defer buf.zeroize()
     if buf.len() != 32 {
-        buf.zeroize()
         fail Error.Tls("random source did not return 32 bytes")
     }
-    let seed: [u8; 32] = tls.array32(buf.view_of())
-    buf.zeroize()
-    seed
+    let _ = std.slice.copy_bytes(mut seed, buf.view_of())
 }
 
 priv fn upgrade_tls(
@@ -454,13 +453,12 @@ priv fn upgrade_tls(
         std.sys.Net.close_quiet(move fd)
         fail Error.Timeout("TLS handshake timed out")
     }
-    let seed_res: Result<[u8; 32], Error> = try { .Ok(draw_tls_seed()?) } catch { err => .Err(err) }
-    let seed = match seed_res {
-        .Ok(s) => s,
-        .Err(err) => {
-            std.sys.Net.close_quiet(move fd)
-            fail err
-        }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let seed_res: Result<(), Error> = try { fill_tls_seed(mut seed)?; .Ok(()) } catch { err => .Err(err) }
+    if seed_res is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
     }
     let nb_err: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -483,7 +481,7 @@ priv fn upgrade_tls(
         }
     }
     let tls_cfg = tls.ClientConfig { server_name, roots }
-    let initial = tls.io.Handshake.client_manual(tls_cfg, move fd, seed, std.sys.Clock.wall())
+    let initial = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, std.sys.Clock.wall())
     std.mem.volatile_zero(mut seed)
     let events: Vec<std.sys.PollEvent> = []
     loop (hs: tls.io.Handshake = initial) {
@@ -733,6 +731,13 @@ priv fn parse_ip_opt(s: str) -> Option<std.sys.IpAddr> {
     }
 }
 
+priv fn map_connect_error(err: std.sys.IoError) -> Error {
+    if err.kind is .TimedOut {
+        return Error.Timeout("connection timed out")
+    }
+    Error.Io(std.text.show(err))
+}
+
 /// Dials `host:port` over IPv4 or IPv6 TCP (resolving hostnames through `std.sys.Dns`), sharing
 /// a single monotonic `deadline_ns` across all resolved addresses (`std.u64.MAX` = no timeout).
 priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
@@ -743,7 +748,7 @@ priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTranspor
             .Expired => fail Error.Timeout("connection timed out"),
         }
         let fd = try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)? } catch {
-            err => fail Error.Io(std.text.show(err))
+            err => fail map_connect_error(err)
         }
         return TcpTransport.new(move fd)
     }
@@ -753,7 +758,7 @@ priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTranspor
     if addrs.len() == 0 {
         fail Error.Io("DNS lookup returned no addresses")
     }
-    let last_err: str = "DNS lookup yielded no connectable IP addresses"
+    let last_err: Error = Error.Io("DNS lookup yielded no connectable IP addresses")
     for i in 0..addrs.len() {
         if parse_ip_opt(addrs[i]) is .Some(ip) {
             let timeout: Option<std.os.Timespec> = match remaining_timeout_ms(deadline_ns) {
@@ -765,7 +770,7 @@ priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTranspor
                 .Some(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)?)
             } catch {
                 err => {
-                    last_err = std.text.show(err)
+                    last_err = map_connect_error(err)
                     .None
                 }
             }
@@ -775,5 +780,5 @@ priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTranspor
             }
         }
     }
-    fail Error.Io(last_err)
+    fail last_err
 }

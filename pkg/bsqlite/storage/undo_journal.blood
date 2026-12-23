@@ -503,7 +503,7 @@ priv fn uj_retire_journal(mut p: Pager, expect: Option<Recovery>, nonce: Option<
     let path = "${p.files.path}-journal"
     let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { e => fail Error.Busy }
     if !(st.kind is .File) || st.file_id() != .Some(journal.id) { fail Error.Busy }
-    try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+    try { std.sys.Fs.remove(path)? } catch { e => fail io_to_err(e) }
     if sync_dir { sync_parent(path)? }
     close_slot(mut p.files.journal)
 }
@@ -798,7 +798,7 @@ priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         if opt is .Some { fail Error.Busy }
         let path = "${p.files.path}-journal"
         check_name(path, journal)?
-        try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+        try { std.sys.Fs.remove(path)? } catch { e => fail io_to_err(e) }
         sync_parent(path)?
         close_slot(mut p.files.journal)
     }

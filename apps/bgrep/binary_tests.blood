@@ -1108,9 +1108,9 @@ test "40-40 speed paths: lazy-NUL -c, whole-mmap -A/-B context NUL safety, fused
         let cb: Ctx = Ctx.new(1, 1)
         let o_bn: Options = argv_opts(["-j1", "-A1", "-B1", "CTX_MATCH"])?
         let h_bn: FileHit = search_file(p_bn, o_bn, Engine.new(o_bn)?, false, PathOrigin.Explicit, mut scratch, mut sink, mut cb, SinkMode.Buffer)?
-        assert h_bn.matched
-        assert find_nul_range(sink.view_of(), 0, sink.len()) == sink.len()
-        assert std.text.contains((sink).to_str()?, "binary file matches")
+        // The NUL sits on the `-B1` context line before the only match; under non-quiet `-B`/`-C`,
+        // ripgrep stops without emitting the line or a match (exit 1, empty output).
+        assert !h_bn.matched && sink.len() == 0
 
         // Dense (>4096 hits) chunked lazy_context with NUL on -A1 context line must also never leak raw \x00.
         let p_dn: str = std.path.join(root, "huge_ctx_dense_nul.bin")
@@ -1189,7 +1189,9 @@ test "Audit #3 P1-4 (1): huge explicit lazy-NUL never emits post-NUL matches aft
         let o_ctx: Options = argv_opts(["-j1", "-I", "-N", "-C1", "POST_NUL_MATCH"])?
         let h_ctx: FileHit = search_file(p_post, o_ctx, Engine.new(o_ctx)?, false, PathOrigin.Explicit, mut scratch, mut sink, mut c_ctx, SinkMode.Buffer)?
         let out_ctx: str = (sink).to_str()?
-        assert h_ctx.matched && out_ctx == want_notice
+        // Without `--mmap` (unsettled `Auto`), ripgrep stops at the read-buffer NUL under non-quiet
+        // `-C` context without scanning past it, returning empty output and exit 1.
+        assert !h_ctx.matched && out_ctx.len == 0
 
         // (b) Pre-NUL match at ~72 KiB, NUL at ~100 KiB, post-NUL match at ~2.5 MiB: only pre-NUL match + exact notice.
         let p_mix: str = std.path.join(root, "pre_and_post_nul.bin")
@@ -1234,7 +1236,6 @@ test "Audit #3 P1-4 (1): huge explicit lazy-NUL never emits post-NUL matches aft
         let b_dp: Vec<u8> = Vec.with_capacity(2500000)
         for _i in 0..2200 { push_s(mut b_dp, "normal filler line with some words 0123456789\n") }
         push_s(mut b_dp, "nonmatching_chunk0_nul")
-        let nul_dp: u64 = b_dp.len()
         b_dp.push(0u8)
         push_s(mut b_dp, "here\n")
         for _i in 0..46600 { push_s(mut b_dp, "normal filler line with some words 0123456789\n") }
@@ -1245,7 +1246,9 @@ test "Audit #3 P1-4 (1): huge explicit lazy-NUL never emits post-NUL matches aft
         let cdp: Ctx = Ctx.new(2, 1)
         let o_dp: Options = argv_opts(["-j1", "-I", "-N", "-B2", "-A1", "DENSE_POST_NUL"])?
         let h_dp: FileHit = search_file(p_dp, o_dp, Engine.new(o_dp)?, false, PathOrigin.Explicit, mut scratch, mut sink, mut cdp, SinkMode.Buffer)?
-        assert h_dp.matched && (sink).to_str()? == "binary file matches (found \"\\0\" byte around offset ${nul_dp})\n"
+        // Same non-quiet `-B`/`-C` rule without `--mmap`: ripgrep stops at the read-buffer NUL
+        // without scanning past it, returning empty output and exit 1.
+        assert !h_dp.matched && sink.len() == 0
     }
 }
 
@@ -1679,7 +1682,7 @@ test "p1: a NUL-only tail past the first block still stops a walked file after i
     }
 }
 
-test "v0.1.4 P0-5: walked binary files search every complete line before the first NUL" {
+test "v0.1.4 P0-5: walked binary files search only lines within the BOM_PEEK read" {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
         let root: str = std.os.temp_dir("/tmp", "b2_bgrep_v014_bin")?
         defer t_cleanup(root)
@@ -1716,11 +1719,10 @@ test "v0.1.4 P0-5: walked binary files search every complete line before the fir
         let (h_same_j, out_same_j) = t_search(p_same, ["--json", "BM"], PathOrigin.Walked)?
         assert !h_same_j.matched && !out_same_j.contains("\"type\":\"match\"")
 
-        // 5. `hello\nworld\n\0tail\n`: `world` is before the NUL, `tail` is past it.
+        // 5. `hello\nworld\n\0tail\n`: no line ends within BOM_PEEK (3 bytes), so ripgrep skips it.
         let p_spans: str = t_binary(root, "spans.bin", "hello\nworld\n", 1, "tail\n")?
         let (h_world, out_world) = t_search(p_spans, ["world"], PathOrigin.Walked)?
-        assert h_world.matched && out_world.contains(":world\n")
-        assert out_world.contains("byte around offset 12")
+        assert !h_world.matched && out_world.len == 0
         let (h_tail, out_tail) = t_search(p_spans, ["tail"], PathOrigin.Walked)?
         assert !h_tail.matched && out_tail.len == 0
 
@@ -1733,6 +1735,78 @@ test "v0.1.4 P0-5: walked binary files search every complete line before the fir
         // 7. Walked binary files stay skipped under `-v` (rg parity).
         let (h_v, out_v) = t_search(p_pre, ["-v", "BM"], PathOrigin.Walked)?
         assert !h_v.matched && out_v.len == 0
+    }
+}
+
+test "walked binary prefix matches ripgrep 3-byte BOM peek within first 64 KiB" {
+    provide { walk.DarwinBulkSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgrep-walk-nul")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let pad_4k: str = std.text.repeat("filler line\n", 333)
+        let pad_20k: str = std.text.repeat("filler line\n", 1666)
+        let _a: str = t_binary(root, "nul_4k.bin", "needle\n${pad_4k}", 1, "tail\n")?
+        let _b: str = t_binary(root, "nul_20k.bin", "needle\n${pad_20k}", 1, "tail\n")?
+        let _c: str = t_binary(root, "head_20k.bin", "BM\n${pad_20k}", 1, "tail\n")?
+        let _d: str = t_binary(root, "nul_at_2.bin", "q\n", 1, "bar\n")?
+        let _e: str = t_binary(root, "nul_at_3.bin", "a\nb", 1, "xyz\n")?
+        let _f: str = t_binary(root, "crlf_4.bin", "BM\r\n", 1, "xyz\n")?
+        let _g: str = t_binary(root, "crlf_3.bin", "r\r\n", 1, "xyz\n")?
+        std.sys.Fs.write(std.path.join(root, "utf8_bom.bin"), b"\xEF\xBB\xBFZX\n\x00xyz\n")?
+
+        let (m_plain, out_plain) = t_walk_hits(root, ["needle"])?
+        assert !m_plain && out_plain.len == 0
+        let (m_list, out_list) = t_walk_hits(root, ["-l", "needle"])?
+        assert !m_list && out_list.len == 0
+
+        // A line ending within the first 3 bytes is still found even when the NUL is past 8 KiB,
+        // while a 4-byte CRLF line (BM\r\n) and a second line before the NUL are skipped.
+        let (m_head, out_head) = t_walk_hits(root, ["-l", "BM"])?
+        assert m_head && out_head.contains("head_20k.bin") && !out_head.contains("crlf_4.bin")
+        let (m_head_p, out_head_p) = t_walk_hits(root, ["BM"])?
+        assert m_head_p && out_head_p.contains("head_20k.bin") && !out_head_p.contains("crlf_4.bin")
+        let (m_map, out_map) = t_walk_hits(root, ["--mmap", "-l", "BM"])?
+        assert !m_map && out_map.len == 0
+
+        // A NUL inside the 3-byte peek (offset 2) skips the file; at offset 3, only line 1 matches.
+        let (m_n2, out_n2) = t_walk_hits(root, ["-l", "q"])?
+        assert !m_n2 && out_n2.len == 0
+        let (m_n3a, out_n3a) = t_walk_hits(root, ["-l", "^a$"])?
+        assert m_n3a && out_n3a.contains("nul_at_3.bin")
+        let (m_n3b, out_n3b) = t_walk_hits(root, ["-l", "^b$"])?
+        assert !m_n3b && out_n3b.len == 0
+        let (m_cr3, out_cr3) = t_walk_hits(root, ["--crlf", "-l", "^r$"])?
+        assert m_cr3 && out_cr3.contains("crlf_3.bin")
+
+        // A stripped UTF-8 BOM consumes the 3-byte peek, so the line after it is not searched.
+        let (m_bom_p, out_bom_p) = t_walk_hits(root, ["ZX"])?
+        assert !m_bom_p && out_bom_p.len == 0
+        let (m_bom_l, out_bom_l) = t_walk_hits(root, ["-l", "ZX"])?
+        assert !m_bom_l && out_bom_l.len == 0
+    }
+}
+
+test "walked binary prefix uses the decoded BOM peek with explicit encodings" {
+    provide { walk.DarwinBulkSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bgrep-encoded-peek")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.write(std.path.join(root, "plain.bin"), b"BM\n\x00tail\n")?
+        std.sys.Fs.write(std.path.join(root, "bom.bin"), b"\xEF\xBB\xBFBM\n\x00tail\n")?
+        for enc in ["utf-8", "latin1"] {
+            let (matched, out) = t_walk_hits(root, ["-E", enc.clone(), "BM"])?
+            assert matched && out.contains("plain.bin:BM\n") && out.contains("offset 3")
+            assert !out.contains("bom.bin")
+            let (listed, names) = t_walk_hits(root, ["-l", "-E", enc.clone(), "BM"])?
+            assert listed && names.contains("plain.bin") && !names.contains("bom.bin")
+        }
+
+        // Three raw bytes can expand to four decoded bytes, including the newline or the NUL.
+        std.sys.Fs.write(std.path.join(root, "expanded.bin"), b"\xE9A\n\x00tail\n")?
+        std.sys.Fs.write(std.path.join(root, "early.bin"), b"\xE9\n\x00tail\n")?
+        let (found, lines) = t_walk_hits(root, ["-E", "latin1", "é"])?
+        assert found && lines.contains("expanded.bin:éA\n") && lines.contains("offset 4")
+        assert !lines.contains("early.bin")
     }
 }
 

@@ -14,7 +14,7 @@
 #      Blood sources (strings, `//` and `/* ... */` comments and multi-line `quote { ... }`
 #      bodies are source text, so a whole-file scanner strips them before the scan)
 #   3. an AppleDouble `._*` or a `scratch/*` path in the index
-#   4. two docs/blood-pain.md rows sharing one row number (a row number is permanent and unique)
+#   4. (retired: docs/blood-pain.md migrated to GitHub Issues with label `pain`)
 #   5. any invalid, past-due, or >30d `expires: YYYY-MM-DD` tag in tracked and non-ignored untracked
 #      text (excluding `tools/kaizen-check-test.sh`), plus (when `BASE_REF` is set and resolvable)
 #      any newly added/changed `compat: expires:` line lacking a `blood-debt` row or `#N` reference
@@ -2544,7 +2544,7 @@ if [ -s "$tmp/clone_fail" ]; then
     LC_ALL=C sort -o "$tmp/clone_fail" "$tmp/clone_fail"
     fail_head "unlisted silent-clone pub fn in std/ ($(wc -l < "$tmp/clone_fail" | tr -d ' ') violation(s))"
     show "$tmp/clone_fail" 20
-    printf '  fix: drop the Clone bound (return a view or take move), rename with a *_cloned suffix (docs/std-naming.md), or use an explicit owning name (to_owned, to_vec, fill); do not add new rows to tools/std-silent-clone-ratchet.tsv\n'
+    printf '  fix: drop the Clone bound (return a view or take move), or use a name that says it copies (clone, cloned, to_owned, to_vec, fill, filled; see docs/lexicon.md); do not add new rows to tools/std-silent-clone-ratchet.tsv\n'
 fi
 if [ ! -s "$tmp/clone_err" ] && [ ! -s "$tmp/clone_fail" ]; then
     ok "std silent-clone ($clone_rat pub fn(s) pinned)"
@@ -3655,7 +3655,7 @@ BEGIN {
     pin[b SUBSEP "BirField"] = "name,ty,align,private"
     pin[b SUBSEP "BirVariantDef"] = "name,fields,field_ranges"
     pin[b SUBSEP "BirEnumDef"] = "def,variants,group,repr,align,linear,copy"
-    pin[l SUBSEP "UnitCallee"] = "def,syms,params,return_type,fails,caller_site,clean_buf_params,body_nocapture,cold,memory,willreturn,with_capacity_empty"
+    pin[l SUBSEP "UnitCallee"] = "def,syms,params,return_type,fails,caller_site,clean_buf_params,body_nocapture,cold,memory,willreturn,with_capacity_empty,switch_arm_inline"
     pin[l SUBSEP "UnitConstRef"] = "def,const_sym,ty,static_text,baked_bufs,static_scalar,backing"
     pin[l SUBSEP "UnitStructDef"] = "def,hash,fields,field_ranges,repr,align,linear,interior_mut,copy,label"
     pin[l SUBSEP "UnitEnumDef"] = "def,hash,group,variants,repr,align,linear,copy,label"

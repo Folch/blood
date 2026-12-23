@@ -120,7 +120,8 @@ impl std.Json for std.json.Number {
 
 /// Any JSON value, for a tool that doesn't know the shape. An object keeps its members in the
 /// order written, duplicates included (`keys[i]` names `values[i]`); a number keeps its exact text.
-/// Equality is field for field, so member order and a number's exact text both count.
+/// Equality is field for field, so member order and a number's exact text both count; [[std.Show]]
+/// formats a value as its compact RFC 8259 JSON text (matching [[std.json.encode]]).
 @derive(std.Eq)
 pub enum std.json.Value {
     Null,
@@ -216,12 +217,28 @@ priv fn is_leaf_delim(d: u8, close: u8) -> bool {
     d == ',' || d == close || std.json.is_ws(d)
 }
 
+/// Out-of-line fallback for `< 10`-byte EOF tails, `>= 9`-digit integers, exponents, and malformed
+/// or non-delimited numbers outside the inline fast path.
+@inline(never) @overflow(wrap)
+priv fn try_push_num_slow(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.Value>, mut delim: u8) -> u64 {
+    let n: u64 = bytes.len()
+    let end: u64 = scan_number_end(bytes, start)
+    if end > start && end < n {
+        let d: u8 = bytes[end]
+        if is_leaf_delim(d, close) {
+            out.push(.Number { value: std.json.Number { text: json_raw_str(bytes[start..end]) } })
+            delim = d; return end
+        }
+    }
+    0
+}
+
 /// Fast infallible leaf push for plain ASCII strings, numbers, and branchless
 /// `true`/`false`/`null` starting at `start` (no leading whitespace) and terminated by `,`,
 /// `close`, or whitespace; returns `next_at >= 1` with `delim = bytes[next_at]` (or `0` at EOF),
-/// or `0` to fall back to `push_elem_slow`.
-@inline @overflow(wrap)
-priv fn try_push_leaf(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.Value>, mut delim: u8) -> u64 {
+/// or `0` to fall back to `push_elem_slow`. Force-inlined into `push_objects_tmpl_run` and the `@inline(never)` forwarding wrapper `try_push_leaf`; other callers call `try_push_leaf`.
+@inline(always) @overflow(wrap)
+priv fn try_push_leaf_inline(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.Value>, mut delim: u8) -> u64 {
     let n: u64 = bytes.len
     if start >= n { return 0 }
     let c: u8 = bytes[start]
@@ -259,15 +276,7 @@ priv fn try_push_leaf(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.
                 }
             }
         }
-        let end: u64 = scan_number_end(bytes, start)
-        if end != 0 && end < n {
-            let d: u8 = bytes[end]
-            if is_leaf_delim(d, close) {
-                out.push(.Number { value: std.json.Number { text: json_raw_str(bytes[start..end]) } })
-                delim = d; return end
-            }
-        }
-        return 0
+        return try_push_num_slow(bytes, start, close, mut out, mut delim)
     }
     if c == '"' && n - start >= 2 {
         let sfrom: u64 = start + 1
@@ -298,6 +307,11 @@ priv fn try_push_leaf(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.
         if is_leaf_delim(d, close) { out.push(.Null); delim = d; return start + 4 }
     }
     0
+}
+
+@inline(never) @overflow(wrap)
+priv fn try_push_leaf(bytes: [u8], start: u64, close: u8, mut out: buf<std.json.Value>, mut delim: u8) -> u64 {
+    try_push_leaf_inline(bytes, start, close, mut out, mut delim)
 }
 
 /// Out-of-line key parser for >=16 B, EOF-tail, escaped/UTF-8, or malformed object keys.
@@ -460,7 +474,7 @@ priv fn finish_object_raw(
 }
 
 /// Out-of-line prefix handoff when an object diverges from `tmpl` after `m >= 1` matched fields.
-@overflow(wrap)
+@cold @overflow(wrap)
 priv fn finish_tmpl_mismatch(
     bytes: [u8],
     ks: u64,
@@ -478,7 +492,7 @@ priv fn finish_tmpl_mismatch(
     finish_object_raw(bytes, ks, child_depth, move keys, move values, mut out, mut err)
 }
 
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn commit_tmpl_object(tmpl: KeyTmpl, m: u64, move values: buf<std.json.Value>, mut out: buf<std.json.Value>) {
     let keys: buf<str> = std.buf.new<str>()
     let cap_m: u64 = if m <= 8 { m } else { 8 }
@@ -489,7 +503,7 @@ priv fn commit_tmpl_object(tmpl: KeyTmpl, m: u64, move values: buf<std.json.Valu
 
 /// Out-of-line slow value/delimiter completion for `push_objects_tmpl_run`, taking `values` by
 /// move so `values` never escapes inside the hot templated loop and `skip_ws` masks stay cold.
-@overflow(wrap)
+@cold @overflow(wrap)
 priv fn finish_tmpl_value(
     bytes: [u8],
     vpos: u64,
@@ -549,7 +563,7 @@ priv fn push_objects_tmpl_run(
         let obj_end: u64 = 0
         loop {
             let d: u8 = 0
-            let ln: u64 = try_push_leaf(bytes, vpos, '}', mut values, mut d)
+            let ln: u64 = try_push_leaf_inline(bytes, vpos, '}', mut values, mut d)
             m += 1
             if d == ',' {
                 let ks: u64 = ln + 1
@@ -933,6 +947,61 @@ impl std.Json for std.json.Value {
     fn from_json(bytes: [u8], mut at: u64) -> std.json.Value fails { std.json.Bad } { read_elem(bytes, mut at, 0, std.json.MAX_DEPTH)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> std.json.Value fails { std.json.Bad } { read_elem(bytes, mut at, depth, std.json.MAX_DEPTH)? }
     fn absent() -> std.json.Value fails { std.json.Bad } { .Null }
+}
+
+priv fn show_value_into(x: std.json.Value, mut s: str) {
+    let need: u64 = 0u64
+    {
+        let scratch: [u8; 256] = [0u8; 256]
+        write_value(x, mut scratch, mut need)
+        if need == 0u64 { return }
+        if need <= 46u64 {
+            push_utf8_sso_chunks(mut s, scratch[0u64..need])
+            return
+        }
+        if need <= 256u64 {
+            let sp: std.rt.StrSpare = std.rt.str_spare_begin(mut s, need, 0u64)
+            if std.rt.str_spare_len(sp) == need {
+                let slot: std.rt.StrSpareSlot = std.rt.str_spare_slot(sp)
+                let dst: [u8] = std.rt.rt_slice_mut_at<u8>(std.rt.str_spare_slot_addr(slot))
+                let copied: u64 = std.slice.copy_bytes(mut dst, scratch[0u64..need])
+                let _ = std.rt.str_spare_slot_len(slot)
+                std.rt.str_spare_commit(mut s, sp, copied, 0u64)
+                return
+            }
+            let chunk: str = json_raw_str(scratch[0u64..need])
+            if s.len == 0u64 { s = move chunk } else { s.push(chunk) }
+            return
+        }
+    }
+    let sp: std.rt.StrSpare = std.rt.str_spare_begin(mut s, need, 0u64)
+    if std.rt.str_spare_len(sp) == need {
+        let slot: std.rt.StrSpareSlot = std.rt.str_spare_slot(sp)
+        let dst: [u8] = std.rt.rt_slice_mut_at<u8>(std.rt.str_spare_slot_addr(slot))
+        let at: u64 = 0u64
+        write_value(x, mut dst, mut at)
+        let _ = std.rt.str_spare_slot_len(slot)
+        let written: u64 = if at < need { at } else { need }
+        std.rt.str_spare_commit(mut s, sp, written, 0u64)
+        return
+    }
+    let out_buf: buf<u8> = std.buf.new<u8>()
+    grow_u8(mut out_buf, 0u64, need)
+    let at: u64 = 0u64
+    {
+        let dst: [u8] = std.buf.slice_u8_mut(mut out_buf, 0u64, need)
+        write_value(x, mut dst, mut at)
+    }
+    let len: u64 = if at < need { at } else { need }
+    if len == 0u64 { return }
+    let encoded: str = json_into_str(move out_buf, len)
+    if s.len == 0u64 { s = move encoded } else { s.push(encoded) }
+}
+
+/// Formats `x` as compact RFC 8259 JSON text (matching [[std.json.encode]]), writing directly into
+/// `s` without an intermediate `str` allocation.
+impl std.Show for std.json.Value {
+    @inline fn show(x: Self, mut s: str) { show_value_into(x, mut s) }
 }
 
 /// The nesting ceiling a caller's asked depth really gets: past [[std.json.MAX_VALUE_DEPTH]] the

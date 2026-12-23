@@ -21,7 +21,7 @@
 ///   an empty diagnostic batch, and leaving the last-good index untouched on any pre-index failure)
 ///   and log a short note to stderr.
 /// - **Reuse:** shares `daemon_opt_str_eq`, `daemon_std_stamp`, `resolve_std_store_with`,
-///   `query_std`, `QueryStd.overlay`, `qv2_substitute`, `qv2_runtime`, `k2_read_open_with`,
+///   `query_std`, `QueryStd.overlay`, `query_v2_capture_with_overlays`, `qv2_runtime`, `k2_read_open_with`,
 ///   `k2_need`, `k2_take_or_build_dot_index`, `k2_populate_dot_row`, `k2_show_docs_parts`,
 ///   `k2_slot_id`, `k2_dot_target_row`, `k2_is_unrouted_pinned_dot`,
 ///   `blood.diag.hydrate_fault_with_peers`, `blood.lsp.uri_to_rel_path`, and
@@ -61,6 +61,22 @@ priv struct LspDefInfo {
     priv expr_targets: Map<u32, u64> = Map.new()
 }
 
+/// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
+priv struct LspStdTrait {
+    origin: blood.NominalOrigin
+    lo: u64
+    display: str
+    is_private: bool
+}
+
+/// Cached frozen `std` index: names, methods, trait metadata, and structural impl heads.
+priv struct LspStdCache {
+    names: blood.ingest.FrozenNames
+    methods: blood.query.FrozenMethods
+    traits: Vec<LspStdTrait>
+    structural_heads: Vec<blood.query.ImplHead>
+}
+
 /// Resident in-process LSP backend holding `ResidentState`, frozen stamp-validated `QueryStd`,
 /// live unsaved `OpenDoc` overlays, and last-good `SnapshotStore` / `LspDefInfo` snapshot.
 priv struct LspBackend {
@@ -76,9 +92,11 @@ priv struct LspBackend {
     priv std_dir: Option<str> = .None
     priv std_stamp: str = ""
     priv std_lib: QueryStd = QueryStd { frozen: true }
+    priv std_cache: Option<LspStdCache> = .None
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
     priv uri_by_rel: Map<str, str> = Map.new()
     priv snapshots: blood.lsp.SnapshotStore = blood.lsp.SnapshotStore.new()
+    priv nav_by_uri: Map<str, LspDocNav> = Map.new()
     priv defs: Vec<LspDefInfo> = []
     priv defs_by_path: Map<str, Vec<u64>> = Map.new()
     priv has_indexed: bool = false
@@ -97,6 +115,7 @@ priv fn lsp_backend_close(mut be: LspBackend) needs { std.os.Libc } {
     be.std_dir = .None
     be.std_stamp = ""
     be.std_lib = QueryStd { frozen: true }
+    be.std_cache = .None
     if be.scratch_db is .Some(dir) {
         std.os.remove_all(dir) ?? ()
         be.scratch_db = .None
@@ -403,6 +422,7 @@ priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) need
     be.std_dir = dir_opt
     be.std_stamp = move stamp
     be.std_lib = move lib
+    be.std_cache = .None
     be.std_loaded = true
 }
 
@@ -479,8 +499,9 @@ priv fn lsp_severity(sev: ws.Severity) -> u32 {
 /// UTF-8 byte offset inside `text`, clamped to line end / EOF.
 priv fn lsp_scalar_col_to_byte(idx: blood.lsp.LineIndex, text: str, line0: u64, col0: u64) -> u64 {
     if line0 >= idx.line_count() { return text.len() }
-    let p = idx.line_start(line0)
     let end = idx.line_end(text, line0)
+    let raw_start = if line0 == 0u64 && blood.drive_core.has_leading_utf8_bom(text) { 3u64 } else { idx.line_start(line0) }
+    let p = if raw_start > end { end } else { raw_start }
     let left = col0
     while left > 0u64 && p < end {
         let step = std.text.scalar_len(text.byte(p))
@@ -567,7 +588,7 @@ priv fn lsp_ws_to_diagnostic(
         _ => zero_range
     } }
     let msg = wd.message.clone()
-    if wd.fix is .Some(fix) && fix != "" {
+    if wd.fix is .Some(fix) && fix != "" && !msg.ends_with(fix) {
         msg.push("\nhint: ")
         msg.push(fix)
     }

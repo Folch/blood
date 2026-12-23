@@ -559,21 +559,24 @@ priv fn UnarySlot.on_data_inner<H: FastUnaryHandler>(
         return
     }
     let payloads: Vec<Vec<u8>> = []
+    // A non-draining budget of one message rejects a second (even partial) one before buffering or decompressing.
+    let rem_msgs: u64 = 1u64 - req.messages
+    let extra_message: bool = false
     let fed: bool = try {
-        req.deframer.feed(if use_input { s.input.view_range(start, stop) } else { ext }, mut payloads)?
+        deframer_feed_bounded(
+            mut req.deframer, if use_input { s.input.view_range(start, stop) } else { ext }, mut payloads,
+            true, rem_msgs, std.u64.MAX, rem_msgs, std.u64.MAX, false, mut extra_message,
+        )?
         true
     } catch {
         status => {
-            unary_send_error(mut s, stream, status, !end_stream)
+            let reply: Status = if extra_message { Status.internal("expected exactly one request message") } else { status }
+            unary_send_error(mut s, stream, reply, !end_stream)
             false
         },
     }
     if !fed { return }
     for payload in move payloads {
-        if req.messages >= 1 {
-            unary_send_error(mut s, stream, Status.internal("expected exactly one request message"), !end_stream)
-            return
-        }
         req.messages += 1
         req.payload = move payload
     }
@@ -1281,7 +1284,7 @@ priv fn run_unary_worker<H: FastUnaryHandler>(
     }
     let loop_err: Option<std.sys.IoError> = Option.None
     loop {
-        if stop.is_set() || w.listener < -1 { break }
+        if rc_stopping(stop) || w.listener < -1 { break }
         let timeout: Option<u64> = Option.None
         let now: u64 = 0
         let now_valid: bool = false
@@ -1306,7 +1309,7 @@ priv fn run_unary_worker<H: FastUnaryHandler>(
                 break
             },
         }
-        if stop.is_set() { break }
+        if rc_stopping(stop) { break }
         let wake_now: u64 = 0
         let wake_valid: bool = false
         if w.total_deadlines > 0 {
@@ -1380,7 +1383,7 @@ priv fn unary_worker_shared<H: FastUnaryHandler>(
     if allow_uring && std.os.linux() && listener >= 0 {
         match try_run_unary_uring<H>(worker_id, listener, stop, stop_wake, make_handler)? {
             .Stopped => return,
-            .Unavailable => if stop.is_set() { return },
+            .Unavailable => if rc_stopping(stop) { return },
         }
     }
     let inboxes = rc_inboxes_new(1u64)

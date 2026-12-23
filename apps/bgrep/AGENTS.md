@@ -69,23 +69,29 @@ pinned UCD 16.0.0 tables.
 - Config file (`BGREP_CONFIG_PATH` / `RIPGREP_CONFIG_PATH`): each line is trimmed of surrounding
   whitespace, a leading UTF-8 BOM is accepted, and the unreadable-file warning names the
   environment variable (`cli/parse.blood` `parse_config_bytes`).
-- Walked binary files (`walk/seq.blood`, `file.blood` `reports_walked_binary_prefix`): a NUL in
-  the first 8 KiB (`HEAD_MAX`) with no complete line before it skips the file. If complete lines
-  precede it, line modes (not `-U`, `--passthru`, `-c`, `--count-matches`,
-  `--files-without-match`) search those lines and print
-  `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`. A NUL
-  between 8 KiB and 64 KiB in a buffered file skips it. Named binary files print
-  `binary file matches (found "\0" byte around offset N)` in line output; `-c`, `-l` and
-  `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
+- Walked binary files (`walk/seq.blood`, `walk/par.blood`, `file.blood`
+  `reports_walked_binary_prefix`, `file/stream.blood`): for a NUL at `at < READ_BLOCK` (64 KiB)
+  in a buffered file (not `--mmap` / `MmapMode.Always`), only complete lines inside the initial
+  3-byte decoded BOM probe (`BOM_PEEK`, when `peek_len > 0 && at >= peek_len`; a stripped UTF-8
+  BOM sets `peek_len == 0`) are eligible. If complete lines exist within `peek_len`, line modes
+  (not `-U`, `--passthru`, `-c`, `--count-matches`, `--files-without-match`) search them and
+  print `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`;
+  otherwise (including `at < peek_len`, `peek_len == 0`, or `--mmap`) the file is skipped.
+  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output;
+  `-c`, `-l` and `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
 - Flushing: `SinkMode.LineFlush` (TTY or `--line-buffered`) flushes per line only for `--json`
   and `--vimgrep`; other output flushes per rendered chunk. `SinkMode.Flush` uses 64 KiB
   (`OUT_CHUNK`) on sequential paths, while single-directory parallel walks flush progressively
   (1 KiB, 1 KiB, 8 KiB, then up to `FLUSH_COALESCE_BYTES` = 32 KiB).
 - `--path-separator` rejects bytes at or above `0x80`, `""` resets it, and on Windows it also
   replaces `\`. It never changes `--json` `path.text`.
-- `--hyperlink-format`: every value but `none` maps to `HyperlinkFormat.Default`, so custom
-  hosts and templates are ignored; links are raw `file://<path>` (relative paths unresolved)
-  and only appear when colour is on (`push_path_styled`).
+- `--hyperlink-format`: `hyperlink_value` (`cli.blood`) accepts only `none`, `default`, `file`,
+  `grep+`, `kitty`, `vscode`, `vscode-insiders`, or a `file://` prefix; other values (including
+  unknown preset names and non-`file://` templates) fail with `Fault.Usage` (exit 2). Every
+  accepted value except `none` maps to `HyperlinkFormat.Default`, so custom `file://` hosts and
+  templates are ignored; link targets are percent-encoded `file://<path>` URLs (Windows `\`
+  mapped to `/`, relative paths unresolved, while the displayed path stays verbatim) and only
+  appear when colour is on (`push_path_styled` / `push_osc8_url_byte`).
 - `--sort created` on Linux reads `stat` (not `statx`), so it always sorts by `st_ctim`
   (`main.blood` `stat_time`).
 - `-z` on Windows: a walked bzip2/xz/lz4/`.Z` file goes through `spawn_tool`, which fails with

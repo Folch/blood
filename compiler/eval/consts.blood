@@ -410,15 +410,18 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
     active.push(id.raw)
     errdefer active.truncate(active_len)
     let shape = heap_bake_shape(h, id)?
-    let ty_shape = match types.nodes[root.raw.to_u64()] {
+    let ty_shape: CellTyShape = match types.nodes[root.raw.to_u64()] {
         blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => CellTyShape.Seq { elem }
         blood.TyNode.Named { .. } => CellTyShape.Named
         blood.TyNode.Tuple { items } => CellTyShape.Tuple { arity: items.len() }
-        blood.TyNode.Array { len, elem } => CellTyShape.Array { len, elem }
+        .Array { len, elem } => {
+            if len.to_u64() > SEQ_MAX_ITEMS { fail Gap { what: "array constant exceeds $SEQ_MAX_ITEMS items" } }
+            .Array { len, elem }
+        }
         blood.TyNode.Simd { lane, width } => CellTyShape.Simd { lane, width }
         _ => CellTyShape.Other
     }
-    let res = match ty_shape {
+    let res: compiler.BirConstNode = match ty_shape {
         CellTyShape.Seq { elem } => const_bake_buf(w, def, mut types, elem, v, id, h, mut active, mut out)?
         CellTyShape.Named => {
             let (slot, args) = match types.nodes[root.raw.to_u64()] {
@@ -445,12 +448,18 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                 }
                 _ => fail Gap { what: "const aggregate shape" }
             }
-            // `Plain` (`Cell.Record`) `[u8; N]` arrays are capped at `EVAL_PLAN_VISIT_LIMIT` (262,144) via `const_bake_walk_at`, unlike bulk `u8` buffers in `const_bake_buf`.
             (CellTyShape.Array { len, elem }, HeapBakeShape.Plain) => match heap_get(h, id)? {
                 Cell.Record { fields } => {
                     if fields.len() != len.to_u64() { fail Gap { what: "const array length" } }
                     if elem.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
-                    compiler.BirConstNode.Array { items: [const_bake_walk_at(w, def, mut types, elem, f, h, mut active, mut out)? for f in fields] }
+                    // Only the root gets a flat write in LLVM. Nested arrays still
+                    // charge each child so a wide aggregate cannot evade the visit cap.
+                    let items = if active_len == 0 && types.nodes[elem.raw.to_u64()] is .Int { signed: false, bits: 8 } {
+                        [const_bake_u8_item(mut out, f)? for f in fields]
+                    } else {
+                        [const_bake_walk_at(w, def, mut types, elem, f, h, mut active, mut out)? for f in fields]
+                    }
+                    .Array(items)
                 }
                 _ => fail Gap { what: "const aggregate shape" }
             }
@@ -657,7 +666,7 @@ priv fn const_bake_walk(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: 
     const_bake_walk_at(w, def, mut types, ty.root, v, h, mut act, mut out)?
 }
 
-pub fn const_bake(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: Heap) -> blood.Baked fails { Gap } {
+priv fn const_bake(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: Heap) -> blood.Baked fails { Gap } {
     let out = ConstBake {}; let active: Vec<u32> = []
     let root = const_bake_walk(w, def, ty, v, h, active, mut out)?
     blood.Baked { def, ty: ty.clone(), refs: out.refs, nodes: out.nodes, root }

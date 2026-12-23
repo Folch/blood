@@ -19,7 +19,7 @@ priv fn pv_provide_in(own: blood.Sig, svc: blood.Sig, other: blood.Sig, names: V
     env.path = path.clone()
     let s = fx_state(env)
     let refused = try {
-        let _ = provide_items(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole), provided: provided.clone() }, [cs_provide_wiring()], fx_e(2))?
+        let _ = provide_items(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole), provided: [Provided { path: p.clone() } for p in provided] }, [cs_provide_wiring()], fx_e(2))?
         Option<blood.Rejected>.None
     } catch { blood.Rejected { diags } => Option.Some { value: blood.Rejected { diags } }, blood.Unsupported { feature, site } => fail blood.Unsupported { feature, site } }
     match refused {
@@ -188,7 +188,7 @@ priv fn pv_provide_pkg_rows(own: blood.Sig, svc: blood.Sig, other: blood.Sig, na
 priv fn pv_provide_env(env: Env, provided: Vec<blood.SlotPath>) -> bool fails { blood.Rejected, blood.Unsupported } {
     let s = fx_state(env)
     let refused = try {
-        let _ = provide_items(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole), provided: provided.clone() }, [cs_provide_wiring()], fx_e(2))?
+        let _ = provide_items(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole), provided: [Provided { path: p.clone() } for p in provided] }, [cs_provide_wiring()], fx_e(2))?
         Option<blood.Rejected>.None
     } catch { blood.Rejected { diags } => Option.Some { value: blood.Rejected { diags } }, blood.Unsupported { feature, site } => fail blood.Unsupported { feature, site } }
     match refused {
@@ -964,6 +964,18 @@ test "provide a bundle whose member answers Arena opens the block's region" {
     let leaves = [arena for op in s.b.g.ops.rows if op is blood.cfg.Op.Leave { arena }]
     assert enters.len() == 1 && leaves.len() == 1
     assert enters[0] == leaves[0]
+}
+
+test "provide names the missing layer in a qualified constructor call" {
+    let env = cs_layer_env(cs_fn_sig([]), pv_raw_service(), pv_raw_service(), Option.None, ["std.sys.Stdio", "app.S"])
+    env.d.exprs[1] = .Call { callee: std.meta.Def { id: 0 }, has_member: true, member: "Real", type_args: [], args: [] }
+    let s = fx_state(env)
+    assert try { let _ = provide_name_kind(env, mut s, fx_e(1))?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnboundName
+            && fx_site_is(diags[0].site, 1) && diags[0].args.len() == 2
+            && diags[0].args[1] is blood.DiagArg.Word { text: "unknown layer `std.sys.Stdio.Real` in `provide`" }
+        _ => ?
+    }
 }
 
 /// A provider names a definition, so a type argument list on it has no meaning to drop.
@@ -1854,9 +1866,9 @@ test "Law S1 local @export with needs enforces provide_entry_need_caps up front 
 /// b131: a non-external root package with no `ffi` block may `provide` a non-`@indirect`,
 /// non-bridge `extern service` (or layer wrapping one) owned by a `User` dependency explicitly
 /// listed in `allow_ffi_deps`. `std.os.Libc`, `std.Unsafe`, own externs, transitive/ungranted
-/// deps, non-root dependencies, custom root layers, `@indirect`, plain helpers, closures,
+/// deps, non-root mains, custom root layers, `@indirect`, plain helpers, closures,
 /// secondary `main`s, `@export`, and platform packages stay refused.
-test "b131: root without ffi provides granted dep extern service and layer while refusing Libc, Unsafe, own, transitive, non-root, ungranted, and custom layers" {
+test "b131: root without ffi provides granted dep extern service and layer while refusing Libc, Unsafe, own, transitive, non-root main, ungranted, and custom layers" {
     let w = cs_world(
         "std",
         "namespace std;\nservice Unsafe {}\n",
@@ -1971,9 +1983,10 @@ test "b131: root without ffi provides granted dep extern service and layer while
     assert std.text.starts_with(cs_status_pkg(w, "namespace app; fn main() { let _ = provide { ui2.OtherHost } { ui2.OtherHost.ping() }; }", "apps/app/main.blood", "app.main", root_granted, rows), "rej:service_wiring:")
     assert std.text.starts_with(cs_status_pkg(w, "namespace app; fn main() { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "apps/app/main.blood", "app.main", root_none, rows), "rej:service_wiring:")
 
-    // Refused: non-root dependency (main and test) and external package (even if allow_ffi_deps has ui_id).
+    // A local dependency can wire its own test but cannot authorize main. External tests stay excluded.
     assert std.text.starts_with(cs_status_pkg(w, "namespace mid; fn main() { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "pkg/mid/main.blood", "mid.main", mid_nonroot, rows), "rej:service_wiring:")
-    assert std.text.starts_with(cs_status_pkg(w, "namespace mid; test \"t\" { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "pkg/mid/t.blood", "mid.t", mid_nonroot, rows), "rej:service_wiring:")
+    assert cs_status_pkg(w, "namespace mid; test \"t\" { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "pkg/mid/t.blood", "mid.t", mid_nonroot, rows) == "ok"
+    assert std.text.starts_with(cs_status_pkg(w, "namespace ext; test \"t\" { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "$ext_root/t.blood", "ext.t", ext_root_meta, rows), "rej:service_wiring:")
     assert std.text.starts_with(cs_status_pkg(w, "namespace ext; fn main() { let _ = provide { ui.WindowHost } { ui.WindowHost.ping() }; }", "$ext_root/main.blood", "ext.main", ext_root_meta, rows), "rej:service_wiring:")
 
     // Refused: custom layer in R implementing D's service using Libc or FFI (even inside WindowHost).
@@ -2165,4 +2178,82 @@ test "defer action guards restore state and cleanup steps abort open defer scope
     assert cleanup_err
     assert !ps.in_defer && !ps.in_errdefer && ps.tries.len() == 0 && ps.loops.len() == 1 && ps.loops[0].state[0] == 4u32
     assert ps.b.template is Option.None && ps.b.handlers.len() == 1 && (match ps.b.at { Option.Some(bb) => bb.eq(p_outer), Option.None => false })
+}
+
+/// Issue #1237: `std.Unsafe` inside a bundle provided in `provide { ... }` is still refused
+/// everywhere (no acceptance widening), with `Code.ServiceWiring` explaining to remove it from
+/// the bundle and name `std.Unsafe` directly beside a bundle without it. `needs { All }` and
+/// lazy bundles without `std.Unsafe` stay unchanged, as do all capability/FFI checks.
+test "issue 1237: provide rejects bundled std.Unsafe with ServiceWiring and actionable alternative" {
+    let w = cs_world(
+        "std",
+        "namespace std;\nservice Unsafe {}\nstruct Ptr { addr: u64 }\nfn Ptr.read(p: Ptr) -> u64 needs { Unsafe } { p.addr }\nfn Ptr.from_raw(a: u64) -> Ptr needs { Unsafe } { Ptr { addr: a } }\n",
+        "std/i1237_unsafe.blood",
+    )?
+    cs_world_add(
+        mut w,
+        "std.sys",
+        "namespace std.sys;\nservice Clock { fn now() -> u64; }\nlayer Clock.Live: Clock { fn now() -> u64 = @intrinsic(\"monotonic_ns\"); }\n",
+        "std/sys/i1237_clock.blood",
+    )?
+    // Distinct bodies so OnlyUnsafe and Inner do not content-hash-collide in cs_world.
+    cs_world_add(
+        mut w,
+        "caps",
+        "namespace caps;\nextern service Sys { fn pid() -> i32 = \"getpid\"; }\nextern service Aux { fn ppid() -> i32 = \"getppid\"; }\nservice Plain { fn v() -> u64; }\nbundle All = { std.Unsafe, Sys }\nbundle OnlyUnsafe = { std.Unsafe }\nbundle Inner = { Aux, std.Unsafe }\nbundle Outer = { Inner, Sys }\nbundle OnlySys = { Sys }\nbundle LazyMix = { Sys, std.sys.Clock.Live }\nbundle PlainB = { Plain }\nfn take_fn(f: fn() -> i32) -> i32 { f() }\n",
+        "apps/caps/caps.blood",
+    )?
+    let std_id = blood.PackageId.of_root("std")
+    let ffi_pkg = blood.PkgMeta { id: blood.PackageId.of_root("apps/caps"), trust: .User, allow_ffi: true, is_root: true, is_external: false, caps: blood.Cap.Ffi.bit(), test_caps: 0u32, root: "apps/caps", entry: "caps.main" }
+    let pure_pkg = blood.PkgMeta { id: blood.PackageId.of_root("pkg/pure"), trust: .User, allow_ffi: false, is_root: true, is_external: false, caps: 0u32, test_caps: 0u32, root: "pkg/pure", entry: "pure.main" }
+    let ext_root = ".blood/pkgs/1237123712371237123712371237123712371237123712371237123712371237"
+    let ext_pkg = blood.PkgMeta { id: blood.PackageId.of_root(ext_root), trust: .User, allow_ffi: true, is_root: false, is_external: true, caps: blood.Cap.Ffi.bit(), test_caps: 0u32, root: ext_root.clone(), entry: "" }
+    let std_pkg = blood.PkgMeta { id: std_id, trust: .Std, allow_ffi: false, is_root: false, is_external: false, caps: 0u32, test_caps: 0u32, root: "std", entry: "" }
+    let rows: Vec<blood.PackageId> = [
+        std_id, std_id, std_id, std_id,
+        std_id, std_id,
+        ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id, ffi_pkg.id,
+    ]
+    assert rows.len() == w.env.sigs.len()
+
+    let trusts: Vec<blood.PackageTrust> = [if r == std_id { blood.PackageTrust.Std } else { blood.PackageTrust.User } for r in rows]
+
+    // Refused in local FFI main (direct, single-member, nested, unused, duplicated, and pinned).
+    let direct = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { caps.All } { caps.Sys.pid() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert direct.starts_with("rej:service_wiring:") && direct.contains("bundle `caps.All`:") && direct.contains("provide { std.Unsafe, B }") && direct.contains("remove `std.Unsafe`")
+    let only_u = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { caps.OnlyUnsafe } { 0i32 } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert only_u.starts_with("rej:service_wiring:") && only_u.contains("bundle `caps.OnlyUnsafe`:") && only_u.contains("provide { std.Unsafe }")
+    let nested = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { caps.Outer } { caps.Sys.pid() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert nested.starts_with("rej:service_wiring:") && nested.contains("bundle `caps.Outer` (via `caps.Inner`):")
+    let both = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { std.Unsafe, caps.All } { caps.Sys.pid() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert both.starts_with("rej:service_wiring:") && both.contains("bundle `caps.All`:")
+    let pinned = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { caps.Sys = caps.All } { caps.Sys.pid() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert pinned.starts_with("rej:service_wiring:") && pinned.contains("bundle `caps.All`:")
+
+    // No acceptance widening in helpers (even holding needs), closures, pure, external, or std.
+    let helper = cs_status_trusts(w, "namespace caps; fn h() -> i32 needs { std.Unsafe } { provide { caps.All } { caps.Sys.pid() } }", "apps/caps/lib.blood", "caps.h", ffi_pkg, rows, trusts)
+    assert helper.starts_with("rej:service_wiring:") && helper.contains("bundle `caps.All`:")
+    let closure = cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { caps.take_fn(|| -> i32 { provide { caps.All } { 0i32 } }) }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts)
+    assert closure.starts_with("rej:service_wiring:") && closure.contains("bundle `caps.All`:")
+    let pure_res = cs_status_trusts(w, "namespace pure; pub fn main() -> i32 { provide { caps.All } { 0i32 } }", "pkg/pure/main.blood", "pure.main", pure_pkg, rows, trusts)
+    assert pure_res.starts_with("rej:service_wiring:") && pure_res.contains("bundle `caps.All`:")
+    let ext_res = cs_status_trusts(w, "namespace ext; @export(\"e\") pub fn e() -> i32 { provide { caps.All } { 0i32 } }", "$ext_root/e.blood", "ext.e", ext_pkg, rows, trusts)
+    assert ext_res.starts_with("rej:service_wiring:") && ext_res.contains("bundle `caps.All`:")
+    let std_res = cs_status_trusts(w, "namespace std; pub fn s() -> i32 { provide { caps.All } { 0i32 } }", "std/i1237_use.blood", "std.s", std_pkg, rows, trusts)
+    assert std_res.starts_with("rej:service_wiring:") && std_res.contains("bundle `caps.All`:")
+
+    // Actionable alternative works in local FFI root (including lazy bundles without Unsafe)
+    // and keeps capability/FFI checks unchanged elsewhere.
+    let alt_ok = "namespace caps; pub fn main() -> u64 { provide { std.Unsafe, caps.OnlySys } { let _ = caps.Sys.pid(); std.Ptr.read(std.Ptr.from_raw(8u64)) } }"
+    assert cs_status_trusts(w, alt_ok, "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts) == "ok"
+    assert cs_status_trusts(w, "namespace caps; fn h() -> i32 needs { caps.All } { let _ = std.Ptr.read(std.Ptr.from_raw(8u64)); caps.Sys.pid() }", "apps/caps/lib.blood", "caps.h", ffi_pkg, rows, trusts) == "ok"
+    assert cs_status_trusts(w, "namespace pure; fn h() -> i32 needs { caps.All } { 0i32 }", "pkg/pure/lib.blood", "pure.h", pure_pkg, rows, trusts).starts_with("rej:service_wiring:")
+    assert cs_status_trusts(w, "namespace pure; pub fn main() -> i32 { provide { std.Unsafe, caps.OnlySys } { 0i32 } }", "pkg/pure/main.blood", "pure.main", pure_pkg, rows, trusts).starts_with("rej:service_wiring:")
+    assert cs_status_trusts(w, "namespace ext; @export(\"e2\") pub fn e2() -> i32 { provide { std.Unsafe, caps.OnlySys } { 0i32 } }", "$ext_root/e2.blood", "ext.e2", ext_pkg, rows, trusts).starts_with("rej:service_wiring:")
+    assert cs_status_trusts(w, "namespace caps; fn sneak() -> i32 { provide { std.Unsafe, caps.OnlySys } { 0i32 } }", "apps/caps/lib.blood", "caps.sneak", ffi_pkg, rows, trusts).starts_with("rej:service_wiring:")
+    // Lazy bundle beside std.Unsafe: unused unattained Clock.Live passes; using it fails.
+    assert cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { std.Unsafe, caps.LazyMix } { caps.Sys.pid() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts) == "ok"
+    assert cs_status_trusts(w, "namespace caps; pub fn main() -> u64 { provide { std.Unsafe, caps.LazyMix } { std.sys.Clock.now() } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts).starts_with("rej:service_wiring:")
+    // A bundle containing an ordinary non-foreign service stays Unsupported(Construct.Provide).
+    assert cs_status_trusts(w, "namespace caps; pub fn main() -> i32 { provide { caps.PlainB } { 0i32 } }", "apps/caps/main.blood", "caps.main", ffi_pkg, rows, trusts) == "unsup:construct: provide"
 }

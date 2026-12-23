@@ -17,7 +17,7 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
         .Units { inputs, graph } => {
             if inputs.len() == 0 || source.edges.len() != 0 { return .None }
             let dir = DevDirectory { provider: graph.provider_stamp }
-            let (staged, bodies) = dev_stage_units(move inputs, graph, dir, move Set.new<str>(), true)? ?? return .None
+            let (staged, bodies) = dev_stage_units(move inputs, graph, dir, Map.new<str, ()>(), true)? ?? return .None
             dir.bodies = bodies
             source.edges = staged.edges
             let glue = dev_render_glue(mut source.helpers, move staged.pool, source.rt.target, request.emitter)?
@@ -25,7 +25,7 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
             (staged.objects, dir)
         }
     }
-    let provider = blood.dev_arm64.provision(request.cache, move source, request.clang, request.toolchain, request.workers)?
+    let provider = blood.dev_arm64.provision(request.cache, move source, request.clang, request.toolchain, request.workers, request.native_pin)?
     let image = blood.dev_arm64.publish_objects(units, provider, path)?
     .Some(DevIndex { image, directory, version: DevVersion { planner_stamp }, state: DevEmpty {} })
 }
@@ -35,13 +35,11 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
 /// A false answer asks the planner for a cold image; invalid BIR is an error.
 pub fn dev_project_delta(move changed_units: Vec<compiler.UnitInput>, graph: DevGraphStamps, mut dir: DevDirectory, mut image: blood.dev_arm64.Image) -> bool needs { std.os.Libc } fails { EmitFault } {
     if changed_units.len() == 0 { return graph.changes.len() == 0 && dev_delta_fits(dir, graph) }
-    let native = Set.new<str>()
-    for name in image.functions.keys_view() { native.insert_str_view(name); () }
-    let (plan, staged) = dev_stage_units(move changed_units, graph, dir, move native, false)? ?? return false
+    let (plan, staged) = dev_stage_units(move changed_units, graph, dir, image.functions, false)? ?? return false
     if !dev_glue_fits(dir, emit_glue_refs(plan.pool.defs.values_view())) { return false }
     let _ = blood.dev_arm64.patch_objects(mut image, plan.objects) ?? return false
-    for key in staged.keys_view() {
-        if staged.lookup(key) is .Some(body) { dir.bodies.insert_str_view(key, body) }
+    for id in staged.keys_view() {
+        if staged.lookup(id) is .Some(body) { dir.bodies.insert(id, body) }
     }
     true
 }

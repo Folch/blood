@@ -243,10 +243,25 @@ priv fn pkg_cap_escalation_text(
     "$subject: dependency '$dep' has an unsatisfied capability requirement"
 }
 
+/// Render the synthetic pathspec for default source discovery as the directory tree actually
+/// walked. A trailing slash is the generated `src/` spec; `*` means the checkout root.
+priv fn pkg_implicit_sources_text(manifest: str, spec: str) -> str {
+    let dir: str = if spec.ends_with("/") {
+        spec[0u64..spec.len() - 1u64].clone()
+    } else {
+        "."
+    }
+    "$manifest: no .blood source files found under '$dir'"
+}
+
 /// Render a `ManifestRefusal` as a plain diagnostic message.
 pub fn pkg_manifest_refusal_text(err: blood.drive.ManifestRefusal) -> str {
     match err {
-        blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec } => "$manifest:$line: '$spec' matched no files"
+        blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec, implicit } => {
+            if implicit { return pkg_implicit_sources_text(manifest, spec) }
+            if line == 0 { return "$manifest: '$spec' matched no files" }
+            "$manifest:$line: '$spec' matched no files"
+        }
         blood.drive.ManifestRefusal.ClaimedTwice { path, first, second } => "$path is claimed by both $first and $second"
         blood.drive.ManifestRefusal.ManifestMissing { path } => "missing manifest $path"
         blood.drive.ManifestRefusal.ManifestIo { path } => "cannot read $path"
@@ -570,8 +585,10 @@ priv fn pkg_table(found: Vec<PkgFound>, vouched: bool, root: Option<PackageManif
     }
     let std_id = blood.PackageId.of_root("std")
     let compiler_id = blood.PackageId.of_root("compiler")
-    for r in roots {
-        if pkg_external_dir(found[r].dir) { continue }
+    // A local test is an entry even when its package has a consumer. Keep direct grants
+    // along ordinary FFI-approved paths without making the member a program root.
+    for r in 0..found.len() {
+        if out[r].is_external || !ord_seen.contains(r) { continue }
         let granted: Vec<blood.PackageId> = []
         for d in found[r].manifest.deps {
             if !d.allow_ffi { continue }
@@ -587,7 +604,7 @@ priv fn pkg_table(found: Vec<PkgFound>, vouched: bool, root: Option<PackageManif
     // is enabled, when the wrapper writes `d.allow_ffi: true` and the root explicitly approved the
     // edge in the ordinary graph (`ord_seen` / `ord_granted`, matching root `allow_ffi_deps` under
     // b131 so `LoadPurpose.Test` and `LoadPurpose.Ordinary` stay identical for frozen projection).
-    // Unapproved sibling diamonds stay excluded, and `provide` guards still require `is_root && !is_external`.
+    // Unapproved sibling diamonds stay excluded, and external packages cannot use these grants to `provide`.
     for i in 0..found.len() {
         if out[i].is_root || out[i].allow_ffi || found[i].manifest.ffi is Option.Some || !pkg_external_dir(found[i].dir) { continue }
         let via_ffi = ord_seen.contains(i)

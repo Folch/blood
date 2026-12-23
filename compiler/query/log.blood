@@ -167,34 +167,86 @@ priv fn unpack_raw_stored_block(bytes: [u8], mut r: bind.Reader) -> StoredBlock 
     StoredBlock { span, form }
 }
 
-priv fn unpack_raw_blocks(bytes: [u8], mut r: bind.Reader) -> Vec<StoredBlock> fails { std.Malformed } {
-    let count: u64 = 0
-    let b: buf<StoredBlock> = bind.open_vec_buf<StoredBlock>(bytes, mut r, mut count)?
-    defer bind.leave(mut r)
-    for _ in 0..count { b.push(unpack_raw_stored_block(bytes, mut r)?) }
-    Vec { items: b }
+@derive(Copy)
+priv enum RunUnpackMode { Full, PreviousOnly }
+
+priv fn unpack_raw_leaf(bytes: [u8], mut r: bind.Reader) -> Leaf fails { std.Malformed } {
+    let number: u32 = bind.Pack.unpack(bytes, mut r)?
+    let block = unpack_raw_stored_block(bytes, mut r)?
+    let start: u64 = bind.Pack.unpack(bytes, mut r)?
+    let width: u64 = bind.Pack.unpack(bytes, mut r)?
+    Leaf { number, block, start, width }
 }
 
-priv fn unpack_raw_leaves(bytes: [u8], mut r: bind.Reader) -> Vec<Leaf> fails { std.Malformed } {
-    let count: u64 = 0
-    let b: buf<Leaf> = bind.open_vec_buf<Leaf>(bytes, mut r, mut count)?
-    defer bind.leave(mut r)
-    for _ in 0..count {
-        let number: u32 = bind.Pack.unpack(bytes, mut r)?
-        let block = unpack_raw_stored_block(bytes, mut r)?
-        let start: u64 = bind.Pack.unpack(bytes, mut r)?
-        let width: u64 = bind.Pack.unpack(bytes, mut r)?
-        b.push(Leaf { number, block, start, width })
+priv fn unpack_raw_blocks(bytes: [u8], mut r: bind.Reader, mode: RunUnpackMode) -> Vec<StoredBlock> fails { std.Malformed } {
+    match mode {
+        .Full => {
+            let count: u64 = 0
+            let b: buf<StoredBlock> = bind.open_vec_buf<StoredBlock>(bytes, mut r, mut count)?
+            defer bind.leave(mut r)
+            for _ in 0..count { b.push(unpack_raw_stored_block(bytes, mut r)?) }
+            Vec { items: b }
+        }
+        .PreviousOnly => {
+            let count = bind.open_vec_header<StoredBlock>(bytes, mut r)?
+            defer bind.leave(mut r)
+            for _ in 0..count { let _ = unpack_raw_stored_block(bytes, mut r)? }
+            []
+        }
     }
-    Vec { items: b }
 }
 
-priv fn unpack_raw_spans(bytes: [u8], mut r: bind.Reader) -> Vec<Span> fails { std.Malformed } {
-    let count: u64 = 0
-    let b: buf<Span> = bind.open_vec_buf<Span>(bytes, mut r, mut count)?
-    defer bind.leave(mut r)
-    for _ in 0..count { b.push(unpack_raw_span(bytes, mut r)?) }
-    Vec { items: b }
+priv fn unpack_raw_leaves(bytes: [u8], mut r: bind.Reader, mode: RunUnpackMode) -> Vec<Leaf> fails { std.Malformed } {
+    match mode {
+        .Full => {
+            let count: u64 = 0
+            let b: buf<Leaf> = bind.open_vec_buf<Leaf>(bytes, mut r, mut count)?
+            defer bind.leave(mut r)
+            for _ in 0..count { b.push(unpack_raw_leaf(bytes, mut r)?) }
+            Vec { items: b }
+        }
+        .PreviousOnly => {
+            let count = bind.open_vec_header<Leaf>(bytes, mut r)?
+            defer bind.leave(mut r)
+            for _ in 0..count { let _ = unpack_raw_leaf(bytes, mut r)? }
+            []
+        }
+    }
+}
+
+priv fn unpack_raw_spans(bytes: [u8], mut r: bind.Reader, mode: RunUnpackMode) -> Vec<Span> fails { std.Malformed } {
+    match mode {
+        .Full => {
+            let count: u64 = 0
+            let b: buf<Span> = bind.open_vec_buf<Span>(bytes, mut r, mut count)?
+            defer bind.leave(mut r)
+            for _ in 0..count { b.push(unpack_raw_span(bytes, mut r)?) }
+            Vec { items: b }
+        }
+        .PreviousOnly => {
+            let count = bind.open_vec_header<Span>(bytes, mut r)?
+            defer bind.leave(mut r)
+            for _ in 0..count { let _ = unpack_raw_span(bytes, mut r)? }
+            []
+        }
+    }
+}
+
+priv fn unpack_raw_inversions(bytes: [u8], mut r: bind.Reader, mode: RunUnpackMode) -> Vec<(u32, u32, u32)> fails { std.Malformed } {
+    match mode {
+        .Full => bind.Pack.unpack(bytes, mut r)?
+        .PreviousOnly => {
+            let count = bind.open_vec_header<(u32, u32, u32)>(bytes, mut r)?
+            defer bind.leave(mut r)
+            for _ in 0..count {
+                let start: u64 = r.at
+                let before: u64 = bind.remaining_budget(r)
+                let _: (u32, u32, u32) = bind.Pack.unpack(bytes, mut r)?
+                bind.charge_empty_item(mut r, start, before)?
+            }
+            []
+        }
+    }
 }
 
 fn pack_run(run: Run) -> Vec<u8> {
@@ -218,18 +270,29 @@ fn pack_run(run: Run) -> Vec<u8> {
     out
 }
 
-fn unpack_run(bytes: [u8], max_bytes: u64) -> Run fails { std.Malformed } {
+priv fn unpack_run_with(bytes: [u8], max_bytes: u64, mode: RunUnpackMode) -> Run fails { std.Malformed } {
     let r = query_reader_within(bytes, max_bytes)?
     let prev_tag = bind.byte(bytes, mut r)?
     let previous: Option<Span> = if prev_tag == 0u8 { .None }
         else if prev_tag == 1u8 { .Some(unpack_raw_span(bytes, mut r)?) }
         else { fail std.Malformed { at: r.at - 1 } }
-    let blocks = unpack_raw_blocks(bytes, mut r)?
-    let leaves = unpack_raw_leaves(bytes, mut r)?
-    let bands = unpack_raw_spans(bytes, mut r)?
-    let inversions: Vec<(u32, u32, u32)> = bind.Pack.unpack(bytes, mut r)?
+    let blocks = unpack_raw_blocks(bytes, mut r, mode)?
+    let leaves = unpack_raw_leaves(bytes, mut r, mode)?
+    let bands = unpack_raw_spans(bytes, mut r, mode)?
+    let inversions = unpack_raw_inversions(bytes, mut r, mode)?
     bind.finished(bytes, r)?
     Run { previous, blocks, leaves, bands, inversions }
+}
+
+fn unpack_run(bytes: [u8], max_bytes: u64) -> Run fails { std.Malformed } {
+    unpack_run_with(bytes, max_bytes, .Full)?
+}
+
+/// Validates a packed `Run` frame with the exact same bounds, budget, nesting,
+/// and trailing-byte checks as `unpack_run`, returning only `previous` without
+/// allocating backing storage for `blocks`, `leaves`, `bands`, or `inversions`.
+priv fn unpack_run_previous(bytes: [u8], max_bytes: u64) -> Option<Span> fails { std.Malformed } {
+    unpack_run_with(bytes, max_bytes, .PreviousOnly)?.previous
 }
 
 fn Span.valid(s: Span, limit: u64) -> bool {
@@ -598,11 +661,10 @@ fn verify_tail_chain(dir: str, image: Image) needs { std.sys.Fs } fails { CacheF
             }
             if !cur.valid(image.length) || steps + 1 >= RUN_LIMIT { fail CacheFault.Damaged }
             read_span_from_map_into(map, cur, image.base, mut raw, mut scratch, mut out)?
-            let unpacked = (try unpack_run(out.view_of(), QUERY_UNPACK_LIMIT)).ok()
+            let unpacked = (try unpack_run_previous(out.view_of(), QUERY_UNPACK_LIMIT)).ok()
             let peak = if cur.plain != 0 { cur.plain.to_u64() } else { cur.len.to_u64() }
             vec_scratch_release(mut out, peak)
-            let .Some(run) = unpacked else { fail CacheFault.Damaged }
-            let .Some(parent) = run.previous else { fail CacheFault.Damaged }
+            let .Some(.Some(parent)) = unpacked else { fail CacheFault.Damaged }
             if !parent.valid(cur.at) { fail CacheFault.Damaged }
             steps += 1
             cur = parent
@@ -2358,6 +2420,15 @@ fn install_kind(cache: Cache) -> Install fails { CacheFault } {
     .Fold
 }
 
+/// A proof-bearing cross-root attachment already has its StdPrefix, but publishing a new
+/// question must not append into the prior question's slot. Fold its live tail above that
+/// prefix into the other slot; unprefixed proof requests never attach in the first place.
+priv fn proof_parent_rewrite(cache: Cache, request: QueryRequest) -> bool {
+    if !(request.proofs is .Some(_)) || cache.seed is .Some(_) || cache.foreign { return false }
+    let .Some(parent) = cache.parent else { return false }
+    parent.coverage != seal_coverage(request) && parent.image.prefix is .Some(_) && cache.image == .Some(parent.image)
+}
+
 /// Append keeps all block addresses. Fold starts again above the base
 /// blocks. A new base has no predecessor and relocates every live answer.
 fn plan_writer(cache: Cache, request: QueryRequest, borrow_layer: bool) -> Writer fails { CacheFault } {
@@ -2365,16 +2436,17 @@ fn plan_writer(cache: Cache, request: QueryRequest, borrow_layer: bool) -> Write
     // pinned std prefix (hard-linking std packs) or mount its immutable base
     // read-only via `base.ref` with a local delta tail (`borrow_layer`); fall back
     // to a standalone base only when neither is admissible.
+    let rewrite = proof_parent_rewrite(cache, request)
     let kind = if cache.foreign {
         match cache.image {
             .Some(old) if old.prefix is .Some(_) => Install.Fold
             .Some(_) if borrow_layer => Install.Fold
             _ => Install.Base
         }
-    } else { install_kind(cache)? }
-    // A seeded or foreign install writes a whole new tier into `request.cache_dir`,
+    } else if rewrite { Install.Fold } else { install_kind(cache)? }
+    // A seeded, foreign, or proof-parent rewrite writes a whole new tier into `request.cache_dir`,
     // so it must rotate away from the slot any live seal still names.
-    let rotate = kind is .Base || cache.seed is .Some(_) || cache.foreign
+    let rotate = kind is .Base || rewrite || cache.seed is .Some(_) || cache.foreign
     let slot = match cache.opened {
         .None => PackSlot.Main
         .Some(prior) => if rotate { prior.image.slot.other() } else { prior.image.slot }
@@ -2386,10 +2458,12 @@ fn plan_writer(cache: Cache, request: QueryRequest, borrow_layer: bool) -> Write
     w.origin = old.base
     if kind is .Fold {
         if cache.graph.runs.len() == 0 { fail CacheFault.Invariant }
-        if cache.foreign {
+        if cache.foreign || rewrite {
             if cache.ordinals.frames.len() == 0 { fail CacheFault.Invariant }
             w.tail = .Some(PackSlot.Main)
-            w.run.previous = if cache.graph.runs.len() >= 2 { cache.graph.runs[1].previous } else { .Some(old.root) }
+            w.run.previous = if cache.graph.runs.len() >= 2 {
+                cache.graph.runs[1].previous
+            } else if rewrite { .Some(old.base_root) } else { .Some(old.root) }
         } else {
             if cache.graph.runs.len() < 2 { fail CacheFault.Invariant }
             w.tail = .Some((old.tail ?? fail CacheFault.Invariant).other())
@@ -3158,16 +3232,17 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
             _ => .None
         }
     } else { .None }
+    let rewrite = proof_parent_rewrite(cache, request)
     let w = plan_writer(cache, request, borrow_plan is .Some(_))?
     let was_foreign = cache.foreign
     let was_seeded = cache.seed is .Some(_)
-    let rotate = w.kind is .Base || was_seeded || was_foreign
+    let rotate = w.kind is .Base || rewrite || was_seeded || was_foreign
     if rotate && w.slot is .Spare { std.sys.Fs.make_dir_all(w.dir) ?? fail CacheFault.Storage }
     // A first project install pins the certified library pair beside its own
     // changes. A new base materializes those bytes and drops the prefix.
     let prefix: Option<StdPrefix> = if w.kind is .Base { .None } else if cache.seed is .Some(p) {
         .Some(p.pin(cache.pack_dir, w.dir)?)
-    } else if cache.foreign {
+    } else if cache.foreign || rewrite {
         match (cache.image ?? fail CacheFault.Invariant).prefix {
             .Some(p) => .Some(p.pin("${cache.pack_dir}/std", w.dir)?)
             .None => .None
@@ -3225,7 +3300,7 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
         std.sys.Fs.write_atomic("${w.dir}/base.ref", ref_bytes.view_of()) ?? fail CacheFault.Storage
         let pin = BorrowedBase { ref_digest, memo_size: old.base, intern_len, intern_size, intern_digest }
         (.Some(pin), target_dir)
-    } else if w.kind is .Base || cache.seed is .Some(_) || (cache.foreign && prefix is .Some(_)) {
+    } else if w.kind is .Base || cache.seed is .Some(_) || ((cache.foreign || rewrite) && prefix is .Some(_)) {
         if base_ref_exists(w.dir)? { std.sys.Fs.remove("${w.dir}/base.ref") ?? fail CacheFault.Storage }
         (.None, "")
     } else {

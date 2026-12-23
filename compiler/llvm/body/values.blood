@@ -16,10 +16,20 @@ pub fn push_load(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: 
     let sa = type_size_align(m, mut memo.abi, ty)
     if uses_reg_cell(m, mut memo.abi, ty) {
         if word_pair(m, mut memo.abi, ty) is Option.Some(value) && value < 16 { push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", ir_id("%areg_", dst.to_u64()), 8) }
-        if sa.size != 0 { out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(dst.to_u64()); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" "); out.push(ptr); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)"); push_inst_end(mut out, fe) }
+        if sa.size != 0 {
+            // Never attach active_alias_md to memcpy: LLVM applies it to both %areg_<dst> and ptr.
+            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(dst.to_u64()); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" "); out.push(ptr); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+            push_inst_end(mut out, fe)
+        }
     } else if m.types[ty.to_u64()] is BirTypeNode.Unit { push_select(mut out, fe, fe.frame.regs[dst.to_u64()], "i8", "0") }
-    else if m.types[ty.to_u64()] is BirTypeNode.Bool { push_bool_load(mut out, fe, fe.frame.regs[dst.to_u64()], ptr, sa.align) }
-    else { out.push("  "); out.push(fe.frame.regs[dst.to_u64()]); out.push(" = load "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_load_md(mut out, m, mut memo.abi, ty); push_inst_end(mut out, fe) }
+    else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        push_bool_load(mut out, fe, fe.frame.regs[dst.to_u64()], ptr, sa.align, fe.active_alias_md)
+    }
+    else {
+        out.push("  "); out.push(fe.frame.regs[dst.to_u64()]); out.push(" = load "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_load_md(mut out, m, mut memo.abi, ty)
+        if fe.active_alias_md.len() > 0u64 { out.push(fe.active_alias_md) }
+        push_inst_end(mut out, fe)
+    }
 }
 
 /// Sound load metadata for non-`bool`, non-cell [[compiler.push_load]] values (union reads route
@@ -210,14 +220,23 @@ pub fn push_store_aligned(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
             // A cell homed in a slot (H1, H2) is storage `ptr` may name another way, through a view or
             // a projection: `memmove` stays defined when the two are one, which `memcpy` does not.
             let mv: str = if reg_home_ptr(fe, src) == "" && !reg_borrows_slot(fe, src) { "memcpy" } else { "memmove" }
-            out.push("  call void @llvm."); out.push(mv); out.push(".p0.p0.i64(ptr nonnull align "); out.push_u64(dst_align); out.push(" "); out.push(ptr); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(src.to_u64()); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)"); push_inst_end(mut out, fe)
+            // Never attach active_alias_md to memcpy/memmove: LLVM applies it to both ptr and %areg_<src>.
+            out.push("  call void @llvm."); out.push(mv); out.push(".p0.p0.i64(ptr nonnull align "); out.push_u64(dst_align); out.push(" "); out.push(ptr); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" %areg_"); out.push_u64(src.to_u64()); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+            push_inst_end(mut out, fe)
             // A borrowed read homed at its slot skipped its rehome, so the copy it hands on still holds
             // the lender's inline bytes: point it at them, or a view of the copy outlives them.
             if reg_borrows_slot(fe, src) && src.to_u64() < c.ownership.regs.len() && c.ownership.regs[src.to_u64()].borrowed && holds_inline_str(m, ty, mut memo.abi) { rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, ptr, "%areg_$src")? }
         }
     } else if m.types[ty.to_u64()] is BirTypeNode.Unit { () }
-    else if m.types[ty.to_u64()] is BirTypeNode.Bool { push_bool_store(mut out, fe, fe.frame.regs[src.to_u64()], ptr, dst_align, "%bz8_${fresh_tmp(mut fe)}") }
-    else { out.push("  store "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(dst_align); push_inst_end(mut out, fe) }
+    else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        let tmp = "%bz8_${fresh_tmp(mut fe)}"
+        push_bool_store(mut out, fe, fe.frame.regs[src.to_u64()], ptr, dst_align, tmp, fe.active_alias_md)
+    }
+    else {
+        out.push("  store "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(dst_align)
+        if fe.active_alias_md.len() > 0u64 { out.push(fe.active_alias_md) }
+        push_inst_end(mut out, fe)
+    }
 }
 
 pub fn push_select(mut out: str, fe: FnEmitter, dst: str, ty: str, src: str) {
@@ -962,6 +981,9 @@ pub fn push_call_fn(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst:
         BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
             let n = fresh_tmp(mut fe)
             emit_ir1(mut e.out, fe, "  %fcv_~n = load { ptr, ptr }, ptr ~0, align ~p\n  %fct_~n = extractvalue { ptr, ptr } %fcv_~n, 0\n  %fce_~n = extractvalue { ptr, ptr } %fcv_~n, 1\n", n, ir_id("%areg_", callee.to_u64()))
+            if fe.cont_call is Option.Some(ac) && ac.resume_slot_ptr.len() > 0u64 {
+                e.out.push("  store ptr %fct_"); e.out.push_u64(n); e.out.push(", ptr "); e.out.push(ac.resume_slot_ptr); e.out.push(", align 8\n")
+            }
             let abi = for_fn_type(m, mut e.memo.abi, params, ret)
             let param_tys: Vec<u32> = [p.ty for p in params]
             let env = Option<ClosureArg>.Some(ClosureArg { reg: callee, ptr: ir_id("%fce_", n) })
