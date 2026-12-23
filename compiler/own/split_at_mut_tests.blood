@@ -935,6 +935,12 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if ok_depth_cut_ro != "accepted" { errs.push("ok_depth_cut_ro=${ok_depth_cut_ro}") }
     let ok_uncut_sub_ro = sp("${sub_c}struct Wrap { sub: Sub }\nfn probe(move p: Wrap) -> u64 { let x = p.sub; x.xs[0] }", ".probe")?
     if ok_uncut_sub_ro != "accepted" { errs.push("ok_uncut_sub_ro=${ok_uncut_sub_ro}") }
+    let sub_p = "struct Outer { items: std.Vec<u64> }\nstruct SubP { c: () -> u64, v: std.Vec<u64>, x: [Outer], y: [u64] }\n"
+    let wp255 = p0_wide("struct WrapP", 255, "sub: SubP")
+    let bad_cut_sub_pkg = sp("${sub_p}${wp255}fn clobber(mut s: SubP) -> u64 { s.x[0].items = std.Vec.new<u64>(); s.y[0] }\nfn probe(move w: WrapP, mut xs: [Outer]) -> u64 { w.sub.x = xs; w.sub.y = std.buf.slice_mut<u64>(mut xs[0].items.items, 0, 1); clobber(mut w.sub) }", ".probe")?
+    if bad_cut_sub_pkg != "live_view" { errs.push("bad_cut_sub_pkg=${bad_cut_sub_pkg}") }
+    let bad_cut_sub_pkg_ro = sp("${sub_p}${wp255}fn clobber(mut s: SubP) -> u64 { s.y[0] }\nfn probe(move w: WrapP, mut xs: [Outer]) -> u64 { let t = xs; w.sub.x = xs; w.sub.y = std.buf.slice<u64>(t[0].items.items, 0, 1); clobber(mut w.sub) }", ".probe")?
+    if bad_cut_sub_pkg_ro != "live_view" { errs.push("bad_cut_sub_pkg_ro=${bad_cut_sub_pkg_ro}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
 
@@ -1082,4 +1088,34 @@ test "cut_slots marks truncated storage prefixes without marking uncut or generi
     for cs in d_d.cut_slots {
         assert d_d.path_view_slot[blood.Ordinal.index(cs)] is .Some && !d_d.uncut_cl_own_slots.contains(cs)
     }
+}
+
+test "check_package_folded and check_package_loans catch same-slot parent-child on cut_slots" {
+    let sub_c = "struct Sub { c: () -> u64, v: std.Vec<u64>, xs: [u64] }\n"
+    let wrap255 = p0_wide("struct Wrap", 255, "sub: Sub")
+    let pb = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let d = build_body_domains_with(pb.cfg, pb.env, pb.callees)?
+    let o = build_callee_oracle(pb.cfg, pb.env, mut d, pb.callees, .None, [])?
+    let m = build_mode_with(pb.cfg, pb.env, d, o)?
+    let flow = solve_flow(pb.cfg, pb.env, d, m, o)?
+    let r = flow_root(d, .Local { local: blood.Ordinal.of(0) }) ?? fail NotFound {}
+    let sub = flow_child(d, r, .Field { index: 255 }) ?? fail NotFound {}
+    let .Some(vid) = d.path_view_slot[blood.Ordinal.index(sub)] else { fail NotFound {} }
+    assert check_package_folded(d, sub)
+    let loans = sp_test_table(move [
+        sp_test_loan(0, move .Arena { block: blood.Ordinal.of(0) }, []),
+        sp_test_loan(1, move .Reborrow { root: .Local { local: blood.Ordinal.of(0) } }, [0]),
+    ], [])
+    loans.metas[0].kind = .Mut
+    flow.loans = loans
+    flow.slabs.loan_words_stride = 1
+    let slots: Vec<(ViewSlotId, Vec<u64>)> = [(vid, [3])]
+    let out_cut = CheckResult { diags: [] }
+    check_package_loans(pb.cfg, d, flow, blood.Ordinal.of(0), slots, [], mut out_cut)
+    assert out_cut.diags.len() == 1 && out_cut.diags[0].code is .LiveView
+    d.cut_slots = []
+    assert !check_package_folded(d, sub)
+    let out_plain = CheckResult { diags: [] }
+    check_package_loans(pb.cfg, d, flow, blood.Ordinal.of(0), [(vid, [3])], [], mut out_plain)
+    assert out_plain.diags.len() == 0
 }

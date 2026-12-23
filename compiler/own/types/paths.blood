@@ -280,7 +280,13 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
             let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported { .. } => { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true } }
             if view_visited(stack, id, pos.seen_elem) { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true }
             let ki = id.to_u64()
-            let row = match m.keys[ki].table { TypeTable.Sig { row } => row, TypeTable.Body => { if pushed_cl { view_push_unique(mut cut_slots, prefix) }; return true } }
+            let row = match m.keys[ki].table {
+                .Sig { row } => row
+                .Body => {
+                    if pushed_cl { view_push_unique(mut cut_slots, prefix) }
+                    return true
+                }
+            }
             let scope = m.keys[ki].scope
             let r = row.to_u64()
             let sig = ctx.env.sig_view(r)
