@@ -101,6 +101,7 @@
 #define UI_KEY_F10        0xF70D
 #define UI_KEY_F11        0xF70E
 #define UI_KEY_F12        0xF70F
+#define UI_KEY_INSERT     0xF727
 #define UI_KEY_DELETE     0xF728
 #define UI_KEY_HOME       0xF729
 #define UI_KEY_END        0xF72B

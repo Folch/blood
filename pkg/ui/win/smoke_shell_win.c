@@ -265,7 +265,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
     uint64_t caps = blood_ui_capabilities();
     bool caps_ok = (caps == UI_CAP_WIN_ALL)
         && ((caps & UI_CAP_TRIS) != 0uLL)
-        && ((caps & UI_CAP_GLASS) == 0uLL)
+        && ((caps & UI_CAP_GLASS) != 0uLL)
         && ((caps & UI_CAP_HOTKEYS) != 0uLL)
         && ((caps & UI_CAP_EXTERNAL_TEX) != 0uLL)
         && ((caps & UI_CAP_UI_SCALE) != 0uLL)
@@ -311,7 +311,11 @@ static bool test_offscreen_shell_and_43_symbols(void) {
     bool text_ok = isfinite(w_txt) && w_txt > 50.0f && w_txt < 400.0f;
 
     static const uint8_t font_spec[] = "Segoe UI";
-    bool font_ok = blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL;
+    static const uint8_t font_ps_spec[] = "Consolas-Italic";
+    static const uint8_t font_miss[] = "BloodNoSuchFont-Italic";
+    bool font_ok = (blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 1u, font_ps_spec, sizeof(font_ps_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0uLL) == 0uLL);
 
     uint8_t px4[16] = { 255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u };
     uint64_t img_id = blood_ui_image(host, 0uLL, px4, sizeof(px4), 2uLL, 2uLL);
@@ -320,7 +324,9 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                && (blood_ui_clear_external_texture(host, 1uLL) == 1uLL);
 
     GlassKnobs gk = { .glass_opacity = 0.8f, .frost_opacity = 0.4f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool glass_ok = blood_ui_set_glass(host, &gk, 1uLL) == 0uLL;
+    bool glass_ok = (blood_ui_set_glass(host, &gk, 1uLL) == 1uLL)
+                 && (blood_ui_set_glass(host, NULL, 1uLL) == 0uLL)
+                 && (blood_ui_set_glass(host, &gk, 0uLL) == 0uLL);
     bool lvl_ok = blood_ui_set_window_level(host, UI_WINDOW_LEVEL_FLOATING) == 1uLL;
     bool theme_ok = (blood_ui_set_theme(host, 0uLL) == 1uLL)
                  && (blood_ui_set_theme(host, 1uLL) == 1uLL)
@@ -461,6 +467,7 @@ static bool test_keys_and_surrogates(void) {
               && (ui_win_vk_to_key(VK_DOWN) == UI_KEY_DOWN)
               && (ui_win_vk_to_key(VK_LEFT) == UI_KEY_LEFT)
               && (ui_win_vk_to_key(VK_RIGHT) == UI_KEY_RIGHT)
+              && (ui_win_vk_to_key(VK_INSERT) == UI_KEY_INSERT)
               && (ui_win_vk_to_key(VK_DELETE) == UI_KEY_DELETE)
               && (ui_win_vk_to_key(VK_HOME) == UI_KEY_HOME)
               && (ui_win_vk_to_key(VK_END) == UI_KEY_END)
@@ -506,6 +513,7 @@ static bool test_keys_and_surrogates(void) {
                  && ui_win_should_accept_char(UI_MOD_CMD | UI_MOD_OPT | UI_MOD_SHIFT, true)
                  && !ui_win_should_accept_char(UI_MOD_CMD, false)
                  && !ui_win_should_accept_char(UI_MOD_CTRL, false)
+                 && !ui_win_should_accept_char(UI_MOD_OPT, false)
                  && ui_win_should_accept_char(UI_MOD_SHIFT, false)
                  && (ui_win_decode_wm_char(&hi, '@') == '@')
                  && (ui_win_decode_wm_char(&hi, 0x20ACu) == 0x20ACu)  // €
@@ -1075,7 +1083,13 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm blood_ui_open failed\n");
         return false;
     }
+    GlassKnobs warm_gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs warm_off = { 0 };
+    (void)blood_ui_set_glass(warm, &warm_gk, 1uLL);
+    (void)blood_ui_set_glass(warm, &warm_off, 1uLL);
     (void)blood_ui_close(warm);
+    uint64_t warm_uni = blood_ui_open(256uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_UNIFIED_TOOLBAR);
+    if (warm_uni != 0uLL) (void)blood_ui_close(warm_uni);
 
     DWORD h_before = 0u, h_after = 0u;
     (void)GetProcessHandleCount(GetCurrentProcess(), &h_before);
@@ -1093,7 +1107,9 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
                 && ((dm_win.flags & UI_DISPLAY_TOP_LEFT_ORIGIN) != 0u);
 
     GlassKnobs gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == 0uLL)
+    GlassKnobs gk_off = { 0 };
+    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == 1uLL)
+               && (blood_ui_set_glass(host, &gk_off, 1uLL) == 1uLL)
                && (blood_ui_set_screen_share_private(host, 1uLL) == 1uLL)
                && (blood_ui_set_screen_share_private(host, 0uLL) == 1uLL);
 
@@ -1144,7 +1160,35 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     bool menu_ok = (hw != NULL)
         && (SendMessageW(hw, WM_SYSCOMMAND, SC_KEYMENU, 0) == 0)
         && (SendMessageW(hw, WM_SYSCOMMAND, SC_KEYMENU, (LPARAM)L'f') == 0)
-        && (SendMessageW(hw, WM_MENUCHAR, MAKEWPARAM(L'f', MF_POPUP), 0) == MAKELRESULT(0, MNC_CLOSE));
+        && (SendMessageW(hw, WM_MENUCHAR, MAKEWPARAM(L'f', MF_POPUP), 0) == MAKELRESULT(0, MNC_CLOSE))
+        && (SendMessageW(hw, WM_SYSCHAR, (WPARAM)L'f', 0) == 0);
+
+    uint64_t uni = blood_ui_open(
+        300uLL, 200uLL, title, sizeof(title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_UNIFIED_TOOLBAR
+    );
+    HWND uni_hw = uni != 0uLL ? (HWND)ui_win_hwnd_for_host(uni) : NULL;
+    bool unified_ok = false;
+    if (uni_hw != NULL) {
+        RECT ucr = { 0 }, uwr = { 0 };
+        GetClientRect(uni_hw, &ucr);
+        GetWindowRect(uni_hw, &uwr);
+        bool frameless = ((ucr.right - ucr.left) == (uwr.right - uwr.left))
+                      && ((ucr.bottom - ucr.top) == (uwr.bottom - uwr.top));
+        bool hits = (SendMessageW(uni_hw, WM_NCHITTEST, 0, MAKELPARAM(uwr.left + 1, uwr.top + 1)) == HTTOPLEFT)
+                 && (SendMessageW(uni_hw, WM_NCHITTEST, 0, MAKELPARAM((uwr.left + uwr.right) / 2, (uwr.top + uwr.bottom) / 2)) == HTCLIENT);
+        (void)SendMessageW(uni_hw, WM_KEYDOWN, VK_INSERT, (LPARAM)(0x152u << 16));
+        (void)SendMessageW(uni_hw, WM_KEYUP, 'A', (LPARAM)(0x1Eu << 16));
+        HostEvent kevs[8];
+        uint64_t kn = blood_ui_poll(uni, 0uLL, kevs, 8uLL);
+        bool got_ins = false, got_up = false;
+        for (uint64_t ki = 0uLL; ki < kn; ki++) {
+            if (kevs[ki].kind == 7u && kevs[ki].a == UI_KEY_INSERT && kevs[ki].b == 0x152) got_ins = true;
+            if (kevs[ki].kind == UI_EV_KEY_UP && kevs[ki].a == 'a' && kevs[ki].b == 0x1E) got_up = true;
+        }
+        unified_ok = frameless && hits && got_ins && got_up;
+    }
+    if (uni != 0uLL) (void)blood_ui_close(uni);
 
     // Cross-process click-through overlay HUD must carry WS_EX_LAYERED | WS_EX_TRANSPARENT.
     static const uint8_t hud_title[] = "Blood ClickThrough HUD";
@@ -1571,13 +1615,13 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         }
     }
 
-    bool ok = disp_ok && pre_dims_ok && dwm_ok && off_ok && menu_ok && clickthrough_ok && wake_ok
+    bool ok = disp_ok && pre_dims_ok && dwm_ok && off_ok && menu_ok && clickthrough_ok && unified_ok && wake_ok
            && wm_borrow_ok && sibling_close_ok && f11_live_close_ok && f11_toggle_ok
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
            && theme_dwm_ok && open_close_ok && anim_pace_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
-           disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
+    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d unified=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+           disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, unified_ok, wake_ok, (unsigned long long)elapsed,
            wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
     return ok;

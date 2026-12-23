@@ -111,6 +111,7 @@ pub const HOST_KEY_F9: i32 = 63244
 pub const HOST_KEY_F10: i32 = 63245
 pub const HOST_KEY_F11: i32 = 63246
 pub const HOST_KEY_F12: i32 = 63247
+pub const HOST_KEY_INSERT: i32 = 63271
 pub const HOST_KEY_DELETE: i32 = 63272
 pub const HOST_KEY_HOME: i32 = 63273
 pub const HOST_KEY_END: i32 = 63275

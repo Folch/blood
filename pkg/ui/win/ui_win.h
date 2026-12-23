@@ -200,10 +200,12 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// (UI_CAP_GLASS covers whole-window DComp backdrop/blur via blood_ui_set_glass;
+// per-quad QUAD_FROST blur remains unimplemented in D3D12 shaders.)
 // -----------------------------------------------------------------------------
 #define UI_CAP_WIN_ALL (        \
     UI_CAP_TRIS               | \
+    UI_CAP_GLASS              | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
     UI_CAP_UI_SCALE           | \

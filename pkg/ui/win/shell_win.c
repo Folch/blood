@@ -83,6 +83,17 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define DWMSBT_NONE                   1
 #define DWMSBT_MAINWINDOW             2
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_DEFAULT
+#define DWMWCP_DEFAULT                0
+#define DWMWCP_DONOTROUND             1
+#define DWMWCP_ROUND                  2
+#endif
+#define UI_WIN_WCA_ACCENT_POLICY      19
+#define UI_WIN_ACCENT_DISABLED        0
+#define UI_WIN_ACCENT_BLURBEHIND      3
 #ifndef WDA_NONE
 #define WDA_NONE                      0x00000000u
 #endif
@@ -175,11 +186,26 @@ STDAPI DCompositionCreateDevice(IUnknown *dxgiDevice, REFIID iid, void **dcompos
 // -----------------------------------------------------------------------------
 // Optional dynamic DPI & Shcore helpers (graceful on older Windows builds)
 // -----------------------------------------------------------------------------
-typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
+typedef struct WinAccentPolicy {
+    int      state;
+    int      flags;
+    uint32_t color;
+    int      anim_id;
+} WinAccentPolicy;
 
-static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
-static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
-static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
+typedef struct WinCompositionAttrData {
+    int    attr;
+    void  *data;
+    size_t size;
+} WinCompositionAttrData;
+
+typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
+typedef BOOL    (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, const WinCompositionAttrData *);
+
+static INIT_ONCE                         g_win_init_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE                         g_qpc_once = INIT_ONCE_STATIC_INIT;
+static PFN_GetDpiForMonitor              g_get_dpi_for_monitor = NULL;
+static PFN_SetWindowCompositionAttribute g_set_wca = NULL;
 static LARGE_INTEGER        g_qpc_freq = { 0 };
 static bool                 g_wndclass_ready = false;
 
@@ -191,6 +217,10 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     HMODULE shcore = LoadLibraryW(L"shcore.dll");
     if (shcore) {
         g_get_dpi_for_monitor = (PFN_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+    }
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        g_set_wca = (PFN_SetWindowCompositionAttribute)(void *)GetProcAddress(user32, "SetWindowCompositionAttribute");
     }
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -276,6 +306,11 @@ typedef struct WinShell {
     bool              is_overlay;
     bool              no_key;
     bool              ignores_mouse;
+    bool              unified_toolbar;
+    bool              wants_glass;
+    bool              wants_blur;
+    bool              glass_dark;
+    bool              dwm_glass_applied;
     bool              uses_dcomp;
     uint32_t          resizing_programmatic_depth;
     bool              fullscreen;
@@ -580,7 +615,20 @@ static inline uint32_t win_repeat_mod(LPARAM lp) {
 
 bool ui_win_should_accept_char(uint32_t mods, bool is_altgr) {
     if (is_altgr) return true;
-    return (mods & (UI_MOD_CMD | UI_MOD_CTRL)) == 0u;
+    return (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) == 0u;
+}
+
+static inline int32_t win_lparam_scancode(LPARAM lp) {
+    return (int32_t)(((uint32_t)lp >> 16) & 0x1FFu);
+}
+
+static int32_t win_vk_base_scalar(uint32_t vk) {
+    if (vk >= 'A' && vk <= 'Z') return (int32_t)(vk + 32u);
+    if (vk >= '0' && vk <= '9') return (int32_t)vk;
+    UINT mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0xFFFFu;
+    if (mapped >= 'A' && mapped <= 'Z') mapped += 32u;
+    if (mapped >= 32u && mapped != 127u && mapped < 0xF700u) return (int32_t)mapped;
+    return 0;
 }
 
 int32_t ui_win_vk_to_key(uint32_t vk) {
@@ -606,6 +654,7 @@ int32_t ui_win_vk_to_key(uint32_t vk) {
         case VK_F10:    return UI_KEY_F10;
         case VK_F11:    return UI_KEY_F11;
         case VK_F12:    return UI_KEY_F12;
+        case VK_INSERT: return UI_KEY_INSERT;
         case VK_DELETE: return UI_KEY_DELETE;
         case VK_HOME:   return UI_KEY_HOME;
         case VK_END:    return UI_KEY_END;
@@ -743,13 +792,49 @@ uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap
 // -----------------------------------------------------------------------------
 // DWM, DirectComposition & IMM32 helpers
 // -----------------------------------------------------------------------------
+static void win_adjust_window_rect(const WinShell *s, RECT *rc, DWORD style, DWORD ex_style, UINT dpi) {
+    if (!s || !s->unified_toolbar) {
+        (void)AdjustWindowRectExForDpi(rc, style, FALSE, ex_style, dpi);
+    }
+}
+
 static void apply_dwm_attributes(WinShell *s) {
     if (!s || s->headless || !s->hwnd) return;
-    BOOL dark = s->theme_light ? FALSE : TRUE;
+    BOOL dark = s->wants_glass
+        ? (s->glass_dark ? TRUE : FALSE)
+        : (s->theme_light ? FALSE : TRUE);
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
-    int backdrop = s->is_overlay ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
+    // On Windows 11 with WS_EX_NOREDIRECTIONBITMAP + DirectComposition, DWMSBT_TRANSIENTWINDOW
+    // and MARGINS {-1} paint an opaque fallback slab behind the swapchain when unfocused.
+    // DWMSBT_NONE + MARGINS {0} lets the premultiplied DComp swapchain composite directly over
+    // the desktop, and ACCENT_ENABLE_BLURBEHIND adds behind-window blur when frost_opacity > 0.
+    int backdrop = (s->is_overlay || s->wants_glass) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+
+    if (!s->is_overlay && (s->unified_toolbar || s->wants_glass || s->dwm_glass_applied)) {
+        MARGINS margins = (!s->wants_glass && s->unified_toolbar && !s->fullscreen)
+            ? (MARGINS){ 0, 0, 1, 0 }
+            : (MARGINS){ 0, 0, 0, 0 };
+        (void)DwmExtendFrameIntoClientArea(s->hwnd, &margins);
+
+        int corner = s->fullscreen
+            ? DWMWCP_DONOTROUND
+            : ((s->unified_toolbar || s->wants_glass) ? DWMWCP_ROUND : DWMWCP_DEFAULT);
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+        if (g_set_wca && (s->wants_glass || s->dwm_glass_applied)) {
+            WinAccentPolicy ap = {
+                .state = (s->wants_glass && s->wants_blur) ? UI_WIN_ACCENT_BLURBEHIND : UI_WIN_ACCENT_DISABLED,
+                .flags = 0,
+                .color = 0u,
+                .anim_id = 0,
+            };
+            WinCompositionAttrData wd = { UI_WIN_WCA_ACCENT_POLICY, &ap, sizeof(ap) };
+            (void)g_set_wca(s->hwnd, &wd);
+        }
+        s->dwm_glass_applied = s->wants_glass;
+    }
 }
 
 static bool sync_dcomp_swapchain(WinShell *s) {
@@ -965,6 +1050,7 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         if (ui_shell_core_is_closing(&s->core) || !s->hwnd) return 0uLL;
         s->fullscreen = false;
     }
+    apply_dwm_attributes(s);
     return 1uLL;
 }
 
@@ -986,7 +1072,7 @@ static void resize_hwnd_for_shell(WinShell *s) {
     DWORD ex_style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
     UINT dpi = GetDpiForWindow(s->hwnd);
     if (dpi < 48u) dpi = 96u;
-    (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+    win_adjust_window_rect(s, &rc, style, ex_style, dpi);
     s->resizing_programmatic_depth++;
     SetWindowPos(s->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -1034,9 +1120,55 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
             return 0;
 
-        case WM_NCHITTEST:
-            if (s->ignores_mouse) return HTTRANSPARENT;
+        case WM_NCCALCSIZE:
+            if (s->unified_toolbar && !(s->in_fullscreen_toggle ? !s->fullscreen : s->fullscreen) && wp == TRUE) {
+                NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lp;
+                if (IsZoomed(hwnd)) {
+                    UINT dpi = GetDpiForWindow(hwnd);
+                    if (dpi < 48u) dpi = 96u;
+                    int pad_b = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    int pad_x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad_b;
+                    int pad_y = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad_b;
+                    ncp->rgrc[0].left += pad_x;
+                    ncp->rgrc[0].top += pad_y;
+                    ncp->rgrc[0].right -= pad_x;
+                    ncp->rgrc[0].bottom -= pad_y;
+                }
+                return 0;
+            }
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCHITTEST: {
+            if (s->ignores_mouse) return HTTRANSPARENT;
+            if (s->unified_toolbar && !(s->in_fullscreen_toggle ? !s->fullscreen : s->fullscreen) && !IsZoomed(hwnd)) {
+                int px = win_lparam_x(lp);
+                int py = win_lparam_y(lp);
+                RECT wr = { 0 };
+                if (GetWindowRect(hwnd, &wr)) {
+                    UINT dpi = GetDpiForWindow(hwnd);
+                    if (dpi < 48u) dpi = 96u;
+                    int pad_b = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    int bx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad_b;
+                    int by = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad_b;
+                    if (bx < 6) bx = 6;
+                    if (by < 6) by = 6;
+                    bool on_left = px < wr.left + bx;
+                    bool on_right = px >= wr.right - bx;
+                    bool on_top = py < wr.top + by;
+                    bool on_bottom = py >= wr.bottom - by;
+                    if (on_top && on_left) return HTTOPLEFT;
+                    if (on_top && on_right) return HTTOPRIGHT;
+                    if (on_bottom && on_left) return HTBOTTOMLEFT;
+                    if (on_bottom && on_right) return HTBOTTOMRIGHT;
+                    if (on_left) return HTLEFT;
+                    if (on_right) return HTRIGHT;
+                    if (on_top) return HTTOP;
+                    if (on_bottom) return HTBOTTOM;
+                    return HTCLIENT;
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
 
         case WM_SYSCOMMAND:
             // Suppress menu-less Alt modal freeze while preserving Alt+Space (system menu) and Alt+F4.
@@ -1048,6 +1180,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_MENUCHAR:
             // Suppress default Windows warning beep for menu-less Alt+key combinations.
             return MAKELRESULT(0, MNC_CLOSE);
+
+        case WM_SYSCHAR:
+            if (!win_is_altgr() && wp != (WPARAM)L' ') return 0;
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_GETOBJECT: {
             if ((long)lp == -25L) {
@@ -1084,7 +1220,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 UINT dpi = GetDpiForWindow(hwnd);
                 if (dpi < 48u) dpi = 96u;
-                (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+                win_adjust_window_rect(s, &rc, style, ex_style, dpi);
                 if (s->min_w_pt > 0.0f) mmi->ptMinTrackSize.x = rc.right - rc.left;
                 if (s->min_h_pt > 0.0f) mmi->ptMinTrackSize.y = rc.bottom - rc.top;
                 return 0;
@@ -1292,8 +1428,14 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint32_t vk = (uint32_t)wp;
             uint32_t mods = win_current_mods();
             maybe_push_mods(s, mods, ts);
+            bool altgr = win_is_altgr();
+            int32_t sc = win_lparam_scancode(lp);
             if (vk == VK_F4 && (mods & UI_MOD_OPT) != 0u) {
                 return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Let Alt+F4 trigger WM_CLOSE
+            }
+            if (!altgr && vk == VK_SPACE && (mods & UI_MOD_OPT) != 0u
+                && (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_SHIFT)) == 0u) {
+                return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Preserve Alt+Space system menu
             }
             if (vk == VK_F11 && mods == 0u) {
                 uint64_t self = s->self_handle;
@@ -1306,27 +1448,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     .kind = EV_KEY,
                     .mods = mods | win_repeat_mod(lp),
                     .a = named,
+                    .b = sc,
                     .t_ns = ts,
                 });
                 return 0;
             }
-            // Skip shortcut chord emission when European AltGr (Ctrl + Right Alt) is typing text.
-            if (!win_is_altgr() && (mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0u) {
-                uint32_t ch = 0u;
-                if (vk >= 'A' && vk <= 'Z') {
-                    ch = vk + 32u;
-                } else if (vk >= '0' && vk <= '9') {
-                    ch = vk;
-                } else {
-                    UINT mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0xFFFFu;
-                    if (mapped >= 'A' && mapped <= 'Z') mapped += 32u;
-                    if (mapped >= 32u && mapped < 0xF700u) ch = mapped;
-                }
-                if (ch != 0u) {
+            // Emit Cmd/Ctrl/Alt chords as EV_KEY (matching macOS); skip when AltGr types text.
+            if (!altgr && (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u) {
+                int32_t ch = win_vk_base_scalar(vk);
+                if (ch != 0) {
                     (void)push_event_shell(s, (HostEvent){
                         .kind = EV_KEY,
                         .mods = mods | win_repeat_mod(lp),
-                        .a = (int32_t)ch,
+                        .a = ch,
+                        .b = sc,
                         .t_ns = ts,
                     });
                     return 0;
@@ -1336,9 +1471,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_KEYUP:
-        case WM_SYSKEYUP:
-            maybe_push_mods(s, win_current_mods(), mono_ns());
+        case WM_SYSKEYUP: {
+            uint64_t ts = mono_ns();
+            uint32_t vk = (uint32_t)wp;
+            uint32_t mods = win_current_mods();
+            maybe_push_mods(s, mods, ts);
+            int32_t key = ui_win_vk_to_key(vk);
+            if (key == 0) key = win_vk_base_scalar(vk);
+            if (key != 0) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = UI_EV_KEY_UP,
+                    .mods = mods,
+                    .a = key,
+                    .b = win_lparam_scancode(lp),
+                    .t_ns = ts,
+                });
+            }
             return msg == WM_SYSKEYUP ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
+        }
 
         case WM_CHAR: {
             uint32_t mods = win_current_mods();
@@ -1664,7 +1814,7 @@ static bool init_windowed_surface(WinShell *s) {
         DWORD ex_style = ex_base | (use_dcomp ? (DWORD)WS_EX_NOREDIRECTIONBITMAP : 0u);
 
         RECT wr = { 0, 0, (LONG)s->w_pt, (LONG)s->h_pt };
-        (void)AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, 96u);
+        win_adjust_window_rect(s, &wr, style, ex_style, 96u);
         tl_win_creating_hwnd = NULL;
         HWND hwnd = CreateWindowExW(
             ex_style,
@@ -1695,7 +1845,7 @@ static bool init_windowed_surface(WinShell *s) {
                 (LONG)llround((double)s->w_pt * (double)s->scale),
                 (LONG)llround((double)s->h_pt * (double)s->scale),
             };
-            (void)AdjustWindowRectExForDpi(&dr, style, FALSE, ex_style, dpi);
+            win_adjust_window_rect(s, &dr, style, ex_style, dpi);
             s->resizing_programmatic_depth++;
             SetWindowPos(hwnd, NULL, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -1707,6 +1857,13 @@ static bool init_windowed_surface(WinShell *s) {
         }
 
         apply_dwm_attributes(s);
+        if (s->unified_toolbar) {
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (!win_shell_alive(s)) {
+                tl_win_creating_hwnd = NULL;
+                break;
+            }
+        }
 
         if (use_dcomp) {
             BloodDCompTarget *target = NULL;
@@ -2039,6 +2196,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->is_panel = (base_kind == UI_WINDOW_FLOATING_PANEL) || s->is_overlay;
     s->no_key = ((kind & UI_WINDOW_NO_KEY) != 0uLL) || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0uLL;
+    s->unified_toolbar = ((kind & UI_WINDOW_UNIFIED_TOOLBAR) != 0uLL) && !s->is_panel;
     if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL) {
         s->headless_daemon = true;
         s->custom_headless = true;
@@ -2331,6 +2489,7 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     s->theme_light = (light != 0uLL);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
+    if (s->wants_glass) return 1uLL;
     BOOL dark = s->theme_light ? FALSE : TRUE;
     HRESULT hr = DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     return SUCCEEDED(hr) ? 1uLL : 0uLL;
@@ -3367,10 +3526,20 @@ uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
     return unregister_hotkey_locked_slot(s, (uint32_t)id);
 }
 
-// 25. blood_ui_set_glass (UI_CAP_GLASS unset until D3D12 implements per-quad QUAD_FROST)
+// 25. blood_ui_set_glass (whole-window DComp backdrop/blur; per-quad QUAD_FROST still pending)
 uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t count) {
-    (void)host; (void)knobs; (void)count;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !knobs || count < 1uLL) return 0uLL;
+    bool want_glass = isfinite(knobs[0].glass_opacity) && knobs[0].glass_opacity > 0.002f;
+    bool want_blur = isfinite(knobs[0].frost_opacity) && knobs[0].frost_opacity > 0.002f;
+    s->wants_glass = want_glass || want_blur;
+    s->wants_blur = want_blur;
+    s->glass_dark = (knobs[0].appearance == GlassAppearance_Dark);
+    if (s->headless) return 1uLL;
+    if (!s->hwnd) return 0uLL;
+    apply_dwm_attributes(s);
+    SetWindowPos(s->hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return 1uLL;
 }
 
 // 26. blood_ui_upload_external_pixels
