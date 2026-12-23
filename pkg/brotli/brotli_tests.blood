@@ -860,7 +860,9 @@ test "brotli fast-path LUTs, ring buffer, TINY_MLEN boundary, and overlap copies
 
 test "brotli fused commands match sequential reads for all symbols and code widths" {
     // Start seven bits into a byte: only 57 bits of the first refill are valid.
-    let input: [u8; 24] = b"\x93\x57\x9b\xdf\x24\x68\xac\xf0\xfe\xdc\xba\x98\x76\x54\x32\x10\x13\x57\x9b\xdf\x24\x68\xac\xf0"
+    // Byte 8 is odd so zero padding cannot masquerade as the 15th lookahead bit
+    // after a 43-bit command.
+    let input: [u8; 24] = b"\x93\x57\x9b\xdf\x24\x68\xac\xf0\xff\xdd\xbb\x99\x77\x55\x33\x11\x13\x57\x9b\xdf\x24\x68\xac\xf0"
     let table: [u64; 2048] = [0; 2048]
     let word = peek_bp(input, 7)
     for width in 0u64..=MAX_BITS {
@@ -888,9 +890,40 @@ test "brotli fused commands match sequential reads for all symbols and code widt
     }
 }
 
+test "brotli command table preserves subtable links and zero-bit leaves" {
+    let src: [u16; 384] = [0; 384]
+    let table: [u64; 2048] = [0; 2048]
+    // A single symbol takes zero bits, even when there is no input left.
+    for i in 0u64..ROOT_SIZE { src[i] = 703 << 4 }
+    fuse_cmd_table(src, ROOT_SIZE, mut table)
+    let empty = Bits.empty()
+    assert hdecode_cmd_safe([], mut empty, table, 0)? == fuse_cmd(703 << 4)
+    assert empty == Bits.empty()
+
+    // A 15-bit root link can lead to a replicated 9-bit leaf. Look up
+    // the last slot, but consume only the bits belonging to the leaf.
+    src[255] = (256 << 4) | 15
+    for i in 0u64..64 { src[257 + 2 * i] = (551 << 4) | 9 }
+    fuse_cmd_table(src, 384, mut table)
+    assert table[255] == src[255].to_u64()
+    let b = Bits.empty()
+    assert hdecode_cmd_safe(b"\xff\xff", mut b, table, 0)? == fuse_cmd((551 << 4) | 9)
+    assert b.count == 7 && b.buffer == 127
+    let input: [u8; 24] = [255; 24]
+    let bp: u64 = 0
+    let buffer = ROOT_MASK
+    let limit: u64 = 0
+    let (ins, copy, tag) = decode_cmd_bp(input, table, mut bp, mut buffer, mut limit)
+    let meta = CMD_LUT[551]
+    assert ins == ((meta >> 16) & 0xffff) + bits_mask((meta >> 9) & 31)
+    assert copy == ((meta >> 32) & 0xffff) + bits_mask((meta >> 4) & 31)
+    assert tag == (meta >> 48)
+    assert bp == 9 + ((meta >> 9) & 31) + ((meta >> 4) & 31)
+}
+
 test "brotli fast distances match the tail reader for every long code and postfix width" {
     let input: [u8; 8] = b"\xf0\xde\xbc\x9a\x78\x56\x34\x12"
-    let pool: [u16; 256] = [0; 256]
+    let pool: [u16; 512] = [0; 512]
     let ring: [u64; 4] = [4, 11, 15, 16]
     for postfix in 0u64..4 {
         let direct = 15u64 << postfix
@@ -899,7 +932,7 @@ test "brotli fast distances match the tail reader for every long code and postfi
             let bp: u64 = 3
             let buffer = peek_bp(input, bp)
             pool[buffer & ROOT_MASK] = ((code << 4) | 6).to_u16()
-            let (dc, dist) = decode_dist_bp(input, pool, ROOT_MASK, 0, postfix, direct, ring, 0, mut bp, mut buffer)
+            let (dc, dist) = decode_dist_bp(input, pool, 511, 0, postfix, direct, ring, 0, mut bp, mut buffer)
             let b = Bits.empty()
             let _ = take(input, mut b, 9)?
             assert dc == code
@@ -907,6 +940,18 @@ test "brotli fast distances match the tail reader for every long code and postfi
             assert bp == b.at * 8 - b.count
             assert (buffer & ROOT_MASK) == take(input, mut b, ROOT_BITS)?
         }
+        // A 15-bit code plus 24 extra bits at the least favorable alignment.
+        let code = 16 + direct + (48u64 << postfix) - 1
+        let bp: u64 = 7
+        let buffer = peek_bp(input, bp)
+        pool[buffer & ROOT_MASK] = (256 << 4) | 15
+        pool[256 + ((buffer >> ROOT_BITS) & 127)] = ((code << 4) | 15).to_u16()
+        let (dc, dist) = decode_dist_bp(input, pool, 511, 0, postfix, direct, ring, 0, mut bp, mut buffer)
+        let b = Bits.empty()
+        let _ = take(input, mut b, 22)?
+        assert dc == code && bp == 46
+        assert dist == resolve_distance(input, 4, 11, 15, 16, mut b, code, postfix, direct)?
+        assert (buffer & ROOT_MASK) == take(input, mut b, ROOT_BITS)?
     }
 }
 
