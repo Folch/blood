@@ -598,8 +598,8 @@ pub fn emit_pgo_vintage_digest_and_policy(emitter: compiler.UnitEmitterId, raw_c
     let vf_copy = vflags.clone()
     let leaf_policy = pgo_leaf_policy(purpose, move vf_copy, backend)
     let backend_tag: u8 = match backend {
-        CcBackend.LibLlvm => 0u8,
-        CcBackend.Clang => 1u8
+        .LibLlvm => 0u8,
+        .Clang => 1u8
     }
     let buf: Vec<u8> = []
     bind.Pack.pack(emitter, mut buf.items)
@@ -620,7 +620,7 @@ pub fn emit_pgo_vintage_digest_and_policy(emitter: compiler.UnitEmitterId, raw_c
 /// version string reproduces `cc.version` under `cc_identity_digest`, failing closed if the
 /// compiler binary or flags drifted between probes.
 pub fn emit_pgo_vintage(cc_path: str, target: str, cc: CcIdentity, emitter: compiler.UnitEmitterId, purpose: blood.drive_core.EmitPurpose) -> Option<PgoVintageInfo> needs { std.os.Libc } {
-    if !(cc.backend is CcBackend.Clang) { return .None }
+    if !(cc.backend is .Clang) { return .None }
     if cc.target != cc_target_normalized(target) { return .None }
     let raw_ver = cc_pgo_clang_version_raw(cc_path, target) ?? return .None
     let raw_cc = CcIdentity {

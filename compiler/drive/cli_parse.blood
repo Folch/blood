@@ -116,7 +116,7 @@ pub enum Command {
     Bench { req: BenchRequest }
     /// `mode` selects full source, one-line signature headers (`--sig`), or `@derive` expansions (`--expanded`).
     Show { names: Vec<str>, mode: ShowMode = ShowMode.Full, all: bool = false, kind: CallersKind = CallersKind.All }
-    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = .None, emit_header: Option<str> = .None, emit_ir: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = .None, pgo: Option<blood.drive_core.PgoMode> = .None, opt: Option<blood.drive_core.OptLevel> = .None, pgo_max_stale: Option<u32> = .None }
+    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = .Executable, state_type: Option<str> = .None, emit_header: Option<str> = .None, emit_ir: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = .None, lto: Option<blood.drive_core.LtoMode> = .None, pgo: Option<blood.drive_core.PgoMode> = .None, opt: Option<blood.drive_core.OptLevel> = .None, pgo_max_stale: Option<u32> = .None }
     Run { target_entry: str = "", dev: bool = true, symbols: bool = false, target: str = "", args: Vec<str> = [] }
     Profile { req: ProfileRequest }
     Pkg { req: PkgRequest, offline: bool = false }
@@ -626,7 +626,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         if dev_mode {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--pgo-max-stale", want: "--pgo-max-stale requires a release build and cannot combine with --dev", refusal: true }
                         }
-                        if pgo is .Some(pm) && !(pm is blood.drive_core.PgoMode.Use { .. }) {
+                        if pgo is .Some(pm) && !(pm is .Use { .. }) {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--pgo-max-stale", want: "--pgo-max-stale requires --pgo=use=PATH (or BLOOD_PGO_USE)", refusal: true }
                         }
                         if has_staticlib {
@@ -720,7 +720,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         fail CliError.BadOperand { verb: "profile merge", arg: inp.clone(), want: want.replace("--profdata", "input") }
                     }
                 }
-                return Command.Profile { req: ProfileRequest { entry: "", mode: ProfileMode.Merge { out, bin: bin_opt, inputs, workloads } } }
+                return .Profile { req: ProfileRequest { entry: "", mode: .Merge { out, bin: bin_opt, inputs, workloads } } }
             }
             if merge_out is .Some(_) {
                 fail CliError.BadOperand { verb: verb.clone(), arg: "-o", want: "-o is only valid with `blood profile merge`", refusal: true }

@@ -3915,8 +3915,8 @@ priv fn bp_pgo_setup(dir: str) -> Option<(str, str, str, str)> needs { std.os.Li
     blood.drive_core.host_setenv("BLOOD_CC", "")
     let real_cc = blood.drive_core.cc_program()
     let ver_cmd = std.sys.argv_command([real_cc.clone(), "--version"])
-    ver_cmd.stdout = std.sys.Stream.Capture
-    ver_cmd.stderr = std.sys.Stream.Capture
+    ver_cmd.stdout = .Capture
+    ver_cmd.stderr = .Capture
     let ver_out = try { std.sys.Process.run_status(ver_cmd)? } catch { std.sys.IoError { .. } => return .None }
     if !ver_out.stdout.contains("clang") && !ver_out.stderr.contains("clang") { return .None }
     let warn_flag = "$dir/emit-warn"
@@ -3992,7 +3992,7 @@ test "build_product and qv2 manage .pgo-vintage lifecycle" {
         let (r_off, _) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd_off.clone(), "$dir/e_off.txt")?
         assert r_off.code == 0u8 && (try std.os.lstat(vp.clone())).is_err()
         let disk = blood.drive_core.system_disk()
-        std.os.replace_file(vp.clone(), pgo_vintage_seal(stamp).view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(vp.clone(), pgo_vintage_seal(stamp).view_of(), .RenameOnly)?
         let (r_off_hit, _) = bp_capture_run(db.clone(), root.clone(), .Compact, false, cmd_off.clone(), "$dir/e_off2.txt")?
         assert r_off_hit.code == 0u8 && (try std.os.lstat(vp.clone())).is_err()
         bp_write(vp.clone(), "/* keep */\n")?
@@ -4019,7 +4019,7 @@ test "build_product caches --pgo=use sidecar report and invalidates on .k2p muta
         let .Some(phash) = blood.emit.cc_pgo_profdata_digest(prof_real.clone()) else { assert false; return }
         let target = blood.drive_core.host_target_triple()
         let sc10 = bp_pgo_make_sidecar(phash, blood.zero_hash(), blood.BLOOD_VERSION, "clang 23", target.clone(), blood.zero_hash(), blood.emit.PGO_SHARD_LAYOUT_VERSION, 0u8, 100u64, 900u64)
-        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc10).view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc10).view_of(), .RenameOnly)?
 
         let out = "$dir/out/use"
         let cmd_use = Command.Build { entry: "app.main", out: out.clone(), dev: false, lto: .Some(.Off), pgo: .Some(.Use { profdata: prof_real.clone() }) }
@@ -4033,7 +4033,7 @@ test "build_product caches --pgo=use sidecar report and invalidates on .k2p muta
 
         // Mutating .k2p invalidates the receipt and prints the updated staleness percentage.
         let sc25 = bp_pgo_make_sidecar(phash, blood.zero_hash(), blood.BLOOD_VERSION, "clang 23", target, blood.zero_hash(), blood.emit.PGO_SHARD_LAYOUT_VERSION, 0u8, 100u64, 300u64)
-        std.os.replace_file(pgo_sidecar_path(prof_real), pgo_sidecar_seal(sc25).view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(pgo_sidecar_path(prof_real), pgo_sidecar_seal(sc25).view_of(), .RenameOnly)?
         let (r3, e3) = bp_capture_run(db, root, .Compact, false, cmd_use, "$dir/e3.txt")?
         assert r3.code == 0u8 && e3.contains("25% stale") && (std.sys.Fs.read_text(link_log) ?? "") != ""
     }
@@ -4074,7 +4074,7 @@ test "qv2 gates --pgo-max-stale before linking on missing, stale, and mismatched
 
         // Valid sidecar matching stamp.vintage with foo = 100/1000 (10% stale).
         let sc = bp_pgo_make_sidecar(phash, stamp.vintage, stamp.blood_version, stamp.clang_version, stamp.target, stamp.program, stamp.shard_layout, stamp.leaf_policy, 100u64, 900u64)
-        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc.clone()).view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc.clone()).view_of(), .RenameOnly)?
 
         blood.drive_core.write_rsp(link_log.clone(), "")?
         let cmd_fail_5 = Command.Build { entry: "app.main", out: out_gate.clone(), dev: false, lto: .Some(.Off), pgo: .Some(.Use { profdata: prof_link.clone() }), pgo_max_stale: .Some(500u32) }
@@ -4088,7 +4088,7 @@ test "qv2 gates --pgo-max-stale before linking on missing, stale, and mismatched
 
         // Vintage mismatch prints pre-compile warning and fails closed under --pgo-max-stale=100%.
         let sc_bad_v = PgoSidecar { vintage: blood.Hash { a: stamp.vintage.a ^ 1u64, b: stamp.vintage.b, c: stamp.vintage.c, d: stamp.vintage.d }, ..sc }
-        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc_bad_v).view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(pgo_sidecar_path(prof_real.clone()), pgo_sidecar_seal(sc_bad_v).view_of(), .RenameOnly)?
         blood.drive_core.write_rsp(link_log.clone(), "")?
         let out_mm = "$dir/out/mm"
         let cmd_mm = Command.Build { entry: "app.main", out: out_mm.clone(), dev: false, lto: .Some(.Off), pgo: .Some(.Use { profdata: prof_real }), pgo_max_stale: .Some(10000u32) }
@@ -4123,11 +4123,16 @@ test "build_product_verify_pgo_sidecar_fp and build_product_pgo_vintage reject m
         build_product_verify_pgo_sidecar_fp(mut p0, .Some(h1))
         assert p0.installed is .Some(_) && p0.key is .Some(_)
         // Matching captured fingerprint keeps product.installed; mismatch drops installed, key, and base.
-        let p1 = BuildProduct { key: .Some(d), base: .Some(d), pgo_sidecar_fp_set: true, pgo_sidecar_fp: .Some(h1), installed: .Some(base_inst.clone()) }
+        let p1 = BuildProduct { key: .Some(d), base: .Some(d), pgo_sidecar_fp: .Some(.Some(h1)), installed: .Some(base_inst.clone()) }
         build_product_verify_pgo_sidecar_fp(mut p1, .Some(h1))
         assert p1.installed is .Some(_)
         build_product_verify_pgo_sidecar_fp(mut p1, .Some(h2))
         assert p1.installed is .None && p1.key is .None && p1.base is .None
+        let p_abs = BuildProduct { key: .Some(d), base: .Some(d), pgo_sidecar_fp: .Some(.None), installed: .Some(base_inst.clone()) }
+        build_product_verify_pgo_sidecar_fp(mut p_abs, .None)
+        assert p_abs.installed is .Some(_)
+        build_product_verify_pgo_sidecar_fp(mut p_abs, .Some(h1))
+        assert p_abs.installed is .None
         // Read-back verification drops installed when on-disk bytes differ from expected, and accepts exact bytes.
         let disk = blood.drive_core.system_disk()
         let frame = pgo_vintage_seal(PgoVintageStamp {
@@ -4141,11 +4146,11 @@ test "build_product_verify_pgo_sidecar_fp and build_product_pgo_vintage reject m
         })
         let bad = frame.clone()
         bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 1u8
-        std.os.replace_file(vp.clone(), bad.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(vp.clone(), bad.view_of(), .RenameOnly)?
         let p2 = BuildProduct { installed: .Some(base_inst.clone()) }
         build_product_pgo_vintage(mut p2, bin.clone(), frame.view_of(), mut disk)
         assert p2.installed is .None
-        std.os.replace_file(vp.clone(), frame.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(vp.clone(), frame.view_of(), .RenameOnly)?
         let p3 = BuildProduct { installed: .Some(base_inst) }
         build_product_pgo_vintage(mut p3, bin, frame.view_of(), mut disk)
         assert p3.installed is .Some(inst) && inst.output.companions.len() == 1u64 && inst.output.companions[0u64].path == vp

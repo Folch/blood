@@ -390,7 +390,9 @@ priv fn cc_pgo_flags(mode: blood.drive_core.PgoMode) -> Vec<str> {
 priv const CC_PGO_USE_PREFIX: str = "-fprofile-use="
 
 /// Scan Clang PGO switches using last-flag-wins semantics, skipping two-argument driver flag
-/// operands. Empty `-fprofile-use=` clears any earlier mode to `.Off`.
+/// operands. Empty `-fprofile-use=` clears any earlier mode to `.Off`. Intentionally returns
+/// `.Generate { dir: "" }` without capturing any `=DIR` payload because callers only test whether
+/// generation is active.
 priv fn cc_pgo_mode_from_flags(cc: CcIdentity) -> blood.drive_core.PgoMode {
     if !(cc.backend is .Clang) { return .Off }
     let mode: blood.drive_core.PgoMode = .Off

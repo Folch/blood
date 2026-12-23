@@ -607,7 +607,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         let w: std.path.ResolveWalk = if std.os.target() is .Windows && base.len() == 0 {
-            let pp = std.path.parse_win_prefix(path[0..path.len()])
+            let pp = std.path.parse_win_prefix(path)
             let rest = path[pp.root_end..path.len()]
             if pp.kind is .DriveRel && std.path.parse_win_prefix(rest).kind is .Relative {
                 match win_drive_cwd(path[0..2].clone()) {

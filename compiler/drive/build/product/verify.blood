@@ -342,7 +342,7 @@ fn build_product_verify_installed(mut product: BuildProduct, mut disk: blood.dri
     let cc_path = blood.drive_core.cc_program_for_link(parsed_t, kind, sanitizer) ?? return .Err("cc")
     let info = blood.emit.emit_cc_digest_for_build(cc_path, target, purpose, kind, sanitizer, blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }) ?? return .Err("cc")
     let vp_path = blood.drive_core.pgo_vintage_path(out)
-    let want_vp = blood.emit.cc_pgo_policy_with(cc_path, target, purpose, kind, pgo) is blood.drive_core.PgoMode.Generate { .. }
+    let want_vp = blood.emit.cc_pgo_policy_with(cc_path, target, purpose, kind, pgo) is .Generate { .. }
     if want_vp && !saved.output.companions.any({ c => c.path == vp_path }) { return .Err("pgo vintage") }
     if !want_vp && saved.output.companions.any({ c => c.path == vp_path }) { return .Err("pgo vintage") }
     let cc = blood.emit.cc_identity_from_digest(info)

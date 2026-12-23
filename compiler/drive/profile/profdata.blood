@@ -532,7 +532,7 @@ pub fn profdata_run_plan(
                 return Result<ProfileProfdata, (str, str)>.Err(("tool_failed", profdata_io_err_msg("merge", tool, kind)))
             }
         }
-        if !(mout.status is std.sys.Exit.Code { code: 0u8 }) {
+        if !(mout.status is .Code { code: 0u8 }) {
             return Result<ProfileProfdata, (str, str)>.Err(("profdata_failed", profdata_exit_err_msg("merge", mout)))
         }
         inspect_path = merged
@@ -556,7 +556,7 @@ pub fn profdata_run_plan(
             return Result<ProfileProfdata, (str, str)>.Err(("tool_failed", profdata_io_err_msg("show", tool, kind)))
         }
     }
-    if !(sout.status is std.sys.Exit.Code { code: 0u8 }) {
+    if !(sout.status is .Code { code: 0u8 }) {
         return Result<ProfileProfdata, (str, str)>.Err(("profdata_failed", profdata_exit_err_msg("show", sout)))
     }
     match profdata_parse_show(sout.stdout, source, tool, merged_inputs, eff_limit, filter, labels) {
@@ -1293,13 +1293,13 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
         }
         if t.starts_with("Total functions:") {
             if total_functions is .Some(_) { return .Err("duplicate `Total functions:` header") }
-            total_functions = .Some (match profdata_req_u64("Total functions:", t[16u64..t.len()]) {
+            total_functions = .Some(match profdata_req_u64("Total functions:", t[16u64..t.len()]) {
                 .Ok(value) => value,
                 .Err(why) => return .Err(why)
             })
         } else if t.starts_with("Total count:") {
             if total_count_hdr is .Some(_) { return .Err("duplicate `Total count:` header") }
-            total_count_hdr = .Some (match profdata_req_u64("Total count:", t[12u64..t.len()]) {
+            total_count_hdr = .Some(match profdata_req_u64("Total count:", t[12u64..t.len()]) {
                 .Ok(value) => value,
                 .Err(why) => return .Err(why)
             })
@@ -1370,7 +1370,7 @@ pub fn profdata_parse_inventory(stdout: str) -> Result<(u64, Vec<PgoInventoryEnt
     if total_count_hdr is .Some(hdr) && hdr != inv_sum {
         return .Err("`Total count:` header (${hdr}) disagrees with sum of parsed counts (${inv_sum})")
     }
-    Result<(u64, Vec<PgoInventoryEntry>), str>.Ok((inv_sum, merged))
+    .Ok((inv_sum, merged))
 }
 
 /// Path of the `.profdata.k2p` sidecar companion for `profdata_path`.
@@ -1469,12 +1469,23 @@ priv fn pgo_sidecar_read_candidate(path: str) -> (PgoSidecarObs, Option<blood.Ha
     (.Bytes { path: path.clone(), raw }, fp)
 }
 
+/// Prepare `path` via the shared Win32 logical-path helper on Windows before `Fs.resolve` or
+/// collision checks, returning `.None` if logical `cwd` cannot be read.
+fn pgo_win_logical_opt(path: str) -> Option<str> {
+    if !std.os.windows() { return .Some(path.clone()) }
+    match (try blood.drive_core.link_win_logical_path(path)).ok() {
+        .Some((eff, _)) => .Some(eff)
+        .None => .None
+    }
+}
+
 priv fn pgo_sidecar_locate(orig_profdata: str) -> (PgoSidecarObs, Option<blood.Hash>) needs { std.os.Libc } {
     match pgo_sidecar_read_candidate(pgo_sidecar_path(orig_profdata)) {
         (.Missing, _) => {
-            let resolved_opt: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(orig_profdata)).ok() }
+            let .Some(eff) = pgo_win_logical_opt(orig_profdata) else { return (.Missing, .None) }
+            let resolved_opt: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(eff)).ok() }
             match resolved_opt {
-                .Some(resolved) => if resolved != orig_profdata {
+                .Some(resolved) => if resolved != eff && resolved != orig_profdata {
                     pgo_sidecar_read_candidate(pgo_sidecar_path(resolved))
                 } else {
                     (.Missing, .None)
@@ -1543,7 +1554,7 @@ priv fn pgo_insert_live_blood_sym(mut live: Set<blood.Hash>, sym: compiler.Symbo
 pub fn pgo_collect_live_blood_syms(prog: blood.query.ClosedBundle) -> Set<blood.Hash> {
     let live = Set.new<blood.Hash>()
     for cu in prog.units {
-        if cu.id is blood.link.UnitId.Symbol { sym } {
+        if cu.id is .Symbol { sym } {
             pgo_insert_live_blood_sym(mut live, sym)
         }
     }
@@ -1576,12 +1587,12 @@ priv fn pgo_vintage_status(
     cur_vintage: Option<blood.emit.PgoVintageInfo>,
     cur_blood_version: str,
 ) -> PgoVintageStatus {
-    if !sidecar.has_vintage { return PgoVintageStatus.Unknown }
-    let .Some(info) = cur_vintage else { return PgoVintageStatus.Unknown }
+    if !sidecar.has_vintage { return .Unknown }
+    let .Some(info) = cur_vintage else { return .Unknown }
     if sidecar.vintage == info.vintage {
-        PgoVintageStatus.Ok { blood_version: sidecar.blood_version.clone(), clang_version: sidecar.clang_version.clone() }
+        .Ok { blood_version: sidecar.blood_version.clone(), clang_version: sidecar.clang_version.clone() }
     } else {
-        PgoVintageStatus.Mismatch {
+        .Mismatch {
             profile_blood: sidecar.blood_version.clone(),
             profile_clang: sidecar.clang_version.clone(),
             current_blood: cur_blood_version.clone(),
@@ -1597,7 +1608,7 @@ pub fn pgo_pre_compile_vintage_warning(
     cur_blood_version: str,
 ) -> str {
     match pgo_vintage_status(sidecar, cur_vintage, cur_blood_version) {
-        PgoVintageStatus.Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
+        .Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
             let out = std.text.Builder.new()
             out.push_str("warning: pgo: profile vintage mismatch (profile: blood ")
             pgo_push_san(mut out, profile_blood)
@@ -1623,7 +1634,7 @@ pub fn pgo_evaluate_report(
     cur_blood_version: str,
 ) -> PgoEval {
     match load {
-        PgoSidecarLoad.Found { sidecar, path: _ } => {
+        .Found { sidecar, path: _ } => {
             let inv_len = sidecar.inventory.len()
             let stale_mask: Vec<bool> = Vec.with_capacity(inv_len)
             let inv_order: Vec<u64> = Vec.with_capacity(inv_len)
@@ -1631,7 +1642,7 @@ pub fn pgo_evaluate_report(
             for j in 0u64..inv_len {
                 stale_mask.push(false)
                 inv_order.push(j)
-                if j > 0u64 && pgo_hash_cmp(sidecar.inventory[j - 1u64].symbol_hash, sidecar.inventory[j].symbol_hash) is std.Ordering.Greater {
+                if j > 0u64 && pgo_hash_cmp(sidecar.inventory[j - 1u64].symbol_hash, sidecar.inventory[j].symbol_hash) is .Greater {
                     already_sorted = false
                 }
             }
@@ -1761,10 +1772,10 @@ pub fn pgo_evaluate_report(
                 top_stale,
             }
         }
-        PgoSidecarLoad.Missing => PgoEval {
+        .Missing => PgoEval {
             active: report.active,
             has_sidecar: false,
-            vintage: PgoVintageStatus.Unknown,
+            vintage: .Unknown,
             stale_fns: profile_sat_add_u64(report.mismatches.len(), report.mismatches_unnamed),
             stale_unnamed: report.mismatches_unnamed,
             unprofiled_fns: profile_sat_add_u64(report.unprofiled.len(), report.unprofiled_unnamed),
@@ -1772,11 +1783,11 @@ pub fn pgo_evaluate_report(
             warned_units: report.warned_units,
             total_units: report.total_units,
         },
-        PgoSidecarLoad.Invalid { path: _, reason } => PgoEval {
+        .Invalid { path: _, reason } => PgoEval {
             active: report.active,
             has_sidecar: false,
             sidecar_invalid_reason: reason.clone(),
-            vintage: PgoVintageStatus.Unknown,
+            vintage: .Unknown,
             stale_fns: profile_sat_add_u64(report.mismatches.len(), report.mismatches_unnamed),
             stale_unnamed: report.mismatches_unnamed,
             unprofiled_fns: profile_sat_add_u64(report.unprofiled.len(), report.unprofiled_unnamed),
@@ -1799,7 +1810,7 @@ pub fn pgo_format_evaluated_report(report: blood.emit.PgoReport, eval: PgoEval) 
         }
         return "${base}  note: ignoring invalid .profdata.k2p sidecar (${san})\n"
     }
-    let vintage_ok = eval.vintage is PgoVintageStatus.Ok { .. }
+    let vintage_ok = eval.vintage is .Ok { .. }
     let inv_ok = eval.ambiguous_cfg_fns == 0u64 && !eval.counts_inconsistent && !eval.counts_overflow
     if eval.stale_fns == 0u64 && eval.absent_fns == 0u64 && eval.unprofiled_fns == 0u64 && vintage_ok && inv_ok {
         return ""
@@ -1876,13 +1887,13 @@ pub fn pgo_format_evaluated_report(report: blood.emit.PgoReport, eval: PgoEval) 
     let need_recollect = eval.stale_fns > 0u64 || eval.absent_fns > 0u64 || !vintage_ok || !inv_ok
     out.push_str("  vintage ")
     match eval.vintage {
-        PgoVintageStatus.Ok { blood_version, clang_version } => {
+        .Ok { blood_version, clang_version } => {
             out.push_str("ok: blood ")
             pgo_push_san(mut out, blood_version)
             out.push_str(", ")
             pgo_push_san(mut out, clang_version)
         }
-        PgoVintageStatus.Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
+        .Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
             out.push_str("mismatch (profile: blood ")
             pgo_push_san(mut out, profile_blood)
             out.push_str(", ")
@@ -1893,7 +1904,7 @@ pub fn pgo_format_evaluated_report(report: blood.emit.PgoReport, eval: PgoEval) 
             pgo_push_san(mut out, current_clang)
             out.push_str(")")
         }
-        PgoVintageStatus.Unknown => out.push_str("unknown")
+        .Unknown => out.push_str("unknown")
     }
     out.push_str("\n")
     if need_recollect {
@@ -1924,7 +1935,7 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
         return .Some("--pgo-max-stale: missing .profdata.k2p sidecar beside the profile: coverage: provenance unknown")
     }
     match eval.vintage {
-        PgoVintageStatus.Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
+        .Mismatch { profile_blood, profile_clang, current_blood, current_clang } => {
             let out = std.text.Builder.new()
             out.push_str("--pgo-max-stale: profile vintage mismatch (profile: blood ")
             pgo_push_san(mut out, profile_blood)
@@ -1937,8 +1948,8 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
             out.push_str(")")
             return .Some(std.text.Builder.finish(move out))
         }
-        PgoVintageStatus.Unknown => return .Some("--pgo-max-stale: profile vintage unknown; rebuild with --pgo=generate to stamp the binary"),
-        PgoVintageStatus.Ok { .. } => {}
+        .Unknown => return .Some("--pgo-max-stale: profile vintage unknown; rebuild with --pgo=generate to stamp the binary"),
+        .Ok { .. } => {}
     }
     if stale_unnamed > 0u64 {
         return .Some("--pgo-max-stale: ${stale_unnamed} stale fn(s) are unnamed; cannot evaluate staleness")
@@ -1966,7 +1977,7 @@ pub fn pgo_check_max_stale(eval: PgoEval, max_bps: u32) -> Option<str> {
 
 /// Validate and execute a `ProfileMode.Merge` request, or return `None` for other modes.
 priv fn profile_merge_try_exec(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let ProfileMode.Merge { out, bin, inputs, workloads } = req.mode else { return .None }
+    let .Merge { out, bin, inputs, workloads } = req.mode else { return .None }
     if profile_validate_bin_req(req) is .Some((_, why)) {
         return .Some(prof_k2_error("invalid_request", why, fmt))
     }
@@ -2035,10 +2046,13 @@ priv fn pgo_dir_entry_matches_dir(pdir: std.os.DirFd, leaf: str, want: std.sys.C
 }
 
 priv fn pgo_check_merge_alias(label: str, path: str, out: str, side_path: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
-    if qv2_header_output_collision(path, out) {
+    let ep = pgo_win_logical_opt(path) ?? path.clone()
+    let eo = pgo_win_logical_opt(out) ?? out.clone()
+    let es = pgo_win_logical_opt(side_path) ?? side_path.clone()
+    if qv2_header_output_collision(ep, eo) {
         return .Some(prof_k2_error("invalid_request", "${label} `${path}` aliases output path `${out}`", fmt))
     }
-    if qv2_header_output_collision(path, side_path) {
+    if qv2_header_output_collision(ep, es) {
         return .Some(prof_k2_error("invalid_request", "${label} `${path}` aliases sidecar output path `${side_path}`", fmt))
     }
     .None
@@ -2106,7 +2120,7 @@ priv fn pgo_run_llvm_merge(tool: str, stage_prof: str, merge_files: [str], fmt: 
     } catch {
         std.sys.IoError { kind, .. } => return .Some(prof_k2_error("tool_failed", profdata_io_err_msg("merge", tool, kind), fmt))
     }
-    if !(mout.status is std.sys.Exit.Code { code: 0u8 }) {
+    if !(mout.status is .Code { code: 0u8 }) {
         return .Some(prof_k2_error("profdata_failed", profdata_exit_err_msg("merge", mout), fmt))
     }
     .None
@@ -2131,7 +2145,7 @@ priv fn pgo_run_llvm_show(tool: str, stage_prof: str, fmt: blood.diag.RenderForm
             return .Err(prof_k2_error("tool_failed", msg, fmt))
         }
     }
-    if !(sout.status is std.sys.Exit.Code { code: 0u8 }) {
+    if !(sout.status is .Code { code: 0u8 }) {
         return .Err(prof_k2_error("profdata_failed", profdata_exit_err_msg("show", sout), fmt))
     }
     .Ok(sout.stdout)
@@ -2245,15 +2259,13 @@ pub fn profile_merge_standalone(
     if !blood.drive_core.link_leaf_valid(out_leaf) {
         return prof_k2_error("invalid_request", "invalid -o: expected a single-component file name other than `.` or `..`", fmt)
     }
+    if std.os.target() is .Wasm {
+        return prof_k2_error("unsupported", "profile merge is not supported on Wasm hosts", fmt)
+    }
     let side_leaf = pgo_sidecar_path(out_leaf)
     let side_path = pgo_sidecar_path(out)
-    let use_dirfd = !(std.os.target() is .Wasm)
 
-    let has_vintage = false
     let merged_stamp: Option<PgoVintageStamp> = .None
-    let stamp_vintage = blood.zero_hash()
-    let stamp_blood = ""
-    let stamp_clang = ""
     let input_fids: Vec<std.sys.FileId> = []
     if bin is .Some(bp) {
         if profile_bin_path_error(bp) is .Some(want) {
@@ -2267,28 +2279,25 @@ pub fn profile_merge_standalone(
         let vst = std.sys.zero_stat()
         let vcode = std.os.lstat_code(vpath, mut vst)
         let stamp_opt: Option<PgoVintageStamp> = if vcode == std.os.ENOENT || vcode == std.os.ENOTDIR {
-            match (try std.sys.Fs.resolve(bp)).ok() {
-                .Some(resolved) if resolved != bp => {
-                    let rvp = blood.drive_core.pgo_vintage_path(resolved)
-                    if pgo_check_merge_alias("--bin", resolved, out, side_path, fmt) is .Some(err) { return err }
-                    if pgo_check_merge_alias("vintage stamp", rvp, out, side_path, fmt) is .Some(err) { return err }
-                    pgo_record_path_fids(resolved, mut input_fids)
-                    pgo_record_path_fids(rvp, mut input_fids)
-                    pgo_vintage_read(rvp)
+            match pgo_win_logical_opt(bp) {
+                .Some(eff) => match (try std.sys.Fs.resolve(eff)).ok() {
+                    .Some(resolved) if resolved != eff && resolved != bp => {
+                        let rvp = blood.drive_core.pgo_vintage_path(resolved)
+                        if pgo_check_merge_alias("--bin", resolved, out, side_path, fmt) is .Some(err) { return err }
+                        if pgo_check_merge_alias("vintage stamp", rvp, out, side_path, fmt) is .Some(err) { return err }
+                        pgo_record_path_fids(resolved, mut input_fids)
+                        pgo_record_path_fids(rvp, mut input_fids)
+                        pgo_vintage_read(rvp)
+                    }
+                    _ => .None
                 }
-                _ => .None
+                .None => .None
             }
         } else {
             pgo_vintage_read(vpath)
         }
         match stamp_opt {
-            .Some(s) => {
-                has_vintage = true
-                merged_stamp = .Some(s.clone())
-                stamp_vintage = s.vintage
-                stamp_blood = s.blood_version
-                stamp_clang = s.clang_version
-            }
+            .Some(s) => { merged_stamp = .Some(s) }
             .None => return prof_k2_error("vintage_missing", "missing or invalid PGO vintage stamp `${vpath}`; rebuild with --pgo=generate", fmt)
         }
     }
@@ -2311,7 +2320,10 @@ pub fn profile_merge_standalone(
             } else {
                 false
             }
-            let key = (try std.sys.Fs.resolve(f)).ok() ?? f.clone()
+            let key = match pgo_win_logical_opt(f) {
+                .Some(eff) => (try std.sys.Fs.resolve(eff)).ok() ?? eff
+                .None => f.clone()
+            }
             if dup_fid || !seen_inputs.insert(key) {
                 return prof_k2_error("invalid_request", "duplicate merge input `${f}`", fmt)
             }
@@ -2358,663 +2370,413 @@ pub fn profile_merge_standalone(
     let functions: u64 = 0u64
     let total_count: u64 = 0u64
 
-    if use_dirfd {
-        // Pin `parent_dir` with a `DirFd` and stage into an exclusively created sibling directory
-        // (on POSIX, `0700` and owned by the effective uid; on Windows `std.sys.pal.win` exposes no
-        // custom DACL constructor, so isolation rests on handle-relative `FILE_OPEN_REPARSE_POINT`
-        // operations, non-replacing renames, and `win_unlink_at_file_id`). The external `llvm-profdata`
-        // process takes string paths rather than dirfds, so in a shared POSIX directory the sticky
-        // bit (as on `/tmp`) prevents other unprivileged users from replacing the `0700` stage
-        // directory, and callers must not place `-o` under an attacker-writable non-sticky ancestor.
-        // We hash, write, and publish strictly through pinned `DirFd` handles and re-verify
-        // `parent_dir`, `stage_dir`, and `merged.profdata` identities across `llvm-profdata show`.
-        let pdir: std.os.DirFd = match move (try blood.drive_core.link_open_parent_dir(parent_dir)) {
-            .Ok(d) => d
-            .Err(e) => return prof_k2_error("io_error", "cannot open output directory `${parent_dir}` (errno ${e.code})", fmt)
-        }
-        defer { std.os.DirFd.close_quiet(move pdir) }
-        let pdir_st: std.sys.CStat = match (try pdir.fstatat_bytes(".", 0)) {
-            .Ok(st) => st
-            .Err(e) => return prof_k2_error("io_error", "cannot stat output directory `${parent_dir}` (errno ${e.code})", fmt)
-        }
-        if !pgo_path_matches_dir(parent_dir, pdir_st) {
-            return prof_k2_error("io_error", "output directory `${parent_dir}` changed during merge; retry", fmt)
-        }
-        let stage_leaf = ""
-        let sdir: std.os.DirFd = match move blood.drive_core.link_make_private_dir_at(pdir, ".blood-pgo", out_leaf, mut stage_leaf) {
-            .Ok(d) => d
-            .Err(code) => return prof_k2_error("io_error", "cannot create staging directory in `${parent_dir}` (errno ${code})", fmt)
-        }
-        let stage_dir = std.path.join_in(flavor, parent_dir, stage_leaf)
-        let sdir_st: std.sys.CStat = match (try sdir.fstatat_bytes(".", 0)) {
-            .Ok(st) => st
-            .Err(e) => {
-                std.os.DirFd.close_quiet(move sdir)
-                if !std.os.windows() {
-                    let _ = try pdir.unlink_at(stage_leaf, std.os.AT_REMOVEDIR)
-                }
-                return prof_k2_error("io_error", "cannot stat staging directory in `${parent_dir}` (errno ${e.code})", fmt)
-            }
-        }
-        let sdir_fid: Option<std.sys.FileId> = std.sys.stat_meta(sdir_st).file_id()
-        let keep_stage = false
-        let win_merged_fid: Option<std.sys.FileId> = .None
-        let win_side_fid: Option<std.sys.FileId> = .None
-        let win_prev_leaf = ""
-        let win_prev_fid: Option<std.sys.FileId> = .None
-        let keep_win_prev = false
-        defer {
-            if !keep_stage {
-                pgo_unlink_staged_at(sdir, "merged.profdata", win_merged_fid)
-                pgo_unlink_staged_at(sdir, "merged.profdata.k2p", win_side_fid)
-                if !std.os.windows() {
-                    let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
-                    let _ = try sdir.unlink_at("rollback.cur", 0)
-                }
-            }
+    // Pin `parent_dir` with a `DirFd` and stage into an exclusively created sibling directory
+    // (on POSIX, `0700` and owned by the effective uid; on Windows `std.sys.pal.win` exposes no
+    // custom DACL constructor, so isolation rests on handle-relative `FILE_OPEN_REPARSE_POINT`
+    // operations, non-replacing renames, and `win_unlink_at_file_id`). The external `llvm-profdata`
+    // process takes string paths rather than dirfds, so in a shared POSIX directory the sticky
+    // bit (as on `/tmp`) prevents other unprivileged users from replacing the `0700` stage
+    // directory, and callers must not place `-o` under an attacker-writable non-sticky ancestor.
+    // We hash, write, and publish strictly through pinned `DirFd` handles and re-verify
+    // `parent_dir`, `stage_dir`, and `merged.profdata` identities across `llvm-profdata show`.
+    let pdir: std.os.DirFd = match move (try blood.drive_core.link_open_parent_dir(parent_dir)) {
+        .Ok(d) => d
+        .Err(e) => return prof_k2_error("io_error", "cannot open output directory `${parent_dir}` (errno ${e.code})", fmt)
+    }
+    defer { std.os.DirFd.close_quiet(move pdir) }
+    let pdir_st: std.sys.CStat = match (try pdir.fstatat_bytes(".", 0)) {
+        .Ok(st) => st
+        .Err(e) => return prof_k2_error("io_error", "cannot stat output directory `${parent_dir}` (errno ${e.code})", fmt)
+    }
+    if !pgo_path_matches_dir(parent_dir, pdir_st) {
+        return prof_k2_error("io_error", "output directory `${parent_dir}` changed during merge; retry", fmt)
+    }
+    let stage_leaf = ""
+    let sdir: std.os.DirFd = match move blood.drive_core.link_make_private_dir_at(pdir, ".blood-pgo", out_leaf, mut stage_leaf) {
+        .Ok(d) => d
+        .Err(code) => return prof_k2_error("io_error", "cannot create staging directory in `${parent_dir}` (errno ${code})", fmt)
+    }
+    let stage_dir = std.path.join_in(flavor, parent_dir, stage_leaf)
+    let sdir_st: std.sys.CStat = match (try sdir.fstatat_bytes(".", 0)) {
+        .Ok(st) => st
+        .Err(e) => {
             std.os.DirFd.close_quiet(move sdir)
-            if !keep_stage {
-                if std.os.windows() {
-                    if sdir_fid is .Some(sf) {
-                        let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), stage_leaf[0u64..stage_leaf.len()], std.os.AT_REMOVEDIR, sf)
-                    }
-                } else if pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
-                    let _ = try pdir.unlink_at(stage_leaf, std.os.AT_REMOVEDIR)
-                }
+            if !std.os.windows() {
+                let _ = try pdir.unlink_at(stage_leaf, std.os.AT_REMOVEDIR)
             }
-            if !keep_win_prev && win_prev_leaf != "" {
-                if win_prev_fid is .Some(pf) {
-                    let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_prev_leaf[0u64..win_prev_leaf.len()], 0, pf)
-                }
+            return prof_k2_error("io_error", "cannot stat staging directory in `${parent_dir}` (errno ${e.code})", fmt)
+        }
+    }
+    let sdir_fid: Option<std.sys.FileId> = std.sys.stat_meta(sdir_st).file_id()
+    let keep_stage = false
+    let win_merged_fid: Option<std.sys.FileId> = .None
+    let win_side_fid: Option<std.sys.FileId> = .None
+    let win_prev_leaf = ""
+    let win_prev_fid: Option<std.sys.FileId> = .None
+    let keep_win_prev = false
+    defer {
+        if !keep_stage {
+            pgo_unlink_staged_at(sdir, "merged.profdata", win_merged_fid)
+            pgo_unlink_staged_at(sdir, "merged.profdata.k2p", win_side_fid)
+            if !std.os.windows() {
+                let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
+                let _ = try sdir.unlink_at("rollback.cur", 0)
             }
         }
+        std.os.DirFd.close_quiet(move sdir)
+        if !keep_stage {
+            if std.os.windows() {
+                if sdir_fid is .Some(sf) {
+                    let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), stage_leaf[0u64..stage_leaf.len()], std.os.AT_REMOVEDIR, sf)
+                }
+            } else if pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
+                let _ = try pdir.unlink_at(stage_leaf, std.os.AT_REMOVEDIR)
+            }
+        }
+        if !keep_win_prev && win_prev_leaf != "" {
+            if win_prev_fid is .Some(pf) {
+                let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_prev_leaf[0u64..win_prev_leaf.len()], 0, pf)
+            }
+        }
+    }
 
-        let stage_prof = std.path.join_in(flavor, stage_dir, "merged.profdata")
-        if pgo_run_llvm_merge(tool, stage_prof, merge_files.view_of(), fmt) is .Some(err) { return err }
+    let stage_prof = std.path.join_in(flavor, stage_dir, "merged.profdata")
+    if pgo_run_llvm_merge(tool, stage_prof, merge_files.view_of(), fmt) is .Some(err) { return err }
 
-        let m_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
-        let mfd: std.os.Fd = match move (try sdir.open_at_bytes("merged.profdata", m_flags, 0u32)) {
-            .Ok(f) => f
-            .Err(e) => return prof_k2_error("io_error", "cannot open staged merged profile (errno ${e.code})", fmt)
+    let m_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let mfd: std.os.Fd = match move (try sdir.open_at_bytes("merged.profdata", m_flags, 0u32)) {
+        .Ok(f) => f
+        .Err(e) => return prof_k2_error("io_error", "cannot open staged merged profile (errno ${e.code})", fmt)
+    }
+    let mst: std.sys.CStat = match (try mfd.fstat()) {
+        .Ok(st) => st
+        .Err(e) => {
+            std.os.close_quiet(move mfd)
+            return prof_k2_error("io_error", "cannot stat staged merged profile (errno ${e.code})", fmt)
         }
-        let mst: std.sys.CStat = match (try mfd.fstat()) {
-            .Ok(st) => st
-            .Err(e) => {
-                std.os.close_quiet(move mfd)
-                return prof_k2_error("io_error", "cannot stat staged merged profile (errno ${e.code})", fmt)
-            }
+    }
+    if std.os.windows() {
+        let .Some(mf) = std.sys.stat_meta(mst).file_id() else {
+            std.os.close_quiet(move mfd)
+            return prof_k2_error("io_error", "cannot verify file identity of staged merged profile", fmt)
         }
-        if std.os.windows() {
-            let .Some(mf) = std.sys.stat_meta(mst).file_id() else {
-                std.os.close_quiet(move mfd)
-                return prof_k2_error("io_error", "cannot verify file identity of staged merged profile", fmt)
-            }
-            win_merged_fid = .Some(mf)
-        }
-        let hashed = blood.emit.cc_pgo_profdata_digest_fd(mfd)
-        std.os.close_quiet(move mfd)
-        profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
+        win_merged_fid = .Some(mf)
+    }
+    let hashed = blood.emit.cc_pgo_profdata_digest_fd(mfd)
+    std.os.close_quiet(move mfd)
+    profile_hash = hashed ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
 
-        if !pgo_path_matches_dir(parent_dir, pdir_st) || !pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
-            return prof_k2_error("io_error", "output directory `${parent_dir}` changed during merge; retry", fmt)
-        }
-        let show_out = match pgo_run_llvm_show(tool, stage_prof, fmt) {
-            .Ok(text) => text
-            .Err(err) => return err
-        }
-        let mst_after_ok = match (try sdir.fstatat("merged.profdata", std.os.AT_SYMLINK_NOFOLLOW)) {
-            .Ok(st) => blood.drive_core.link_stat_same_file(mst, st)
-            .Err(_) => false
-        }
-        if !pgo_path_matches_dir(parent_dir, pdir_st) || !pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) || !mst_after_ok {
-            return prof_k2_error("io_error", "staged profile changed during inspection; retry", fmt)
-        }
+    if !pgo_path_matches_dir(parent_dir, pdir_st) || !pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) {
+        return prof_k2_error("io_error", "output directory `${parent_dir}` changed during merge; retry", fmt)
+    }
+    let show_out = match pgo_run_llvm_show(tool, stage_prof, fmt) {
+        .Ok(text) => text
+        .Err(err) => return err
+    }
+    let mst_after_ok = match (try sdir.fstatat("merged.profdata", std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => blood.drive_core.link_stat_same_file(mst, st)
+        .Err(_) => false
+    }
+    if !pgo_path_matches_dir(parent_dir, pdir_st) || !pgo_dir_entry_matches_dir(pdir, stage_leaf, sdir_st) || !mst_after_ok {
+        return prof_k2_error("io_error", "staged profile changed during inspection; retry", fmt)
+    }
 
-        let (frame, tc, fc) = match pgo_build_sidecar_frame(show_out, out, profile_hash, merged_stamp, workloads, fmt) {
-            .Ok(built) => built
-            .Err(err) => return err
-        }
-        total_count = tc
-        functions = fc
-        let staged_side_fid: Option<std.sys.FileId> = match pgo_write_file_at_excl(sdir, "merged.profdata.k2p", frame.view_of()) {
-            .Ok(fid) => fid
-            .Err(code) => return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
-        }
-        if std.os.windows() { win_side_fid = staged_side_fid }
-        let new_side_fid: std.sys.FileId = staged_side_fid ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar", fmt)
+    let (frame, tc, fc) = match pgo_build_sidecar_frame(show_out, out, profile_hash, merged_stamp, workloads, fmt) {
+        .Ok(built) => built
+        .Err(err) => return err
+    }
+    total_count = tc
+    functions = fc
+    let staged_side_fid: Option<std.sys.FileId> = match pgo_write_file_at_excl(sdir, "merged.profdata.k2p", frame.view_of()) {
+        .Ok(fid) => fid
+        .Err(code) => return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
+    }
+    if std.os.windows() { win_side_fid = staged_side_fid }
+    let new_side_fid: std.sys.FileId = staged_side_fid ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar", fmt)
 
-        let lock: std.os.Fd = match move (try blood.drive_core.link_acquire_publish_lock(lock_key)) {
-            .Ok(fd) => fd
-            .Err(e) => return prof_k2_error("io_error", "cannot acquire publish lock for `${out}` (errno ${e.code})", fmt)
-        }
-        defer { std.os.close_quiet(move lock) }
+    let lock: std.os.Fd = match move (try blood.drive_core.link_acquire_publish_lock(lock_key)) {
+        .Ok(fd) => fd
+        .Err(e) => return prof_k2_error("io_error", "cannot acquire publish lock for `${out}` (errno ${e.code})", fmt)
+    }
+    defer { std.os.close_quiet(move lock) }
 
-        if !pgo_path_matches_dir(parent_dir, pdir_st) {
-            return prof_k2_error("io_error", "output directory `${parent_dir}` changed before publish; retry", fmt)
-        }
-        match (try pdir.fstatat(out_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
-            .Ok(ost) => {
-                let om = std.sys.stat_meta(ost)
-                if om.kind is .Dir {
-                    return prof_k2_error("invalid_request", "output path `${out}` is a directory", fmt)
-                }
-                if !(om.kind is .File) {
-                    return prof_k2_error("invalid_request", "output path `${out}` is not a regular file", fmt)
-                }
-                if om.file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
-                    return prof_k2_error("invalid_request", "output path `${out}` aliases an input or --bin file", fmt)
-                }
-            }
-            .Err(e) => if e.code != std.os.ENOENT {
-                return prof_k2_error("io_error", "cannot inspect output path `${out}` (errno ${e.code})", fmt)
-            }
-        }
-        let is_win = std.os.windows()
-        let (side_state, orig_side_fid): (blood.drive_core.LinkSealedState, Option<std.sys.FileId>) = if is_win {
-            blood.drive_core.link_inspect_sealed_frame_at_fid(pdir, side_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
-        } else {
-            (blood.drive_core.link_inspect_sealed_frame_at(pdir, side_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), .None)
-        }
-        if pgo_sidecar_preflight_err(side_state, side_path, fmt) is .Some(err) { return err }
-        let side_existed = side_state is .Owned
-        let prev_loc = stage_dir.clone()
-        if side_existed {
-            if is_win {
-                let .Some(ofid) = orig_side_fid else {
-                    return prof_k2_error("io_error", "cannot verify file identity of existing PGO sidecar `${side_path}`", fmt)
-                }
-                if pgo_fids_contain(input_fids.view_of(), ofid) {
-                    return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
-                }
-            } else if (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() is .Some(sst) {
-                if std.sys.stat_meta(sst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
-                    return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
-                }
-            }
-            let q_err: Option<i32> = if is_win {
-                blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-prev", mut win_prev_leaf, orig_side_fid)
-            } else {
-                try { pdir.rename_at_bytes(side_leaf, sdir, "prev.profdata.k2p")?; .None } catch {
-                    std.os.Errno { code } => .Some(code)
-                }
-            }
-            match q_err {
-                .None => {
-                    if is_win { prev_loc = std.path.join_in(flavor, parent_dir, win_prev_leaf) }
-                }
-                .Some(code) => {
-                    if code == std.os.ENOENT {
-                        side_existed = false
-                    } else {
-                        return prof_k2_error("io_error", "cannot back up existing PGO sidecar `${side_path}` (errno ${code})", fmt)
-                    }
-                }
-            }
-            if side_existed {
-                // Re-check the quarantined inode against input_fids (closing swap before quarantine).
-                let qst_opt = if is_win {
-                    (try pdir.fstatat(win_prev_leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok()
-                } else {
-                    (try sdir.fstatat("prev.profdata.k2p", std.os.AT_SYMLINK_NOFOLLOW)).ok()
-                }
-                if qst_opt is .Some(qst) && std.sys.stat_meta(qst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
-                    let want: Option<std.sys.FileId> = if is_win && orig_side_fid == .Some(fid) { orig_side_fid } else { .None }
-                    if pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, want) is .Some(rc) {
-                        if is_win { keep_win_prev = true } else { keep_stage = true }
-                        return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
-                    }
-                    if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
-                    return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
-                }
-                let (q_state, q_fid): (blood.drive_core.LinkSealedState, Option<std.sys.FileId>) = if is_win {
-                    blood.drive_core.link_inspect_sealed_frame_at_fid(pdir, win_prev_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
-                } else {
-                    (blood.drive_core.link_inspect_sealed_frame_at(sdir, "prev.profdata.k2p", blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), .None)
-                }
-                match q_state {
-                    .Owned => {
-                        if is_win {
-                            match q_fid {
-                                .Some(pf) => {
-                                    if orig_side_fid != .Some(pf) {
-                                        keep_win_prev = true
-                                        return prof_k2_error("io_error", "quarantined PGO sidecar `${side_path}` changed concurrently; preserved under `${prev_loc}`", fmt)
-                                    }
-                                    if pgo_fids_contain(input_fids.view_of(), pf) {
-                                        if pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, .Some(pf)) is .Some(rc) {
-                                            keep_win_prev = true
-                                            return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
-                                        }
-                                        win_prev_leaf = ""
-                                        return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
-                                    }
-                                    win_prev_fid = .Some(pf)
-                                }
-                                .None => {
-                                    keep_win_prev = true
-                                    return prof_k2_error("io_error", "cannot verify file identity of existing PGO sidecar `${side_path}`; preserved under `${prev_loc}`", fmt)
-                                }
-                            }
-                        }
-                    }
-                    .Absent => { side_existed = false; if is_win { win_prev_leaf = ""; win_prev_fid = .None } }
-                    .Unowned => {
-                        let want: Option<std.sys.FileId> = if is_win && q_fid == orig_side_fid { orig_side_fid } else { .None }
-                        if pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, want) is .Some(rc) {
-                            if is_win { keep_win_prev = true } else { keep_stage = true }
-                            return prof_k2_error("io_error", "refusing to overwrite unowned sidecar `${side_path}`; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
-                        }
-                        if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
-                        return prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt)
-                    }
-                    .Error { code } => {
-                        let want: Option<std.sys.FileId> = if is_win && q_fid == orig_side_fid { orig_side_fid } else { .None }
-                        let note = match pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, want) {
-                            .Some(rc) => {
-                                if is_win { keep_win_prev = true } else { keep_stage = true }
-                                "; restore failed (errno ${rc}), preserved under `${prev_loc}`"
-                            }
-                            .None => {
-                                if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
-                                ""
-                            }
-                        }
-                        return prof_k2_error("io_error", "cannot inspect sidecar output path `${side_path}` (errno ${code})${note}", fmt)
-                    }
-                }
-            }
-        }
-        // Install `side_leaf` first via handle-relative non-clobbering install (`linkat` on POSIX,
-        // `win_rename_at(..., .NoReplace)` on Windows) so a sidecar failure leaves `out_leaf`
-        // untouched; then rename `merged.profdata` through pinned handles.
-        let side_ln_err: Option<i32> = if is_win {
-            try {
-                std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata.k2p", pdir.raw_fd(), side_leaf[0u64..side_leaf.len()], .NoReplace, .Some(new_side_fid))?
-                .None
-            } catch {
-                std.os.Errno { code } => .Some(code)
-            }
-        } else {
-            blood.drive_core.link_install_noreplace_at(sdir, "merged.profdata.k2p", pdir, side_leaf)
-        }
-        if side_ln_err is .Some(code) {
-            let note = if side_existed {
-                let rb_err = pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, win_prev_fid)
-                match rb_err {
-                    .Some(rc) => {
-                        if is_win { keep_win_prev = true } else { keep_stage = true }
-                        "; restore of `${side_path}` failed (errno ${rc}), preserved under `${prev_loc}`"
-                    }
-                    .None => { if is_win { win_prev_leaf = ""; win_prev_fid = .None }; "" }
-                }
-            } else { "" }
-            return prof_k2_error("io_error", "cannot install PGO sidecar `${side_path}` (errno ${code})${note}", fmt)
-        }
-        if is_win { win_side_fid = .None }
-        let out_mv_err: Option<i32> = try {
-            if is_win {
-                let .Some(mf) = win_merged_fid else { fail std.os.Errno { code: std.os.EEXIST } }
-                std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata", pdir.raw_fd(), out_leaf[0u64..out_leaf.len()], .Replace, .Some(mf))?
-            } else {
-                blood.drive_core.link_rename_at(sdir, "merged.profdata", pdir, out_leaf)?
-            }
-            .None
-        } catch {
-            std.os.Errno { code } => .Some(code)
-        }
-        if out_mv_err is .None && is_win { win_merged_fid = .None }
-        if out_mv_err is .Some(code) {
-            // Pre-check that `side_leaf` still points to our staged file before quarantining, so a
-            // concurrently swapped-in directory is not displaced into quarantine.
-            let pre_same = match (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
-                .Ok(st) => {
-                    let m = std.sys.stat_meta(st)
-                    m.kind is .File && m.file_id() == .Some(new_side_fid)
-                }
-                .Err(_) => false
-            }
-            let note = if !pre_same {
-                if side_existed {
-                    if is_win { keep_win_prev = true } else { keep_stage = true }
-                    "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
-                } else {
-                    "; sidecar rollback skipped because `${side_path}` changed concurrently"
-                }
-            } else {
-                let win_rb_leaf = ""
-                let q_rb_err: Option<i32> = if is_win {
-                    blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-rb", mut win_rb_leaf, .Some(new_side_fid))
-                } else {
-                    try { pdir.rename_at_bytes(side_leaf, sdir, "rollback.cur")?; .None } catch {
-                        std.os.Errno { code: rc } => .Some(rc)
-                    }
-                }
-                match q_rb_err {
-                    .Some(rc) => {
-                        let win_changed = is_win && rc == std.os.EEXIST && match (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
-                            .Ok(st) => std.sys.stat_meta(st).file_id() != .Some(new_side_fid)
-                            .Err(_) => false
-                        }
-                        if side_existed {
-                            if is_win { keep_win_prev = true } else { keep_stage = true }
-                        }
-                        if rc == std.os.ENOENT || win_changed {
-                            if side_existed {
-                                "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
-                            } else {
-                                "; sidecar rollback skipped because `${side_path}` changed concurrently"
-                            }
-                        } else if side_existed {
-                            "; sidecar rollback failed (errno ${rc}); previous sidecar preserved under `${prev_loc}`"
-                        } else {
-                            "; sidecar rollback failed (errno ${rc})"
-                        }
-                    }
-                    .None => {
-                        let rb_st_res = if is_win {
-                            try pdir.fstatat(win_rb_leaf, std.os.AT_SYMLINK_NOFOLLOW)
-                        } else {
-                            try sdir.fstatat("rollback.cur", std.os.AT_SYMLINK_NOFOLLOW)
-                        }
-                        let cur_fid: Option<std.sys.FileId> = match rb_st_res {
-                            .Ok(st) => {
-                                let m = std.sys.stat_meta(st)
-                                if m.kind is .File { m.file_id() } else { .None }
-                            }
-                            .Err(_) => .None
-                        }
-                        let same_side = cur_fid == .Some(new_side_fid)
-                        if !same_side {
-                            if is_win {
-                                // `win_rb_leaf` was already verified to be `new_side_fid` before
-                                // quarantine, so a mismatch here means post-quarantine tampering;
-                                // never rename it back into `side_leaf`.
-                                if side_existed {
-                                    keep_win_prev = true
-                                    "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
-                                } else {
-                                    "; sidecar rollback skipped because `${side_path}` changed concurrently"
-                                }
-                            } else {
-                                let res_err: Option<i32> = try { sdir.link_at_bytes("rollback.cur", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
-                                match res_err {
-                                    .None => {
-                                        let _ = try sdir.unlink_at("rollback.cur", 0)
-                                        if side_existed {
-                                            keep_stage = true
-                                            "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
-                                        } else {
-                                            "; sidecar rollback skipped because `${side_path}` changed concurrently"
-                                        }
-                                    }
-                                    .Some(rc) => {
-                                        keep_stage = true
-                                        "; sidecar rollback skipped because `${side_path}` changed concurrently; restore failed (errno ${rc}), preserved under `${stage_dir}`"
-                                    }
-                                }
-                            }
-                        } else {
-                            if is_win {
-                                let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_rb_leaf[0u64..win_rb_leaf.len()], 0, new_side_fid)
-                            } else {
-                                let _ = try sdir.unlink_at("rollback.cur", 0)
-                            }
-                            if side_existed {
-                                let res_err = pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, win_prev_fid)
-                                match res_err {
-                                    .Some(rc) => {
-                                        if is_win { keep_win_prev = true } else { keep_stage = true }
-                                        "; sidecar rollback failed (errno ${rc}), preserved under `${prev_loc}`"
-                                    }
-                                    .None => {
-                                        if is_win { win_prev_leaf = ""; win_prev_fid = .None } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
-                                        ""
-                                    }
-                                }
-                            } else {
-                                ""
-                            }
-                        }
-                    }
-                }
-            }
-            return prof_k2_error("io_error", "cannot move merged profile into `${out}` (errno ${code})${note}", fmt)
-        }
-    } else {
-        let pid = std.os.current_pid().to_i32()
-        let seed: u64 = std.rt.temp_nonce(pid, "pgo-merge")
-        let stage_dir = ""
-        let made = false
-        for attempt in 0u64..64u64 {
-            if made { break }
-            let nonce = std.u64.wrapping_add(seed, attempt)
-            let cand = std.path.join_in(flavor, parent_dir, ".blood-pgo-${pid.to_i64()}-${nonce}")
-            let mk_err: Option<i32> = try { std.os.mkdir(cand, 448u32)?; .None } catch { std.os.Errno { code } => .Some(code) }
-            match mk_err {
-                .None => { stage_dir = cand; made = true }
-                .Some(code) => if code != std.os.EEXIST {
-                    return prof_k2_error("io_error", "cannot create staging directory in `${parent_dir}` (errno ${code})", fmt)
-                }
-            }
-        }
-        if !made { return prof_k2_error("io_error", "cannot create unique staging directory in `${parent_dir}`", fmt) }
-        let sdir_init_st = std.sys.zero_stat()
-        let sdir_init_fid: Option<std.sys.FileId> = if std.os.lstat_code(stage_dir, mut sdir_init_st) == 0 {
-            std.sys.stat_meta(sdir_init_st).file_id()
-        } else {
-            .None
-        }
-        let keep_stage = false
-        let stage_prof = std.path.join_in(flavor, stage_dir, "merged.profdata")
-        let stage_side = std.path.join_in(flavor, stage_dir, "merged.profdata.k2p")
-        defer {
-            if !keep_stage {
-                let cur_st = std.sys.zero_stat()
-                let same_dir = std.os.lstat_code(stage_dir, mut cur_st) == 0
-                    && std.sys.stat_meta(cur_st).kind is .Dir
-                    && match sdir_init_fid {
-                        .Some(wf) => std.sys.stat_meta(cur_st).file_id() == .Some(wf)
-                        .None => true
-                    }
-                if same_dir {
-                    std.os.unlink_quiet(stage_prof)
-                    std.os.unlink_quiet(stage_side)
-                    std.os.unlink_quiet(std.path.join_in(flavor, stage_dir, "prev.profdata.k2p"))
-                    std.os.unlink_quiet(std.path.join_in(flavor, stage_dir, "rollback.cur"))
-                    let _ = (try std.os.rmdir(stage_dir)).ok()
-                }
-            }
-        }
-        if pgo_run_llvm_merge(tool, stage_prof, merge_files.view_of(), fmt) is .Some(err) { return err }
-        let mst_before = std.sys.zero_stat()
-        let mst_before_code = std.os.lstat_code(stage_prof, mut mst_before)
-        if mst_before_code != 0 {
-            return prof_k2_error("io_error", "cannot stat staged merged profile (errno ${mst_before_code})", fmt)
-        }
-        profile_hash = blood.emit.cc_pgo_profdata_digest(stage_prof, .NoFollow) ?? return prof_k2_error("io_error", "cannot hash merged profile `${stage_prof}`", fmt)
-        let show_out = match pgo_run_llvm_show(tool, stage_prof, fmt) {
-            .Ok(text) => text
-            .Err(err) => return err
-        }
-        let mst_after = std.sys.zero_stat()
-        if std.os.lstat_code(stage_prof, mut mst_after) != 0 || !blood.drive_core.link_stat_same_file(mst_before, mst_after) {
-            return prof_k2_error("io_error", "staged profile changed during inspection; retry", fmt)
-        }
-        let (frame, tc, fc) = match pgo_build_sidecar_frame(show_out, out, profile_hash, merged_stamp, workloads, fmt) {
-            .Ok(built) => built
-            .Err(err) => return err
-        }
-        total_count = tc
-        functions = fc
-        try { blood.drive_core.write_file_bytes(stage_side, frame.view_of())? } catch {
-            std.os.Errno { code } => return prof_k2_error("io_error", "cannot stage PGO sidecar `${side_path}` (errno ${code})", fmt)
-        }
-        let new_side_st = std.sys.zero_stat()
-        let new_side_fid: std.sys.FileId = if std.os.lstat_code(stage_side, mut new_side_st) == 0 {
-            std.sys.stat_meta(new_side_st).file_id() ?? return prof_k2_error("io_error", "cannot verify file identity of staged PGO sidecar `${stage_side}`", fmt)
-        } else {
-            return prof_k2_error("io_error", "cannot stat staged PGO sidecar `${stage_side}`", fmt)
-        }
-        let lock: std.os.Fd = match move (try blood.drive_core.link_acquire_publish_lock(lock_key)) {
-            .Ok(fd) => fd
-            .Err(e) => return prof_k2_error("io_error", "cannot acquire publish lock for `${out}` (errno ${e.code})", fmt)
-        }
-        defer { std.os.close_quiet(move lock) }
-        let out_st = std.sys.zero_stat()
-        let out_code = std.os.lstat_code(out, mut out_st)
-        if out_code != 0 && out_code != std.os.ENOENT {
-            return prof_k2_error("io_error", "cannot inspect output path `${out}` (errno ${out_code})", fmt)
-        }
-        if out_code == 0 {
-            let kind = std.sys.stat_meta(out_st).kind
-            if kind is .Dir {
+    if !pgo_path_matches_dir(parent_dir, pdir_st) {
+        return prof_k2_error("io_error", "output directory `${parent_dir}` changed before publish; retry", fmt)
+    }
+    match (try pdir.fstatat(out_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(ost) => {
+            let om = std.sys.stat_meta(ost)
+            if om.kind is .Dir {
                 return prof_k2_error("invalid_request", "output path `${out}` is a directory", fmt)
             }
-            if !(kind is .File) {
+            if !(om.kind is .File) {
                 return prof_k2_error("invalid_request", "output path `${out}` is not a regular file", fmt)
             }
-            if std.sys.stat_meta(out_st).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
+            if om.file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
                 return prof_k2_error("invalid_request", "output path `${out}` aliases an input or --bin file", fmt)
             }
         }
-        let side_state = blood.drive_core.link_inspect_sealed_frame_path(side_path, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
-        if pgo_sidecar_preflight_err(side_state, side_path, fmt) is .Some(err) { return err }
-        let side_existed = side_state is .Owned
-        let backup_side = std.path.join_in(flavor, stage_dir, "prev.profdata.k2p")
-        if side_existed {
-            let sst = std.sys.zero_stat()
-            if std.os.lstat_code(side_path, mut sst) == 0 {
-                if std.sys.stat_meta(sst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
-                    return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
-                }
+        .Err(e) => if e.code != std.os.ENOENT {
+            return prof_k2_error("io_error", "cannot inspect output path `${out}` (errno ${e.code})", fmt)
+        }
+    }
+    let is_win = std.os.windows()
+    let (side_state, orig_side_fid): (blood.drive_core.LinkSealedState, Option<std.sys.FileId>) = if is_win {
+        blood.drive_core.link_inspect_sealed_frame_at_fid(pdir, side_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
+    } else {
+        (blood.drive_core.link_inspect_sealed_frame_at(pdir, side_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), .None)
+    }
+    if pgo_sidecar_preflight_err(side_state, side_path, fmt) is .Some(err) { return err }
+    let side_existed = side_state is .Owned
+    let prev_loc = stage_dir.clone()
+    if side_existed {
+        if is_win {
+            let .Some(ofid) = orig_side_fid else {
+                return prof_k2_error("io_error", "cannot verify file identity of existing PGO sidecar `${side_path}`", fmt)
             }
-            let q_err: Option<i32> = try { std.os.rename(side_path, backup_side)?; .None } catch {
+            if pgo_fids_contain(input_fids.view_of(), ofid) {
+                return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
+            }
+        } else if (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() is .Some(sst) {
+            if std.sys.stat_meta(sst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
+                return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
+            }
+        }
+        let q_err: Option<i32> = if is_win {
+            blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-prev", mut win_prev_leaf, orig_side_fid)
+        } else {
+            try { pdir.rename_at_bytes(side_leaf, sdir, "prev.profdata.k2p")?; .None } catch {
                 std.os.Errno { code } => .Some(code)
             }
-            match q_err {
-                .None => {}
-                .Some(code) => if code == std.os.ENOENT {
+        }
+        match q_err {
+            .None => {
+                if is_win { prev_loc = std.path.join_in(flavor, parent_dir, win_prev_leaf) }
+            }
+            .Some(code) => {
+                if code == std.os.ENOENT {
                     side_existed = false
                 } else {
                     return prof_k2_error("io_error", "cannot back up existing PGO sidecar `${side_path}` (errno ${code})", fmt)
                 }
             }
-            if side_existed {
-                let qst = std.sys.zero_stat()
-                if std.os.lstat_code(backup_side, mut qst) == 0 && std.sys.stat_meta(qst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
-                    let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch { std.os.Errno { code } => .Some(code) }
-                    if rb_err is .Some(rc) {
-                        keep_stage = true
-                        return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${stage_dir}`", fmt)
-                    }
-                    std.os.unlink_quiet(backup_side)
-                    return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
+        }
+        if side_existed {
+            // Re-check the quarantined inode against input_fids (closing swap before quarantine).
+            let qst_opt = if is_win {
+                (try pdir.fstatat(win_prev_leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+            } else {
+                (try sdir.fstatat("prev.profdata.k2p", std.os.AT_SYMLINK_NOFOLLOW)).ok()
+            }
+            if qst_opt is .Some(qst) && std.sys.stat_meta(qst).file_id() is .Some(fid) && pgo_fids_contain(input_fids.view_of(), fid) {
+                if is_win {
+                    // `orig_side_fid` was already checked against `input_fids` before quarantine.
+                    keep_win_prev = true
+                    return prof_k2_error("io_error", "quarantined PGO sidecar `${side_path}` changed concurrently; preserved under `${prev_loc}`", fmt)
                 }
-                match blood.drive_core.link_inspect_sealed_frame_path(backup_side, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES) {
-                    .Owned => {}
-                    .Absent => { side_existed = false }
-                    .Unowned => {
-                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch {
-                            std.os.Errno { code } => .Some(code)
+                if pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, .None) is .Some(rc) {
+                    keep_stage = true
+                    return prof_k2_error("io_error", "sidecar output path `${side_path}` aliases an input or --bin file; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
+                }
+                let _ = try sdir.unlink_at("prev.profdata.k2p", 0)
+                return prof_k2_error("invalid_request", "sidecar output path `${side_path}` aliases an input or --bin file", fmt)
+            }
+            let (q_state, q_fid): (blood.drive_core.LinkSealedState, Option<std.sys.FileId>) = if is_win {
+                blood.drive_core.link_inspect_sealed_frame_at_fid(pdir, win_prev_leaf, blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES)
+            } else {
+                (blood.drive_core.link_inspect_sealed_frame_at(sdir, "prev.profdata.k2p", blood.emit.PGO_SIDECAR_DOMAIN, blood.emit.PGO_SIDECAR_MAX_BYTES), .None)
+            }
+            match q_state {
+                .Owned => {
+                    if is_win {
+                        match q_fid {
+                            .Some(pf) => {
+                                if orig_side_fid != .Some(pf) {
+                                    keep_win_prev = true
+                                    return prof_k2_error("io_error", "quarantined PGO sidecar `${side_path}` changed concurrently; preserved under `${prev_loc}`", fmt)
+                                }
+                                win_prev_fid = .Some(pf)
+                            }
+                            .None => {
+                                keep_win_prev = true
+                                return prof_k2_error("io_error", "cannot verify file identity of existing PGO sidecar `${side_path}`; preserved under `${prev_loc}`", fmt)
+                            }
                         }
-                        if rb_err is .Some(rc) {
-                            keep_stage = true
-                            return prof_k2_error("io_error", "refusing to overwrite unowned sidecar `${side_path}`; restore failed (errno ${rc}), preserved under `${stage_dir}`", fmt)
-                        }
-                        std.os.unlink_quiet(backup_side)
-                        return prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt)
                     }
-                    .Error { code } => {
-                        let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch {
-                            std.os.Errno { code: rc } => .Some(rc)
-                        }
-                        let note = match rb_err {
-                            .Some(rc) => { keep_stage = true; "; restore failed (errno ${rc}), preserved under `${stage_dir}`" }
-                            .None => { std.os.unlink_quiet(backup_side); "" }
-                        }
-                        return prof_k2_error("io_error", "cannot inspect sidecar output path `${side_path}` (errno ${code})${note}", fmt)
+                }
+                .Absent => { side_existed = false; if is_win { win_prev_leaf = ""; win_prev_fid = .None } }
+                .Unowned => {
+                    let want: Option<std.sys.FileId> = if is_win && q_fid == orig_side_fid { orig_side_fid } else { .None }
+                    if pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, want) is .Some(rc) {
+                        if is_win { keep_win_prev = true } else { keep_stage = true }
+                        return prof_k2_error("io_error", "refusing to overwrite unowned sidecar `${side_path}`; restore failed (errno ${rc}), preserved under `${prev_loc}`", fmt)
                     }
+                    if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
+                    return prof_k2_error("invalid_request", "refusing to overwrite unowned sidecar output path `${side_path}`", fmt)
+                }
+                .Error { code } => {
+                    let want: Option<std.sys.FileId> = if is_win && q_fid == orig_side_fid { orig_side_fid } else { .None }
+                    let note = match pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, want) {
+                        .Some(rc) => {
+                            if is_win { keep_win_prev = true } else { keep_stage = true }
+                            "; restore failed (errno ${rc}), preserved under `${prev_loc}`"
+                        }
+                        .None => {
+                            if is_win { win_prev_leaf = "" } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
+                            ""
+                        }
+                    }
+                    return prof_k2_error("io_error", "cannot inspect sidecar output path `${side_path}` (errno ${code})${note}", fmt)
                 }
             }
         }
-        // Install `side_path` first via non-clobbering `std.os.link` so a concurrent unowned entry
-        // is never replaced and a sidecar failure leaves `out` untouched.
-        let side_ln_err: Option<i32> = try { std.os.link(stage_side, side_path)?; .None } catch {
+    }
+    // Install `side_leaf` first via handle-relative non-clobbering install (`linkat` on POSIX,
+    // `win_rename_at(..., .NoReplace)` on Windows) so a sidecar failure leaves `out_leaf`
+    // untouched; then rename `merged.profdata` through pinned handles.
+    let side_ln_err: Option<i32> = if is_win {
+        try {
+            std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata.k2p", pdir.raw_fd(), side_leaf[0u64..side_leaf.len()], .NoReplace, .Some(new_side_fid))?
+            .None
+        } catch {
             std.os.Errno { code } => .Some(code)
         }
-        if side_ln_err is .Some(code) {
-            let note = if side_existed {
-                let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
-                match rb_err {
-                    .Some(rc) => { keep_stage = true; "; restore of `${side_path}` failed (errno ${rc}), preserved under `${stage_dir}`" }
-                    .None => ""
+    } else {
+        blood.drive_core.link_install_noreplace_at(sdir, "merged.profdata.k2p", pdir, side_leaf)
+    }
+    if side_ln_err is .Some(code) {
+        let note = if side_existed {
+            let rb_err = pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, win_prev_fid)
+            match rb_err {
+                .Some(rc) => {
+                    if is_win { keep_win_prev = true } else { keep_stage = true }
+                    "; restore of `${side_path}` failed (errno ${rc}), preserved under `${prev_loc}`"
                 }
-            } else { "" }
-            return prof_k2_error("io_error", "cannot install PGO sidecar `${side_path}` (errno ${code})${note}", fmt)
+                .None => { if is_win { win_prev_leaf = ""; win_prev_fid = .None }; "" }
+            }
+        } else { "" }
+        return prof_k2_error("io_error", "cannot install PGO sidecar `${side_path}` (errno ${code})${note}", fmt)
+    }
+    if is_win { win_side_fid = .None }
+    let out_mv_err: Option<i32> = try {
+        if is_win {
+            let .Some(mf) = win_merged_fid else { fail std.os.Errno { code: std.os.EEXIST } }
+            std.rt.win_rename_at(sdir.raw_fd(), "merged.profdata", pdir.raw_fd(), out_leaf[0u64..out_leaf.len()], .Replace, .Some(mf))?
+        } else {
+            blood.drive_core.link_rename_at(sdir, "merged.profdata", pdir, out_leaf)?
         }
-        let out_mv_err: Option<i32> = try { std.os.rename(stage_prof, out)?; .None } catch { std.os.Errno { code } => .Some(code) }
-        if out_mv_err is .Some(code) {
-            let pre_st = std.sys.zero_stat()
-            let pre_same = std.os.lstat_code(side_path, mut pre_st) == 0
-                && std.sys.stat_meta(pre_st).kind is .File
-                && std.sys.stat_meta(pre_st).file_id() == .Some(new_side_fid)
-            let rollback_side = std.path.join_in(flavor, stage_dir, "rollback.cur")
-            let q_rb_err: Option<i32> = if !pre_same {
-                .Some(std.os.ENOENT)
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+    if out_mv_err is .None && is_win { win_merged_fid = .None }
+    if out_mv_err is .Some(code) {
+        // Pre-check that `side_leaf` still points to our staged file before quarantining, so a
+        // concurrently swapped-in directory is not displaced into quarantine.
+        let pre_same = match (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => {
+                let m = std.sys.stat_meta(st)
+                m.kind is .File && m.file_id() == .Some(new_side_fid)
+            }
+            .Err(_) => false
+        }
+        let note = if !pre_same {
+            if side_existed {
+                if is_win { keep_win_prev = true } else { keep_stage = true }
+                "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
             } else {
-                try { std.os.rename(side_path, rollback_side)?; .None } catch {
+                "; sidecar rollback skipped because `${side_path}` changed concurrently"
+            }
+        } else {
+            let win_rb_leaf = ""
+            let q_rb_err: Option<i32> = if is_win {
+                blood.drive_core.link_win_rename_quarantine_at(pdir, side_leaf, ".blood-pgo-rb", mut win_rb_leaf, .Some(new_side_fid))
+            } else {
+                try { pdir.rename_at_bytes(side_leaf, sdir, "rollback.cur")?; .None } catch {
                     std.os.Errno { code: rc } => .Some(rc)
                 }
             }
-            let note = match q_rb_err {
-                .Some(rc) => if rc == std.os.ENOENT {
-                    if side_existed {
-                        keep_stage = true
-                        "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${stage_dir}`)"
-                    } else {
-                        "; sidecar rollback skipped because `${side_path}` changed concurrently"
+            match q_rb_err {
+                .Some(rc) => {
+                    let win_changed = is_win && rc == std.os.EEXIST && match (try pdir.fstatat(side_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+                        .Ok(st) => std.sys.stat_meta(st).file_id() != .Some(new_side_fid)
+                        .Err(e) => e.code == std.os.ENOENT
                     }
-                } else {
                     if side_existed {
-                        keep_stage = true
-                        "; sidecar rollback failed (errno ${rc}); previous sidecar preserved under `${stage_dir}`"
+                        if is_win { keep_win_prev = true } else { keep_stage = true }
+                    }
+                    if rc == std.os.ENOENT || win_changed {
+                        if side_existed {
+                            "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
+                        } else {
+                            "; sidecar rollback skipped because `${side_path}` changed concurrently"
+                        }
+                    } else if side_existed {
+                        "; sidecar rollback failed (errno ${rc}); previous sidecar preserved under `${prev_loc}`"
                     } else {
                         "; sidecar rollback failed (errno ${rc})"
                     }
                 }
                 .None => {
-                    let cur_st = std.sys.zero_stat()
-                    let cur_fid: Option<std.sys.FileId> = if std.os.lstat_code(rollback_side, mut cur_st) == 0 {
-                        let m = std.sys.stat_meta(cur_st)
-                        if m.kind is .File { m.file_id() } else { .None }
+                    let rb_st_res = if is_win {
+                        try pdir.fstatat(win_rb_leaf, std.os.AT_SYMLINK_NOFOLLOW)
                     } else {
-                        .None
+                        try sdir.fstatat("rollback.cur", std.os.AT_SYMLINK_NOFOLLOW)
+                    }
+                    let cur_fid: Option<std.sys.FileId> = match rb_st_res {
+                        .Ok(st) => {
+                            let m = std.sys.stat_meta(st)
+                            if m.kind is .File { m.file_id() } else { .None }
+                        }
+                        .Err(_) => .None
                     }
                     let same_side = cur_fid == .Some(new_side_fid)
                     if !same_side {
-                        let rb_err: Option<i32> = try { std.os.link(rollback_side, side_path)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
-                        match rb_err {
-                            .None => {
-                                std.os.unlink_quiet(rollback_side)
-                                if side_existed {
-                                    keep_stage = true
-                                    "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${stage_dir}`)"
-                                } else {
-                                    "; sidecar rollback skipped because `${side_path}` changed concurrently"
-                                }
+                        if is_win {
+                            // `win_rb_leaf` was already verified to be `new_side_fid` before
+                            // quarantine, so a mismatch here means post-quarantine tampering;
+                            // never rename it back into `side_leaf`.
+                            if side_existed {
+                                keep_win_prev = true
+                                "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
+                            } else {
+                                "; sidecar rollback skipped because `${side_path}` changed concurrently"
                             }
-                            .Some(rc) => {
-                                keep_stage = true
-                                "; sidecar rollback skipped because `${side_path}` changed concurrently; restore failed (errno ${rc}), preserved under `${stage_dir}`"
+                        } else {
+                            let res_err: Option<i32> = try { sdir.link_at_bytes("rollback.cur", pdir, side_leaf, 0)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
+                            match res_err {
+                                .None => {
+                                    let _ = try sdir.unlink_at("rollback.cur", 0)
+                                    if side_existed {
+                                        keep_stage = true
+                                        "; sidecar rollback skipped because `${side_path}` changed concurrently (previous sidecar preserved under `${prev_loc}`)"
+                                    } else {
+                                        "; sidecar rollback skipped because `${side_path}` changed concurrently"
+                                    }
+                                }
+                                .Some(rc) => {
+                                    keep_stage = true
+                                    "; sidecar rollback skipped because `${side_path}` changed concurrently; restore failed (errno ${rc}), preserved under `${stage_dir}`"
+                                }
                             }
                         }
                     } else {
-                        std.os.unlink_quiet(rollback_side)
+                        if is_win {
+                            let _ = try std.rt.win_unlink_at_file_id(pdir.raw_fd(), win_rb_leaf[0u64..win_rb_leaf.len()], 0, new_side_fid)
+                        } else {
+                            let _ = try sdir.unlink_at("rollback.cur", 0)
+                        }
                         if side_existed {
-                            let rb_err: Option<i32> = try { std.os.link(backup_side, side_path)?; .None } catch { std.os.Errno { code: rc } => .Some(rc) }
-                            match rb_err {
-                                .Some(rc) => { keep_stage = true; "; sidecar rollback failed (errno ${rc}), preserved under `${stage_dir}`" }
-                                .None => { std.os.unlink_quiet(backup_side); "" }
+                            let res_err = pgo_restore_prev_sidecar(pdir, sdir, win_prev_leaf, side_leaf, win_prev_fid)
+                            match res_err {
+                                .Some(rc) => {
+                                    if is_win { keep_win_prev = true } else { keep_stage = true }
+                                    "; sidecar rollback failed (errno ${rc}), preserved under `${prev_loc}`"
+                                }
+                                .None => {
+                                    if is_win { win_prev_leaf = ""; win_prev_fid = .None } else { let _ = try sdir.unlink_at("prev.profdata.k2p", 0) }
+                                    ""
+                                }
                             }
                         } else {
                             ""
@@ -3022,11 +2784,14 @@ pub fn profile_merge_standalone(
                     }
                 }
             }
-            return prof_k2_error("io_error", "cannot move merged profile into `${out}` (errno ${code})${note}", fmt)
         }
+        return prof_k2_error("io_error", "cannot move merged profile into `${out}` (errno ${code})${note}", fmt)
     }
 
-    let vintage_hex = if has_vintage { blood.Hash.hex(stamp_vintage) } else { "" }
+    let (has_vintage, vintage_hex, stamp_blood, stamp_clang): (bool, str, str, str) = match merged_stamp {
+        .Some(s) => (true, blood.Hash.hex(s.vintage), s.blood_version.clone(), s.clang_version.clone())
+        .None => (false, "", "", "")
+    }
     let profile_hex = blood.Hash.hex(profile_hash)
     let rep = ProfileMergeReport {
         schema: "blood.profile.merge.v1",
@@ -3045,7 +2810,7 @@ pub fn profile_merge_standalone(
         clang_version: stamp_clang.clone(),
         workloads: workloads.clone(),
     }
-    if fmt is blood.diag.RenderFormat.Json {
+    if fmt is .Json {
         return blood.diag.Rendered.json(rep, 0u8)
     }
     let line = std.text.Builder.new()

@@ -585,7 +585,7 @@ pub fn emit_with_sources_for_build_archived(
     let live_symbol_ids: Vec<compiler.SymbolHash> = []
     if cc_pgo_use_path(cc) is .Some(_) {
         for u in inp.fn_units.values_view() {
-            if u.id is blood.link.UnitId.Symbol { sym } { live_symbol_ids.push(sym) }
+            if u.id is .Symbol { sym } { live_symbol_ids.push(sym) }
         }
     }
     let std_archive_path: Option<str> = match std_archive {

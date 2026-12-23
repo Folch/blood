@@ -3372,9 +3372,9 @@ test "cli_parse: blood profile merge parses -o, optional --bin, repeatable workl
         _ => assert false
     }
     let inv2 = pa(argv)?
-    assert query_v2_validate(inv2) is QueryAdmission.Admitted
+    assert query_v2_validate(inv2) is .Admitted
     match pa(["profile", "merge", "-o", "out.profdata", "--bin", "./app", "a.profraw"])?.cmd {
-        Command.Profile { req } => assert req.bin is .None && req.mode is ProfileMode.Merge { out: "out.profdata", bin: .Some("./app"), .. }
+        .Profile { req } => assert req.bin is .None && req.mode is .Merge { out: "out.profdata", bin: .Some("./app"), .. }
         _ => assert false
     }
     assert try { let _ = pa(["profile", "merge", "-o", "out.profdata"])?; false } catch {

@@ -456,7 +456,7 @@ pub fn std.sys.win_stat(path: str, mut st: std.sys.CStat) needs { std.os.Libc } 
 }
 
 priv fn win_strip_verbatim_final_path(raw: str) -> str {
-    let p = std.path.parse_win_prefix(raw[0..raw.len()])
+    let p = std.path.parse_win_prefix(raw)
     match p.kind {
         .VerbatimDrive => raw[4..raw.len()].clone()
         .VerbatimUnc => "\\\\${raw[8..raw.len()]}"
@@ -473,6 +473,9 @@ priv fn win_drive_cwd(drive: str) -> Option<str> {
     if std.os.target() is .Windows {
         let dot = "${drive}."
         let wide = std.sys.utf8_to_utf16_nul(dot)
+        if wide.len() == 0 || wide[wide.len() - 1] != 0u16 {
+            return .None
+        }
         let h = provide { std.rt.WinKernelSys } {
             std.rt.WinKernelSys.create_file_w(
                 std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
@@ -484,12 +487,11 @@ priv fn win_drive_cwd(drive: str) -> Option<str> {
                 0u64,
             )
         }
-        let nul_ok = wide[wide.len() - 1] == 0u16
+        let _keep: u64 = wide.len()
         if h == std.os.WIN_INVALID_HANDLE {
             return .None
         }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
-        if !nul_ok { return .None }
         let raw = (try winp_full_path(dot)).ok() ?? return .None
         if raw.len() == 0 { return .None }
         .Some(win_strip_verbatim_final_path(raw))

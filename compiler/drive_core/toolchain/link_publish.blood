@@ -323,11 +323,11 @@ pub fn link_stat_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
 /// Create an exclusively owned, bounded-name `0700` subdirectory under pinned `pdir`, writing
 /// its leaf name into `out_leaf` and returning its `DirFd`. The name fits well under `NAME_MAX`
 /// even when `seed_leaf` is 255 bytes.
-pub fn link_make_private_dir_at(pdir: std.os.DirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> std.Result<std.os.DirFd, i32> needs { std.os.Libc } {
+pub fn link_make_private_dir_at(pdir: std.os.DirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
     link_make_private_dir_borrowed(pdir.borrow_dir(), prefix, seed_leaf, mut out_leaf)
 }
 
-priv fn link_make_private_dir_borrowed(pdir: std.os.BorrowedDirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> std.Result<std.os.DirFd, i32> needs { std.os.Libc } {
+priv fn link_make_private_dir_borrowed(pdir: std.os.BorrowedDirFd, prefix: str, seed_leaf: str, mut out_leaf: str) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
     let pid = std.os.current_pid().to_i32()
     let seed = std.rt.temp_nonce(pid, prefix)
     let leaf_hex = link_hex_u64(std.hash.fnv1a(seed_leaf[0u64..seed_leaf.len()]))
@@ -572,11 +572,10 @@ priv fn link_win_rename_quarantine_borrowed(dir: std.os.BorrowedDirFd, old_leaf:
             .Some(code) => {
                 if code != std.os.EEXIST { return .Some(code) }
                 if expected_old_file_id is .Some(want) {
-                    let cur_ok = match (try dir.fstatat(old_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
-                        .Ok(st) => std.sys.stat_meta(st).file_id() == .Some(want)
-                        .Err(_) => false
+                    match (try dir.fstatat(old_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+                        .Ok(st) => if std.sys.stat_meta(st).file_id() != .Some(want) { return .Some(std.os.EEXIST) }
+                        .Err(e) => return .Some(if e.code == std.os.ENOENT { std.os.ENOENT } else { std.os.EEXIST })
                     }
-                    if !cur_ok { return .Some(std.os.EEXIST) }
                 }
             }
         }
@@ -700,7 +699,7 @@ priv fn link_quarantine_retire_owned_at(pdir: std.os.BorrowedDirFd, leaf: str) -
 }
 
 /// Create an exclusively owned unique directory under `parent` via `mkdir` (for non-`DirFd` hosts).
-priv fn link_make_private_dir_path(parent: str, prefix: str) -> std.Result<str, i32> needs { std.os.Libc } {
+priv fn link_make_private_dir_path(parent: str, prefix: str) -> Result<str, i32> needs { std.os.Libc } {
     let flavor = std.path.host_flavor()
     let pid = std.os.current_pid().to_i32()
     let seed: u64 = std.rt.temp_nonce(pid, prefix)
@@ -1517,7 +1516,7 @@ priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) ne
         sidecars.retire_pgo_vintage = true
     }
     if scratch.pe_stage is .Some(st) {
-        if st.pdb_mode is WinPdbMode.Managed {
+        if st.pdb_mode is .Managed {
             sidecars.pdb = .Some(StagedSidecar { tmp: st.pdb_tmp.clone(), out: st.pdb_out.clone() })
         }
         if st.implib_tmp is .Some(tmp) && st.implib_out is .Some(out) {
@@ -1593,12 +1592,39 @@ priv fn link_is_ascii_ci_unc_slash(s: str, off: u64) -> bool {
         && s.byte(off + 3u64) == '/'
 }
 
+/// Scan the entire tail after strict `\\?\` for any `'/'` or `.`/`..` segment that Win32
+/// verbatim paths refuse to normalize (matching `k2_win_verbatim_has_dots_or_slash`).
+priv fn link_win_verbatim_has_dots_or_slash(path: str) -> bool {
+    if path.len() < 4u64 { return true }
+    let i = 4u64
+    let seg_start = 4u64
+    while i <= path.len() {
+        if i < path.len() && path.byte(i) == '/' { return true }
+        if i == path.len() || path.byte(i) == '\\' {
+            let seg = path[seg_start..i]
+            if seg == "." || seg == ".." { return true }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when a slash-normalized UNC tail starting at `start` has both a non-empty server and a
+/// non-empty share component (rejecting bare `//srv` and `//srv/`).
+priv fn link_win_unc_complete_slash(s: str, start: u64) -> bool {
+    if s.len() <= start { return false }
+    let i = start
+    while i < s.len() && s.byte(i) != '/' { i += 1u64 }
+    i > start && i + 1u64 < s.len() && s.byte(i + 1u64) != '/'
+}
+
 priv fn link_strip_win_verbatim(s: str) -> str {
     let has_pfx = s.starts_with("//?/") || s.starts_with("//./")
-    if has_pfx && s.len() > 8u64 && link_is_ascii_ci_unc_slash(s, 4u64) {
+    if has_pfx && link_is_ascii_ci_unc_slash(s, 4u64) && link_win_unc_complete_slash(s, 8u64) {
         return "//${s[8u64..s.len()]}"
     }
-    if has_pfx && s.len() >= 6u64 && ascii_is_alpha(s.byte(4u64)) && s.byte(5u64) == ':' {
+    if has_pfx && s.len() >= 7u64 && ascii_is_alpha(s.byte(4u64)) && s.byte(5u64) == ':' && s.byte(6u64) == '/' {
         return s[4u64..s.len()].clone()
     }
     s.clone()
@@ -1632,42 +1658,100 @@ priv fn link_join_win_raw(base: str, rest: str) -> str {
     if bare_drive || base.ends_with("/") { "${base}${rest}" } else { "${base}/${rest}" }
 }
 
+/// Classification of a Windows path before logical anchoring and lexical `.`/`..` folding.
+/// `Ordinary` covers standard paths, Win32 device-prefixed drive or complete-UNC spellings
+/// (`//?/C:/...`, `//./C:/...`, `\\.\C:\...`, `\\.\UNC\srv\sh...`), and clean strict verbatim
+/// drive/UNC paths (`\\?\C:\...`, `\\?\UNC\srv\sh...`) with no `/`, `.`, or `..` after `\\?\`.
+/// `Verbatim` covers strict `\\?\` paths with literal `/`, `.`, or `..`, bare `\\?\C:`,
+/// `\\?\Volume{...}`, incomplete `\\?\UNC\srv`, and non-drive/non-UNC device paths.
+@derive(Copy, Eq)
+pub enum LinkWinPathForm {
+    Ordinary,
+    Verbatim,
+}
+
+/// Result of [[link_win_prepare_path]]. When `form is .Ordinary`, `path` uses `'/'` separators
+/// with any clean `\\?\` or device drive/UNC prefix stripped; when `form is .Verbatim`, `path`
+/// preserves the original spelling untouched.
+pub struct LinkWinPreparedPath {
+    path: str,
+    form: LinkWinPathForm,
+    is_abs: bool,
+}
+
+/// Prepare `raw` under Win32 prefix rules without reading `cwd` or probing the filesystem.
+pub fn link_win_prepare_path(raw: str) -> LinkWinPreparedPath {
+    let pp = std.path.parse_win_prefix(raw)
+    if std.path.win_kind_seps_literal(pp.kind) {
+        if link_win_verbatim_has_dots_or_slash(raw) {
+            return LinkWinPreparedPath { path: raw.clone(), form: .Verbatim, is_abs: true }
+        }
+        let slash = normalize_lock_slashes(raw)
+        let stripped = link_strip_win_verbatim(slash)
+        if stripped == slash {
+            return LinkWinPreparedPath { path: raw.clone(), form: .Verbatim, is_abs: true }
+        }
+        return LinkWinPreparedPath { path: stripped, form: .Ordinary, is_abs: true }
+    }
+    let slash = normalize_lock_slashes(raw)
+    let stripped = link_strip_win_verbatim(slash)
+    let sp = std.path.parse_win_prefix(stripped)
+    if sp.kind is .Device {
+        return LinkWinPreparedPath { path: raw.clone(), form: .Verbatim, is_abs: true }
+    }
+    LinkWinPreparedPath { path: stripped, form: .Ordinary, is_abs: sp.kind is .DriveAbs | .Unc }
+}
+
 priv fn link_anchor_win_raw(raw_slash: str, cwd: Option<str>) -> str {
     if link_win_lock_is_abs(raw_slash) {
         return raw_slash.clone()
     }
     let .Some(cur) = cwd else { return raw_slash.clone() }
-    let slash_cwd = link_strip_win_verbatim(normalize_lock_slashes(cur))
-    if slash_cwd == "" { return raw_slash.clone() }
-    let pp = std.path.parse_win_prefix(raw_slash[0u64..raw_slash.len()])
-    let bp = std.path.parse_win_prefix(slash_cwd[0u64..slash_cwd.len()])
+    let cp = link_win_prepare_path(cur)
+    if cp.form is .Verbatim || cp.path == "" { return raw_slash.clone() }
+    let slash_cwd = cp.path
+    let pp = std.path.parse_win_prefix(raw_slash)
+    let bp = std.path.parse_win_prefix(slash_cwd)
     if pp.kind is .DriveRel {
         let rest = raw_slash[pp.root_end..raw_slash.len()].clone()
-        if bp.kind is .DriveAbs | .DriveRel && bp.drive == pp.drive {
+        if std.path.parse_win_prefix(rest).kind is .Relative && bp.kind is .DriveAbs | .DriveRel && bp.drive == pp.drive {
             return link_join_win_raw(slash_cwd, rest)
         }
         return raw_slash.clone()
     }
     if pp.kind is .Rooted {
-        return if bp.prefix_end > 0u64 { "${slash_cwd[0u64..bp.prefix_end]}${raw_slash}" } else { raw_slash.clone() }
+        return if bp.kind is .DriveAbs | .DriveRel | .Unc && bp.prefix_end > 0u64 {
+            "${slash_cwd[0u64..bp.prefix_end]}${raw_slash}"
+        } else {
+            raw_slash.clone()
+        }
     }
     link_join_win_raw(slash_cwd, raw_slash)
 }
 
-priv fn link_anchor_win_lock_path(normalized: str, cwd: Option<str>, probe: LinkLockProbe) -> str {
-    if link_win_lock_is_abs(normalized) {
-        return normalized.clone()
+/// Anchor an `.Ordinary` prepared Windows path against `cwd` (including same-drive `DriveRel`
+/// whose remainder is `.Relative`, without resolving reparse points) and fold `.`/`..` lexically
+/// via `std.path.normalize_in(.Windows, ...)`. Returns `.Verbatim` paths unchanged.
+pub fn link_win_fold_prepared(prep: LinkWinPreparedPath, cwd: Option<str>) -> str {
+    if prep.form is .Verbatim { return prep.path.clone() }
+    let anchored = link_anchor_win_raw(prep.path, cwd)
+    std.path.normalize_in(.Windows, anchored)
+}
+
+/// Apply Win32 ordinary-path logical anchoring and lexical `.`/`..` folding to `raw`, querying
+/// `std.sys.cwd()` only when `raw` is an unanchored `.Ordinary` path (relative, rooted, or
+/// drive-relative). Returns `.Verbatim` paths untouched.
+pub fn link_win_logical_path(raw: str) -> (str, LinkWinPathForm) fails { std.sys.IoError } {
+    let prep = link_win_prepare_path(raw)
+    if prep.form is .Verbatim {
+        return (prep.path.clone(), .Verbatim)
     }
-    let anchored = link_anchor_win_raw(normalized, cwd)
-    let pp = std.path.parse_win_prefix(anchored[0u64..anchored.len()])
-    if pp.kind is .DriveRel && probe is .HostFs {
-        let rest = anchored[pp.root_end..anchored.len()].clone()
-        let drv = "${anchored[0u64..2u64]}."
-        if link_resolve_canon_dir(move drv) is .Some(canon) && link_win_lock_is_abs(canon) {
-            return link_normalize_win_lock(link_join_win_raw(canon, rest))
-        }
+    let cwd: Option<str> = if prep.is_abs {
+        .None
+    } else {
+        .Some(provide { std.sys.FsSys } { std.sys.cwd()? })
     }
-    if anchored == normalized { normalized.clone() } else { link_normalize_win_lock(anchored) }
+    (link_win_fold_prepared(prep, cwd), .Ordinary)
 }
 
 priv fn link_lock_key_leaf(key: str) -> str {
@@ -1765,25 +1849,28 @@ priv fn link_resolve_posix_lock_path(out_path: str, cwd: Option<str>, probe: Lin
     std.path.normalize(normalize_lock_slashes(anchored))
 }
 
-@derive(Copy)
-priv enum LinkWinPathForm {
-    Ordinary,
-    Verbatim,
-}
-
-priv fn link_win_prepare_lock_path(out_path: str) -> (str, LinkWinPathForm) {
-    let slash = link_strip_win_verbatim(normalize_lock_slashes(out_path))
-    // Strict verbatim `\\?\` / `\\.\` paths bypass Win32 lexical `.`/`..` folding.
-    if std.path.win_is_verbatim_path(out_path) {
-        (slash, .Verbatim)
-    } else {
-        (link_normalize_win_lock(slash), .Ordinary)
+priv fn link_win_lock_key_from(prep: LinkWinPreparedPath, cwd: Option<str>, probe: LinkLockProbe) -> str {
+    if prep.form is .Verbatim {
+        return normalize_lock_case_for(prep.path, .Windows)
     }
-}
-
-priv fn link_win_lock_key_from(normalized: str, form: LinkWinPathForm, cwd: Option<str>, probe: LinkLockProbe) -> str {
-    let anchored = link_anchor_win_lock_path(normalized, cwd, probe)
-    let resolved = if probe is .HostFs && form is .Ordinary {
+    let folded = link_normalize_win_lock(link_win_fold_prepared(prep, cwd))
+    let pp = std.path.parse_win_prefix(folded)
+    let anchored = if pp.kind is .DriveRel && probe is .HostFs {
+        let rest = folded[pp.root_end..folded.len()].clone()
+        if std.path.parse_win_prefix(rest).kind is .Relative {
+            let drv = "${folded[0u64..2u64]}."
+            if link_resolve_canon_dir(move drv) is .Some(canon) && link_win_lock_is_abs(canon) {
+                link_normalize_win_lock(link_join_win_raw(canon, rest))
+            } else {
+                folded
+            }
+        } else {
+            folded
+        }
+    } else {
+        folded
+    }
+    let resolved = if probe is .HostFs {
         link_resolve_win_lock_parent(anchored)
     } else {
         anchored
@@ -1798,8 +1885,7 @@ pub fn link_publish_lock_key_for(out_path: str, cwd: Option<str>, os: std.os.Os 
     if !(os is .Windows) {
         return normalize_lock_case_for(link_resolve_posix_lock_path(out_path, cwd, probe), os)
     }
-    let (normalized, form) = link_win_prepare_lock_path(out_path)
-    link_win_lock_key_from(normalized, form, cwd, probe)
+    link_win_lock_key_from(link_win_prepare_path(out_path), cwd, probe)
 }
 
 priv fn link_read_cwd_opt() -> Option<str> {
@@ -1814,9 +1900,9 @@ priv fn link_publish_lock_key(out_path: str) -> str needs { std.os.Libc } {
         let cwd: Option<str> = if out_path.starts_with("/") { .None } else { link_read_cwd_opt() }
         return link_publish_lock_key_for(out_path, cwd, os)
     }
-    let (normalized, form) = link_win_prepare_lock_path(out_path)
-    let cwd: Option<str> = if link_win_lock_is_abs(normalized) { .None } else { link_read_cwd_opt() }
-    link_win_lock_key_from(normalized, form, cwd, .HostFs)
+    let prep = link_win_prepare_path(out_path)
+    let cwd: Option<str> = if prep.form is .Verbatim || prep.is_abs { .None } else { link_read_cwd_opt() }
+    link_win_lock_key_from(prep, cwd, .HostFs)
 }
 
 /// Open and exclusively lock `out_path`'s publish lock inside the pinned, uid-owned `0700`

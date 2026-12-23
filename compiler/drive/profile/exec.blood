@@ -118,7 +118,7 @@ priv fn prof_k2_emit(move prog: blood.query.ClosedBundle, cc_path: str, dir: str
 }
 
 pub fn dispatch_profile_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
-    if inv.cmd is Command.Profile { req } && req.mode is ProfileMode.Merge { .. } {
+    if inv.cmd is .Profile { req } && req.mode is .Merge { .. } {
         if provide { std.sys.SystemFs, std.sys.SystemProcess } { profile_merge_try_exec(req, inv.format) } is .Some(rendered) {
             return rendered
         }

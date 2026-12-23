@@ -412,14 +412,14 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let locate: compiler.LocateMode = if strip_blame { .Strip } else if symbols && blood.emit.build_line_tables_target(prog.target) { .Lines } else { .Off }
     let prog_target = prog.target.clone()
     let eff_pgo = blood.emit.cc_pgo_policy_with(cc_path, prog_target, purpose, kind, pgo)
-    if pgo_max_stale is .Some(_) && !(eff_pgo is blood.drive_core.PgoMode.Use { .. }) {
+    if pgo_max_stale is .Some(_) && !(eff_pgo is .Use { .. }) {
         fail HostRefusal { text: "--pgo-max-stale requires --pgo=use=PATH or BLOOD_PGO_USE on a release clang image build" }
     }
     let orig_pgo_use: Option<str> = match eff_pgo {
-        blood.drive_core.PgoMode.Use { profdata } => .Some(profdata.clone())
+        .Use { profdata } => .Some(profdata.clone())
         _ => .None
     }
-    let is_pgo_gen = eff_pgo is blood.drive_core.PgoMode.Generate { .. }
+    let is_pgo_gen = eff_pgo is .Generate { .. }
     let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
     let gen_program_digest = if is_pgo_gen { pgo_program_digest(prog) } else { blood.zero_hash() }
     let want_stage = purpose is .Release && !blood.drive_core.link_is_embedded_library(kind)
@@ -435,7 +435,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let pre_snap_path = ""
     let loaded_sidecar_path = ""
     let pre_emit_parent_fid: Option<std.sys.FileId> = .None
-    let sidecar_load = PgoSidecarLoad.Missing
+    let sidecar_load: PgoSidecarLoad = .Missing
     let sidecar_loaded_fp: Option<blood.Hash> = .None
     let cur_vintage: Option<blood.emit.PgoVintageInfo> = .None
     let live_blood_syms = Set.new<blood.Hash>()
@@ -446,8 +446,8 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         }
         let (sl, sfp) = pgo_sidecar_load_with_fp(orig_path, pre_snap_path)
         loaded_sidecar_path = match sl {
-            PgoSidecarLoad.Found { path, .. } | PgoSidecarLoad.Invalid { path, .. } => path.clone()
-            PgoSidecarLoad.Missing => ""
+            .Found { path, .. } | .Invalid { path, .. } => path.clone()
+            .Missing => ""
         }
         let hdr_opt: Option<str> = match header {
             .Some((hp, _)) => .Some(hp.clone())
@@ -464,7 +464,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         }
         cur_vintage = blood.emit.emit_pgo_vintage(cc_path, prog_target, pcc, eff_emitter, purpose)
         live_blood_syms = pgo_collect_live_blood_syms(prog)
-        if sidecar_load is PgoSidecarLoad.Found { sidecar, .. } {
+        if sidecar_load is .Found { sidecar, .. } {
             pre_pgo_warning = pgo_pre_compile_vintage_warning(sidecar, cur_vintage.clone(), blood.BLOOD_VERSION)
             if pre_pgo_warning != "" { std.os.eprint(pre_pgo_warning) ?? () }
         }
@@ -554,8 +554,9 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let (shared_thinlto, used_host_thinlto) = qv2_plan_thinlto_cache_dir(purpose, kind, target, cc, dir, host_cache.clone(), host_cache_access)
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
     if header is .Some((hp, _)) && dest != "" {
-        if qv2_header_output_collision(blood.drive_core.pgo_vintage_path(dest), hp) {
-            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(dest)}" }
+        let vp = blood.drive_core.pgo_vintage_path(dest)
+        if qv2_pgo_paths_collide("PGO vintage companion", vp, "--emit-header", hp)? {
+            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${vp}" }
         }
     }
     let vintage_frame: Option<Vec<u8>> = if is_pgo_gen {
@@ -619,8 +620,11 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         if qv2_header_output_collision(dest, hp) {
             fail HostRefusal { text: QV2_HEADER_OUTPUT_COLLISION_MSG }
         }
-        if dest != "" && qv2_header_output_collision(blood.drive_core.pgo_vintage_path(dest), hp) {
-            fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(dest)}" }
+        if dest != "" {
+            let vp = blood.drive_core.pgo_vintage_path(dest)
+            if qv2_pgo_paths_collide("PGO vintage companion", vp, "--emit-header", hp)? {
+                fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${vp}" }
+            }
         }
         if orig_pgo_use is .Some(orig_path) {
             qv2_check_pgo_use_output_collision("--emit-header", hp, orig_path, pre_snap_path, loaded_sidecar_path)?
@@ -647,35 +651,48 @@ priv fn qv2_path_is_strict_child(parent: str, child: str) -> bool {
     sep == '/' || (std.os.windows() && sep == '\\')
 }
 
-/// For ordinary (non-verbatim) Windows paths, anchor against logical `cwd` and fold `..`
-/// lexically to match Win32's lexical-before-reparse ordering.
-priv fn qv2_pgo_win_logical_path(label: str, path: str) -> str fails { HostRefusal } {
-    let base = if std.sys.resolve_needs_cwd_in(.Windows, path) {
-        try {
-            provide { std.sys.FsSys } { std.sys.cwd()? }
-        } catch {
-            std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot resolve working directory for ${label} path ${path}: ${kind.message()}" }
-        }
-    } else {
-        ""
+/// Apply the shared Win32 logical anchoring and lexical `.`/`..` folding rule to `path`.
+/// Returns `.Some(logical)` for `.Ordinary` paths (including same-drive `DriveRel`, stripped
+/// `//?/`/`//./`/`\\.\` drive/UNC spellings, and clean `\\?\` drive/UNC paths) and `.None`
+/// for `.Verbatim` paths that must stay untouched.
+priv fn qv2_pgo_win_logical_path(label: str, path: str) -> Option<str> fails { HostRefusal } {
+    let (eff, form) = try {
+        blood.drive_core.link_win_logical_path(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot resolve working directory for ${label} path ${path}: ${kind.message()}" }
     }
-    let combined = if base == "" { path.clone() } else { std.path.join_in(.Windows, base, path) }
-    std.path.normalize_in(.Windows, combined)
+    match form {
+        .Ordinary => .Some(eff)
+        .Verbatim => .None
+    }
+}
+
+priv fn qv2_pgo_paths_collide(a_label: str, a: str, b_label: str, b: str) -> bool needs { std.sys.Fs } fails { HostRefusal } {
+    if a == "" || b == "" { return false }
+    let ea = if std.os.windows() { qv2_pgo_win_logical_path(a_label, a)? ?? a.clone() } else { a.clone() }
+    let eb = if std.os.windows() { qv2_pgo_win_logical_path(b_label, b)? ?? b.clone() } else { b.clone() }
+    qv2_header_output_collision(ea, eb)
 }
 
 priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } fails { HostRefusal } {
     if path == "" { return }
-    qv2_pgo_push_unique_path(mut out, label, path.clone())
-    // On POSIX (and verbatim Windows paths), walk left-to-right via `std.path.ResolveWalk` so
-    // symlink targets (including `..`) expand before `..` folds (keeping `input -> hop/../p`,
-    // `hop -> app.dSYM/sub` protected). On ordinary Windows paths, anchor against logical `cwd`
-    // and fold `..` lexically first to match Win32's lexical-before-reparse rule. Use no-follow
-    // `stat` to distinguish symlinks from ordinary/missing components so undecodable or cyclic
-    // symlink chains fail closed instead of silently skipping a protected directory.
+    // On POSIX (and strict verbatim/device Windows paths), walk left-to-right via
+    // `std.path.ResolveWalk` so symlink targets (including `..`) expand before `..` folds
+    // (keeping `input -> hop/../p`, `hop -> app.dSYM/sub` protected). On ordinary Windows paths,
+    // anchor against logical `cwd` and fold `..` lexically first via `link_win_logical_path` and
+    // record only the folded logical path (never raw unfolded ancestors eliminated by `..`) to
+    // match Win32's lexical-before-reparse rule. Use no-follow `stat` to distinguish symlinks
+    // from ordinary/missing components so undecodable or cyclic symlink chains fail closed.
     let flavor = std.path.host_flavor()
-    let win_ordinary = flavor is .Windows && !std.path.win_is_verbatim_path(path)
+    let win_logical: Option<str> = if flavor is .Windows { qv2_pgo_win_logical_path(label, path)? } else { .None }
+    let win_ordinary = win_logical is .Some(_)
+    let start_path = match win_logical {
+        .Some(logical) => logical
+        .None => path.clone()
+    }
+    qv2_pgo_push_unique_path(mut out, label, start_path.clone())
     let w = if win_ordinary {
-        std.path.resolve_start_in(flavor, "", qv2_pgo_win_logical_path(label, path)?)
+        std.path.resolve_start_in(flavor, "", start_path)
     } else {
         let base = if std.sys.resolve_needs_cwd_in(flavor, path) {
             try {
@@ -737,12 +754,12 @@ priv fn qv2_pgo_protected_paths(orig_path: str, snap_path: str, loaded_sidecar: 
     qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(orig_path))?
     if snap_path != "" { qv2_pgo_push_with_resolved(mut out, "PGO profile snapshot", snap_path)? }
     if loaded_sidecar != "" { qv2_pgo_push_with_resolved(mut out, "PGO sidecar", loaded_sidecar)? }
-    let orig_probe = if std.os.windows() && !std.path.win_is_verbatim_path(orig_path) && orig_path != "" {
-        qv2_pgo_win_logical_path("PGO profile", orig_path)?
+    let orig_probe = if std.os.windows() && orig_path != "" {
+        qv2_pgo_win_logical_path("PGO profile", orig_path)? ?? orig_path.clone()
     } else {
         orig_path.clone()
     }
-    if (try std.sys.Fs.resolve(orig_probe)).ok() is .Some(resolved) && resolved != orig_path {
+    if orig_probe != "" && (try std.sys.Fs.resolve(orig_probe)).ok() is .Some(resolved) && resolved != orig_probe && resolved != orig_path {
         qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(resolved))?
     }
     out
@@ -782,9 +799,14 @@ priv fn qv2_check_pgo_use_output_collision(
     loaded_sidecar: str,
 ) needs { std.sys.Fs } fails { HostRefusal } {
     if out_path == "" { return }
+    let eff_out = if std.os.windows() {
+        qv2_pgo_win_logical_path(out_label, out_path)? ?? out_path.clone()
+    } else {
+        out_path.clone()
+    }
     for pair in qv2_pgo_protected_paths(orig_path, snap_path, loaded_sidecar)? {
         let (kind_lbl, prot) = pair
-        if qv2_pgo_dir_contains_path(out_path, prot) {
+        if qv2_pgo_dir_contains_path(eff_out, prot) {
             fail HostRefusal { text: "${out_label} path must not alias or contain the ${kind_lbl} path ${prot}" }
         }
     }

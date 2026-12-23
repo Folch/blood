@@ -467,12 +467,12 @@ priv fn win_rename_at_impl(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [
         let buf_bytes: u64 = word_count * 8u64
         let old_pin: WinFdPin = win_fd_pin(old_dir)?
         defer win_fd_unpin(move old_pin)
-        if !(old_pin.kind is std.os.WinFdKind.Dir) {
+        if !(old_pin.kind is .Dir) {
             fail std.os.Errno { code: std.os.ENOTDIR }
         }
         let new_pin: WinFdPin = win_fd_pin(new_dir)?
         defer win_fd_unpin(move new_pin)
-        if !(new_pin.kind is std.os.WinFdKind.Dir) {
+        if !(new_pin.kind is .Dir) {
             fail std.os.Errno { code: std.os.ENOTDIR }
         }
         let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()

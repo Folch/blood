@@ -167,10 +167,9 @@ struct BuildProduct {
     key: Option<blood_core.ContentDigest> = .None
     /// Checkout-independent base digest paired with `key` so a concurrent sidecar change refuses receipt save.
     base: Option<blood_core.ContentDigest> = .None
-    /// Whether `pgo_sidecar_fp` was captured when `key` was computed (distinguishes absent sidecar from uncaptured).
-    pgo_sidecar_fp_set: bool = false
-    /// Fingerprint of the `.profdata.k2p` sidecar (if any) folded into `key`.
-    pgo_sidecar_fp: Option<blood.Hash> = .None
+    /// Fingerprint of the `.profdata.k2p` sidecar folded into `key`: `None` when uncaptured,
+    /// `Some(None)` when absent, and `Some(Some(h))` when present.
+    pgo_sidecar_fp: Option<Option<blood.Hash>> = .None
     effective: Option<blood_core.ContentDigest> = .None
     closure: Option<Vec<u8>> = .None
     base_pin: Option<blood.query.CacheStamp> = .None
@@ -345,7 +344,7 @@ priv fn build_product_base_with_fp(disk: blood.drive_core.Disk, inv: CliInvocati
     let sidecar_fp: Option<blood.Hash> = .None
     if !dev && disk.is_system() && blood.drive_core.link_is_image(kind) {
         let cc_path = (try blood.drive_core.cc_program_for_link(parsed_t, kind, sanitizer)).ok() ?? return .None
-        if blood.emit.cc_pgo_policy_with(cc_path, triple, .Release, kind, pgo) is blood.drive_core.PgoMode.Use { profdata } {
+        if blood.emit.cc_pgo_policy_with(cc_path, triple, .Release, kind, pgo) is .Use { profdata } {
             sidecar_fp = pgo_sidecar_fingerprint(profdata)
             if sidecar_fp is .Some(fp) {
                 bind.Pack.pack(0xF1u8, mut raw.items)
@@ -375,15 +374,13 @@ priv fn build_product_set_key(mut product: BuildProduct, disk: blood.drive_core.
     product.slot = .None
     product.key = .None
     product.base = .None
-    product.pgo_sidecar_fp_set = false
     product.pgo_sidecar_fp = .None
     let checkout = checkout_content ?? return
     let (slot, base, sidecar_fp) = build_product_base_with_fp(disk, inv, root, lib, identity, request) ?? return
     product.slot = .Some(slot)
     product.key = .Some(build_product_request_key(base, checkout, request))
     product.base = .Some(base)
-    product.pgo_sidecar_fp_set = true
-    product.pgo_sidecar_fp = sidecar_fp
+    product.pgo_sidecar_fp = .Some(sidecar_fp)
 }
 
 /// Bind the whole capture, including presentations and package policy. The

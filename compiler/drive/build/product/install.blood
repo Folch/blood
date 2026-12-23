@@ -141,7 +141,7 @@ priv fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expe
 /// the one baked into `product.key`, preventing a concurrent sidecar change from poisoning the
 /// cached `pgo_report` under an old key.
 priv fn build_product_verify_pgo_sidecar_fp(mut product: BuildProduct, loaded_fp: Option<blood.Hash>) {
-    if product.pgo_sidecar_fp_set && product.pgo_sidecar_fp != loaded_fp {
+    if product.pgo_sidecar_fp is .Some(want) && want != loaded_fp {
         product.installed = .None
         product.key = .None
         product.base = .None
@@ -158,7 +158,7 @@ priv fn build_product_retire_pgo_vintage(out: str, dev: bool, target: str, kind:
         match (try blood.drive_core.Target.parse_or_host(target)).ok() {
             .Some(pt) => {
                 let cc_path = (try blood.drive_core.cc_program_for_link(pt, kind, sanitizer)).ok() ?? return false
-                blood.emit.cc_pgo_policy_with(cc_path, target, .Release, kind, pgo) is blood.drive_core.PgoMode.Generate { .. }
+                blood.emit.cc_pgo_policy_with(cc_path, target, .Release, kind, pgo) is .Generate { .. }
             }
             .None => return false
         }

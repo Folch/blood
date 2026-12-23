@@ -685,9 +685,12 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
         }
     }
     if !emit_ir && resolved_out != "" && emit_header is .Some(hp) {
-        let vp_clash = provide { std.sys.SystemFs } { qv2_header_output_collision(blood.drive_core.pgo_vintage_path(resolved_out), hp) }
+        let vp = blood.drive_core.pgo_vintage_path(resolved_out)
+        let evp = pgo_win_logical_opt(vp) ?? vp.clone()
+        let ehp = pgo_win_logical_opt(hp) ?? hp.clone()
+        let vp_clash = provide { std.sys.SystemFs } { qv2_header_output_collision(evp, ehp) }
         if vp_clash {
-            return .Err("--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(resolved_out)}")
+            return .Err("--emit-header path must differ from the reserved PGO vintage companion path ${vp}")
         }
     }
     Result<Command, str>.Ok {
