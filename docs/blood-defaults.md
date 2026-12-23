@@ -100,9 +100,9 @@ not on the hot function itself.
 
 ## What a package may do
 
-To limit what a package in your workspace can `provide` and its `main` can need, set `caps` in its own
-`package.blood`. Without it, there's no such limit. Callers can pass in more: `needs { std.sys.Env }` works
-with `caps: []`. Tests also get `test_caps`.
+To limit what a package in your workspace can `provide` or grant and its `main` can need, set `caps` in
+its own `package.blood`. Without it, there's no such limit. Callers can pass in more:
+`needs { std.sys.Env }` works with `caps: []`. Tests also get `test_caps`.
 
 A package you fetch gets nothing until you grant it:
 
