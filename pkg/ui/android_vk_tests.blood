@@ -3392,6 +3392,39 @@ int main(void) {
         g_mock_callbacks.onDestroy(&g_mock_activity);
     }
 
+    // 40e. Releasing a sideways REQ_DRAGGING slide that keeps REQ_WANTS_KEYBOARD still delivers
+    // EV_UP without clearing keyboard_show_rejected; a subsequent non-drag tap still retries once.
+    {
+        JNIEnv jni_env = &g_mock_jni_functions;
+        struct ANativeWindow win1 = {1, 0, 1080, 1920};
+        struct AInputQueue queue;
+        BloodAndroidHost *host = mock_rejected_keyboard_activity(&jni_env, &win1, &queue);
+        CHECK(host != NULL && host->keyboard_show_rejected, 40);
+        g_mock_jni_show_result = JNI_TRUE;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_DOWN] =
+            BLOOD_ANDROID_REQ_DRAGGING | BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_MOVE] =
+            BLOOD_ANDROID_REQ_DRAGGING | BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        g_mock_req_by_kind[BLOOD_ANDROID_EV_UP] = BLOOD_ANDROID_REQ_WANTS_KEYBOARD;
+        int ups0 = g_mock_event_kind_counts[BLOOD_ANDROID_EV_UP];
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_MOVE, 200.0f, 100.0f, 0);
+        CHECK(host->sliding && !host->dragging, 40);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 200.0f, 100.0f, 0);
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_UP] == ups0 + 1, 40);
+        CHECK(g_mock_jni_show_count == 1, 40);
+        CHECK(host->keyboard_show_rejected && !host->keyboard_retry_show && !host->keyboard_open, 40);
+        CHECK(!host->tap_was_sliding, 40);
+        // A later tap within slop on the same surface retries once (tap_was_sliding did not stick).
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_DOWN, 100.0f, 100.0f, 0);
+        mock_send_motion(&queue, AMOTION_EVENT_ACTION_UP, 102.0f, 101.0f, 0);
+        CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_UP] == ups0 + 2, 40);
+        CHECK(g_mock_jni_show_count == 2, 40);
+        CHECK(host->keyboard_open && !host->keyboard_show_rejected && !host->keyboard_retry_show, 40);
+        CHECK(g_mock_jni_live_refs == 0u && g_mock_jni_bad == 0, 40);
+        g_mock_callbacks.onDestroy(&g_mock_activity);
+    }
+
     // 41. Re-entrant focus loss during a rejected show does not latch rejection or spin.
     {
         mock_new_activity();

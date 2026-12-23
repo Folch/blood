@@ -146,6 +146,8 @@ typedef struct BloodAndroidHost {
     uint64_t                    keyboard_reset_seq;
     // Snapshotted at AMOTION_EVENT_ACTION_DOWN; deliberately not reset by blood_android_reset_pointer (which runs right before EV_UP).
     uint64_t                    tap_keyboard_dismiss_seq;
+    // Set solely around the EV_UP dispatch after a sideways slide; consumed in blood_android_dispatch_pinned.
+    bool                        tap_was_sliding;
     // BLOOD_ANDROID_REQ_HANDLED from the latest BLOOD_ANDROID_EV_KEY.
     bool                        key_handled;
     // The app used the current Back press, so its repeats and UP stay away from Android too.
@@ -831,6 +833,8 @@ static bool blood_android_dispatch_pinned(
     }
     host->last_now_ns = now_ns;
     uint64_t tap_dismiss_seq = host->tap_keyboard_dismiss_seq;
+    bool tap_was_sliding = host->tap_was_sliding;
+    host->tap_was_sliding = false;
     host->event_in_flight = true;
     uint32_t req = blood_android_event(handle, kind, mods, a, b, now_ns, false, text, text_len);
     blood_android_borrow_remove(slot, handle, host);
@@ -899,8 +903,8 @@ static bool blood_android_dispatch_pinned(
         }
     } else if (kind == BLOOD_ANDROID_EV_UP && host->window_focused &&
                !host->paused && !host->stopped && !host->keyboard_shown_in_tap &&
-               host->keyboard_dismiss_seq == tap_dismiss_seq) {
-        // Explicit non-drag tap while an editor still wants the keyboard retries
+               !tap_was_sliding && host->keyboard_dismiss_seq == tap_dismiss_seq) {
+        // Explicit non-drag, non-slide tap while an editor still wants the keyboard retries
         // showSoftInput so Back (or API 33+ predictive back / IME collapse buttons
         // that never deliver AKEYCODE_BACK) cannot permanently latch it shut.
         // Keep keyboard_open intact until sync runs so a deferred/re-entrant
@@ -1647,8 +1651,10 @@ static int blood_android_handle_motion(
                 return 1;
             }
             bool was_dragging = host->dragging;
+            bool was_sliding = host->sliding;
             blood_android_reset_pointer(host);
             if (!was_dragging) {
+                host->tap_was_sliding = was_sliding;
                 if (!blood_android_dispatch_pinned(
                         host,
                         BLOOD_ANDROID_EV_UP,
@@ -1661,6 +1667,7 @@ static int blood_android_handle_motion(
                         false)) {
                     return 1;
                 }
+                host->tap_was_sliding = false;
             }
             return 1;
         }
