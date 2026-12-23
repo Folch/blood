@@ -416,7 +416,7 @@ test "proves native inputs with zero double probes, optional= libs, ld_flags -lf
         assert emit_count_dep_probes(log_path.clone())? == 0
 
         // Cold `prove_native_inputs` returns `.None` (since `.o` files are not compiled yet), while
-        // warming `#b2-hdr3:` so `link_package_with_proof` does ZERO duplicate probes!
+        // warming `#b2-hdr4:` so `link_package_with_proof` does ZERO duplicate probes!
         assert prove_native_inputs(spec.clone(), .Test, .Executable, "", "$dir/objs", wrap_cc.clone(), cc.clone(), mut disk) is .None
         assert emit_count_dep_probes(log_path.clone())? == 2
         let host = blood.drive_core.host_target()

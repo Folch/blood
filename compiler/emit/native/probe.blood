@@ -1,5 +1,5 @@
 /// The honest-package warm-cache contract for native C and Objective-C sources (`native.blood`).
-/// A source reuses its object only through a `#b2-hdr3:` receipt: every file its last
+/// A source reuses its object only through a `#b2-hdr4:` receipt: every file its last
 /// `clang -E -MD` read is byte-identical, every search directory its package declares (and each
 /// place a new header there could shadow one it read) lists the same entries, and any
 /// `__DATE__` / `__TIME__` / `__TIMESTAMP__` Clang's own `-Wdate-time` reported is bound to
@@ -12,8 +12,10 @@
 /// flag or local header changes. A computed operand in a package file or flag is never cached.
 namespace blood.emit;
 
-/// First line of a dependency receipt, `#b2-hdr3:<headers>:<dirs>:<date_time>`, then the depfile.
-priv const NATIVE_DEP_CACHE_MAGIC: str = "#b2-hdr3:"
+/// First line of a dependency receipt, `#b2-hdr4:<headers>:<dirs>:<date_time>:<n_pure_or_dash>`,
+/// where `-` marks a probe without `-header-include-file` (`pure_embeds = .None`) and a count
+/// `n` precedes `n` sorted unpreprocessed (`#embed`/`__has_*`) paths, followed by the depfile.
+priv const NATIVE_DEP_CACHE_MAGIC: str = "#b2-hdr4:"
 
 /// Appended after every probe's flags so no package flag silences or promotes it: Clang then
 /// reports each `__DATE__`, `__TIME__` and `__TIMESTAMP__` expansion, pasted or not and in any
@@ -41,8 +43,13 @@ struct NativeMemoFile {
     computed_op: bool = false
     scan_overflow: bool = false
     has_nonlit_inc: bool = false
+    priv has_nonlit_embed: bool = false
+    priv has_quoted_embed: bool = false
+    priv has_any_embed: bool = false
+    priv has_dd_embed: bool = false
     operands: Vec<(str, bool)>
     dd_includes: Vec<(str, bool)> = []
+    priv dd_embeds: Vec<str> = []
     mtime_sec: Option<i64> = .None
     file_id: Option<std.sys.FileId> = .None
 }
@@ -56,6 +63,7 @@ pub struct NativeProbeMemo {
     resolved: Map<str, Option<str>>
     sys_roots: Option<Vec<str>> = .None
     sys_files: Vec<str> = []
+    priv embed_id_paths: Set<str> = Set.new()
 }
 
 pub fn NativeProbeMemo.new() -> NativeProbeMemo {
@@ -77,8 +85,10 @@ priv struct NativePendingProbe {
 priv struct NativeProbed {
     priv hdr: blood.Hash
     priv date_time: bool = false
+    priv ponce: bool = false
     priv force: bool = false
     priv uncertain: bool = false
+    priv pure_embeds: Option<Vec<str>> = .None
 }
 
 /// Where a probe's preprocessed text goes: nowhere. It is never read, and a large `#embed` or a
@@ -87,21 +97,22 @@ priv fn np_null_out() -> str {
     if std.os.windows() { "NUL" } else { "/dev/null" }
 }
 
-priv fn np_probe_argv_to(plan: NativePlan, src_path: str, flags: Vec<str>, out_dep: str, out_file: str) -> Vec<str> {
-    native_cc_argv(plan.cc_path, "-E", plan.target_flag, flags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, out_dep, out_file)
-}
-
-/// One source's probe: preprocess only, writing the depfile to scratch and the text to
-/// `np_null_out`, with `NATIVE_DATE_TIME_FLAGS` after every package flag and `-I`.
-priv fn np_probe_argv(plan: NativePlan, src_path: str, flags: Vec<str>, out_dep: str) -> Vec<str> {
-    np_probe_argv_to(plan, src_path, flags, out_dep, np_null_out())
+/// One source's probe: preprocess only, writing the depfile, header-include log, and primary output
+/// per `outs`, with `NATIVE_DATE_TIME_FLAGS` after every package flag and `-I`.
+priv fn np_probe_argv_to(
+    plan: NativePlan,
+    src_path: str,
+    flags: Vec<str>,
+    outs: NativeCcOutputs,
+) -> Vec<str> {
+    native_cc_argv(plan.cc_path, "-E", plan.target_flag, flags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
 }
 
 /// Whether a probe's translation unit reads the clock: Clang reported a date or time macro, or a
 /// `-w` silenced every warning, `-Wdate-time` with them, so the answer is unknown. A file that
 /// silences it by pragma counts too (`np_any_mutes`).
 priv fn np_date_time(stderr: str, flags: Vec<str>) -> bool {
-    stderr.contains("[-Wdate-time]") || flags.contains("-w")
+    stderr.contains("[-Wdate-time]") || stderr.contains("[-Wpch-date-time]") || flags.contains("-w")
 }
 
 /// Whether a flag names `__has_include` or `__has_embed` (`-DAVAILABLE=__has_include`): its
@@ -113,9 +124,10 @@ priv fn np_flags_name_has(flags: Vec<str>) -> bool {
     false
 }
 
-/// Whether any of `paths`, read into `memo`, silences `-Wdate-time` (`np_mutes_date_time`).
-priv fn np_any_mutes(memo: view NativeProbeMemo, paths: Vec<str>) -> bool {
+/// Whether any preprocessed file in `paths`, read into `memo`, silences `-Wdate-time` (`np_mutes_date_time`).
+priv fn np_any_mutes(memo: view NativeProbeMemo, paths: Vec<str>, pure_embeds: Set<str>) -> bool {
     for p in paths {
+        if pure_embeds.contains(p) { continue }
         if memo.files.get_view(p) is .Some(f) && f.mutes_dt { return true }
     }
     false
@@ -126,20 +138,22 @@ priv fn np_in_system_sdk(sys_roots: Vec<str>, path: str, mut memo: NativeProbeMe
     np_is_system_header_path_for(sys_roots, np_cmp_key(canon), std.os.windows())
 }
 
-/// Whether any non-SDK local file in `paths` either names a `system_header` pragma or sits under
-/// a local `-isystem` directory and spells `__DATE__`, `__TIME__` or `__TIMESTAMP__`.
+/// Whether any non-SDK local preprocessed file in `paths` either names a `system_header` pragma
+/// or sits under a local `-isystem` directory and spells `__DATE__`, `__TIME__` or `__TIMESTAMP__`.
 priv fn np_any_local_sys_mute(
     plan: NativePlan,
     roots: Vec<str>,
     flags: Vec<str>,
     paths: Vec<str>,
     dotdots: Vec<(str, str)>,
+    pure_embeds: Set<str>,
     mut memo: NativeProbeMemo,
 ) -> bool needs { std.os.Libc } {
     let isys = np_isystem_roots(flags)
     let need_sys = false
     let need_dt = false
     for p in paths {
+        if pure_embeds.contains(p) { continue }
         let .Some(f) = memo.files.get_view(p) else { continue }
         if f.sys_hdr { need_sys = true }
         if f.has_dt_macro { need_dt = true }
@@ -149,6 +163,7 @@ priv fn np_any_local_sys_mute(
     if need_sys {
         let .Some((local_roots, local_canon)) = np_local_roots(roots, dotdots, mut memo) else { return true }
         for p in paths {
+            if pure_embeds.contains(p) { continue }
             let .Some(f) = memo.files.get_view(p) else { continue }
             if !f.sys_hdr { continue }
             let from = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(p))
@@ -160,6 +175,7 @@ priv fn np_any_local_sys_mute(
     if need_dt && isys.len() > 0 {
         let .Some((isys_roots, isys_canon)) = np_local_roots(isys, dotdots, mut memo) else { return true }
         for p in paths {
+            if pure_embeds.contains(p) { continue }
             let .Some(f) = memo.files.get_view(p) else { continue }
             if !f.has_dt_macro { continue }
             let from = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(p))
@@ -171,14 +187,27 @@ priv fn np_any_local_sys_mute(
     false
 }
 
-/// A probe's depfile, strictly read for `src_path`, with the header digest it proves.
+/// Parsed probe output: raw depfile text, strict `NativeDeps`, optional authoritative
+/// unpreprocessed (`#embed`/`__has_*`) depfile paths from `-header-include-file` (`.None` when
+/// disabled or unavailable), header digest, and `ponce`.
+priv struct NpReadProbe {
+    priv text: str
+    priv deps: NativeDeps
+    priv pure_embeds: Option<Set<str>>
+    priv hdr: blood.Hash
+    priv ponce: bool
+}
+
+/// A probe's depfile and header-include log, strictly read for `src_path`, with the header digest it proves.
 priv fn np_read_probe(
     mut disk: blood.drive_core.Disk,
     mut memo: NativeProbeMemo,
     dep_path: str,
+    inc_path: str,
     src_path: str,
+    flags: Vec<str>,
     date_time: bool,
-) -> Option<(str, NativeDeps, blood.Hash)> needs { std.os.Libc } {
+) -> Option<NpReadProbe> needs { std.os.Libc } {
     let text = try {
         std.text.from_utf8(np_disk_read_regular(mut disk, dep_path)?)?
     } catch {
@@ -187,14 +216,25 @@ priv fn np_read_probe(
         std.Malformed { .. } => return .None
     }
     let .Some(deps) = np_parse_depfile_strict_deps(text.clone(), src_path) else { return .None }
-    let hdr = try {
-        let (h, _) = np_headers_digest(mut disk, mut memo, deps.paths, date_time)?
-        h
+    let pure_opt: Option<Set<str>> = if np_flags_enable_modules(flags) {
+        .None
+    } else {
+        match np_non_included_deps(mut disk, deps, src_path, inc_path, NP_HEADER_INCLUDE_MAX_BYTES, mut memo) {
+            .Pure(pe) => .Some(pe)
+            .Absent | .Failed => .None
+        }
+    }
+    let pure_set: Set<str> = match pure_opt {
+        .Some(pe) => pe.clone()
+        .None => Set.new()
+    }
+    let (hdr, ponce) = try {
+        np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, date_time, pure_set)?
     } catch {
         NotFound { .. } => return .None
         blood.drive_core.IoFailed { .. } => return .None
     }
-    .Some((text, deps, hdr))
+    .Some(NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce })
 }
 
 priv fn np_probe_failed(why: str) -> NativeProbed {
@@ -233,7 +273,7 @@ priv fn np_run_probes(
     for k in 0..misses.len() {
         let pflags = native_with_external_no_asm(misses[k].flags, misses[k].external)
         let pp_out = if misses[k].external && msvc_x86 { "$dir/pp-$k.i" } else { np_null_out() }
-        let cmd = native_cc_command(np_probe_argv_to(plan, misses[k].src_path, pflags, "$dir/dep-$k.d", pp_out), env)
+        let cmd = native_cc_command(np_probe_argv_to(plan, misses[k].src_path, pflags, NativeCcOutputs { dep: "$dir/dep-$k.d", inc: "$dir/inc-$k.txt", out: pp_out }), env)
         std.sys.timeout(mut cmd, timeout_ns)
         cmds.push(cmd)
     }
@@ -261,7 +301,7 @@ priv fn np_run_probes(
             continue
         }
         let orig_date_time = np_date_time(o.stderr, m.flags)
-        let .Some((text, deps, hdr)) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", m.src_path, orig_date_time) else {
+        let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, orig_date_time) else {
             if m.external {
                 let label = np_ext_label(m.pkg)
                 fail blood.drive_core.IoFailed { path: "refused external package `$label` (${m.src_path}): missing or malformed clang depfile", code: std.os.EPERM }
@@ -269,6 +309,15 @@ priv fn np_run_probes(
             if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
             out.push(np_probe_failed("bad-dep"))
             continue
+        }
+        let NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce } = move pr
+        let pure_embeds: Set<str> = match pure_opt {
+            .Some(pe) => pe.clone()
+            .None => Set.new()
+        }
+        let pure_list: Option<Vec<str>> = match pure_opt {
+            .Some(pe) => .Some(compiler.sorted_text(pe.items_view()))
+            .None => .None
         }
         if m.external {
             if np_check_external_deps(plan, m.pkg, m.confine_root, m.src_path, deps, mut memo) is .Some(msg) {
@@ -284,38 +333,38 @@ priv fn np_run_probes(
         }
         for (raw_dd, res_dd) in deps.dotdots { memo.dotdot_deps.insert(raw_dd.clone(), res_dd.clone()) }
         let roots = np_search_roots(m.src_path, plan.include_dirs, m.flags)
-        let any_mutes = np_any_mutes(memo, deps.paths)
+        let any_mutes = np_any_mutes(memo, deps.paths, pure_embeds)
         let local_sys_muted = !orig_date_time && !any_mutes
-            && np_any_local_sys_mute(plan, roots, m.flags, deps.paths, deps.dotdots, mut memo)
+            && np_any_local_sys_mute(plan, roots, m.flags, deps.paths, deps.dotdots, pure_embeds, mut memo)
         let date_time = orig_date_time || any_mutes || local_sys_muted
         if date_time && epoch_unset {
-            out.push(NativeProbed { hdr, date_time, force: true, uncertain: true })
+            out.push(NativeProbed { hdr, date_time, ponce, force: true, uncertain: true, pure_embeds: pure_list })
             continue
         }
         let hdr_final = hdr
+        let ponce_final = ponce
         if local_sys_muted {
-            let recomputed: Option<blood.Hash> = try {
-                let (h, _) = np_headers_digest(mut disk, mut memo, deps.paths, true)?
-                .Some(h)
+            let recomputed: Option<(blood.Hash, bool)> = try {
+                .Some(np_headers_digest_memo(mut disk, mut memo, deps.paths, deps.dotdots, true, pure_embeds)?)
             } catch {
                 NotFound { .. } => .None
                 blood.drive_core.IoFailed { .. } => .None
             }
             match recomputed {
-                .Some(h) => { hdr_final = h }
+                .Some((h, p)) => { hdr_final = h; ponce_final = p }
                 .None => {
-                    out.push(NativeProbed { hdr, date_time, force: true, uncertain: true })
+                    out.push(NativeProbed { hdr, date_time, ponce, force: true, uncertain: true, pure_embeds: pure_list })
                     continue
                 }
             }
         }
         let saved = false
-        if !np_flags_name_has(m.flags) {
-            match np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, mut memo) {
+        if !np_flags_name_has(m.flags) && !np_flags_have_uncacheable_embed_dir(m.flags) {
+            match np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_embeds, mut memo) {
                 .Some((dirs, probe_dd)) => {
                     match np_dirs_guard(dirs, mut memo) {
                         .Some(guard) => {
-                            if np_save_receipt(m.dep_cache, hdr_final, guard, date_time, text) {
+                            if np_save_receipt(m.dep_cache, hdr_final, guard, date_time, pure_list, text) {
                                 for (raw_dd, res_dd) in probe_dd { memo.dotdot_deps.insert(raw_dd.clone(), res_dd.clone()) }
                                 saved = true
                             }
@@ -326,7 +375,7 @@ priv fn np_run_probes(
                 .None => { saved = false }
             }
         }
-        out.push(NativeProbed { hdr: hdr_final, date_time, uncertain: !saved })
+        out.push(NativeProbed { hdr: hdr_final, date_time, ponce: ponce_final, uncertain: !saved, pure_embeds: pure_list })
     }
     (out, misses.len())
 }
@@ -360,7 +409,7 @@ priv fn np_env_inc() -> Vec<(str, std.bytes.Bytes)> needs { std.os.Libc } {
 }
 
 /// Resolve `plan.sources` to content-addressed `NativeJob`s. Each source on a host disk first
-/// checks its `#b2-hdr3:` receipt (`np_try_receipt`, no spawn); the misses share one bounded
+/// checks its `#b2-hdr4:` receipt (`np_try_receipt`, no spawn); the misses share one bounded
 /// `clang -E -MD` batch (`np_run_probes`). `ProofSnapshot` also captures what a
 /// `NativeBuildProof` re-checks; `EmitBuild` compiles a source whose probe failed fresh instead of
 /// failing.
@@ -387,7 +436,7 @@ priv fn native_jobs_with_proof_snapshot(
     }
     let sys = disk.is_system()
     let memo = NativeProbeMemo.new()
-    let (empty_hdr, _) = np_headers_digest(mut disk, mut memo, [], false)?
+    let (empty_hdr, _) = np_headers_digest(mut disk, mut memo, [], [], false, Set.new())?
     let c_drv = np_c_driver_id(plan, disk)
     // Receipts land in `objs_dir`: create it before any directory is listed, so its first
     // appearance never changes a watched listing between a probe and the next warm check.
@@ -423,7 +472,7 @@ priv fn native_jobs_with_proof_snapshot(
         settled.push(NativeProbed { hdr: empty_hdr })
         if sys {
             match np_try_receipt(mut disk, mut memo, plan, s, dep_cache, src_path, np_search_roots(src_path, plan.include_dirs, flags), flags)? {
-                .Some((hdr, date_time)) => { settled[idx] = NativeProbed { hdr, date_time } }
+                .Some(hit) => { settled[idx] = hit }
                 .None => misses.push(NativePendingProbe { slot: idx, src_path: src_path.clone(), dep_cache: dep_cache.clone(), flags: flags.clone(), external: s.external, pkg: s.pkg.clone(), confine_root: s.confine_root.clone() })
             }
         }
@@ -437,7 +486,11 @@ priv fn native_jobs_with_proof_snapshot(
         let slots = [m.slot for m in misses]
         let (probed, spawned) = np_run_probes(plan, misses, !(mode is .EmitBuild), mut disk, mut memo)?
         spawned_probes = spawned
-        for k in 0..slots.len() { settled[slots[k]] = probed[k] }
+        let k: u64 = 0
+        for p in move probed {
+            settled[slots[k]] = move p
+            k += 1
+        }
     }
     let env_inc = if sys { np_env_inc() } else { [] }
     let jobs: Vec<NativeJob> = Vec.with_capacity(count)
@@ -457,25 +510,29 @@ priv fn native_jobs_with_proof_snapshot(
             external: plan.sources[idx].external,
             pkg: plan.sources[idx].pkg.clone(),
             confine_root: plan.sources[idx].confine_root.clone(),
+            pure_embeds: st.pure_embeds.clone(),
         })
     }
     let snap = NativeProofSnapshot { jobs, spawned_probes }
     if !(mode is .ProofSnapshot) || !sys { return snap }
     let any_dt = false
-    for st in settled { if st.date_time { any_dt = true } }
     let any_ponce = false
+    for st in settled {
+        if st.date_time { any_dt = true }
+        if st.ponce { any_ponce = true }
+    }
     let fkeys = compiler.sorted_text(memo.files.keys_view())
     for fk in fkeys {
         if memo.files.get_view(fk.clone()) is .Some(fe) {
             snap.file_digests.push((fk.clone(), fe.digest))
-            if fe.ponce { any_ponce = true }
         }
     }
     for fk in fkeys {
-        if !any_ponce && !any_dt { break }
+        let embed_id = memo.embed_id_paths.contains(fk)
+        if !any_ponce && !any_dt && !embed_id { continue }
         match (try np_memo_stat(mut memo, fk)).ok() {
             .Some((sec, fid)) => {
-                if any_ponce { snap.pragma_inodes.push((fk.clone(), fid)) }
+                if any_ponce || embed_id { snap.pragma_inodes.push((fk.clone(), fid)) }
                 if any_dt { snap.timestamp_mtimes.push((fk.clone(), sec)) }
             }
             .None => snap.snapshot_ok = false
@@ -511,6 +568,7 @@ priv fn native_verify_compiled_job_unchanged(
     plan: NativePlan,
     job: NativeJob,
     tmp_dep: str,
+    tmp_inc: str,
 ) -> Option<str> needs { std.os.Libc } {
     if !disk.is_system() { return .Some("") }
     let dep_text = try {
@@ -526,9 +584,27 @@ priv fn native_verify_compiled_job_unchanged(
     }
     let .Some(deps) = np_parse_depfile_strict_deps(dep_text.clone(), job.src) else { return .None }
     let memo = NativeProbeMemo.new()
+    let pure_embeds: Set<str> = match job.pure_embeds {
+        .None => Set.new()
+        .Some(saved_pure) => {
+            if np_flags_enable_modules(job.flags) {
+                Set.new()
+            } else {
+                match np_non_included_deps(mut disk, deps, job.src, tmp_inc, NP_HEADER_INCLUDE_MAX_BYTES, mut memo) {
+                    .Pure(pe) => pe
+                    .Absent => {
+                        let fallback = Set.with_capacity<str>(saved_pure.len())
+                        for p in saved_pure { let _ = fallback.insert(p.clone()) }
+                        fallback
+                    }
+                    .Failed => return .None
+                }
+            }
+        }
+    }
     let (src, hdr) = try {
         let src = np_disk_read_regular(mut disk, job.src)?
-        let (hdr, _) = np_headers_digest(mut disk, mut memo, deps.paths, job.date_time)?
+        let (hdr, _) = np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, job.date_time, pure_embeds)?
         (src, hdr)
     } catch {
         NotFound { .. } => return .None

@@ -485,12 +485,35 @@ test "a native build with a .. #include and a binary #embed \"../..\" payload in
 
         // The header the `..` include reaches.
         bp_sneak("$root/inc/x.h", "#define X_BASE 3\n")?
-        assert bp_build(db, root, build.clone())? == 0
+        assert bp_build(db, root, build)? == 0
         assert bp_exit(out)? == 69
         let ino3 = bp_ino(out)
         assert ino3 != ino2
         assert bp_build(db, root, build)? == 0
         assert bp_ino(out) == ino3
+
+        // Exact #1876 regression: binary #embed payload [0x80, 0x23 ('#'), 0x00] installs a fresh
+        // receipt, hits on stamps with zero relink, and rebuilds when byte 1 flips to '!' (0x21).
+        bp_write("$root/src/c_magic.c", "#include \"../inc/x.h\"\nstatic const unsigned char raw[] = {\n#embed \"../assets/blob.bin\"\n};\nunsigned long long c_magic_val(void) { return (unsigned long long)(raw[1] + X_BASE); }\n")?
+        std.os.replace_file("$root/assets/blob.bin", [0x80, 0x23, 0x00], .RenameOnly)?
+        bp_settle()
+        assert bp_build(db, root, build)? == 0
+        assert bp_exit(out)? == 38
+        let receipt_bin = bp_receipt(db) ?? fail std.sys.io(.NotFound, "no finished receipt after 0x80 0x23 #embed build")
+        assert receipt_bin.installed.fast is .Some(_) && !receipt_bin.installed.native.eq(receipt.installed.native)
+        let ino4 = bp_ino(out)
+        assert ino4 != ino3
+        assert bp_build(db, root, build)? == 0
+        assert bp_ino(out) == ino4
+
+        std.os.replace_file("$root/assets/blob.bin", [0x80, 0x21, 0x00], .RenameOnly)?
+        bp_settle()
+        assert bp_build(db, root, build)? == 0
+        assert bp_exit(out)? == 36
+        let ino5 = bp_ino(out)
+        assert ino5 != ino4
+        assert bp_build(db, root, build)? == 0
+        assert bp_ino(out) == ino5
     }
 }
 /// Spin until a write made before this call sits outside `probe_cutoff`'s race window.

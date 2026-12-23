@@ -1,4 +1,4 @@
-/// C and Objective-C preprocessor scanning for `native_probe.blood`: phase-2 line splices,
+/// C and Objective-C preprocessor scanning for `native/probe.blood`: phase-2 line splices,
 /// literal `__has_include`/`__has_embed` operands, `..` includes, and `-Wdate-time` pragmas.
 namespace blood.emit;
 
@@ -191,14 +191,18 @@ priv enum NpLineToken { End, LineComment(u64), RawPrefix(u64), Ident(u64, u64), 
 /// Advance through C preprocessor tokens in `[from..le)` (entered with `in_block == false`),
 /// skipping closed `/* ... */` and quoted literals (setting `in_block` on an unclosed `/*`).
 /// `Operands` uses ASCII identifiers and reports every token; `BlockAndRaw` includes bytes `>= 128`
-/// and stops only on `.RawPrefix`, `.PpNumber`, or `.End`.
+/// and stops on `.LineComment`, `.RawPrefix`, `.PpNumber`, or `.End`. In both modes, an identifier
+/// that follows `\` (UCN) or contains `$` or a byte `>= 128` returns `.RawPrefix` when ending in
+/// `R` immediately before `"` (`\u00a0R"(`, `$R"(`, `<U+00A0>R"(`) and `.PpNumber(..., true)` when
+/// immediately before `'` or when a pp-number walk from after the last special byte finds a C23
+/// digit separator (`\u00a01'000`, `\u00a00x1.f'0p0`, `\u00a01e+f'0`, `$0x1.f'0p0`, `<U+00A0>0x1.f'0p0`).
 priv fn np_next_line_token(bytes: [u8], from: u64, le: u64, mode: NpLineScan, mut in_block: bool) -> NpLineToken {
     let i = from
     let utf8 = mode is .BlockAndRaw
     while i < le {
         let b = bytes[i]
         if b == '/' && i + 1u64 < le && bytes[i + 1u64] == '/' {
-            return if utf8 { .End } else { .LineComment(i) }
+            return .LineComment(i)
         } else if b == '/' && i + 1u64 < le && bytes[i + 1u64] == '*' {
             let close = std.bytes.find(bytes, i + 2u64, le, b"*/")
             if close < le { i = close + 2u64 } else { in_block = true; return .End }
@@ -206,7 +210,29 @@ priv fn np_next_line_token(bytes: [u8], from: u64, le: u64, mode: NpLineScan, mu
             i = np_skip_quoted(bytes, i + 1u64, le, b)
         } else if np_is_c_ident_start(b) || (utf8 && b >= 128u8) {
             let end = np_skip_pp_ident(bytes, i, le, utf8)
-            if end < le && bytes[end] == '"' && emit_is_cpp_raw_prefix(bytes, i, end) { return .RawPrefix(end) }
+            if end < le && bytes[end] == '"' && emit_is_cpp_raw_prefix(bytes, i, end) {
+                return .RawPrefix(end)
+            }
+            let prev_bs = i > 0 && bytes[i - 1] == '\\'
+            let has_special = prev_bs
+            let last_special: Option<u64> = .None
+            for k in i..end {
+                if bytes[k] >= 128 || bytes[k] == '$' {
+                    has_special = true
+                    last_special = .Some(k)
+                }
+            }
+            if has_special {
+                if end < le && bytes[end] == '"' && bytes[end - 1] == 'R' {
+                    return .RawPrefix(end)
+                }
+                if end < le && bytes[end] == '\'' {
+                    return .PpNumber(i, end, true)
+                }
+                let num_start = last_special ?? i
+                let (num_end, saw_sep) = np_skip_pp_number_sep(bytes, num_start, le)
+                if saw_sep { return .PpNumber(i, num_end, true) }
+            }
             if !utf8 { return .Ident(i, end) }
             i = end
         } else if np_is_c_digit(b) || (b == '.' && i + 1u64 < le && np_is_c_digit(bytes[i + 1u64])) {
@@ -223,12 +249,16 @@ priv fn np_next_line_token(bytes: [u8], from: u64, le: u64, mode: NpLineScan, mu
 priv enum NpDirInclude {
     None
     /// Literal `bytes[lo..hi]` header-name on `#include`/`#include_next`/`#import`/`#embed`
-    /// (`direct_quoted` is true only for `"..."` on `#include`/`#import`/`#embed`).
-    Literal { lo: u64, hi: u64, direct_quoted: bool }
-    /// Non-literal, empty, or unclosed include operand, `??=` trigraph prefix, non-ASCII byte in a
-    /// directive header, or an unclosed block comment between `#`/`%:` and the directive name or
-    /// include operand.
+    /// (`direct_quoted` is true only for `"..."` on `#include`/`#import`/`#embed`;
+    /// `is_embed` is true only for `#embed`).
+    Literal { lo: u64, hi: u64, direct_quoted: bool, is_embed: bool }
+    /// Non-literal, empty, or unclosed include/embed operand, `??=` trigraph prefix, non-ASCII
+    /// byte in a directive header, or an unclosed block comment between `#`/`%:` and the
+    /// directive name or operand.
     NonLiteral
+    /// Non-literal, empty, or unclosed `#embed` operand specifically (declines caching because
+    /// quoted/CWD/real-parent embed lookup cannot be statically proven).
+    NonLiteralEmbed
 }
 
 @derive(Copy)
@@ -243,6 +273,57 @@ priv struct NpDirScan {
     priv raw_from: Option<u64> = Option<u64>.None
 }
 
+/// Shared per-line block-comment and directive-continuation state for `np_literal_operands_scan`
+/// and `np_dotdot_includes_scan`, ensuring both scanners agree on multiline directive continuations
+/// (e.g. `#define M /*\n*/ #embed "../inert.bin"` stays macro replacement text rather than a
+/// standalone directive).
+@derive(Copy)
+priv struct NpDirBlockState {
+    priv in_block: bool = false
+    priv in_dir_block: bool = false
+    priv in_define_block: bool = false
+}
+
+/// Parse the directive header of `[ls..le)` with continuation state carried across any closed
+/// multiline block comment (`was_in_block`). Returns `(dir, on_dir, on_define)`.
+priv fn np_dir_line_header(
+    bytes: [u8],
+    ls: u64,
+    le: u64,
+    was_in_block: bool,
+    mut state: NpDirBlockState,
+) -> (NpDirScan, bool, bool) {
+    let cont_dir = if was_in_block { state.in_dir_block } else { false }
+    let cont_define = if was_in_block { state.in_define_block } else { false }
+    if was_in_block {
+        state.in_dir_block = false
+        state.in_define_block = false
+    }
+    let dir = if cont_define {
+        NpDirScan { next: ls, entered_block: false, ambiguous: false, is_directive: true, is_define: true }
+    } else {
+        np_skip_include_header(bytes, ls, le)
+    }
+    (dir, cont_dir || dir.is_directive, cont_define || dir.is_define)
+}
+
+/// Whether `bytes` contains any of the 9 C phase-1 trigraph sequences (`??=`, `??/`, `??'`,
+/// `??(`, `??)`, `??!`, `??<`, `??>`, `??-`).
+priv fn np_has_trigraph(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let pos: u64 = 0
+    while pos + 2 < n {
+        let hit = std.bytes.find(bytes, pos, n, b"??")
+        if hit + 2 >= n { return false }
+        let c = bytes[hit + 2]
+        if c == '=' || c == '/' || c == '\'' || c == '(' || c == ')' || c == '!' || c == '<' || c == '>' || c == '-' {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
 @derive(Copy)
 priv struct NpHasCursor {
     priv next_gt: u64
@@ -254,6 +335,8 @@ priv struct NpHasCursor {
     priv overlap_budget: u64
     priv overflow: bool
     priv check_ambig: bool
+    priv saw_quoted_embed: bool = false
+    priv in_macro_call: bool = false
 }
 
 /// Whether a removed line splice falls strictly inside `(lo, hi)`, advancing `cur.mark_idx`
@@ -311,7 +394,10 @@ priv fn np_is_has_op(bytes: [u8], hit: u64, end: u64) -> bool {
 /// Parse one `__has_include`, `__has_include_next`, or `__has_embed` identifier at `bytes[hit..end]`.
 /// Returns `(next_i, saw_computed, saw_ambig)`. Overlapping matches (`hit < cur.last_end`) are
 /// charged against `cur.overlap_budget` before materializing the operand string; exceeding the
-/// budget sets `cur.overflow = true` and returns `saw_computed = true`.
+/// budget sets `cur.overflow = true` and returns `saw_computed = true`. For C23 `__has_embed`
+/// with trailing embed parameters (e.g. `limit(1)` or `prefix("x")`), advances only past the
+/// header-name delimiter (`j + 1`) so any remaining tokens on the line are still scanned (a
+/// conservative cache miss if a parameter contains unusual syntax).
 priv fn np_parse_has_operand(
     bytes: [u8],
     marks: [u64],
@@ -326,13 +412,16 @@ priv fn np_parse_has_operand(
         return (end, false, false)
     }
     let word = np_ascii_str(bytes[hit..end]) ?? ""
+    let is_has_embed = word == "__has_embed"
     let i = np_skip_hws(bytes, end)
     if i >= le || bytes[i] != '(' {
         let comp = !np_is_defined_check(bytes, hit, i) || np_cursor_has_splice(marks, hit, end, mut cur)
+        if comp && is_has_embed { cur.saw_quoted_embed = true }
         return (end, comp, comp)
     }
     i = np_skip_hws(bytes, i + 1u64)
     if i >= le || (bytes[i] != '"' && bytes[i] != '<') {
+        if is_has_embed { cur.saw_quoted_embed = true }
         return (end, true, true)
     }
     let quoted = bytes[i] == '"'
@@ -344,6 +433,7 @@ priv fn np_parse_has_operand(
         cur.next_gt
     }
     if j >= le {
+        if is_has_embed { cur.saw_quoted_embed = true }
         return (end, true, true)
     }
     if cur.ws_j != j {
@@ -351,24 +441,27 @@ priv fn np_parse_has_operand(
         cur.ws_k = np_skip_hws(bytes, j + 1u64)
     }
     let k = cur.ws_k
-    let close_ok = if word == "__has_embed" {
+    let close_ok = if is_has_embed {
         k < le && (bytes[k] == ')' || bytes[k] == ',' || np_is_ident(bytes[k]))
     } else {
         k < le && bytes[k] == ')'
     }
     if !close_ok {
+        if is_has_embed { cur.saw_quoted_embed = true }
         return (k, true, true)
     }
     let span_end = if k < le && bytes[k] == ')' { k + 1u64 } else { j + 1u64 }
     let check_end = if k < le { k + 1u64 } else { span_end }
     if np_cursor_has_splice(marks, hit, check_end, mut cur) {
         if span_end > cur.last_end { cur.last_end = span_end }
+        if is_has_embed { cur.saw_quoted_embed = true }
         return (span_end, true, true)
     }
     if hit < cur.last_end {
         let op_len = j - (i + 1u64)
         if op_len > cur.overlap_budget {
             cur.overflow = true
+            if is_has_embed { cur.saw_quoted_embed = true }
             return (span_end, true, true)
         }
         cur.overlap_budget -= op_len
@@ -381,17 +474,31 @@ priv fn np_parse_has_operand(
         if word == "__has_include_next" && (np_path_has_dotdot_seg(op_slashed) || np_is_abs_probe(op_slashed)) {
             return (span_end, true, true)
         }
+        if is_has_embed {
+            // Any macro wrapping `__has_embed("...")` / `__has_embed(<...>)` or passing it as a
+            // macro-call argument (`ID(__has_embed(<D>))`) can expand parameters or change the
+            // active lookup directory: fail closed.
+            if cur.in_macro_call {
+                cur.saw_quoted_embed = true
+                return (span_end, true, true)
+            }
+            if quoted || np_is_abs_probe(op_slashed) || np_path_has_dotdot_seg(op_slashed) {
+                cur.saw_quoted_embed = true
+            }
+        }
         if seen.insert("${quoted}:$op_s") {
             out.push((op_s, quoted))
         }
         return (span_end, false, op_ambig)
     }
+    if is_has_embed { cur.saw_quoted_embed = true }
     (span_end, true, true)
 }
 
 /// Non-swallowing linear fallback used when `np_literal_operands_scan` hits a computed, dialect-,
 /// or directive-ambiguous construct, ensuring neither local nor non-local headers can drop a real
-/// probe without turning benign ambiguous syntax (like `// ... third_party/*.c`) into `computed_op`.
+/// probe without turning benign ambiguous syntax (like `// ... third_party/*.c`) into `computed_op`
+/// for `__has_include` (any `__has_embed` reached by the raw fallback fails closed via `in_macro_call`).
 /// Advances only past the `__has_*` identifier (`end`), never across a parsed operand span, and
 /// caps overlapping operand bytes at `budget` (setting `overflow = true` on exhaustion).
 priv fn np_collect_raw_has_operands(
@@ -401,6 +508,7 @@ priv fn np_collect_raw_has_operands(
     mut seen: Set<str>,
     mut budget: u64,
     mut overflow: bool,
+    mut saw_quoted_embed: bool,
 ) -> bool {
     let n = bytes.len()
     let cur = NpHasCursor {
@@ -410,6 +518,7 @@ priv fn np_collect_raw_has_operands(
         overlap_budget: budget,
         overflow,
         check_ambig: false,
+        in_macro_call: true,
     }
     let raw_computed = false
     let pos: u64 = 0u64
@@ -440,40 +549,59 @@ priv fn np_collect_raw_has_operands(
     }
     budget = cur.overlap_budget
     overflow = cur.overflow
+    if cur.saw_quoted_embed { saw_quoted_embed = true }
     raw_computed
 }
 
-priv fn np_collect_trigraph_has_operands(bytes: [u8], tg_view: [u8]) -> (Vec<(str, bool)>, bool, bool) {
+/// Result of `np_literal_operands_scan`: literal `__has_*` operands, whether any occurrence is
+/// computed, whether the overlapping-operand raw fallback overflowed, and whether any quoted,
+/// absolute/climbing angled, macro-wrapped, or computed `__has_embed` appeared.
+priv struct NpHasOperandsScan {
+    priv operands: Vec<(str, bool)> = []
+    priv computed_op: bool = false
+    priv scan_overflow: bool = false
+    priv has_quoted_embed: bool = false
+}
+
+priv fn np_collect_trigraph_has_operands(bytes: [u8], tg_view: [u8]) -> NpHasOperandsScan {
     let has_raw = np_has_slice(bytes, b"__has_")
-    if !has_raw && !np_has_slice(tg_view, b"__has_") { return ([], false, false) }
+    if !has_raw && !np_has_slice(tg_view, b"__has_") { return NpHasOperandsScan {} }
     let out: Vec<(str, bool)> = []
     let seen = Set.new<str>()
     let max_n = if bytes.len() > tg_view.len() { bytes.len() } else { tg_view.len() }
     let budget = if max_n > 65536u64 { max_n } else { 65536u64 }
     let overflow = false
+    let saw_q_emb = np_has_embed_word(bytes) || np_has_embed_word(tg_view)
     let no_marks: Vec<u64> = []
     if has_raw {
-        let _ = np_collect_raw_has_operands(bytes, no_marks.view_of(), mut out, mut seen, mut budget, mut overflow)
+        let _ = np_collect_raw_has_operands(bytes, no_marks.view_of(), mut out, mut seen, mut budget, mut overflow, mut saw_q_emb)
     }
     if !overflow {
-        let _ = np_collect_raw_has_operands(tg_view, no_marks.view_of(), mut out, mut seen, mut budget, mut overflow)
+        let _ = np_collect_raw_has_operands(tg_view, no_marks.view_of(), mut out, mut seen, mut budget, mut overflow, mut saw_q_emb)
     }
-    (out, true, overflow)
+    NpHasOperandsScan { operands: out, computed_op: true, scan_overflow: overflow, has_quoted_embed: saw_q_emb }
 }
 
 /// The literal operands of every `__has_include`, `__has_include_next` and `__has_embed` in
 /// unspliced `bytes`, as `(operand, quoted)`, whether any occurrence is computed (not immediately
 /// followed by a same-line `("<lit>")` or `(<lit>)`, e.g. a macro operand, `/*comment*/`, line
-/// splice inside the identifier or operand, macro alias, climbing/absolute `__has_include_next`, or
-/// a file containing `??/` alongside `__has_`; `defined(__has_*)` and `#ifdef`/`#ifndef` checks are
-/// allowed), and whether the bounded overlapping-operand raw fallback overflowed (`scan_overflow`,
-/// which disables caching for the TU even on non-local headers). Skips `//` and `/* ... */`
-/// comments, literal `#include`/`#include_next`/`#import`/`#embed` header-names, raw-text
-/// `#warning`/`#error`/`#pragma mark` lines, and string/character literals using ASCII-only
-/// identifiers. Dialect- and directive-ambiguous constructs set `ambig` (not `computed`) so the
-/// non-swallowing raw pass unions any skipped probes and propagates only genuine `computed` hits,
-/// keeping ordinary files such as `// ... third_party/*.c` cacheable.
-priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>, bool, bool) {
+/// splice inside the identifier or operand, macro alias, climbing/absolute `__has_include_next`,
+/// `__has_embed` inside `#define` (quoted or angled) or preceded on its line by any identifier
+/// other than `defined` (+ its single operand) and `__has_embed` itself (or a non-ASCII byte /
+/// closed multiline block comment, setting `in_macro_call` so macro-wrapped calls like
+/// `ID(__has_embed(<D>))` fail closed), or a file containing any C trigraph alongside `__has_`;
+/// `defined(__has_*)` and `#ifdef`/`#ifndef` checks are allowed), and whether the bounded
+/// overlapping-operand raw fallback overflowed (`scan_overflow`, which disables caching for the TU
+/// even on non-local headers). Skips `//` and `/* ... */` comments, literal `#include`/
+/// `#include_next`/`#import`/`#embed` header-names, raw-text `#warning`/`#error`/`#pragma mark`
+/// lines, and string/character literals using ASCII-only identifiers. Dialect- and
+/// directive-ambiguous constructs set `ambig` (not `computed`) so the non-swallowing raw pass
+/// unions any skipped probes and propagates genuine `computed` hits (failing closed on any
+/// `__has_embed` reached by the raw fallback while keeping ordinary `__has_include` files such as
+/// `// ... third_party/*.c` cacheable). Conservative syntactic scan (matching
+/// `np_mutes_date_time_scan`): it does not expand token-pasted (`##`/`%:%:`, which still flip
+/// `ponce`) or macro-renamed probe operators.
+priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> NpHasOperandsScan {
     if np_has_slice(bytes, b"??/") {
         let expanded = np_expand_trigraph_backslash(bytes)
         return match np_unsplice_bytes(expanded.view_of()) {
@@ -482,13 +610,13 @@ priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>
         }
     }
     let n = bytes.len()
-    if !np_has_slice(bytes, b"__has_") { return ([], false, false) }
+    if !np_has_slice(bytes, b"__has_") { return NpHasOperandsScan {} }
     let has_open = np_has_slice(bytes, b"/*")
     let has_raw = np_has_slice(bytes, b"R\"")
     let out: Vec<(str, bool)> = []
     let computed = false
-    let ambig = np_has_slice(bytes, b"??=") || np_has_slice(bytes, b"??'")
-    let in_block = false
+    let ambig = np_has_trigraph(bytes)
+    let state = NpDirBlockState {}
     let seen = Set.new<str>()
     let cur = NpHasCursor {
         next_gt: 0u64,
@@ -500,16 +628,23 @@ priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>
     }
     let pos: u64 = 0u64
     while pos < n {
-        let .Some((ls, le)) = np_next_line(bytes, n, mut pos, mut in_block) else { break }
+        let was_in_block = state.in_block
+        let .Some((ls, le)) = np_next_line(bytes, n, mut pos, mut state.in_block) else { break }
         if !(has_open && std.bytes.find(bytes, ls, le, b"/*") < le)
             && !(has_raw && std.bytes.find(bytes, ls, le, b"R\"") < le)
             && std.bytes.find(bytes, ls, le, b"__has_") >= le {
+            if was_in_block {
+                state.in_dir_block = false
+                state.in_define_block = false
+            }
             continue
         }
-        let dir = np_skip_include_header(bytes, ls, le)
+        let (dir, on_dir, on_define) = np_dir_line_header(bytes, ls, le, was_in_block, mut state)
         if dir.ambiguous { ambig = true }
         if dir.entered_block {
-            in_block = true
+            state.in_dir_block = on_dir
+            state.in_define_block = on_define || (dir.is_directive && dir.ambiguous)
+            state.in_block = true
             continue
         }
         let i = dir.next
@@ -517,9 +652,26 @@ priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>
         cur.next_dq = ls
         cur.ws_j = 0u64
         cur.last_end = ls
+        cur.in_macro_call = was_in_block || on_define
+        if !cur.in_macro_call && std.bytes.find(bytes, i, le, b"__has_embed") < le {
+            for k in i..le {
+                if bytes[k] >= 128 {
+                    cur.in_macro_call = true
+                    break
+                }
+            }
+        }
+        let expect_defined_ident = false
         loop {
-            match np_next_line_token(bytes, i, le, .Operands, mut in_block) {
-                .End => { if in_block && dir.is_directive { ambig = true }; break }
+            match np_next_line_token(bytes, i, le, .Operands, mut state.in_block) {
+                .End => {
+                    if state.in_block {
+                        if dir.is_directive { ambig = true }
+                        state.in_dir_block = on_dir
+                        state.in_define_block = on_define
+                    }
+                    break
+                }
                 .LineComment(at) => {
                     if std.bytes.find(bytes, at + 1u64, le, b"/*") < le
                         || (dir.is_directive && std.bytes.find(bytes, at + 2u64, le, b"__has_") < le) {
@@ -529,12 +681,23 @@ priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>
                 }
                 .RawPrefix(end) => { ambig = true; i = end }
                 .Ident(hit, end) => {
+                    let tok = bytes[hit..end]
+                    if expect_defined_ident {
+                        expect_defined_ident = false
+                    } else if std.bytes.eq(tok, b"defined") {
+                        expect_defined_ident = true
+                    } else if !cur.in_macro_call && !std.bytes.eq(tok, b"__has_embed") {
+                        cur.in_macro_call = true
+                    }
                     let (next_i, saw_computed, saw_ambig) = np_parse_has_operand(bytes, marks, hit, end, le, mut out, mut seen, mut cur)
                     if saw_computed { computed = true; ambig = true }
                     if saw_ambig { ambig = true }
                     i = next_i
                 }
                 .PpNumber(num_start, end, saw_sep) => {
+                    if !np_is_c_digit(bytes[num_start]) && bytes[num_start] != '.' {
+                        cur.in_macro_call = true
+                    }
                     if std.bytes.find(bytes, num_start, end, b"__has_") < end
                         || (end < le && (bytes[end] >= 128u8 || bytes[end] == '\\'))
                         || (end < le && bytes[end] == '"' && bytes[end - 1u64] == 'R')
@@ -548,13 +711,14 @@ priv fn np_literal_operands_scan(bytes: [u8], marks: [u64]) -> (Vec<(str, bool)>
         }
     }
     let overflow = false
+    let saw_q_emb = cur.saw_quoted_embed
     if ambig || computed {
         let budget = if n > 65536u64 { n } else { 65536u64 }
-        if np_collect_raw_has_operands(bytes, marks, mut out, mut seen, mut budget, mut overflow) {
+        if np_collect_raw_has_operands(bytes, marks, mut out, mut seen, mut budget, mut overflow, mut saw_q_emb) {
             computed = true
         }
     }
-    (out, computed, overflow)
+    NpHasOperandsScan { operands: out, computed_op: computed, scan_overflow: overflow, has_quoted_embed: saw_q_emb }
 }
 
 /// Advance past leading horizontal whitespace/block comments and handle directive-level comment
@@ -582,7 +746,7 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
             include: .NonLiteral,
         }
     } else {
-        let has_dir = i0 < le && bytes[i0] >= 128u8
+        let has_dir = i0 < le && (bytes[i0] >= 128 || bytes[i0] == 0)
             && (std.bytes.find_byte(bytes, i0, le, '#') < le
                 || std.bytes.find(bytes, i0, le, b"%:") < le
                 || std.bytes.find(bytes, i0, le, b"??=") < le)
@@ -598,16 +762,20 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
     if u1 {
         return NpDirScan { next: le, entered_block: true, ambiguous: true, is_directive: true, include: .NonLiteral }
     }
-    if i1 < le && bytes[i1] >= 128u8 {
+    if i1 < le && (bytes[i1] >= 128 || bytes[i1] == 0) {
         return NpDirScan { next: i1, entered_block: false, ambiguous: true, is_directive: true, include: .NonLiteral }
     }
     let ws = i1
     let we = ws
     while we < le && np_is_ident(bytes[we]) { we += 1u64 }
-    if we < le && bytes[we] >= 128u8 {
+    if we < le && (bytes[we] >= 128 || bytes[we] == 0) {
         return NpDirScan { next: ws, entered_block: false, ambiguous: true, is_directive: true, include: .NonLiteral }
     }
     let wlen = we - ws
+    if (wlen == 2 && bytes[ws] == 'i' && bytes[ws + 1] == 'f')
+        || (wlen == 4 && bytes[ws] == 'e' && bytes[ws + 1] == 'l' && bytes[ws + 2] == 'i' && bytes[ws + 3] == 'f') {
+        return NpDirScan { next: we, entered_block: false, ambiguous: false, is_directive: true }
+    }
     if wlen < 5u64 || wlen > 12u64 { return NpDirScan { next: ws, entered_block: false, ambiguous: false, is_directive: true } }
     let word = np_ascii_str(bytes[ws..we]) ?? ""
     if word == "warning" || word == "error" {
@@ -622,13 +790,14 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
     if word == "pragma" {
         let (i2, u2) = np_skip_hws_block(bytes, we, le)
         if u2 { return NpDirScan { next: le, entered_block: true, ambiguous: true, is_directive: true } }
-        if i2 < le && bytes[i2] >= 128u8 {
+        if i2 < le && (bytes[i2] >= 128 || bytes[i2] == 0) {
             return NpDirScan { next: i2, entered_block: false, ambiguous: true, is_directive: true, include: .NonLiteral }
         }
         let ms = i2
         let me = ms
         while me < le && np_is_ident(bytes[me]) { me += 1u64 }
-        if me - ms == 4u64 && (np_ascii_str(bytes[ms..me]) ?? "") == "mark" {
+        let sub = np_ascii_str(bytes[ms..me]) ?? ""
+        if sub == "mark" {
             return NpDirScan {
                 next: le,
                 entered_block: false,
@@ -637,14 +806,42 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
                 raw_from: .Some(me),
             }
         }
+        if sub == "include_alias" {
+            return NpDirScan {
+                next: ms,
+                entered_block: false,
+                ambiguous: np_has_open_or_raw(bytes, me, le),
+                is_directive: true,
+            }
+        }
+        if sub == "GCC" || sub == "clang" {
+            let (i3, u3) = np_skip_hws_block(bytes, me, le)
+            if u3 { return NpDirScan { next: le, entered_block: true, ambiguous: true, is_directive: true } }
+            if i3 < le && (bytes[i3] >= 128 || bytes[i3] == 0) {
+                return NpDirScan { next: ms, entered_block: false, ambiguous: true, is_directive: true }
+            }
+            let ds = i3
+            let de = ds
+            while de < le && np_is_ident(bytes[de]) { de += 1 }
+            if de - ds == 10 && (np_ascii_str(bytes[ds..de]) ?? "") == "dependency" {
+                return NpDirScan {
+                    next: ms,
+                    entered_block: false,
+                    ambiguous: np_has_open_or_raw(bytes, de, le),
+                    is_directive: true,
+                }
+            }
+        }
         return NpDirScan { next: ms, entered_block: false, ambiguous: false, is_directive: true }
     }
     if word != "include" && word != "include_next" && word != "import" && word != "embed" {
         return NpDirScan { next: ws, entered_block: false, ambiguous: false, is_directive: true, is_define: word == "define" }
     }
+    let is_embed = word == "embed"
+    let nonlit_inc: NpDirInclude = if is_embed { .NonLiteralEmbed } else { .NonLiteral }
     let (i2, u2) = np_skip_hws_block(bytes, we, le)
     if u2 {
-        return NpDirScan { next: le, entered_block: true, ambiguous: true, is_directive: true, include: .NonLiteral }
+        return NpDirScan { next: le, entered_block: true, ambiguous: true, is_directive: true, include: nonlit_inc }
     }
     if i2 < le && bytes[i2] >= 128u8 {
         return NpDirScan {
@@ -652,11 +849,11 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
             entered_block: false,
             ambiguous: true,
             is_directive: true,
-            include: .NonLiteral,
+            include: nonlit_inc,
         }
     }
     if i2 >= le || (bytes[i2] != '<' && bytes[i2] != '"') {
-        return NpDirScan { next: i2, entered_block: false, ambiguous: false, is_directive: true, include: .NonLiteral }
+        return NpDirScan { next: i2, entered_block: false, ambiguous: false, is_directive: true, include: nonlit_inc }
     }
     let is_quoted = bytes[i2] == '"'
     let close: u8 = if is_quoted { '"' } else { '>' }
@@ -667,13 +864,18 @@ priv fn np_skip_include_header(bytes: [u8], ls: u64, le: u64) -> NpDirScan {
             entered_block: false,
             ambiguous: np_has_open_or_raw(bytes, i2 + 1u64, le),
             is_directive: true,
-            include: .NonLiteral,
+            include: nonlit_inc,
         }
     }
-    let inc = if j == i2 + 1u64 {
-        NpDirInclude.NonLiteral
+    let inc: NpDirInclude = if j == i2 + 1 {
+        nonlit_inc
     } else {
-        NpDirInclude.Literal { lo: i2 + 1u64, hi: j, direct_quoted: is_quoted && word != "include_next" }
+        .Literal {
+            lo: i2 + 1,
+            hi: j,
+            direct_quoted: is_quoted && word != "include_next",
+            is_embed,
+        }
     }
     NpDirScan {
         next: j + 1u64,
@@ -700,6 +902,22 @@ priv fn np_skip_hws_block(bytes: [u8], start: u64, le: u64) -> (u64, bool) {
     (i, false)
 }
 
+/// Whether `bytes` contains `embed` not immediately followed by an identifier character (so
+/// prose words like `embedded` / `embedding` / `embeds` do not falsely trigger embed guards, while
+/// `#embed`, `__has_embed`, `#/*\n*/embed`, and `#\0embed` still match).
+priv fn np_has_embed_word(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hit = std.bytes.find(bytes, pos, n, b"embed")
+        if hit >= n { return false }
+        let after = hit + 5
+        if after >= n || !np_is_ident(bytes[after]) { return true }
+        pos = after
+    }
+    false
+}
+
 /// Whether `bytes` contains a directive introducer (`#`, `%:`, or `??=`).
 priv fn np_has_dir_intro(bytes: [u8]) -> bool {
     let n = bytes.len()
@@ -708,76 +926,173 @@ priv fn np_has_dir_intro(bytes: [u8]) -> bool {
         || np_has_slice(bytes, b"??=")
 }
 
-/// Literal `#include`, `#import`, `#embed`, and `#include_next` directives in unspliced `bytes`
-/// whose operand contains a `..` segment, as `(operand, direct_quoted)` (`direct_quoted` is true
-/// only for `"..."` on `#include`/`#import`/`#embed`, never `<...>` or `#include_next`), paired
-/// with whether any include directive had a non-literal operand or a dialect-ambiguous `??/`
-/// trigraph or digit-separator boundary requires failing closed.
-priv fn np_dotdot_includes_scan(bytes: [u8]) -> (Vec<(str, bool)>, bool) {
+/// Result of `np_dotdot_includes_scan`: literal `..` directives (`dd_includes`), non-literal
+/// directive flag (`has_nonlit_inc`), non-literal `#embed` flag (`has_nonlit_embed`), quoted
+/// `#embed` presence (`has_quoted_embed`), any `#embed` presence (angled or quoted,
+/// `has_any_embed`), any climbing `..` `#embed` presence (angled or quoted, `has_dd_embed`), and
+/// quoted `..` `#embed` operands (`dd_embeds`, whose relative lookup uses Clang's canonical
+/// embedding-file parent rather than the lexical includer directory).
+priv struct NpDotdotScan {
+    priv dd_includes: Vec<(str, bool)> = []
+    priv has_nonlit_inc: bool = false
+    priv has_nonlit_embed: bool = false
+    priv has_quoted_embed: bool = false
+    priv has_any_embed: bool = false
+    priv has_dd_embed: bool = false
+    priv dd_embeds: Vec<str> = []
+}
+
+/// Scan unspliced `bytes` for literal `#include`, `#import`, `#embed`, and `#include_next`
+/// directives with `..` segments, non-literal or dialect-ambiguous directives, and quoted/non-literal
+/// `#embed` forms.
+priv fn np_dotdot_includes_scan(bytes: [u8]) -> NpDotdotScan {
     let has_raw = np_has_slice(bytes, b"R\"")
     let has_intro = has_raw || np_has_dir_intro(bytes)
     if np_has_slice(bytes, b"??/") {
-        if has_intro { return ([], true) }
         let expanded = np_expand_trigraph_backslash(bytes)
-        let has_hit = match np_unsplice_bytes(expanded.view_of()) {
-            .Some((tg_clean, _)) => np_has_slice(tg_clean.view_of(), b"R\"") || np_has_dir_intro(tg_clean.view_of())
-            .None => false
+        let (tg_hit, tg_emb) = match np_unsplice_bytes(expanded.view_of()) {
+            .Some((tg_clean, _)) => {
+                let hit = np_has_slice(tg_clean.view_of(), b"R\"") || np_has_dir_intro(tg_clean.view_of())
+                (hit, np_has_embed_word(tg_clean.view_of()))
+            }
+            .None => (false, np_has_embed_word(expanded.view_of()))
         }
-        return ([], has_hit)
+        if has_intro {
+            let has_emb = np_has_embed_word(bytes) || tg_emb
+            return NpDotdotScan { has_nonlit_inc: true, has_nonlit_embed: has_emb, has_quoted_embed: has_emb, has_any_embed: has_emb }
+        }
+        let has_emb = tg_hit && tg_emb
+        return NpDotdotScan { has_nonlit_inc: tg_hit, has_nonlit_embed: has_emb, has_quoted_embed: has_emb, has_any_embed: has_emb }
     }
-    if !has_intro { return ([], false) }
+    if !has_intro { return NpDotdotScan {} }
+    let has_embed = np_has_embed_word(bytes)
+    if np_has_trigraph(bytes) {
+        return NpDotdotScan {
+            has_nonlit_inc: true,
+            has_nonlit_embed: has_embed,
+            has_quoted_embed: has_embed,
+            has_any_embed: has_embed,
+        }
+    }
     let n = bytes.len()
     let has_open = np_has_slice(bytes, b"/*")
     let out: Vec<(str, bool)> = []
+    let dd_embeds: Vec<str> = []
+    let has_q_emb = false
+    let has_any_emb = false
+    let has_dd_emb = false
     let nonlit = false
-    let in_block = false
+    let nonlit_emb = false
+    let lex_ambig = false
+    let state = NpDirBlockState {}
     let seen = Set.new<str>()
+    let seen_emb = Set.new<str>()
     let pos: u64 = 0u64
     while pos < n {
-        let .Some((ls, le)) = np_next_line(bytes, n, mut pos, mut in_block) else { break }
-        let dir = np_skip_include_header(bytes, ls, le)
+        let was_in_block = state.in_block
+        let .Some((ls, le)) = np_next_line(bytes, n, mut pos, mut state.in_block) else { break }
+        let (dir, on_dir, on_define) = np_dir_line_header(bytes, ls, le, was_in_block, mut state)
+        if dir.ambiguous {
+            lex_ambig = true
+        } else if on_dir && !lex_ambig && !on_define && (dir.raw_from is .None) {
+            let scan_p = dir.next
+            while scan_p < le {
+                let lt = std.bytes.find_byte(bytes, scan_p, le, '<')
+                if lt >= le { break }
+                let gt = std.bytes.find_byte(bytes, lt + 1, le, '>')
+                if gt >= le { break }
+                if np_header_name_ambig(bytes, lt + 1, gt, false) {
+                    lex_ambig = true
+                    break
+                }
+                scan_p = gt + 1
+            }
+        }
         match dir.include {
-            .Literal { lo, hi, direct_quoted } => {
+            .Literal { lo, hi, direct_quoted, is_embed } => {
+                if is_embed {
+                    has_any_emb = true
+                    if direct_quoted { has_q_emb = true }
+                }
                 match np_ascii_str(bytes[lo..hi]) {
                     .Some(op) => {
                         let op_s = op.clone()
-                        if np_path_has_dotdot_seg(op_s) && seen.insert("${direct_quoted}:$op_s") {
-                            out.push((op_s, direct_quoted))
+                        if np_path_has_dotdot_seg(op_s) {
+                            if is_embed {
+                                has_dd_emb = true
+                                if direct_quoted && seen_emb.insert_str_view(op_s) {
+                                    dd_embeds.push(op_s.clone())
+                                }
+                            }
+                            if seen.insert("${direct_quoted}:$op_s") {
+                                out.push((op_s, direct_quoted))
+                            }
                         }
                     }
-                    .None => { nonlit = true }
+                    .None => {
+                        nonlit = true
+                        if is_embed { nonlit_emb = true; has_q_emb = true }
+                    }
                 }
             }
-            .NonLiteral => { nonlit = true }
+            .NonLiteral => {
+                nonlit = true
+                if has_embed && (dir.ambiguous || np_has_embed_word(bytes[ls..le])) {
+                    nonlit_emb = true
+                    has_q_emb = true
+                    has_any_emb = true
+                }
+            }
+            .NonLiteralEmbed => { nonlit = true; nonlit_emb = true; has_q_emb = true; has_any_emb = true }
             .None => ()
         }
         if dir.entered_block {
-            in_block = true
+            if lex_ambig && has_embed {
+                nonlit = true
+                nonlit_emb = true
+                has_q_emb = true
+            }
+            state.in_dir_block = on_dir
+            state.in_define_block = on_define
+            state.in_block = true
             continue
         }
-        let i = if dir.raw_from is .Some(at) && dir.ambiguous { at } else { dir.next }
+        let i = if dir.raw_from is .Some(at) && dir.ambiguous {
+            if has_embed { has_q_emb = true }
+            at
+        } else {
+            dir.next
+        }
         if i >= le { continue }
         // Track multi-line `/* ... */` state across the rest of the line (skipping literals,
         // `//` comments, and C23 pp-numbers with digit separators). Lines with neither `/*` nor
         // `R"` (and not already inside a block comment) cannot change `in_block` or `nonlit`.
-        if !in_block
+        if !state.in_block
             && !(has_open && std.bytes.find(bytes, i, le, b"/*") < le)
             && !(has_raw && std.bytes.find(bytes, i, le, b"R\"") < le) {
             continue
         }
         let line_sep_checked = false
         loop {
-            match np_next_line_token(bytes, i, le, .BlockAndRaw, mut in_block) {
-                .RawPrefix(end) => { nonlit = true; i = end }
-                .PpNumber(_, end, saw_sep) => {
-                    if !nonlit && has_raw && end < le && bytes[end] == '"' && bytes[end - 1u64] == 'R' {
-                        nonlit = true
+            match np_next_line_token(bytes, i, le, .BlockAndRaw, mut state.in_block) {
+                .LineComment(at) => {
+                    if has_embed && has_open && std.bytes.find(bytes, at + 1, le, b"/*") < le {
+                        lex_ambig = true
                     }
-                    if (saw_sep || (end < le && (bytes[end] >= 128u8 || bytes[end] == '\\'))) && !nonlit && !line_sep_checked {
+                    break
+                }
+                .RawPrefix(end) => { nonlit = true; lex_ambig = true; i = end }
+                .PpNumber(_, end, saw_sep) => {
+                    if !lex_ambig && has_raw && end < le && bytes[end] == '"' && bytes[end - 1] == 'R' {
+                        nonlit = true
+                        lex_ambig = true
+                    }
+                    if (saw_sep || (end < le && (bytes[end] >= 128 || bytes[end] == '\\'))) && !lex_ambig && !line_sep_checked {
                         line_sep_checked = true
                         if (has_open && std.bytes.find(bytes, end, le, b"/*") < le)
                             || (has_raw && std.bytes.find(bytes, end, le, b"R\"") < le) {
                             nonlit = true
+                            lex_ambig = true
                         }
                     }
                     i = end
@@ -785,6 +1100,29 @@ priv fn np_dotdot_includes_scan(bytes: [u8]) -> (Vec<(str, bool)>, bool) {
                 _ => break
             }
         }
+        if state.in_block {
+            state.in_dir_block = on_dir
+            state.in_define_block = on_define
+            if lex_ambig {
+                nonlit = true
+                if has_embed { nonlit_emb = true; has_q_emb = true }
+            }
+        }
     }
-    (out, nonlit)
+    if has_embed && std.bytes.find_byte(bytes, 0, n, 0) < n {
+        nonlit = true
+        nonlit_emb = true
+        has_q_emb = true
+    } else if !has_q_emb && has_embed && nonlit {
+        has_q_emb = true
+    }
+    NpDotdotScan {
+        dd_includes: out,
+        has_nonlit_inc: nonlit,
+        has_nonlit_embed: nonlit_emb,
+        has_quoted_embed: has_q_emb,
+        has_any_embed: has_any_emb || has_q_emb,
+        has_dd_embed: has_dd_emb,
+        dd_embeds,
+    }
 }
