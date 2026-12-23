@@ -88,7 +88,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let join = ty(mut s, blood.TyNode.Never, at)?
             let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
             let discard_all = false
-            let some_typed = for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
+            let some_typed = r.ctx.elab is Mode.Synth && sibling_any_typed(env, arms)
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
             for arm in arms {
                 let plan = pat_walk_cols(env, mut s, arm.pat, place, subject.columns, at, PatTrail { ids: [] })?

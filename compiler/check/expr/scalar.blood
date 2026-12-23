@@ -204,11 +204,96 @@ pub fn scalar_untyped(env: Env, e: std.meta.Expr) -> bool {
     }
 }
 
-pub fn sibling_typed(env: Env, e: std.meta.Expr) -> bool {
-    scalar_bare(env, e) || e.id < env.d.exprs.len() && match env.d.exprs[e.id] {
-        std.meta.ExprNode.List { items, clause } => items.len() == 0 && clause is Option.None
+priv fn sibling_generic_unit_variant(env: Env, d: std.meta.Def, variant: str) -> bool {
+    if d.id >= env.d.refs.len() || env.d.refs[d.id] is blood.DefRef.Open { return false }
+    try {
+        let path = target_path_only(env, d, blood.Site.Whole)?
+        let sig = nominal_sig_view(env, path, blood.Site.Whole)?
+        if sig.generics.len() == 0 {
+            false
+        } else {
+            match sig.node {
+                blood.SigNode.Enum { variants, .. } => for v in variants {
+                    if v.name == variant && v.fields.len() == 0 { break true }
+                } else { false }
+                _ => false
+            }
+        }
+    } catch {
+        blood.Unsupported { .. } => false
+    }
+}
+
+priv fn sibling_leaf_typed(env: Env, e: std.meta.Expr) -> bool {
+    if scalar_bare(env, e) { return true }
+    let id = e.id.to_u32()
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.List { items, clause } => items.len() == 0 && clause is .None
+        std.meta.ExprNode.EnumInit { ty, type_args, fields, variant } => {
+            open_implicit(env.open, id)
+                || (type_args.len() == 0 && fields.len() == 0 && sibling_generic_unit_variant(env, ty, variant))
+        }
+        std.meta.ExprNode.StructInit { .. } | std.meta.ExprNode.StructUpdate { .. } => open_implicit(env.open, id)
+        std.meta.ExprNode.Call { callee, has_member: true, .. } => {
+            has_open_dot(env.open, id) && callee.id < env.d.refs.len() && env.d.refs[callee.id] is blood.DefRef.Open
+        }
+        std.meta.ExprNode.Field { base, field } => {
+            base.id < env.d.exprs.len() && match env.d.exprs[base.id] {
+                std.meta.ExprNode.Def { target: d, type_args } => type_args.len() == 0 && sibling_generic_unit_variant(env, d, field)
+                _ => false
+            }
+        }
         _ => false
     }
+}
+
+/// Whether `e` has at least one non-diverging result expression and every one needs an expected
+/// type from a sibling branch under `Mode.Synth`.
+pub fn sibling_typed(env: Env, e: std.meta.Expr) -> bool {
+    let n = env.d.exprs.len()
+    let work: Vec<u64> = []
+    let saw = false
+    loop (cur: u64 = e.id, left: u64 = n) {
+        if left == 0 || cur >= n { break false }
+        match env.d.exprs[cur] {
+            std.meta.ExprNode.Block { has_tail, tail, .. } => {
+                if has_tail { continue(tail.id, left - 1) } else { break false }
+            }
+            std.meta.ExprNode.Let { body: next, .. }
+            | std.meta.ExprNode.Destructure { body: next, .. }
+            | std.meta.ExprNode.Defer { body: next, .. }
+            | std.meta.ExprNode.Errdefer { body: next, .. }
+            | std.meta.ExprNode.Region { body: next }
+            | std.meta.ExprNode.ProvideItems { body: next, .. }
+            | std.meta.ExprNode.Move { value: next } => continue(next.id, left - 1)
+            std.meta.ExprNode.If { then_branch, else_branch, .. } => {
+                work.push(else_branch.id)
+                continue(then_branch.id, left - 1)
+            }
+            std.meta.ExprNode.Match { arms, .. } => {
+                for arm in arms { work.push(arm.body.id) }
+            }
+            std.meta.ExprNode.Try { body: inner, arms, .. } => {
+                for arm in arms { work.push(arm.body.id) }
+                continue(inner.id, left - 1)
+            }
+            std.meta.ExprNode.Return { .. }
+            | std.meta.ExprNode.Break { .. }
+            | std.meta.ExprNode.Recur { .. }
+            | std.meta.ExprNode.Fail { .. } => ()
+            _ => {
+                if !sibling_leaf_typed(env, std.meta.Expr { id: cur }) { break false }
+                saw = true
+            }
+        }
+        let next = work.pop() ?? break saw
+        continue(next, left - 1)
+    }
+}
+
+/// Whether at least one arm body can synthesize a type without a sibling hint.
+pub fn sibling_any_typed(env: Env, arms: Vec<std.meta.MatchArm>) -> bool {
+    for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
 }
 
 pub fn scalar_lane(types: blood.Types, t: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {

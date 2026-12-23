@@ -697,7 +697,13 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             let h_depth = s.b.handlers.len()
             let h: Option<HandlerFrame> = if arms.len() != 0 { Option.Some(s.b.open_handler()) } else { Option.None }
             let h_open: Option<u32> = match h { .Some(hf) => hf.open, .None => Option.None }
-            let frame = try { failure_body(env, mut s, child_mode(r, body, r.ctx.elab))? } catch {
+            // Defer known-owner sibling-typed try bodies (e.g. `Option.None`) until catch arms supply a type;
+            // keep open-dot bodies in `Synth` so leading-dot calls retain their missing-owner diagnostic.
+            let body_mode: Mode = if defer_body && sibling_typed(env, body) && !blood.resolve.expr_result_has_open_dot(env.d, body) && sibling_any_typed(env, arms) {
+                let (_, tv) = elab_fresh(mut s, ExpectOrigin.Branch { site: site(body) }, InferKind.General)?
+                Mode.Check { expected: tv, origin: ExpectOrigin.Branch { site: site(body) } }
+            } else { r.ctx.elab }
+            let frame = try { failure_body(env, mut s, child_mode(r, body, body_mode))? } catch {
                 err => {
                     s.elab.in_open_let = saved_open_let
                     if s.cur == h_body && h_open is Option.Some(hid) && s.b.handlers.len() > h_depth {
