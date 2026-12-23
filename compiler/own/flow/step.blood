@@ -133,6 +133,23 @@ priv fn flow_consumed_enum(d: BodyDomains, path: OwnPathId) -> Option<OwnPathId>
     }
     Option.Some(whole)
 }
+/// Removes `BlockEntry` loans from `parents`: a `MoveParamStorage` loan borrows the callee's
+/// own dying storage for a `move` parameter, not a caller-backed entry loan held inside it.
+priv fn flow_strip_block_entry_parents(loans: LoanTable, mut parents: Vec<u64>) {
+    let n = loans.metas.len()
+    for wi in 0..parents.len() {
+        let word = parents[wi]
+        let rem = word
+        while rem != 0 {
+            let b = rem.trailing_zeros()
+            let pi = (wi << 6) + b
+            if pi >= n { break }
+            if loans.metas[pi].starts is .BlockEntry { word = word & ~(1u64 << b) }
+            rem = rem & (rem - 1)
+        }
+        parents[wi] = word
+    }
+}
 priv fn flow_use(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, loans: LoanTable, mut cur: StateCursor, site: blood.cfg.UseId, id: blood.cfg.OpId) {
     let ui = blood.Ordinal.index(site)
     let u = g.uses.rows[ui]
@@ -147,6 +164,7 @@ priv fn flow_use(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, loans: LoanTab
                 let root_own = d.type_own[blood.Ordinal.index(g.local_of(local).ty)]
                 if !root_own.holds_ref { for parent in mut parents { parent = 0 } }
             }
+            if loans.metas[blood.Ordinal.index(loan)].source is .MoveParamStorage { flow_strip_block_entry_parents(loans, mut parents) }
             flow_push_parent_edge(mut cur, loan, parents)
         }
     }
@@ -858,21 +876,7 @@ priv fn flow_step_discover_result_loans(ctx: FlowStepCtx, mut cur: StateCursor, 
         let parents = if path_is_scope_frame(ctx.d, path) { flow_frame_alias_parents(ctx.g, ctx.d, ctx.loans, cur.origins, path) }
             else if flow_slot_address(ctx.g, ctx.loans, li) { flow_inherited_ancestors(ctx.d, cur.origins, path) }
             else { flow_inherited_words(ctx.d, cur.origins, path) }
-        if loan.source is LoanSource.MoveParamStorage {
-            let n = ctx.loans.metas.len()
-            for wi in 0..parents.len() {
-                let word = parents[wi]
-                let rem = word
-                while rem != 0 {
-                    let b = rem.trailing_zeros()
-                    let pi = (wi << 6) + b
-                    if pi >= n { break }
-                    if ctx.loans.metas[pi].starts is blood.cfg.Point.BlockEntry { word = word & ~(1u64 << b) }
-                    rem = rem & (rem - 1)
-                }
-                parents[wi] = word
-            }
-        }
+        if loan.source is .MoveParamStorage { flow_strip_block_entry_parents(ctx.loans, mut parents) }
         flow_push_parent_edge(mut cur, blood.Ordinal.of(li), parents)
     }
 }

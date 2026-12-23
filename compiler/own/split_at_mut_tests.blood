@@ -835,6 +835,36 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if bad_sp_mv != "aliased_call_arguments" { errs.push("bad_sp_mv=${bad_sp_mv}") }
     let bad_sp_cap = sp_exp("${sh}fn probe(move p: H) -> u64 { let x = p.xs; let (a, _) = x.split_at_mut(1); run_u(mut a, { => p.xs[0] }) }", ".probe")?
     if bad_sp_cap != "call_aliases" { errs.push("bad_sp_cap=${bad_sp_cap}") }
+    let ph = "struct Pair { x: u64, y: u64 }\nstruct S2 { p: [Pair], q: [Pair] }\n@inline fn run_p(s: S2, f: || -> ()) -> u64 { f(); s.p[0].x + s.q[0].y }\n"
+    let ok_sp_disjoint_fields = sp_exp("${ph}fn probe(mut s0_in: [Pair]) -> u64 { let _ = s0_in[0].x + s0_in[0].y; let (a, b) = s0_in.split_at_mut(2); let s = S2 { p: a, q: b }; let _ = s.p[0].x + s.q[0].y; let _ = b[0].x + b[0].y; run_p(s, || { b[0].x = 1 }) }", ".probe")?
+    if ok_sp_disjoint_fields != "accepted" { errs.push("ok_sp_disjoint_fields=${ok_sp_disjoint_fields}") }
+    let bad_sp_same_field = sp_exp("${ph}fn probe(mut s0_in: [Pair]) -> u64 { let _ = s0_in[0].x + s0_in[0].y; let (a, b) = s0_in.split_at_mut(2); let s = S2 { p: a, q: b }; let _ = s.p[0].x + s.q[0].y; let _ = b[0].x + b[0].y; run_p(s, || { b[0].y = 1 }) }", ".probe")?
+    if bad_sp_same_field != "call_aliases" { errs.push("bad_sp_same_field=${bad_sp_same_field}") }
+    let bad_sp_same_field_a = sp_exp("${ph}fn probe(mut s0_in: [Pair]) -> u64 { let _ = s0_in[0].x + s0_in[0].y; let (a, b) = s0_in.split_at_mut(2); let s = S2 { p: a, q: b }; let _ = s.p[0].x + s.q[0].y; let _ = a[0].x; run_p(s, || { a[0].x = 1 }) }", ".probe")?
+    if bad_sp_same_field_a != "call_aliases" { errs.push("bad_sp_same_field_a=${bad_sp_same_field_a}") }
+    let bad_call_local_arr = sp("fn use_arr(mut arr: [u64; 4], b: [u64]) -> u64 { arr[0] = 1; b[0] }\nfn probe() -> u64 { let arr: [u64; 4] = [1, 2, 3, 4]; let (a, _) = std.slice.split_at_mut<u64>(mut arr[0..4], 2); use_arr(mut arr, a) }", ".probe")?
+    if bad_call_local_arr != "aliased_call_arguments" { errs.push("bad_call_local_arr=${bad_call_local_arr}") }
+    let bad_sp_local_vec_mv = sp_exp("${sh}fn probe(mut v: std.Vec<u64>) -> u64 { let x = v.slice_mut(0, 4); let y = v.slice_mut(0, 4); let (a, _) = x.split_at_mut(2); let (c, _) = y.split_at_mut(2); f_mv(mut a, c, { => () }) }", ".probe")?
+    if bad_sp_local_vec_mv != "aliased_call_arguments" { errs.push("bad_sp_local_vec_mv=${bad_sp_local_vec_mv}") }
+    let bad_sp_local_vec_cap = sp_exp("${sh}fn probe(mut v: std.Vec<u64>) -> u64 { let x = v.slice_mut(0, 4); let y = v.slice_mut(0, 4); let (a, _) = x.split_at_mut(2); let (c, _) = y.split_at_mut(2); run_u(mut a, { => c[0] }) }", ".probe")?
+    if bad_sp_local_vec_cap != "call_aliases" { errs.push("bad_sp_local_vec_cap=${bad_sp_local_vec_cap}") }
+    let ok_first_clone = sp("fn first_clone<T: std.Clone>(move s: [T]) -> T { s[0].clone() }\nfn probe(mut v: std.Vec<std.Vec<u64>>) -> std.Vec<u64> { let s = v.slice_mut(0, 1); first_clone<std.Vec<u64>>(move s) }", ".probe")?
+    if ok_first_clone != "accepted" { errs.push("ok_first_clone=${ok_first_clone}") }
+    let ok_push_first = sp("fn push_first<T: std.Clone>(mut out: std.Vec<T>, move s: [T]) { std.Vec.push<T>(mut out, s[0].clone()) }\nfn probe(mut out: std.Vec<std.Vec<u64>>, mut v: std.Vec<std.Vec<u64>>) { { let s = v.slice_mut(0, 1); push_first<std.Vec<u64>>(mut out, move s) }; let _ = std.Vec.push<std.Vec<u64>>(mut v, []) }", ".probe")?
+    if ok_push_first != "accepted" { errs.push("ok_push_first=${ok_push_first}") }
+    let bad_first_copy_esc = sp("fn first_copy<T: std.Copy>(move s: [T]) -> T { s[0] }\nfn probe() -> [u64] { let v: std.Vec<[u64]> = std.Vec.new<[u64]>(); let s = v.slice_mut(0, 1); first_copy<[u64]>(move s) }", ".probe")?
+    if bad_first_copy_esc != "view_escapes" { errs.push("bad_first_copy_esc=${bad_first_copy_esc}") }
+    let bad_move_slice_t_alias = sp("fn alias_t<T: std.Copy>(move s: [T], g: fn(mut T, T) -> ()) { let x = s[0]; let y = s[0]; g(mut x, y) }\nfn probe<T: std.Copy>(move s: [T], g: fn(mut T, T) -> ()) { alias_t<T>(move s, g) }", ".alias_t")?
+    if bad_move_slice_t_alias != "aliased_call_arguments" { errs.push("bad_move_slice_t_alias=${bad_move_slice_t_alias}") }
+    let cut_def = "struct CutH { c: || -> u64, v: std.Vec<u64>"
+    for i in 0..256 { cut_def.push(", f${i}: [u64]") }
+    cut_def.push(" }\n")
+    let ok_cut_read = sp("${cut_def}fn probe(move o: CutH) -> u64 { let o2 = o; o2.f255[0] }", ".probe")?
+    if ok_cut_read != "accepted" { errs.push("ok_cut_read=${ok_cut_read}") }
+    let bad_cut_alias = sp("${cut_def}fn probe(move o: CutH) { let o2 = o; let x = o2.f255; let y = o.f255; take_mv(mut x, y) }", ".probe")?
+    if bad_cut_alias != "aliased_call_arguments" { errs.push("bad_cut_alias=${bad_cut_alias}") }
+    let bad_cut_split = sp("${cut_def}fn probe(move o: CutH) { let x = o.f255; let y = o.f255; let (a, _) = x.split_at_mut(1); let (c, _) = y.split_at_mut(1); take2(mut a, mut c) }", ".probe")?
+    if bad_cut_split != "live_view" { errs.push("bad_cut_split=${bad_cut_split}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
 
@@ -849,7 +879,8 @@ test "check_split_overlap gates overlapping split ancestors through check_split_
     // 5: s0_b(op2 side 0, ->0); 6: s1_b(op2 side 1, ->0);
     // 7: l_sib1; 8: l_sib2; 9: s0_sib(op3 side 0, ->7,8); 10: s1_sib(op3 side 1, ->7,8);
     // 11: l_m1; 12: l_m2; 13: s0_m(op4 side 0, ->11); 14: s1_m(op4 side 1, ->11);
-    // 15: s0_mb(op5 side 0, ->12); 16: s1_mb(op5 side 1, ->12).
+    // 15: s0_mb(op5 side 0, ->12); 16: s1_mb(op5 side 1, ->12);
+    // 17: l_bypass(->3, 0) reaches l_anc both via s0 and directly.
     let op1: blood.cfg.OpId = blood.Ordinal.of(1)
     let op2: blood.cfg.OpId = blood.Ordinal.of(2)
     let op3: blood.cfg.OpId = blood.Ordinal.of(3)
@@ -873,6 +904,7 @@ test "check_split_overlap gates overlapping split ancestors through check_split_
         sp_test_loan(4, move .SplitHalf { op: op4, side: 1 }, [11]),
         sp_test_loan(5, move .SplitHalf { op: op5, side: 0 }, [12]),
         sp_test_loan(5, move .SplitHalf { op: op5, side: 1 }, [12]),
+        sp_test_loan(0, move .Static, [3, 0]),
     ], [[], [3, 4], [5, 6], [9, 10], [13, 14], [15, 16]])
     let l_anc: u64 = 0
     let l_w1: u64 = 1
@@ -881,14 +913,33 @@ test "check_split_overlap gates overlapping split ancestors through check_split_
     let l_sib2: u64 = 8
     let l_m1: u64 = 11
     let l_m2: u64 = 12
-    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
-    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
-    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 5] }, [])
-    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 1] }, [], SplitLenders { entries: [(p_root, l_w2)], raw: [1u64 << 2] }, [])
-    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 3] }, [p_root], SplitLenders { entries: [(p_root, l_anc)], raw: [1u64 << 4] }, [])
-    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_w1)], raw: [1u64 << 1] }, [p_b], SplitLenders { entries: [(p_b, l_w2)], raw: [1u64 << 2] }, [p_root])
+    assert !check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    assert !check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_w1, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 5] }], [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_w1, raw: [1u64 << 1] }], [], [SplitLender { path: p_root, loan: l_w2, raw: [1u64 << 2] }], [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [p_root])
+    assert !check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_w1, raw: [1u64 << 1] }], [p_root], [SplitLender { path: p_b, loan: l_w2, raw: [1u64 << 2] }], [p_b])
     // Sibling ancestors under one split: both halves inherit both unchained siblings and the pair cuts them.
-    assert !check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_sib1)], raw: [1u64 << 9] }, [], SplitLenders { entries: [(p_root, l_sib2)], raw: [1u64 << 10] }, [])
+    assert !check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_sib1, raw: [1u64 << 9] }], [], [SplitLender { path: p_root, loan: l_sib2, raw: [1u64 << 10] }], [])
     // Merged distinct splits across branches: no single pair cuts both ancestors, so fail closed.
-    assert check_split_overlap(tree, loans, SplitLenders { entries: [(p_root, l_m1)], raw: [(1u64 << 13) | (1u64 << 15)] }, [], SplitLenders { entries: [(p_root, l_m2)], raw: [(1u64 << 14) | (1u64 << 16)] }, [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_m1, raw: [(1u64 << 13) | (1u64 << 15)] }], [], [SplitLender { path: p_root, loan: l_m2, raw: [(1u64 << 14) | (1u64 << 16)] }], [])
+    // Per-entry raw isolation: each SplitLender carries only its own split-reaching seed bits, not a union.
+    assert !check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }, SplitLender { path: p_b, loan: l_anc, raw: [1u64 << 4] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    // Symmetric sb vs ra cross-overlap.
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [p_root], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    // Out-of-range ancestor loan ids fail closed on either side.
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: 99, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: 99, raw: [1u64 << 4] }], [])
+    // Empty or mismatched raw seed words fail closed.
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3, 0] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    // Valid raw bits that reach no ancestor loan fail closed (saw stays false).
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_w2, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    // Bypass edge around s0 to l_anc defeats the cut.
+    assert check_split_overlap(tree, loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 17] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    // Empty table and a table with no SplitHalf loans both fail closed.
+    let empty_loans = sp_test_table(move [], [])
+    assert check_split_overlap(tree, empty_loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
+    let no_split_loans = sp_test_table(move [sp_test_loan(0, move .Static, [])], [])
+    assert check_split_overlap(tree, no_split_loans, [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 3] }], [], [SplitLender { path: p_root, loan: l_anc, raw: [1u64 << 4] }], [])
 }
