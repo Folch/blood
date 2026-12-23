@@ -215,7 +215,7 @@ priv fn http.request_line_ok(s: str) -> bool {
 }
 
 /// Whether `host` may stand in `Host:`: a strict RFC 4291 bracketed IPv6 literal or an RFC 3986
-/// `reg-name` (no whitespace, controls, port colon, brackets, or invalid delimiters/escapes).
+/// `reg-name` excluding `,` (no whitespace, controls, port colon, brackets, or invalid delimiters/escapes).
 priv fn http.host_ok(host: str) -> bool {
     if host.len == 0 { return false }
     if host.byte(0) == 91 {
@@ -295,7 +295,7 @@ pub fn http.request_text_accept(method: http.Method, u: http.Url, accept: str, h
     request_text_body(method, u, accept, headers, body)?
 }
 
-/// The request bytes for an `https` `Url`, which `fetch.blood` seals under TLS: every check the
+/// The HTTP/1.1 request bytes for an `https` `Url`, to be sent over TLS: every check the
 /// cleartext writer makes (no CRLF/control bytes, no caller framing headers), without `NoTls`.
 pub fn http.request_text_tls(method: http.Method, u: http.Url, headers: str, body: str) -> str fails { http.BadUrl } {
     request_text_body(method, u, "*/*", headers, body)?

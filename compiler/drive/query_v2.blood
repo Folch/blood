@@ -61,18 +61,6 @@ pub struct Qv2Prepared {
     checkout: Option<CheckoutIndex> = .None
 }
 
-/// The same captured delta with the given files replaced by their rewritten bytes.
-fn qv2_substitute(delta: blood.ingest.IngestDelta, texts: Map<str, str>) -> blood.ingest.IngestDelta {
-    let ops: Vec<blood.ingest.DeltaOp> = []
-    for op in delta.ops {
-        if op is .Upsert { unit } {
-            let text = texts.get_cloned(unit.path.clone()) ?? unit.text.clone()
-            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text } })
-        }
-    }
-    blood.ingest.IngestDelta { ops, pkgs: delta.pkgs.clone() }
-}
-
 fn qv2_capture_copy(delta: blood.ingest.IngestDelta) -> blood.ingest.IngestDelta {
     let ops: Vec<blood.ingest.DeltaOp> = []
     for op in delta.ops {
@@ -664,7 +652,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
                 if capture_fallback {
                     return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors) }
                 }
-                return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: "the std store at $dir was refused", reason: .Workspace }, fmt, 2u8) }
+                return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("std_store_refused", "the std store at $dir was refused", fmt) }
             }
         }
         let _ = loaded

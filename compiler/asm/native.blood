@@ -18,6 +18,8 @@ pub struct NativeProgram {
     inline_strings: Set<u32> = Set.new()
     steps: StepCount = .Off
     recoverable: bool = false
+    pub spin_loop_hint: bool = false
+    pub spin_hint_def: Option<u32> = .None
 }
 
 /// Dereferencing a string view changes its logical type to str, but the
@@ -109,6 +111,12 @@ struct NativeBody {
     defs: view Vec<u32>
     frame: view NativeFrame
     dev: bool
+}
+
+priv fn same_store_cell(b: NativeBody, place: BirPlace, src: u32) -> bool {
+    let i = place.root.to_u64()
+    slot_whole_access_ok(b.f, false, place, src) && !b.frame.indirect[i] &&
+        b.frame.guard[i] == 0 && b.reg(src) == b.local(place.root)
 }
 
 /// Resolve an entire body's control flow after the one forward emission
@@ -473,13 +481,21 @@ priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: Llv
     ObjImage { target: .Aarch64, text: c.a.bytes.into_vec(), rodata: [], symbols, relocs: c.a.relocs }
 }
 
+priv fn NativeCode.emit_spin_hint(mut c: NativeCode) {
+    if c.x86() { x64_pause(mut c.x) } else { a64_isb(mut c.a) }
+}
+
 /// One dispatch for both machines; the target-dependent pieces are the
 /// encoding, relocation and ABI decisions, never an independent BIR walk.
 fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { NativeGap } {
     match op {
         .Const { dst, value } => c.literal(b, dst, value)?
         .LoadConstDef { dst, def_hash } => c.constant(b, dst, def_hash)?
-        .Copy { dst, src } | .BlackBox { dst, src, .. } | .RtBindBorrow { dst, src, .. } => c.copy_reg(b, dst, src)?
+        .Copy { dst, src } | .RtBindBorrow { dst, src, .. } => c.copy_reg(b, dst, src)?
+        .BlackBox { dst, src, .. } => {
+            if b.dev && b.sites.spin_loop_hint { c.emit_spin_hint() }
+            c.copy_reg(b, dst, src)?
+        }
         .Unary { dst, ty, op: u, src } => c.unary(b, dst, ty, u, src)?
         .Binary { dst, operand_ty, op: bin, lhs, rhs } => c.binary(b, dst, operand_ty, bin, lhs, rhs)?
         .Cast { dst, src_ty, dst_ty, kind, src } => c.cast(b, dst, src_ty, dst_ty, kind, src)?
@@ -517,7 +533,7 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .StorePlace { place, src } => {
             let loc = b.promoted_place(place)
             if loc is .Gp | .Fp { c.callee_from_src(b, loc, src)? }
-            else { c.place(b, place)?; c.copy_to(b, .Ptr, 0, src)? }
+            else if !same_store_cell(b, place, src) { c.place(b, place)?; c.copy_to(b, .Ptr, 0, src)? }
         }
         .TakeSlot { dst, slot } => { c.slot_addr(b, .Ptr, slot); c.copy_from(b, dst, .Ptr, 0)? }
         .DropSlot { slot } => if !(b.f.slots[slot.to_u64()].ownership is .Ordinary) {
@@ -550,7 +566,14 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .TakeRec { dst, owner, enum_hash, variant_idx, field_idx } => c.take_field(b, dst, owner, enum_hash, variant_idx, field_idx)?
         .MakeFn { dst, code, captures } => c.make_fn(b, dst, code, captures)?
         .MakeStackFn { dst, code, captures } => c.stack_fn(b, dst, code, captures)?
-        .Call { dst, callee, args } | .CallFn { dst, callee, args } => c.call(b, dst, callee, args, op is .CallFn)?
+        .Call { dst, callee, args } => {
+            if b.dev && b.sites.steps is .Off && args.len() == 0 && b.sites.spin_hint_def is .Some(sd) && callee == sd && b.ty(dst).to_u64() < b.m.types.len() && b.m.types[b.ty(dst).to_u64()] is .Unit {
+                c.emit_spin_hint()
+            } else {
+                c.call(b, dst, callee, args, false)?
+            }
+        }
+        .CallFn { dst, callee, args } => c.call(b, dst, callee, args, true)?
         .CheckBounds { place, index } => c.check_bounds(b, place, index)?
         .SliceLen { dst, place } | .BufLen { dst, source: .Place { place } } => { c.sequence(b, place)?; c.put(b, dst, .A3)? }
         .StrLen { dst, src } => { c.seq_reg(b, src)?; c.put(b, dst, .A3)? }

@@ -174,12 +174,14 @@ test "zstd decodes rle and repeated sequence tables" {
     let encoded: Vec<u8> = [
         0x28,0xb5,0x2f,0xfd,0,0,
         0x54,0,0,0x18,97,98,99,1,0x54,3,2,0,6,
+        0x24, 0, 0, 0x08, '!', 0x80, 0, // A zero count preserves the tables for Repeat_Mode.
         0x3d,0,0,0x18,97,98,99,1,0xfc,6
     ]
     {
         let decoded = decompress(encoded.view_of(), 1024)?
-        assert decoded.len() == 12
-        for i: u64 in 0..12 { assert decoded[i] == (97 + i % 3).to_u8() }
+        assert bytes_equal(decoded.view_of(), "abcabc!abcabc")
+        let (streamed, _, _) = stream_decode_probe(encoded.view_of(), 1, DecodeOptions {})?
+        assert bytes_equal(streamed.view_of(), decoded.view_of())
     }
     let rle: Vec<u8> = [0x28,0xb5,0x2f,0xfd,0,0,0x45,0,0,0x19,97,1,0x54,3,0,0,1]
     {
@@ -771,10 +773,28 @@ test "zstd rejects unreachable Frame_Content_Size and tiny-window literal bombs 
     }
 }
 
-test "zstd rejects non-canonical zero sequence count, reserved bits, skippable overflow, and cross-frame table reuse" {
-    // Non-canonical 2-byte zero sequence count (0x80 0x00) rejected (matches zstd 1.5.5); 0x80 0x01 accepted.
-    let seq_80_00: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x35, 0, 0, 0x18, 97, 98, 99, 0x80, 0x00]
-    let seq_80_01: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x5d, 0, 0, 0x18, 97, 98, 99, 0x80, 0x01, 0x54, 3, 2, 0, 0x06]
+test "zstd accepts two-byte sequence counts of zero and one" {
+    let zero = zd_single_compressed_frame(b"\x18abc\x80\x00")
+    let decoded = decompress(zero.view_of(), 3)?
+    assert bytes_equal(decoded.view_of(), "abc")
+    let (streamed, _, _) = stream_decode_probe(zero.view_of(), 1, DecodeOptions {})?
+    assert bytes_equal(streamed.view_of(), "abc")
+
+    let one = zd_single_compressed_frame(b"\x18abc\x80\x01\x54\x03\x02\x00\x06")
+    let repeated = decompress(one.view_of(), 6)?
+    assert bytes_equal(repeated.view_of(), "abcabc")
+    let (streamed_one, _, _) = stream_decode_probe(one.view_of(), 1, DecodeOptions {})?
+    assert bytes_equal(streamed_one.view_of(), repeated.view_of())
+
+    let short = zd_single_compressed_frame(b"\x18abc\x80")
+    assert try { let _ = decompress(short.view_of(), 3)?; false } catch { Error.Truncated => true, _ => ? }
+    assert stream_outcome(short.view_of(), DecodeOptions {}) is .Truncated
+    let extra = zd_single_compressed_frame(b"\x18abc\x80\x00\x00")
+    assert try { let _ = decompress(extra.view_of(), 3)?; false } catch { Error.Corrupt => true, _ => ? }
+    assert stream_outcome(extra.view_of(), DecodeOptions {}) is .Corrupt
+}
+
+test "zstd rejects reserved bits, skippable overflow, and cross-frame table reuse" {
     // Reserved descriptor bit 3 (0x08) and reserved block type 3 (0x07).
     let res_desc: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x28, 0x00, 0x01, 0x00, 0x00]
     let res_blk: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x07, 0x00, 0x00]
@@ -811,9 +831,6 @@ test "zstd rejects non-canonical zero sequence count, reserved bits, skippable o
     // Truncated 4-byte checksum (3 bytes present).
     let trunc_ck: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x24, 0, 0x01, 0, 0, 0x99, 0xe9, 0xd8]
     {
-        assert try { decompress(seq_80_00.view_of(), 1024)?; false } catch { Error.Corrupt => true, _ => ? }
-        let ok_80_01 = decompress(seq_80_01.view_of(), 1024)?
-        assert ok_80_01.len() == 6 && ok_80_01[0] == 97 && ok_80_01[5] == 99
         assert try { decompress(res_desc.view_of(), 64)?; false } catch { Error.Corrupt => true, _ => ? }
         assert try { decompress(res_blk.view_of(), 64)?; false } catch { Error.Corrupt => true, _ => ? }
         assert try { decompress(res_modes1.view_of(), 64)?; false } catch { Error.Corrupt => true, _ => ? }

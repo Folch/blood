@@ -463,7 +463,7 @@ test "buf_copy_bytes moves items of a non-byte buffer and grows its length" {
     assert buf_write_bits(h, out)? == [10, 20, 30, 20, 30]
 }
 
-test "seq_place_buf_elem unwraps Mut/View and seq_elem_owns/seq_copy_bytes fail closed" {
+test "seq_place_buf_elem unwraps Mut/View and seq_ty_may_own_heap/seq_copy_bytes fail closed" {
     let m = interp_module([interp_function(0, [], [], [interp_slot(0, 2)], [])])
     m.types = [compiler.BirTypeNode.Str, compiler.ty_buf(0), compiler.BirTypeNode.Mut { elem: 1 }]
     let f = seq_frame([Val.Bits { bits: 0 }, Val.Bits { bits: 0 }, Val.Bits { bits: 1 }, Val.Unit])
@@ -472,7 +472,8 @@ test "seq_place_buf_elem unwraps Mut/View and seq_elem_owns/seq_copy_bytes fail 
     let dst = heap_put(mut h, Cell.Buf { items: [Val.Str { s: "a" }] })
     f.slots = [dst]
     assert seq_place_buf_elem(m, f, interp_root(0)) == Option.Some(0u32)
-    assert seq_elem_owns(m, 99u32, 0)
+    let bc = ByteCode {}
+    assert seq_ty_may_own_heap(m, mut bc, 99u32, .B64)
     let clk = seq_clock(m)
     let err = try { let _ = eval_sequence(m, seq_copy_here(), mut f, mut h, mut clk)?; "" } catch {
         Gap { what } => what,
@@ -489,6 +490,92 @@ test "seq_place_buf_elem unwraps Mut/View and seq_elem_owns/seq_copy_bytes fail 
     let clk64 = seq_clock(m64)
     assert eval_sequence(m64, seq_copy_here(), mut f64, mut h, mut clk64)?
     assert buf_write_bits(h, eval_load(interp_root(0), f64, h)?)? == [0x1234, 0x1234]
+}
+
+test "seq_ty_may_own_heap classifies deep tuple DAGs without a depth-8 cutoff and fails closed on missing nominals, recursive enums, and deep owners" {
+    let p64 = compiler.PtrWidth.B64
+    let m = compiler.empty_module()
+    let types: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Unit]
+    for _ in 0..32u64 {
+        let prev = (types.len() - 1u64).to_u32()
+        types.push(compiler.BirTypeNode.Tuple { items: Vec.filled(16u64, prev) })
+    }
+    let root8: u32 = 8u32
+    let root9: u32 = 9u32
+    let root32 = (types.len() - 1u64).to_u32()
+    m.types = types
+    assert root32 == 32u32
+    let bc = ByteCode {}
+    assert !seq_ty_may_own_heap(m, mut bc, root8, p64) && !seq_ty_may_own_heap(m, mut bc, root9, p64) && !seq_ty_may_own_heap(m, mut bc, root32, p64)
+
+    let m2 = compiler.empty_module()
+    m2.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Struct { def: 7u32 },
+        compiler.BirTypeNode.Enum { def: 9u32 },
+        compiler.BirTypeNode.Tuple { items: [2u32, 1u32] },
+        compiler.BirTypeNode.Array { elem: 3u32, len: 2u32 },
+    ]
+    let bc2 = ByteCode {}
+    assert !seq_ty_may_own_heap(m2, mut bc2, 0u32, p64) && !seq_ty_may_own_heap(m2, mut bc2, 1u32, p64)
+    assert seq_ty_may_own_heap(m2, mut bc2, 2u32, p64) && seq_ty_may_own_heap(m2, mut bc2, 3u32, p64)
+    assert seq_ty_may_own_heap(m2, mut bc2, 4u32, p64) && seq_ty_may_own_heap(m2, mut bc2, 5u32, p64)
+
+    // Deep asymmetric non-owning DAG returns false, while a deep DAG holding Str at leaf returns true.
+    let m3 = compiler.empty_module()
+    let dag_types: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Unit]
+    dag_types.push(compiler.BirTypeNode.Tuple { items: [0u32] })
+    dag_types.push(compiler.BirTypeNode.Tuple { items: [1u32] })
+    for _ in 0..10u64 {
+        let prev = (dag_types.len() - 1u64).to_u32()
+        dag_types.push(compiler.BirTypeNode.Tuple { items: [prev] })
+    }
+    let deep = (dag_types.len() - 1u64).to_u32()
+    dag_types.push(compiler.BirTypeNode.Tuple { items: [2u32, deep] })
+    let dag_root = (dag_types.len() - 1u64).to_u32()
+    m3.types = dag_types
+    let bc3 = ByteCode {}
+    assert !seq_ty_may_own_heap(m3, mut bc3, 2u32, p64) && !seq_ty_may_own_heap(m3, mut bc3, dag_root, p64)
+
+    let m_own = compiler.empty_module()
+    let own_types: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Str]
+    for _ in 0..12u64 {
+        let prev = (own_types.len() - 1u64).to_u32()
+        own_types.push(compiler.BirTypeNode.Tuple { items: [prev] })
+    }
+    let own_root = (own_types.len() - 1u64).to_u32()
+    m_own.types = own_types
+    let bc_own = ByteCode {}
+    assert seq_ty_may_own_heap(m_own, mut bc_own, own_root, p64)
+
+    // A recursive enum owns its heap cell and returns true.
+    let m_rec = compiler.empty_module()
+    m_rec.types = [compiler.BirTypeNode.Enum { def: 3u32 }]
+    m_rec.enums = [compiler.BirEnumDef {
+        def: 3u32,
+        variants: [
+            compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Cons", fields: [compiler.BirField { name: "next", ty: 0u32 }], field_ranges: [.None] },
+        ],
+        group: [3u32],
+    }]
+    let bc_rec = ByteCode {}
+    assert seq_ty_may_own_heap(m_rec, mut bc_rec, 0u32, p64)
+
+    // A present non-owning struct returns false.
+    let m4 = compiler.empty_module()
+    m4.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Struct { def: 7u32 },
+    ]
+    m4.structs = [compiler.BirStructDef {
+        def: 7u32,
+        fields: [compiler.BirField { name: "x", ty: 0u32 }],
+        field_ranges: [.None],
+    }]
+    let bc4 = ByteCode {}
+    assert !seq_ty_may_own_heap(m4, mut bc4, 1u32, p64)
 }
 
 test "buf_copy_bytes shifts overlapping items down and up without a temporary" {

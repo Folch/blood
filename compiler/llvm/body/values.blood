@@ -23,13 +23,7 @@ pub fn push_load(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: 
         }
     } else if m.types[ty.to_u64()] is BirTypeNode.Unit { push_select(mut out, fe, fe.frame.regs[dst.to_u64()], "i8", "0") }
     else if m.types[ty.to_u64()] is BirTypeNode.Bool {
-        if fe.active_alias_md.len() == 0u64 {
-            push_bool_load(mut out, fe, fe.frame.regs[dst.to_u64()], ptr, sa.align)
-        } else {
-            let d = fe.frame.regs[dst.to_u64()]
-            out.push("  "); out.push(d); out.push(".b8 = load i8, ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); out.push(", !range !{i8 0, i8 2}, !noundef !{}"); out.push(fe.active_alias_md); push_inst_end(mut out, fe)
-            inst_ir1(mut out, fe, "  ~0 = trunc i8 ~0.b8 to i1", d)
-        }
+        push_bool_load(mut out, fe, fe.frame.regs[dst.to_u64()], ptr, sa.align, fe.active_alias_md)
     }
     else {
         out.push("  "); out.push(fe.frame.regs[dst.to_u64()]); out.push(" = load "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(sa.align); push_load_md(mut out, m, mut memo.abi, ty)
@@ -236,12 +230,7 @@ pub fn push_store_aligned(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
     } else if m.types[ty.to_u64()] is BirTypeNode.Unit { () }
     else if m.types[ty.to_u64()] is BirTypeNode.Bool {
         let tmp = "%bz8_${fresh_tmp(mut fe)}"
-        if fe.active_alias_md.len() == 0u64 {
-            push_bool_store(mut out, fe, fe.frame.regs[src.to_u64()], ptr, dst_align, tmp)
-        } else {
-            inst_ir2(mut out, fe, "  ~0 = zext i1 ~1 to i8", tmp, fe.frame.regs[src.to_u64()])
-            out.push("  store i8 "); out.push(tmp); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(dst_align); out.push(fe.active_alias_md); push_inst_end(mut out, fe)
-        }
+        push_bool_store(mut out, fe, fe.frame.regs[src.to_u64()], ptr, dst_align, tmp, fe.active_alias_md)
     }
     else {
         out.push("  store "); push_ty_fast(mut out, m, mut memo, ty); out.push(" "); out.push(fe.frame.regs[src.to_u64()]); out.push(", ptr "); out.push(ptr); out.push(", align "); out.push_u64(dst_align)
@@ -992,6 +981,9 @@ pub fn push_call_fn(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst:
         BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
             let n = fresh_tmp(mut fe)
             emit_ir1(mut e.out, fe, "  %fcv_~n = load { ptr, ptr }, ptr ~0, align ~p\n  %fct_~n = extractvalue { ptr, ptr } %fcv_~n, 0\n  %fce_~n = extractvalue { ptr, ptr } %fcv_~n, 1\n", n, ir_id("%areg_", callee.to_u64()))
+            if fe.cont_call is Option.Some(ac) && ac.resume_slot_ptr.len() > 0u64 {
+                e.out.push("  store ptr %fct_"); e.out.push_u64(n); e.out.push(", ptr "); e.out.push(ac.resume_slot_ptr); e.out.push(", align 8\n")
+            }
             let abi = for_fn_type(m, mut e.memo.abi, params, ret)
             let param_tys: Vec<u32> = [p.ty for p in params]
             let env = Option<ClosureArg>.Some(ClosureArg { reg: callee, ptr: ir_id("%fce_", n) })

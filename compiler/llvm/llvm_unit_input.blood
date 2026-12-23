@@ -102,8 +102,11 @@ pub fn symbol_const_sym(sym: SymbolHash) -> UnitSym fails { BodyGap } { unit_sym
 /// `with_capacity_empty`: the callee takes one `u64` capacity and returns a freshly allocated,
 /// uniquely owned empty `buf<T>` (or single-field wrapper struct) with capacity `>= arg0`
 /// (`body_is_with_capacity_empty_in`).
+/// `switch_arm_inline`: the callee is a small, non-looping, non-recursive, non-`@cold`,
+/// non-`@inline(never)`, non-`@target_feature` helper (`body_switch_arm_inline`) eligible for
+/// call-site `alwaysinline` inside arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases).
 @derive(bind.Pack)
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false }
+pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
 @derive(bind.Pack)
 pub struct UnitBakedBuf { fields: Vec<u64>, len: u64 }
 /// A function shard has no constant pool. Only a successfully packed array or struct
@@ -389,12 +392,12 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
     }
     let seen_k = check_unit_consts(input, n_tys, fail_by_sym, mut seen_syms, mut has_derived)?
     let seen_q = check_unit_quotes(input, Option.Some(self_def), n_callees, seen_c, seen_k)?
-    check_unit_rt_decls_set(input, seen_syms, mut has_derived)?
+    let alt_emit = check_unit_rt_decls_set(input, seen_syms, mut has_derived)?
     // Because `sym_ident` is injective on valid `@`-prefixed `fn_sym`s and all 5 derived prefixes
     // are disjoint, a derived symbol can only collide when some claimed/fail/rt symbol carries one
     // of those prefixes; check the full derived set whenever that occurs.
     if has_derived {
-        for i: u64 in 0..input.rt_decls.len() { seen_syms.insert(input.rt_decls[i].sym.clone()); () }
+        insert_rt_decl_syms_into(input.rt_decls, move alt_emit, mut seen_syms)
         claim_fn_derived_syms(mut seen_syms, input.self_sym.fn_sym.raw)?
         for i: u64 in 0..n_callees { claim_fn_derived_syms(mut seen_syms, input.callees[i].syms.fn_sym.raw)? }
     }

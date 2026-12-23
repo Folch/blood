@@ -23,6 +23,8 @@ pub const KITTY_MAX_CHUNK_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 pub const KITTY_MAX_PLACEMENTS: u64 = 32_768u64
 
 priv const KG_DEFAULT_GAP_MS: i32 = 40i32
+/// Maximum relative-placement parent links (matches Kitty `PARENT_DEPTH_LIMIT` and Ghostty `parent_chain_limit`).
+priv const KG_PARENT_DEPTH_LIMIT: u64 = 8
 priv const KG_U32_MAX_U64: u64 = 4294967295u64
 priv const KG_I32_MAX_U64: u64 = 2147483647u64
 priv const KG_I32_MIN_MAG: u64 = 2147483648u64
@@ -324,7 +326,10 @@ priv enum KgErr {
     MissingId,
     VirtualRelative,
     ParentNotFound,
+    SelfParent,
     ParentCycle,
+    ParentTooDeep,
+    AncestorNotFound,
     TooManyFrames,
     BaseFrameNotFound,
     FrameNotFound,
@@ -385,7 +390,7 @@ priv fn kg_err_code(e: KgErr) -> str {
         .NoSpace => "ENOSPC",
         .TooManyFrames => "ENOSPC",
         .NotFound => "ENOENT",
-        .ParentNotFound => "ENOENT",
+        .ParentNotFound => "ENOPARENT",
         .BaseFrameNotFound => "ENOENT",
         .FrameNotFound => "ENOENT",
         .ChunkTooLarge => "EFBIG",
@@ -393,6 +398,8 @@ priv fn kg_err_code(e: KgErr) -> str {
         .AccessDenied => "EACCES",
         .IoFailed => "EIO",
         .ParentCycle => "ECYCLE",
+        .ParentTooDeep => "ETOODEEP",
+        .AncestorNotFound => "ENOENT",
         .InvalidFormat => "EINVAL",
         .InvalidBase64 => "EINVAL",
         .MissingDims => "EINVAL",
@@ -403,6 +410,7 @@ priv fn kg_err_code(e: KgErr) -> str {
         .InvalidPng => "EINVAL",
         .MissingId => "EINVAL",
         .VirtualRelative => "EINVAL",
+        .SelfParent => "EINVAL",
         .SrcOutOfBounds => "EINVAL",
         .DstOutOfBounds => "EINVAL",
         .ComposeOverlap => "EINVAL",
@@ -429,7 +437,10 @@ priv fn kg_err_message(e: KgErr) -> str {
         .MissingId => "missing image id or number",
         .VirtualRelative => "virtual placement cannot be relative",
         .ParentNotFound => "parent placement not found",
+        .SelfParent => "placement cannot be its own parent",
         .ParentCycle => "relative placement cycle",
+        .ParentTooDeep => "relative placement parent chain too deep",
+        .AncestorNotFound => "relative placement ancestor not found",
         .TooManyFrames => "too many animation frames",
         .BaseFrameNotFound => "base frame not found",
         .FrameNotFound => "frame not found",
@@ -1824,39 +1835,48 @@ priv fn kg_find_parent_placement(
     .None
 }
 
-priv fn kg_has_ancestor_cycle(
+/// Validates the ancestor chain starting at `start_idx` (link 1 of the candidate relative
+/// placement). Rejects direct self-parent (`SelfParent` -> `EINVAL`), cycles up to
+/// `KG_PARENT_DEPTH_LIMIT` links (`ParentCycle` -> `ECYCLE`), deeper chains
+/// (`ParentTooDeep` -> `ETOODEEP`), and missing ancestors (`AncestorNotFound` -> `ENOENT`).
+priv fn kg_validate_parent_chain(
     st: KittyGraphicsStore,
     start_idx: u64,
-    target_image_id: u32,
-    target_placement_id: u32,
+    child_image_id: u32,
+    child_placement_id: u32,
     alt_screen: bool,
-) -> bool {
-    let limit: u64 = st.placements.len()
-    let cur_idx: u64 = start_idx
-    let steps: u64 = 0u64
-    while steps < limit {
-        let anc: KittyPlacement = st.placements[cur_idx]
-        if anc.image_id == target_image_id && anc.placement_id == target_placement_id {
-            return true
-        }
-        match anc.anchor {
-            .Relative { parent_image_id, parent_placement_id, .. } => {
-                if parent_image_id == target_image_id && parent_placement_id == target_placement_id {
-                    return true
+) fails { KgErr } {
+    let cur_idx = start_idx
+    let depth: u64 = 1
+    loop {
+        match st.placements.get_view(cur_idx) {
+            .Some(anc) => {
+                if child_placement_id != 0
+                    && anc.image_id == child_image_id
+                    && anc.placement_id == child_placement_id
+                {
+                    if depth == 1 {
+                        fail .SelfParent
+                    }
+                    fail .ParentCycle
                 }
-                match kg_find_parent_placement(st, parent_image_id, parent_placement_id, alt_screen) {
-                    .Some(next_idx) => {
-                        cur_idx = next_idx
+                match anc.anchor {
+                    .Relative { parent_image_id, parent_placement_id, .. } => {
+                        if depth == KG_PARENT_DEPTH_LIMIT {
+                            fail .ParentTooDeep
+                        }
+                        cur_idx = match kg_find_parent_placement(st, parent_image_id, parent_placement_id, alt_screen) {
+                            .Some(next_idx) => next_idx,
+                            .None => fail .AncestorNotFound,
+                        }
+                        depth += 1
                     },
-                    .None => return false,
+                    .Absolute { .. } | .Virtual => return,
                 }
             },
-            .Absolute { .. } => return false,
-            .Virtual => return false,
+            .None => fail .AncestorNotFound,
         }
-        steps += 1u64
     }
-    true
 }
 
 priv fn kg_place_image(
@@ -1878,21 +1898,11 @@ priv fn kg_place_image(
     let anchor: KittyPlacementAnchor = if cmd.is_virtual {
         .Virtual
     } else if cmd.parent_image_id != 0u32 {
-        if cmd.placement_id != 0u32
-            && cmd.parent_image_id == image_id
-            && cmd.parent_placement_id == cmd.placement_id
-        {
-            fail .ParentCycle
-        }
-        let parent_idx: u64 = match kg_find_parent_placement(st, cmd.parent_image_id, cmd.parent_placement_id, alt_screen) {
+        let parent_idx = match kg_find_parent_placement(st, cmd.parent_image_id, cmd.parent_placement_id, alt_screen) {
             .Some(pi) => pi,
             .None => fail .ParentNotFound,
         }
-        if cmd.placement_id != 0u32
-            && kg_has_ancestor_cycle(st, parent_idx, image_id, cmd.placement_id, alt_screen)
-        {
-            fail .ParentCycle
-        }
+        kg_validate_parent_chain(st, parent_idx, image_id, cmd.placement_id, alt_screen)?
         .Relative {
             parent_image_id: cmd.parent_image_id,
             parent_placement_id: cmd.parent_placement_id,
@@ -2009,7 +2019,6 @@ priv fn kg_exec_transmit_decoded(
     } else {
         kg_alloc_image_id(mut st)
     }
-    kg_evict_except(mut st, 0u32, byte_size)?
     let rgen: u64 = kg_next_gen(mut st)
     let agen: u64 = kg_next_gen(mut st)
     let img: KittyImage = KittyImage {
@@ -2029,9 +2038,12 @@ priv fn kg_exec_transmit_decoded(
     }
     st.images.push(move img)
     st.completed_loops.push(0u32)
-    st.used += byte_size
-    if display {
-        let (dx, dy): (u32, u32) = kg_place_image(
+    // Charge `st.used` only after `kg_evict_except(mut st, id, byte_size)` so `st.used`
+    // stays bounded by `st.max_bytes` (avoiding `u64` overflow near `std.u64.MAX`).
+    // `kg_place_image` neither reads `st.used` nor drops images, and `keep_id = id` protects
+    // the uncharged new record during eviction.
+    let placed: Result<(u32, u32), KgErr> = if display {
+        try kg_place_image(
             mut st,
             id,
             width,
@@ -2043,13 +2055,18 @@ priv fn kg_exec_transmit_decoded(
             alt_screen,
             grid,
             pixel_size,
-        )?
-        let reply_id: u32 = if cmd.image_id != 0u32 || cmd.image_number != 0u32 { id } else { 0u32 }
-        KgOutcome { reply_id, reply_number: cmd.image_number, frame: 0u32, cursor_dx: dx, cursor_dy: dy, dirty: true }
+        )
     } else {
-        let reply_id: u32 = if cmd.image_id != 0u32 || cmd.image_number != 0u32 { id } else { 0u32 }
-        KgOutcome { reply_id, reply_number: cmd.image_number, frame: 0u32, cursor_dx: 0u32, cursor_dy: 0u32, dirty: true }
+        .Ok((0, 0))
     }
+    kg_evict_except(mut st, id, byte_size)?
+    st.used += byte_size
+    let (dx, dy) = match placed {
+        .Ok(d) => d,
+        .Err(err) => fail err,
+    }
+    let reply_id = if cmd.image_id != 0 || cmd.image_number != 0 { id } else { 0 }
+    KgOutcome { reply_id, reply_number: cmd.image_number, frame: 0, cursor_dx: dx, cursor_dy: dy, dirty: true }
 }
 
 priv fn kg_exec_place(

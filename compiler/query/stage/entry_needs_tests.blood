@@ -98,6 +98,7 @@ test "refusals name the root or the layer being materialized" {
     assert entry_need_text(EntryNeed.Unresolved { service: "app.S" }) == "the program root cannot resolve a service or layer its `needs` lead to (`app.S`)"
     assert entry_no_default_why("", "app.S") == "which has no `default` layer: take it (or the bundle it comes from) out of the root's `needs`, and in the body, `provide` a layer (or the `extern service` itself) for each service you took out"
     assert entry_no_default_why("app.Svc", "app.S") == "which has no `default` layer: give it one, or take `app.Svc` (or the bundle it comes from) out of the root's `needs`, and in the body, `provide` a layer (or the `extern service` itself) for each service you took out, for `app.S`, and for whatever else those layers need"
+    assert entry_unbuildable_text("app.L", "app.Svc") == "the program root cannot build `app.L` by itself, because that layer has a `let`, `defer` or `errdefer` step, parameters or a `fails` row: take `app.Svc` (or the bundle it comes from) out of the root's `needs`, and in the body, `provide` a layer (or the `extern service` itself) for each service you took out, and for whatever else those layers need"
     assert entry_unwired_why() == "but only a `main` with no parameters and no `@export` is given services: read the command line with `std.os.args()`, which needs `std.sys.Env` (if the package sets `caps`, add `.Env` there)"
     assert entry_need_text(EntryNeed.Denied { text: "t" }) == "t"
 }
@@ -220,6 +221,10 @@ priv fn k2en_sw_contains(fault_opt: Option<blood.drive_core.Fault>, words: [str]
         blood.DiagArg.Word { text } => for w in words { if !text.contains(w) { break false } } else { true }
         _ => false
     }
+}
+
+priv fn k2en_unbuildable(fault_opt: Option<blood.drive_core.Fault>, layer: str, root_need: str) -> bool {
+    k2en_sw_contains(fault_opt, ["cannot build `${layer}` by itself", "take `${root_need}` (or the bundle it comes from) out of the root's `needs`"])
 }
 
 priv fn k2en_unfitting(fault_opt: Option<blood.drive_core.Fault>, layer: str) -> bool {
@@ -364,10 +369,13 @@ test "k2 entry needs: declared defaults, explicit override, and unfitting/statef
             let pkgs: Vec<(str, blood.PkgMeta)> = [("std", k2en_std_pkg()), ("app", k2en_pkg("app", .User, true, 0u32, false, "app.main"))]
             let u_struct = k2en_default_units([], "namespace app;\nstruct NotALayer {}\nservice Bad default NotALayer { fn ping() -> u64; }\nfn main() -> u8 needs { Bad } { if Bad.ping() == 0u64 { 0u8 } else { 1u8 } }\n")
             assert k2en_unfitting(k2en_check_fault(pkgs.clone(), u_struct, "app:app.main", .Link, .Cold)?, "app.NotALayer")
-            let u_wrong = k2en_default_units([], "namespace app;\nservice Other { fn other() -> u64; }\nlayer WrongLayer: Other { fn other() -> u64 { 1u64 } }\nservice Bad default WrongLayer { fn ping() -> u64; }\nfn main() -> u8 needs { Bad } { if Bad.ping() == 0u64 { 0u8 } else { 1u8 } }\n")
+            let u_wrong = k2en_default_units([], "namespace app;\nservice Other { fn other() -> u64; }\nlayer WrongLayer: Other { let n: u64 = 1u64; fn other() -> u64 { n } }\nservice Bad default WrongLayer { fn ping() -> u64; }\nfn main() -> u8 needs { Bad } { if Bad.ping() == 0u64 { 0u8 } else { 1u8 } }\n")
             assert k2en_unfitting(k2en_check_fault(pkgs.clone(), u_wrong, "app:app.main", .Link, .Cold)?, "app.WrongLayer")
             let u_state = k2en_default_units([], "namespace app;\nservice Greeter default StdGreeter { fn greet() -> u64; }\nlayer StdGreeter: Greeter { let n: u64 = 7u64; fn greet() -> u64 { n } }\nfn main() -> u8 needs { Greeter } { if Greeter.greet() == 7u64 { 0u8 } else { 1u8 } }\n")
-            assert k2en_unfitting(k2en_check_fault(pkgs, u_state, "app:app.main", .Link, .Cold)?, "app.StdGreeter")
+            assert k2en_unbuildable(k2en_check_fault(pkgs.clone(), u_state, "app:app.main", .Link, .Cold)?, "app.StdGreeter", "app.Greeter")
+            // One default layer down, the advice still names the service in the root's own `needs`.
+            let u_inner = k2en_default_units([], "namespace app;\nservice Greeter default StdGreeter { fn greet() -> u64; }\nlayer StdGreeter: Greeter { let n: u64 = 7u64; fn greet() -> u64 { n } }\nservice Outer default StdOuter { fn go() -> u64; }\nlayer StdOuter: Outer needs { Greeter } { fn go() -> u64 { Greeter.greet() } }\nfn main() -> u8 needs { Outer } { if Outer.go() == 7u64 { 0u8 } else { 1u8 } }\n")
+            assert k2en_unbuildable(k2en_check_fault(pkgs, u_inner, "app:app.main", .Link, .Cold)?, "app.StdGreeter", "app.Outer")
         }
     }
 }
@@ -423,7 +431,7 @@ test "k2 entry needs: cold/warm check keeps valid main, refuses zero-cap bundle,
             let issues2 = reported_issues(cs2.result.issues.view_of())
             assert issues2.len() != 0u64
             let f2 = blood_core.unpacked<blood.drive_core.Fault>(issues2[0].fault.view_of()) ?? fail std.Malformed { at: 0u64 }
-            assert k2en_unfitting(.Some(f2), "app.BadGreeter")
+            assert k2en_unbuildable(.Some(f2), "app.BadGreeter", "app.Greeter")
             cs2.close()
             // Restore clean warm state, then drop `default SystemSvc` alone (keeping `layer SystemSvc`).
             let (o2c, _) = k2en_prepare(pkgs.clone(), k2en_default_units([("std/svc.blood", svc_ok)], app_ok.clone()))?

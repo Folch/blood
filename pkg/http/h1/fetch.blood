@@ -1,4 +1,4 @@
-/// Single-hop HTTP/1.1 client exchange (`fetch_once` / `fetch_once_timed`, backing `ClientFetch`) plus shared client
+/// Single-hop HTTP/1.1 client exchange (`fetch_once` / `fetch_once_timed_with_client`, backing `ClientFetch`) plus shared client
 /// primitives: `FetchError`, `HostLookup` (`LiteralLookup`, `DnsLookup`), strict IP/SSRF checks
 /// (`parse_ip`, `is_private`), redirect URL helpers (`resolve_location`, `same_origin`, `origin`,
 /// `url_text`, `is_redirect`, `redirects_to_get`), `UpstreamTarget`, and `Reader`.
@@ -706,6 +706,29 @@ priv fn http.fetch_is_errno(err: std.sys.IoError, code: i32) -> bool {
     }
 }
 
+/// Whether `kind` reports a peer-closed, reset, or aborted connection (`BrokenPipe`, `EPIPE`,
+/// `ECONNRESET`, or `ECONNABORTED`, which Winsock reports as `WSAECONNABORTED` when writing to
+/// or reading from a kept-alive socket the peer has closed). Shared with `pkg/http/tls`.
+pub fn http.internal.io_kind_is_peer_closed(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.BrokenPipe => true,
+        std.sys.IoKind.Other { code } =>
+            code == std.os.ECONNRESET || code == std.os.ECONNABORTED || code == std.os.EPIPE,
+        _ => false,
+    }
+}
+
+/// Whether `err` is a peer-closed, reset, aborted, or truncated transport drop eligible for a
+/// pre-byte retry when the caller's reuse and method guards permit it.
+priv fn http.fetch_err_is_peer_drop(err: http.FetchError) -> bool {
+    match err {
+        http.FetchError.Network { err: io } => http.internal.io_kind_is_peer_closed(io.kind),
+        http.FetchError.Short {} => true,
+        http.FetchError.Tls { err: tls.Error.Truncated { at: _ } } => true,
+        _ => false,
+    }
+}
+
 /// Closes the readiness queue a fetch opened.
 priv fn http.fetch_close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
     std.sys.Poll.close(mut p) ?? ()
@@ -1040,15 +1063,24 @@ priv fn fetch_remaining_dialable(addrs: Vec<str>, from: u64) -> u64 {
     count
 }
 
+/// Divides the remaining time in `(now_ns, deadline)` evenly across `remaining_addrs` (`>= 1`)
+/// so an unresponsive earlier address cannot consume the whole connect budget. Returns
+/// `deadline` when `now_ns >= deadline` or `remaining_addrs <= 1`, gives at least `1` ns when
+/// `0 < rem < remaining_addrs`, never exceeds `deadline`, and never overflows or underflows `u64`.
+priv fn fetch_split_deadline(now_ns: u64, deadline: u64, remaining_addrs: u64) -> u64 {
+    if now_ns >= deadline || remaining_addrs <= 1u64 { return deadline }
+    let rem: u64 = deadline - now_ns
+    let share: u64 = rem / remaining_addrs
+    let budget: u64 = if share == 0u64 { 1u64 } else { share }
+    deadline - (rem - budget)
+}
+
 /// Divides the remaining wall-clock time before `deadline` evenly across `remaining_addrs`
 /// (`>= 1`) so an unresponsive earlier address cannot consume the whole connect budget.
 /// Never returns a deadline past `deadline` or overflows `u64`.
 priv fn fetch_attempt_deadline(deadline: u64, remaining_addrs: u64) -> u64 needs { std.sys.Clock } fails { http.FetchError } {
     let rem: u64 = fetch_remaining(deadline)?
-    if remaining_addrs <= 1u64 { return deadline }
-    let share: u64 = rem / remaining_addrs
-    let budget: u64 = if share == 0u64 { 1u64 } else { share }
-    deadline - (rem - budget)
+    fetch_split_deadline(deadline - rem, deadline, remaining_addrs)
 }
 
 /// Dials the first address that connects, splitting the remaining connect time across the
@@ -1168,16 +1200,11 @@ pub fn http.parse_upstream_target(spec: str) -> http.UpstreamTarget fails { http
 }
 
 /// Whether a pre-byte failure on a fresh socket allows one retry: `GET`/`HEAD` only on a
-/// reset or silent close.
+/// peer-closed, reset, aborted, or truncated transport drop.
 priv fn http.fetch_retryable(err: http.FetchError, method: http.Method, empty: bool) -> bool {
     let idempotent: bool = method is http.Method.Get || method is http.Method.Head
     if !idempotent || !empty { return false }
-    match err {
-        http.FetchError.Network { err: io } => fetch_is_errno(io, std.os.ECONNRESET),
-        http.FetchError.Short {} => true,
-        http.FetchError.Tls { err: tls.Error.Truncated { at: _ } } => true,
-        _ => false,
-    }
+    fetch_err_is_peer_drop(err)
 }
 
 /// Opens a non-blocking TCP socket and registered `Poller` for `u`.
@@ -1365,48 +1392,21 @@ priv fn http.fetch_once(
 ) -> http.Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
     fails { http.FetchError } {
+    fetch_check_cancel()?
+    if u.scheme is http.Scheme.Http && !allow_http {
+        fail http.FetchError.Insecure { url: http.url_text(u) }
+    }
     let started: u64 = std.sys.Clock.now()
+    fetch_check_cancel()?
     let budget: FetchPhaseBudget = FetchPhaseBudget { connect_ms: 0u64, headers_ms: 0u64, idle_ms: 0u64 }
     let total_at: Option<u64> = Option.Some { value: http.read_deadline(started, timeout_ms) }
-    let client: Option<tls.Client> = try { fetch_client_for_url(u, roots, "http/1.1")? } catch {
-        err => fail err,
-    }
+    let client: Option<tls.Client> = fetch_client_for_url(u, roots, "http/1.1")?
     defer fetch_client_close(move client)
     try {
         fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, client)?
     } catch {
         FetchTimedError { err, .. } => fail err,
     }
-}
-
-/// One single-hop HTTP/1.1 exchange enforcing each `ClientTimeout` phase independently
-/// (`connect_ms` for DNS/dial/TLS, `headers_ms` for request send and response head, `idle_ms`
-/// for each body read), each capped by `total_ms`.
-priv fn http.fetch_once_timed(
-    u: http.Url,
-    method: http.Method,
-    headers: str,
-    body: http.ClientBody,
-    max_bytes: u64,
-    timeout: ClientTimeout,
-    allow_http: bool,
-    allow_private_ips: bool,
-    roots: tls.TrustStore,
-) -> http.Reply
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
-    fails { FetchTimedError } {
-    let started: u64 = std.sys.Clock.now()
-    let total_at: Option<u64> = stream_opt_deadline(started, timeout.total_ms)
-    let budget: FetchPhaseBudget = FetchPhaseBudget {
-        connect_ms: timeout.connect_ms,
-        headers_ms: timeout.headers_ms,
-        idle_ms: timeout.idle_ms,
-    }
-    let client = try { fetch_client_for_url(u, roots, "http/1.1")? } catch {
-        err => fail FetchTimedError { err, phase: TimeoutPhase.Total },
-    }
-    defer fetch_client_close(move client)
-    fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, client)?
 }
 
 /// Single-hop exchange with a reusable TLS client built by the caller. Cleartext requests pass

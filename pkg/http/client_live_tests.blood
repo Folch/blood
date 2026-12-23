@@ -530,6 +530,7 @@ test "client fetch maps TLS alert codes rules cert faults and io kinds like nati
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.BrokenPipe, "tls") }, TlsErrorKind.Closed)
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.UnexpectedEof, "tls") }, TlsErrorKind.Closed)
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNRESET, "tls") }, TlsErrorKind.Closed)
+    assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNABORTED, "tls") }, TlsErrorKind.Closed)
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.Other { code: std.os.EPIPE }, "tls") }, TlsErrorKind.Closed)
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io_of(std.os.ECONNREFUSED, "tls") }, TlsErrorKind.Handshake)
     assert cl_test_tls_kind_of(tls.Error.Io { fault: std.sys.io(std.sys.IoKind.TimedOut, "tls") }, TlsErrorKind.Handshake)

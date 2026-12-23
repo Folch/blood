@@ -309,6 +309,21 @@ test "KeventBatch64 layout, EVFILT_USER builders, and pwait2 fallback predicates
     assert std.sys.poll_timeout_ms(Option.Some(150000)) == 1
 }
 
+test "a failed kernel wake releases the pending bit and allows another send" {
+    let cell = wake_cell_new_win(WAKE_NO_SOCK, WAKE_NO_SOCK, 42)
+    defer wake_cell_dec(cell)
+    let w = waker_make(cell)
+    defer w.release()
+    w.wake()
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    w.wake()
+    assert w.signal_count() == 2
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    // A drain may belong to a later successful wake that raced failure cleanup.
+    assert wake_consume(cell)
+    assert !wake_consume(cell)
+}
+
 test "Poll.Test deterministic waker coalesces, combines with fd events, and seals on close" {
     provide { std.sys.Poll.Test } {
         let p: std.sys.Poller = std.sys.Poll.open()?

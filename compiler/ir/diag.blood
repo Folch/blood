@@ -319,7 +319,8 @@ pub fn diag_fix(d: Diag) -> str {
         Code.OwnershipUncertified => fix_unless_site(d, "ownership of this place could not be proven: state the copy or move the message names (`.clone()`, `move x`), or keep the value owned")
         Code.Syntax => fix_unless_site(d, "the parser could not read these tokens: fix the form at the caret (a missing `,`, `)`, `=>` or `:` is the usual cause)")
         Code.NotCopyable => fix_unless_site(d, "`.clone()` on a type parameter needs `std.Clone` in its bounds (`<T: std.Clone>`); `.copy()` needs a bitwise-copyable value: use `.clone()` for an owner, `.to_owned()` for a view, or mark the type `@derive(Copy)` when every field copies")
-        Code.ReservedCopy => fix_unless_site(d, "`copy` and `clone` are the language's names: rename this method (`to_copy`, `duplicate`)")
+        // The site attaches only the method's name, so the rule always follows.
+        Code.ReservedCopy => "the language reserves `copy` and `clone` as method names, and `to_owned` in a trait or impl: give this method another name (`to_copy`, `duplicate`)"
         Code.MovedReadParam => if d.args.len() >= 1 && d.args[0] is DiagArg.Num { n } && n < std.u64.MAX { "parameter ${n + 1} is a read borrow; its value is moved into an owned result here — write `move` on that parameter, or `.clone()` it" } else { fix_unless_site(d, "moving out of a read parameter: write `move` on the parameter so it is owned, or `.clone()` the value") }
         Code.InvalidRepr => fix_unless_site(d, "the type cannot take this `@repr`: use `@repr(C)` on a `struct` of scalars with no generics or views, or drop the attribute")
         Code.JumpOutOfDefer => fix_unless_site(d, "a `return`, `break`, `continue` or `?` cannot leave a `defer` body: let the body fall through, then act after the block")
@@ -826,10 +827,9 @@ pub fn service_refusal_hint(r: ServiceRefusal) -> str {
             }
             Option.None => missing_needs_hint(service)
         }
-        ServiceRefusal.ExternalBridgeLayer { layer, services } => if services != "" {
-            "remove `$layer` from `provide` and use the caller's instance (`needs { $services }` on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project)"
-        } else {
-            "remove `$layer` from `provide` and use the caller's instance (declare the service in `needs { ... }` on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project)"
+        ServiceRefusal.ExternalBridgeLayer { layer, services } => {
+            let row = if services != "" { "`needs { $services }`" } else { "declare the service in `needs { ... }`" }
+            "remove `$layer` from `provide` and use the caller's instance ($row on a Blood helper; in an external callback, wire a pure layer or move the host operation to the project); a program that comes with the package, such as an example, goes in a workspace member of its own: projects that fetch the package don't check that member"
         }
         ServiceRefusal.HostParallel { provider } => {
             let item = if provider != "" { provider.clone() } else { "std.sys.Host" }

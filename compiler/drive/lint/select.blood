@@ -4,6 +4,22 @@ namespace blood.drive;
 /// Package and file identity for restricting transitive local-helper checks to one file.
 priv struct LintFileKey { path: str, pkg: str }
 
+/// Per-expression spans for `BareInterpAccess`, cloned only when that rule can read them.
+priv fn lint_subject_spans(
+    ctx: view Option<blood.diag.StoreSpanContext>,
+    source: str,
+    cfg: blood.lint.LintConfig,
+) -> (Vec<blood.ingest.ExprSpan>, u32) {
+    if blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
+        || source.len() == 0 || !source.contains("$") {
+        return ([], 0)
+    }
+    match ctx {
+        .Some(c) => (c.smap.expr_spans.clone(), c.smap.prefix_bytes)
+        .None => ([], 0)
+    }
+}
+
 priv fn lint_k2_same_file_name(
     sites: ImportSites,
     entries: [blood_core.DefEntry],
@@ -420,6 +436,7 @@ priv fn lint_k2_batch_wave2(
     }
     let ctx = sites.context(name)
     let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
+    let (expr_spans, source_prefix): (Vec<blood.ingest.ExprSpan>, u32) = if checked is .Some(_) { lint_subject_spans(ctx, source, cfg) } else { ([], 0) }
     let presentation: Option<blood.Presentation> = match ctx {
         Option.Some(c) => Option.Some(lint_k2_presentation(c, full, targets, def.slots.len(), entries, entry_at, mut names)),
         Option.None => Option<blood.Presentation>.None
@@ -429,7 +446,7 @@ priv fn lint_k2_batch_wave2(
         def_name: key.clone(), path: path.clone(), visibility: vis,
         def, sig, checked,
         presentation,
-        wiring: wired, env, open, source,
+        wiring: wired, env, open, source, expr_spans, source_prefix,
         callees: [],
     }
     let rcpt = blood.lint.lint_intrinsic(subject, cfg)
@@ -557,6 +574,7 @@ priv fn lint_k2_stream_one(
     let dname = m.name
     let vis = m.vis
     let ctx_opt = m.ctx
+    let (expr_spans, source_prefix): (Vec<blood.ingest.ExprSpan>, u32) = if m.checked is .Some(_) { lint_subject_spans(ctx_opt, m.source, cfg) } else { ([], 0) }
     let test_body: Option<std.meta.Expr> = match m.def.kind {
         blood.DefKind.Test { body, .. } => Option.Some(body)
         _ => Option.None
@@ -565,7 +583,7 @@ priv fn lint_k2_stream_one(
         def_name: key.clone(), path: m.path, visibility: vis,
         def: m.def, sig: m.sig, checked: m.checked,
         presentation: m.presentation,
-        wiring: wired, env: m.env, open: m.open, source: m.source,
+        wiring: wired, env: m.env, open: m.open, source: m.source, expr_spans, source_prefix,
         callees,
     }
     if subject.path != "" {
