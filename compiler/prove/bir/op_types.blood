@@ -29,7 +29,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                 req_rule(res.to_u64() < nt, compiler.VerifyRule.BinaryResult)?
                 types[res.to_u64()] is compiler.BirTypeNode.Bool
             } else { res == operand_ty }
-            req_rule(operand_ty.to_u64() < nt && (binary_accepts(op, types[operand_ty.to_u64()]) || lane_rotate), compiler.VerifyRule.BinaryFamily)?
+            req_rule(operand_ty.to_u64() < nt && (compiler.bir_binary_accepts(op, types[operand_ty.to_u64()]) || lane_rotate), .BinaryFamily)?
             req_rule(regs[lhs.to_u64()] == operand_ty, compiler.VerifyRule.BinaryLeft)?
             let rhs_ok = if lane_rotate {
                 match m.types[type_idx_rule(m, regs[rhs.to_u64()], compiler.VerifyRule.BinaryRight)?] {

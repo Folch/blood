@@ -3246,3 +3246,132 @@ test "K2 contract traps blame ensures callee across default, native, vm, and rel
         }
     }
 }
+
+priv fn native_link_fault(plan: blood.drive_core.LinkPlan, spec: blood.emit.NativeLinkSpec, objs_dir: str, cc_path: str, cc: blood.emit.CcIdentity, mut disk: blood.drive_core.Disk) -> str needs { std.os.Libc } {
+    try {
+        let _ = blood.emit.link_native_test_package(plan, spec, objs_dir, cc_path, cc, mut disk, "app.native")?
+        ""
+    } catch {
+        fault => blood.diag.render_fault(fault, .Compact)
+    }
+}
+
+priv fn terminal_output(move rendered: blood.diag.Rendered, format: blood.diag.RenderFormat, to_stdout: bool, streams: ColorStreams) -> str {
+    format_terminal_output(DriveOutput {
+        rendered,
+        to_stdout,
+        color: .Auto,
+        format,
+        profile: .Off,
+        style_eligible: true,
+    }, streams)
+}
+
+test "K2 native link converters retain every linker and native fault variant" {
+    let link_spawn = blood.diag.render_fault(blood.emit.link_fault_to_fault(.Spawn { at: "link app", path: "missing-cc" }), .Compact)
+    let link_cc = blood.diag.render_fault(blood.emit.link_fault_to_fault(.Cc { at: "link app", exit: 1u32, stderr: "linker stderr" }), .Compact)
+    let native_spawn = blood.diag.render_fault(blood.emit.native_fault_to_fault(.Spawn { at: "native compile", path: "missing-cc" }), .Compact)
+    let native_cc = blood.diag.render_fault(blood.emit.native_fault_to_fault(.Cc { at: "native.c", exit: 2u32, stderr: "native stderr" }), .Compact)
+    let native_cc_empty = blood.diag.render_fault(blood.emit.native_fault_to_fault(.Cc { at: "native.c", exit: 7, stderr: "" }), .Compact)
+    let native_io = blood.diag.render_fault(blood.emit.native_fault_to_fault(.Io { op: .Read, code: std.os.EIO, path: "native.c" }), .Compact)
+    assert link_spawn.contains("could not start missing-cc") && link_spawn.contains("link app")
+    assert link_cc.contains("link exit 1: linker stderr") && link_cc.contains("link app")
+    assert native_spawn.contains("could not start missing-cc") && native_spawn.contains("native compile")
+    assert native_cc.contains("cc exit 2: native stderr") && native_cc.contains("native.c")
+    assert native_cc_empty == "[lower] rejected emit: cc exit 7:  (native.c)"
+    assert native_io.contains("read native.c") && native_io.contains("native objects")
+}
+
+test "K2 native link wrapper retains spawn, native, missing-input and I/O diagnostics" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "k2-native-link-faults")?
+        defer { std.os.remove_all(dir) ?? () }
+        let target = blood.drive_core.physical_host_target()
+        let cc = blood.emit.CcIdentity { version: "test", target: target.triple(), flags: [] }
+        let plan = blood.drive_core.LinkPlan { objects: [], out_path: "$dir/app", purpose: .Test, target, kind: .Executable }
+        let missing_cc = "$dir/missing-cc"
+
+        let spawn = native_link_fault(plan, blood.emit.NativeLinkSpec {}, "$dir/objs-spawn", missing_cc, cc, mut blood.drive_core.system_disk())
+        assert spawn.contains("could not start") && spawn.contains(missing_cc) && !spawn.contains("cannot link native test")
+
+        std.sys.Fs.write("$dir/silent-cc", std.bytes.of_str("#!/bin/sh\nexit 7\n"))?
+        { let fd = std.os.open("$dir/silent-cc", std.os.O_RDONLY, 0)?; defer { std.os.close_quiet(move fd) }; std.os.fchmod(fd.raw, 493)? }
+        let empty_stderr = native_link_fault(plan, blood.emit.NativeLinkSpec {}, "$dir/objs-empty-stderr", "$dir/silent-cc", cc, mut blood.drive_core.system_disk())
+        assert empty_stderr == "[lower] rejected emit: link exit 7:  (link $dir/app)"
+
+        std.sys.Fs.write("$dir/native-source.c", std.bytes.of_str("int native_source(void) { return 0; }\n"))?
+        let native_spawn = native_link_fault(plan, blood.emit.NativeLinkSpec { c_sources: ["$dir/native-source.c"] }, "$dir/objs-native-spawn", missing_cc, cc, mut blood.drive_core.system_disk())
+        assert native_spawn.contains("could not start") && native_spawn.contains(missing_cc) && native_spawn.contains("native compile") && !native_spawn.contains("cannot link native test")
+
+        let response = native_link_fault(plan, blood.emit.NativeLinkSpec { c_sources: ["@native-test-response.c"] }, "$dir/objs-native", missing_cc, cc, mut blood.drive_core.mem_files())
+        assert response.contains("cc exit 2") && response.contains("response file") && !response.contains("cannot link native test")
+
+        let missing = native_link_fault(plan, blood.emit.NativeLinkSpec { c_sources: ["missing-native-test-input.c"] }, "$dir/objs-missing", missing_cc, cc, mut blood.drive_core.mem_files())
+        assert missing.contains("native link input is missing") && missing.contains("app.native") && !missing.contains("cannot link native test")
+
+        std.os.mkdir_all("$dir/native-source-dir")?
+        let io_failed = native_link_fault(plan, blood.emit.NativeLinkSpec { c_sources: ["$dir/native-source-dir"] }, "$dir/objs-io", missing_cc, cc, mut blood.drive_core.system_disk())
+        assert io_failed.contains("native link $dir/native-source-dir: I/O errno") && !io_failed.contains("cannot link native test")
+
+        std.sys.Fs.write("$dir/native-objs-file", [])?
+        let native_io = native_link_fault(plan, blood.emit.NativeLinkSpec { c_sources: ["$dir/native-source.c"] }, "$dir/native-objs-file", missing_cc, cc, mut blood.drive_core.system_disk())
+        assert native_io.contains("mkdir $dir/native-objs-file") && native_io.contains("native objects") && !native_io.contains("cannot link native test")
+
+        std.sys.Fs.write("$dir/not-a-dir", [])?
+        let errno_plan = blood.drive_core.LinkPlan { out_path: "$dir/not-a-dir/app", ..plan }
+        let errno = native_link_fault(errno_plan, blood.emit.NativeLinkSpec {}, "$dir/objs-errno", missing_cc, cc, mut blood.drive_core.system_disk())
+        assert errno.contains("native link I/O errno") && errno.contains("app.native") && !errno.contains("cannot link native test")
+    }
+}
+
+test "K2 native link failures keep the missing library diagnostic in human and JSON output" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_DEV_BACKEND", "BLOOD_NO_VERDICT_CACHE", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_TEST_COHORT",
+        ])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+
+        let missing_lib = "nonexistent_blood_test_lib_1615"
+        let dir = std.os.temp_dir(sse_tmp(), "k2-native-link-error")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_source(dir, KF_ASSERTS_SHIM)? == 0u8
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        let manifest = "Package { name: \"probe\", ffi: .Some { value: Ffi { symbols: [], common: Link { libs: [\"$missing_lib\"] } } } }\n"
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$root/src/main.blood", std.bytes.of_str("namespace probe;\ntest \"varint\" { assert 1u64 == 1u64 }\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(1615), "")?
+        for cold in [false, true] {
+            blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", if cold { "1" } else { "" })
+            let req = TestRequest { engine: .Native }
+            let inv = CliInvocation { db: "$dir/db-$cold", branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+            let lib = kf_open_std(mut disk, dir, id)?
+            let prof = blood.drive_core.RunProfile.off()
+            let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+            assert !r.ok && r.refused == 1u64 && r.executed == 0u64 && r.choices.len() == 1u64
+            let why = r.choices[0].refusal.clone() ?? fail NotFound {}
+            assert why.contains(missing_lib) && why.contains("link exit") && !why.contains("cannot link native test")
+
+            let compact = k2_render(r, .Compact).text
+            let tty_rendered = k2_render(r, .Tty)
+            let tty = tty_rendered.text.clone()
+            let scalpel_tty = terminal_output(move tty_rendered, .Tty, false, ColorStreams { mono_frames: true })
+            let json_rendered = k2_render(r, .Json)
+            let json_out = json_rendered.text.clone()
+            let terminal_json = terminal_output(move json_rendered, .Json, true, ColorStreams { stdout: true, use_scalpel: true })
+            assert compact.contains(missing_lib) && !compact.contains("cannot link native test")
+            assert tty.contains(missing_lib) && !tty.contains("cannot link native test")
+            assert scalpel_tty.contains("1 refused of 1") && scalpel_tty.contains(missing_lib) && !scalpel_tty.contains("cannot link native test")
+            assert json_out.contains(missing_lib) && !json_out.contains("cannot link native test")
+            assert terminal_json == json_out
+            let row = std.json.decode<K2ReceiptRow>(json_out)?
+            assert row.choices.len() == 1u64 && row.choices[0].refusal.contains(missing_lib)
+        }
+    }
+}

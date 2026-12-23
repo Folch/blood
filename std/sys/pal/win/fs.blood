@@ -101,10 +101,10 @@ priv const WIN_FILE_INFO_RENAME_EX: u32 = 22u32;
 /// WDK `FILE_INFORMATION_CLASS::FileRenameInformation` (`10`, distinct from Win32 `FileRenameInfo = 3`).
 priv const NT_FILE_RENAME_INFORMATION: u32 = 10u32;
 /// WDK `FILE_INFORMATION_CLASS::FileRenameInformationEx` (`65`, distinct from Win32 `FileRenameInfoEx = 22`).
-priv const NT_FILE_RENAME_INFORMATION_EX: u32 = 65u32;
-priv const NT_STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003u32;
-priv const NT_STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32;
-priv const NT_STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32;
+priv const NT_FILE_RENAME_INFORMATION_EX: u32 = 65u32
+priv const NT_STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003u32
+priv const NT_STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+priv const NT_STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32
 
 priv const WIN_DISP_DELETE: u32 = 0x0000_0001u32;
 priv const WIN_DISP_POSIX: u32 = 0x0000_0002u32;
@@ -456,21 +456,24 @@ pub fn std.sys.win_stat(path: str, mut st: std.sys.CStat) needs { std.os.Libc } 
 }
 
 priv fn win_strip_verbatim_final_path(raw: str) -> str {
-    let p: std.path.WinPrefix = std.path.parse_win_prefix(raw[0u64..raw.len])
+    let p = std.path.parse_win_prefix(raw[0..raw.len()])
     match p.kind {
-        .VerbatimDrive => raw[4u64..raw.len].clone()
-        .VerbatimUnc => "\\\\${raw[8u64..raw.len]}"
-        _ => raw
+        .VerbatimDrive => raw[4..raw.len()].clone()
+        .VerbatimUnc => "\\\\${raw[8..raw.len()]}"
+        _ => raw.clone()
     }
 }
 
-/// Resolves the current working directory of Windows drive prefix `drive` (e.g. `"D:"`) by
-/// opening `"D:."` and querying [[win_final_path_wide]] (`GetFinalPathNameByHandleW`).
-/// Returns `None` off Windows or when the drive directory cannot be opened or decoded.
+/// Resolves the logical current working directory of mounted Windows drive prefix `drive`
+/// (e.g. `"D:"`) via [[winp_full_path]] (`GetFullPathNameW`), matching `std.rt.win_cwd()` on
+/// casing, `subst` drives, and unexpanded junctions. Probes `"D:."` with `CreateFileW` first so
+/// unmounted drives return `None` instead of promoting to `D:\`.
+/// Returns `None` off Windows or on any open, query, or UTF-16 decode failure.
 priv fn win_drive_cwd(drive: str) -> Option<str> {
     if std.os.target() is .Windows {
-        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul("${drive}.")
-        let h: u64 = provide { std.rt.WinKernelSys } {
+        let dot = "${drive}."
+        let wide = std.sys.utf8_to_utf16_nul(dot)
+        let h = provide { std.rt.WinKernelSys } {
             std.rt.WinKernelSys.create_file_w(
                 std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
                 WIN_FILE_READ_ATTRIBUTES,
@@ -481,17 +484,14 @@ priv fn win_drive_cwd(drive: str) -> Option<str> {
                 0u64,
             )
         }
-        if wide[wide.len() - 1u64] != 0u16 || h == std.os.WIN_INVALID_HANDLE {
-            if h != std.os.WIN_INVALID_HANDLE {
-                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
-            }
+        let nul_ok = wide[wide.len() - 1] == 0u16
+        if h == std.os.WIN_INVALID_HANDLE {
             return .None
         }
-        let final_opt: Option<Vec<u16>> = (try win_final_path_wide(h)).ok()
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
-        let .Some(units) = final_opt else { return .None }
-        let raw: str = try { std.sys.utf16_to_utf8(units)? } catch { std.sys.Utf16Invalid { .. } => return .None }
-        if raw.len == 0u64 { return .None }
+        if !nul_ok { return .None }
+        let raw = (try winp_full_path(dot)).ok() ?? return .None
+        if raw.len() == 0 { return .None }
         .Some(win_strip_verbatim_final_path(raw))
     } else {
         .None

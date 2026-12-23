@@ -687,7 +687,7 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
     if !emit_ir && resolved_out != "" && emit_header is .Some(hp) {
         let vp_clash = provide { std.sys.SystemFs } { qv2_header_output_collision(blood.drive_core.pgo_vintage_path(resolved_out), hp) }
         if vp_clash {
-            return Result<Command, str>.Err { error: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(resolved_out)}" }
+            return .Err("--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(resolved_out)}")
         }
     }
     Result<Command, str>.Ok {

@@ -304,8 +304,11 @@ pub fn sniff_with(bytes: [u8], options: SniffOptions) -> str from {} {
     }
 
     // Plain-text vs binary fallback (WHATWG MIME Sniffing §3 / §7.1 + UTF-8 check).
-    if !has_binary_data_byte(bytes, n) && is_valid_utf8_prefix(bytes, n, truncated) {
-        return "text/plain"
+    if !has_binary_data_byte(bytes, n) {
+        let utf8_end = if truncated { std.bytes.utf8_safe_prefix_len(bytes, n) } else { n }
+        if std.bytes.is_valid_utf8(bytes[0..utf8_end]) {
+            return "text/plain"
+        }
     }
     if n >= 36u64 && bytes[34u64] == 'L' && bytes[35u64] == 'P' {
         return "application/vnd.ms-fontobject"
@@ -464,52 +467,4 @@ priv fn has_binary_data_byte(bytes: [u8], n: u64) -> bool {
         if is_binary_data_byte(bytes[i]) { return true }
     }
     false
-}
-
-/// Validates RFC 3629 UTF-8 across `bytes[0..n]`. When `allow_truncated_tail` is `true`, a single
-/// incomplete multi-byte sequence at the end of `bytes[0..n]` is accepted provided every present
-/// continuation byte lies in its legal RFC 3629 range.
-priv fn is_valid_utf8_prefix(bytes: [u8], n: u64, allow_truncated_tail: bool) -> bool {
-    let i: u64 = 0u64
-    while i < n {
-        let lead: u8 = bytes[i]
-        if lead < 0x80u8 {
-            i += 1u64
-            continue
-        }
-        let need: u64 = 0u64
-        let lo1: u8 = 0x80u8
-        let hi1: u8 = 0xBFu8
-        if lead >= 0xC2u8 && lead <= 0xDFu8 {
-            need = 2u64
-        } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
-            need = 3u64
-            if lead == 0xE0u8 { lo1 = 0xA0u8 }
-            if lead == 0xEDu8 { hi1 = 0x9Fu8 }
-        } else if lead >= 0xF0u8 && lead <= 0xF4u8 {
-            need = 4u64
-            if lead == 0xF0u8 { lo1 = 0x90u8 }
-            if lead == 0xF4u8 { hi1 = 0x8Fu8 }
-        } else {
-            return false
-        }
-        let rem: u64 = n - i
-        if rem >= 2u64 {
-            let c1: u8 = bytes[i + 1u64]
-            if c1 < lo1 || c1 > hi1 { return false }
-        }
-        if need >= 3u64 && rem >= 3u64 {
-            let c2: u8 = bytes[i + 2u64]
-            if c2 < 0x80u8 || c2 > 0xBFu8 { return false }
-        }
-        if rem >= 4u64 && need == 4u64 {
-            let c3: u8 = bytes[i + 3u64]
-            if c3 < 0x80u8 || c3 > 0xBFu8 { return false }
-        }
-        if rem < need {
-            return allow_truncated_tail
-        }
-        i += need
-    }
-    true
 }

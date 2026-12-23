@@ -106,7 +106,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
     }
     let use_rel = purpose is blood.drive_core.EmitPurpose.Release && hints is Option.Some
     let eligible = emit_colocate_eligible(units, dep.rt_callee_ids)
-    let (is_std, n_std) = emit_fn_std_units(units, insts, dep.label_by_id)
+    let (is_std, n_std) = emit_fn_std_units(units, insts, dep.label_by_id, .Monomorphic)
     let has_std = n_std > 0u64; let n_non_std = units.len - n_std
     let u_wops: Vec<u64> = []; let non_std_wops: u64 = 0u64; let anchors: Vec<u64> = []; let rel_parent: Vec<u64> = []
     let use_lto_classes = false
@@ -137,7 +137,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
                     anchors = [j for j in 0..units.len]
                     rel_parent = Vec.filled(units.len, std.u64.MAX)
                 }
-                let (is_std_mono, n_std_mono) = emit_fn_std_mono_units(units, insts, dep.label_by_id)
+                let (is_std_mono, n_std_mono) = emit_fn_std_units(units, insts, dep.label_by_id, .Instantiated)
                 has_std_mono = n_std_mono > 0u64
                 let has_ic = h.inline_class.len() > 0u64
                 u_class = Vec.with_capacity(units.len)

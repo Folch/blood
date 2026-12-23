@@ -526,12 +526,11 @@ test "profile merge: vintage digest parity, sealed stamps/sidecars, O_NOFOLLOW, 
         program: profdata_t_hash(77u64),
         leaf_policy: 1u8,
     }
-    assert blood.emit.PGO_FRAME_HEAD_BYTES == blood.emit.OBJ_RECEIPT_HEAD_BYTES
-    assert blood.emit.PGO_FRAME_HEAD_BYTES == blood.drive_core.PGO_VINTAGE_HEAD_BYTES
+    assert blood.drive_core.PGO_VINTAGE_HEAD_BYTES == blood.emit.OBJ_RECEIPT_HEAD_BYTES
     let sf = pgo_vintage_seal(stamp.clone())
     assert pgo_vintage_unseal(sf.view_of()) == .Some(stamp.clone())
     let flipped = sf.clone()
-    flipped[blood.emit.PGO_FRAME_HEAD_BYTES] = flipped[blood.emit.PGO_FRAME_HEAD_BYTES] ^ 1u8
+    flipped[blood.drive_core.PGO_VINTAGE_HEAD_BYTES] = flipped[blood.drive_core.PGO_VINTAGE_HEAD_BYTES] ^ 1u8
     assert pgo_vintage_unseal(flipped.view_of()) is .None
     assert pgo_vintage_unseal(sf[0u64..(sf.len() - 1u64)]) is .None
     let bad_ver = pgo_vintage_seal(PgoVintageStamp { version: 2u16, ..stamp.clone() })
@@ -724,8 +723,8 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         // Symlinked .profdata resolves sidecar via realpath fallback; symlinked sidecar is rejected.
         let prof_link = blood.drive_core.path_join_sep(root, "latest.profdata")
         std.os.symlink(out_prof.clone(), prof_link.clone())?
-        assert blood.emit.cc_pgo_profdata_digest(prof_link.clone()) == blood.emit.cc_pgo_profdata_digest_nofollow(out_prof.clone())
-        let .Some(want_hash) = blood.emit.cc_pgo_profdata_digest_nofollow(out_prof.clone()) else { assert false; return }
+        assert blood.emit.cc_pgo_profdata_digest(prof_link.clone()) == blood.emit.cc_pgo_profdata_digest(out_prof.clone(), .NoFollow)
+        let .Some(want_hash) = blood.emit.cc_pgo_profdata_digest(out_prof.clone(), .NoFollow) else { assert false; return }
         assert blood.emit.cc_pgo_snapshot_digest_ok(out_prof.clone(), want_hash)
         assert !blood.emit.cc_pgo_snapshot_digest_ok(prof_link.clone(), want_hash)
         assert !blood.emit.cc_pgo_snapshot_digest_ok(out_prof.clone(), profdata_t_hash(1u64))
@@ -1131,5 +1130,25 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let .Some(gen_st) = blood.emit.stamp_output_file(gen_bin.clone(), mut disk) else { assert false; return }
         assert blood.emit.retire_output_pgo_vintage_if_primary(gen_bin, gen_st.digest, .None, mut disk) is blood.emit.RetireVintageStatus.Retired
         assert (try std.os.lstat(real_vp)).is_err()
+    }
+}
+
+test "qv2_check_pgo_use_build_collisions: Windows junction folds dotdot lexically first" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.windows() { return }
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-pgo-winj")?
+        defer { std.os.remove_all(root) ?? () }
+        let dsym_sub = "${root}/app.dSYM/sub"
+        std.sys.Fs.make_dir_all(dsym_sub.clone())?
+        let real_p = "${root}/real.profdata"
+        blood.drive_core.write_rsp(real_p, "rp")?
+        blood.drive_core.write_rsp("${dsym_sub}/inside.profdata", "ip")?
+        let link_win = std.path.normalize_in(.Windows, "${root}/j")
+        let target_win = std.path.normalize_in(.Windows, dsym_sub)
+        let mkj = std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "mklink /J \"${link_win}\" \"${target_win}\""))?
+        assert mkj.status is .Code { code: 0u8 }
+        defer { let _ = try std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "rmdir \"${link_win}\"")) }
+        assert (try qv2_check_pgo_use_build_collisions("${root}/app", blood.drive_core.MACOS_ARM64, .Executable, .None, "${root}/j/../real.profdata", "", "")).is_ok()
+        assert (try qv2_check_pgo_use_build_collisions("${root}/app", blood.drive_core.MACOS_ARM64, .Executable, .None, "${root}/j/inside.profdata", "", "")).is_err()
     }
 }

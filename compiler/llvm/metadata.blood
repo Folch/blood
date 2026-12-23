@@ -6,7 +6,8 @@ namespace compiler;
 pub struct LocationKey { scope: u64, line: u64, col: u64 = 0 }
 /// `base` is the first id this unit's nodes take: a shard numbers its units' nodes one after another,
 /// so each unit is written at its own offset and no id is rewritten after it is emitted.
-/// `dir` is the directory every `!DIFile` of a line-table module names (`line_file_node`).
+/// `dir` is the compile unit's default directory (`DW_AT_comp_dir`, `line_file_node`); individual
+/// subprograms and variables may supply their own `UnitSource.dir` (e.g. `""` for sealed `std-store` leaves).
 pub struct ModuleMetadata { debug: bool, mode: LocateMode = LocateMode.Off, optimized: bool = true, nodes: Vec<str>, shared: Map<str,u64>, locations: Map<LocationKey,u64>, base: u64 = 0, dir: str = "" }
 /// An empty `LocateMode.Off` metadata table numbered from `base`.
 pub fn module_metadata_at(base: u64) -> ModuleMetadata {
@@ -30,8 +31,8 @@ pub fn line_file_node(path: str, dir: str) -> str {
     "!DIFile(filename: \"${llvm_bytes(sanitize_profile_path(path))}\", directory: \"${llvm_bytes(dir)}\")"
 }
 /// DWARF header numbered from `base` for `mode` (`locate_line_tables`): the compile
-/// unit is the unit's own file `cu_file` under `dir`, shared with every subprogram written in it,
-/// with `isOptimized` and subprogram `DISPFlagOptimized` controlled by `optimized`.
+/// unit is the unit's own file `cu_file` under `dir` (shared with subprograms in the same file
+/// and directory), with `isOptimized` and subprogram `DISPFlagOptimized` controlled by `optimized`.
 pub fn module_metadata_lines_for(mode: LocateMode, cu_file: str, dir: str, base: u64, optimized: bool) -> ModuleMetadata {
     let file_node = line_file_node(cu_file, dir)
     let hdr = debug_header_nodes_for("", base, optimized, mode)
@@ -50,15 +51,19 @@ pub fn shared_node(mut md: ModuleMetadata, body: str) -> u64 {
         id
     } }
 }
-/// Minimal `DISubprogram` for a line-table module (caller or `UnitLeaf`).
-pub fn profile_subprogram(mut md: ModuleMetadata, file_path: str, name: str, def_line: u32) -> u64 {
-    let file = shared_node(mut md, line_file_node(file_path, md.dir))
+/// Minimal `DISubprogram` for a line-table module (caller or `UnitLeaf`) under explicit `file_dir`.
+pub fn profile_subprogram_in(mut md: ModuleMetadata, file_path: str, file_dir: str, name: str, def_line: u32) -> u64 {
+    let file = shared_node(mut md, line_file_node(file_path, file_dir))
     let sig = shared_node(mut md, "!DISubroutineType(types: !{})")
     let ln = def_line.to_u64()
     let sp = next_node(md)
     let sp_flags: str = if md.optimized { "DISPFlagDefinition | DISPFlagOptimized" } else { "DISPFlagDefinition" }
     md.nodes.push("distinct !DISubprogram(name: \"${llvm_bytes(name)}\", scope: !$file, file: !$file, line: $ln, type: !$sig, scopeLine: $ln, spFlags: $sp_flags, unit: !${md.base})")
     sp
+}
+/// Minimal `DISubprogram` for a line-table module (caller or `UnitLeaf`).
+pub fn profile_subprogram(mut md: ModuleMetadata, file_path: str, name: str, def_line: u32) -> u64 {
+    profile_subprogram_in(mut md, file_path, md.dir, name, def_line)
 }
 pub fn debug_location(mut md: ModuleMetadata, sp: u64, line: u64) -> u64 { debug_location_col(mut md, sp, line, 0) }
 pub fn debug_location_col(mut md: ModuleMetadata, sp: u64, line: u64, col: u64) -> u64 {
@@ -105,13 +110,19 @@ pub fn cold_branch_prof(edge: ColdEdge) -> str {
 /// - A C call reporting `-1`/errno: `lower_foreign_fallible` writes `Branch` on `dst < 0` with the
 ///   failure on `then`, which takes `cold_branch_prof(ColdEdge.Then)`.
 /// Any other terminator states nothing, and so does a switch whose default is the `Ok` edge.
+/// Whether `block` ends in a fallible-call `Result` dispatch `Switch` (`ExtractEnumTag` of a
+/// `Result` enum in `memo`, with case `0` = `Ok` and every other case/default = cold error).
+pub fn is_fallible_result_switch(memo: EmitMemo, block: BirBlock) -> bool {
+    let BirTerminator.Switch { discr, cases, .. } = block.term else { return false }
+    let .Some(def) = enum_tag_source(block.insts, discr) else { return false }
+    if !is_result_enum_in(memo, def) { return false }
+    for arm in cases { if arm.case == 0u64 { break true } } else { false }
+}
+
 pub fn fallible_edge_prof(memo: EmitMemo, block: BirBlock) -> str {
     match block.term {
-        BirTerminator.Switch { discr, cases, .. } => {
-            let .Some(def) = enum_tag_source(block.insts, discr) else { return "" }
-            if !is_result_enum_in(memo, def) { return "" }
-            let ok_case: bool = for arm in cases { if arm.case == 0u64 { break true } } else { false }
-            if !ok_case { return "" }
+        BirTerminator.Switch { cases, .. } => {
+            if !is_fallible_result_switch(memo, block) { return "" }
             if cases.len() == 1u64 { return cold_branch_prof(ColdEdge.Then) }
             let out: str = ", !prof !{!\"branch_weights\", i32 1"
             for arm in cases { out.push(if arm.case == 0u64 { ", i32 10000" } else { ", i32 1" }) }

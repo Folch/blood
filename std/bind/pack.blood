@@ -276,10 +276,8 @@ pub fn pack_u8_buf(x: buf<u8>, mut out: buf<u8>) {
 }
 @overflow(wrap)
 pub fn unpack_u8_buf(bytes: [u8], mut r: Reader) -> buf<u8> fails { Malformed } {
-    enter(mut r)?
+    let count: u64 = open_vec_header<u8>(bytes, mut r)?
     defer leave(mut r)
-    let count: u64 = Pack.unpack(bytes, mut r)?
-    charge_items(mut r, count, 1)?
     let start = r.at
     if start > bytes.len || count > bytes.len - start {
         r.at = bytes.len
@@ -296,15 +294,24 @@ pub fn unpack_u8_buf(bytes: [u8], mut r: Reader) -> buf<u8> fails { Malformed } 
 pub fn pack_u8_vec(x: Vec<u8>, mut out: buf<u8>) { pack_u8_buf(x.items, mut out) }
 pub fn unpack_u8_vec(bytes: [u8], mut r: Reader) -> Vec<u8> fails { Malformed } { Vec { items: unpack_u8_buf(bytes, mut r)? } }
 
+/// Opens a packed list frame, decodes its element count, and charges the same
+/// word-scaled item budget as `open_vec_buf` without allocating or reserving
+/// storage. On success the caller owns the open frame and must defer `leave`
+/// until all items are read or skipped; on failure the frame is left closed.
+pub fn open_vec_header<T>(bytes: [u8], mut r: Reader) -> u64 fails { Malformed } {
+    enter(mut r)?
+    errdefer leave(mut r)
+    let count: u64 = Pack.unpack(bytes, mut r)?
+    charge_items(mut r, count, std.mem.size_of<T>())?
+    count
+}
+
 /// Ordinary and refined lists share the same allocation and work limits. On success
 /// the caller owns the open frame and must defer `leave` until all items are read.
 @overflow(wrap)
 pub fn open_vec_buf<T>(bytes: [u8], mut r: Reader, mut out_count: u64) -> buf<T> fails { Malformed } {
-    enter(mut r)?
-    errdefer leave(mut r)
-    let count: u64 = Pack.unpack(bytes, mut r)?
+    let count: u64 = open_vec_header<T>(bytes, mut r)?
     let size = std.mem.size_of<T>()
-    charge_items(mut r, count, size)?
     let b = std.buf.new<T>()
     if count > 0 && size > 0 {
         let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
@@ -442,11 +449,9 @@ impl<T: std.Eq + std.Hash + std.Ord + Pack> Pack for Set<T> {
         }
     }
     fn unpack(bytes: [u8], mut r: Reader) -> Set<T> fails { Malformed } {
-        enter(mut r)?
+        let count: u64 = open_vec_header<T>(bytes, mut r)?
         defer leave(mut r)
-        let count: u64 = Pack.unpack(bytes, mut r)?
         let item_size: u64 = std.mem.size_of<T>()
-        charge_items(mut r, count, item_size)?
         let rem: u64 = if r.at <= bytes.len { bytes.len - r.at } else { 0 }
         let s: Set<T> = if count == 0 { Set.new<T>() } else { Set.with_capacity<T>(reserve_hint(count, rem, item_size)) }
         for i in 0..count {

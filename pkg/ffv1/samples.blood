@@ -98,27 +98,36 @@ priv fn predict(pixels: [u8], area: Region, tables: [i32], x: u64, y: u64, at: u
     Prediction { value, context }
 }
 
+/// Decode interior pixels `x0..width - 1` while `off < READ_WIN_SAFE_OFF`
+/// inside a fixed `READ_WIN_LEN`-byte slice window (`data[pos..pos + READ_WIN_LEN]`
+/// or a zero-padded tail buffer). Keeping the window non-failing and
+/// fixed-length removes per-bit slice-end checks and `win` bounds checks while
+/// preserving the `read_zero_group` shortcut everywhere. Returns the next `x`
+/// (`> x0`), or `0` when `read_nonzero_win` sees an out-of-range residual.
+@inline(never)
 @overflow(wrap)
-priv fn read_row_interior(
+priv fn read_row_win_chunk(
     mut r: RangeReader,
-    data: [u8],
+    win: [u8],
     tables: [i32],
     mut states: [u8],
     stride: u64,
     width: u64,
     mut band: [u8],
+    x0: u64,
     init_left: i32,
-) -> i32 fails { Error } {
-    assert tables.len() == TABLE_SIZE && width >= 2 && band.len() >= stride + width && width <= stride
+) -> u64 {
+    assert win.len() == READ_WIN_LEN && tables.len() == TABLE_SIZE && width >= 2
+        && band.len() >= stride + width && width <= stride && x0 >= 1 && x0 < width - 1
     let low = r.low
     let span = r.span
-    let pos = r.pos
+    let off = 0u64
     let left = init_left
-    let diag = band[0].to_i32()
-    let top = band[1].to_i32()
-    let x = 1u64
+    let diag = band[x0 - 1].to_i32()
+    let top = band[x0].to_i32()
+    let x = x0
     let last = width - 1
-    while x < last {
+    while x < last && off < READ_WIN_SAFE_OFF {
         let upper_right = band[x + 1].to_i32()
         let pred = median(left, top, left + top - diag)
         let context = tables[((left - diag) & 255).to_u64()]
@@ -126,7 +135,7 @@ priv fn read_row_interior(
             + tables[512 + ((top - upper_right) & 255).to_u64()]
         let base = std.i32.unsigned_abs(context).to_u64() * STATE_SIZE
         let at = stride + x
-        if read_bit_br(mut low, mut span, mut pos, data, mut states[base])? != 0 {
+        if read_bit_win_br(mut low, mut span, mut off, win, mut states[base], .Branching) != 0 {
             if states[base] == ZERO_RUN_STATE && span >= ZERO_RUN_MIN_SPAN
                 && x + ZERO_RUN_LENGTH < width
                 && uniform_above(band, x)
@@ -153,7 +162,8 @@ priv fn read_row_interior(
             }
             continue
         }
-        let residual = read_nonzero_plane(mut low, mut span, mut pos, data, mut states[base..base + STATE_SIZE])?
+        let residual = read_nonzero_win(mut low, mut span, mut off, win, mut states[base..base + STATE_SIZE])
+        if residual == 0 { return 0 }
         let delta = if context < 0 { -residual } else { residual }
         let sample = (pred + delta).to_u8()
         band[at] = sample
@@ -164,7 +174,52 @@ priv fn read_row_interior(
     }
     r.low = low
     r.span = span
-    r.pos = pos
+    r.pos += off
+    x
+}
+
+/// Decode all interior pixels `1..width - 1` of one slice row (`r.part is .Slice`).
+/// Full chunks slice `data` directly; the final `< READ_WIN_LEN` bytes are
+/// copied into a zero-padded `READ_WIN_LEN`-byte window so the same
+/// `read_row_win_chunk` loop (and its `read_zero_group` shortcut) serves both
+/// paths. Checking `r.pos > data.len() + 1` afterward preserves `read_bit`'s
+/// single trailing virtual zero byte contract.
+@overflow(wrap)
+priv fn read_row_interior(
+    mut r: RangeReader,
+    data: [u8],
+    tables: [i32],
+    mut states: [u8],
+    stride: u64,
+    width: u64,
+    mut band: [u8],
+    init_left: i32,
+) -> i32 fails { Error } {
+    assert tables.len() == TABLE_SIZE && width >= 2 && band.len() >= stride + width && width <= stride
+    let left = init_left
+    let x = 1u64
+    let last = width - 1
+    if data.len() >= READ_WIN_LEN {
+        let safe_pos = data.len() - READ_WIN_LEN
+        while x < last && r.pos <= safe_pos {
+            let nx = read_row_win_chunk(
+                mut r, data[r.pos..r.pos + READ_WIN_LEN], tables, mut states, stride, width, mut band, x, left,
+            )
+            if nx == 0 { fail .Malformed }
+            x = nx
+            left = band[stride + x - 1].to_i32()
+        }
+    }
+    while x < last {
+        let tail: [u8; 256] = [0; 256]
+        if r.pos < data.len() {
+            let _ = std.slice.copy_bytes(mut tail, data[r.pos..])
+        }
+        let nx = read_row_win_chunk(mut r, tail, tables, mut states, stride, width, mut band, x, left)
+        if nx == 0 || r.pos > data.len() + 1 { fail .Malformed }
+        x = nx
+        left = band[stride + x - 1].to_i32()
+    }
     left
 }
 
@@ -187,20 +242,11 @@ priv fn read_pixel_checked(
     let idx = std.i32.unsigned_abs(p.context).to_u64()
     if idx >= q.contexts { fail .Malformed }
     let base = idx * STATE_SIZE
-    let low = r.low
-    let span = r.span
-    let pos = r.pos
-    if read_bit_slice(mut low, mut span, mut pos, data, mut states[base])? != 0 {
-        r.low = low
-        r.span = span
-        r.pos = pos
+    if read_bit(mut r, data, mut states[base])? != 0 {
         pixels[at] = p.value.to_u8()
         return p.value
     }
-    let residual = read_nonzero_plane(mut low, mut span, mut pos, data, mut states[base..base + STATE_SIZE])?
-    r.low = low
-    r.span = span
-    r.pos = pos
+    let residual = read_nonzero_i8(mut r, data, mut states[base..base + STATE_SIZE])?
     let delta = if p.context < 0 { -residual } else { residual }
     let sample = (p.value + delta).to_u8()
     pixels[at] = sample
@@ -227,23 +273,7 @@ priv fn read_plane(mut r: RangeReader, data: [u8], q: Quant, mut states: [u8], a
         let previous = 0i32
         let x: u64 = 0
         while x < area.width {
-            let at = row + x
-            let p = predict(pixels, area, tables, x, y, at, previous, extended)
-            let idx = p.context.abs().to_u64()
-            if idx >= q.contexts { fail .Malformed }
-            let base = idx * STATE_SIZE
-            if read_bit(mut r, data, mut states[base])? != 0 {
-                previous = p.value
-                pixels[at] = p.value.to_u8()
-                x += 1
-                continue
-            }
-            let residual = read_nonzero(mut r, data, mut states[base..base + STATE_SIZE], .Signed, 7)?
-            if residual < -128 || residual > 127 { fail .Malformed }
-            let delta = if p.context < 0 { -residual } else { residual }
-            let sample = (p.value + delta).to_u8()
-            pixels[at] = sample
-            previous = sample.to_i32()
+            previous = read_pixel_checked(mut r, data, q, tables, mut states, area, x, y, row + x, previous, extended, mut pixels)?
             x += 1
         }
     }

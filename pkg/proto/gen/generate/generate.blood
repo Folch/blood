@@ -1,7 +1,8 @@
 /// Deterministic Blood binding generation from the resolved schema model, targeting the
 /// verified pkg/proto codec API: open enums, message structs with write/encode/decode/merge_reader,
-/// synthetic map-entry structs with sorted-key writes and duplicate-key merge semantics, oneof
-/// enums, and per-service method descriptions (paths, request/reply types, streaming flags).
+/// synthetic map-entry structs with sorted-key writes and last-wins duplicate-key value
+/// replacement (merging only entry-level unknown fields), oneof enums, and per-service method
+/// descriptions (paths, request/reply types, streaming flags).
 namespace proto.gen;
 
 pub const MANIFEST_FILE: str = "bproto.manifest"

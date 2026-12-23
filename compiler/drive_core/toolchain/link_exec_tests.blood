@@ -2472,17 +2472,19 @@ test "BorrowedDirFd.rename_at_noreplace: success, EEXIST, embedded NUL, and ENOS
 }
 
 test "publish companion paths and explicit cwd lock keys match host-aware split" {
-    provide { std.os.Libc, std.sys.SystemFs } {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         assert link_publish_lock_key_for("../../b", .Some("C:\\work"), .Windows) == "c:/b"
         assert link_publish_lock_key_for("C:../../b", .Some("C:\\work"), .Windows) == "c:/b"
         assert link_publish_lock_key_for("/sub/b", .Some("C:\\work"), .Windows) == "c:/sub/b"
         assert link_publish_lock_key_for("app.exe", .Some(""), .Windows) == "app.exe"
         assert link_publish_lock_key_for("app", .Some(""), .Linux) == "app"
+        assert link_publish_lock_key_for("\\\\?\\C:\\work\\j\\..\\app.exe", .None, .Windows) != link_publish_lock_key_for("C:\\work\\app.exe", .None, .Windows)
         if std.os.windows() {
             let cur = std.sys.Fs.resolve(".")?
             if cur.len() >= 3u64 && cur.byte(1u64) == ':' {
                 let drv = cur[0u64..2u64].clone()
-                assert std.sys.Fs.resolve("${drv}.")? == cur
+                assert std.text.eq_fold(std.sys.Fs.resolve("${drv}.")?, cur)
+                assert match (try std.sys.Fs.resolve("${drv}C:\\Windows")) { .Ok(r) => !std.text.eq_fold(r, "C:\\Windows"), .Err(_) => true }
                 let other = if cur.byte(0u64) == 'C' || cur.byte(0u64) == 'c' { "Z:\\other" } else { "C:\\other" }
                 let want = link_publish_lock_key_for("${cur}\\app.exe", .None, .Windows)
                 assert link_publish_lock_key_for("${drv}app.exe", .Some(other), .Windows) == want
@@ -2493,6 +2495,19 @@ test "publish companion paths and explicit cwd lock keys match host-aware split"
                     assert want != link_publish_lock_key_for("${drv}\\app.exe", .None, .Windows)
                 }
             }
+            let root = scratch_work_dir("lock-win-junc")?
+            defer { std.os.remove_all(root) ?? () }
+            let deeper = std.path.join_in(.Windows, root, "sub\\deeper")
+            std.sys.Fs.make_dir_all(deeper.clone())?
+            let link_win = std.path.normalize_in(.Windows, std.path.join_in(.Windows, root, "j"))
+            let target_win = std.path.normalize_in(.Windows, deeper.clone())
+            let mkj = std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "mklink /J \"${link_win}\" \"${target_win}\""))?
+            assert mkj.status is .Code { code: 0u8 }
+            defer { let _ = try std.sys.Process.run_status(std.sys.Command.win_shell("cmd.exe", "rmdir \"${link_win}\"")) }
+            let root_app = link_publish_lock_key_for(std.path.join_in(.Windows, root, "app.exe"), .None, .Windows)
+            assert link_publish_lock_key_for("${link_win}\\..\\app.exe", .None, .Windows) == root_app
+            assert link_publish_lock_key_for("..\\app.exe", .Some(link_win.clone()), .Windows) == root_app
+            assert link_publish_lock_key_for("${link_win}\\app.exe", .None, .Windows) == link_publish_lock_key_for("${deeper}\\app.exe", .None, .Windows)
         } else {
             assert link_publish_lock_key_for("C:app.exe", .Some("C:"), .Windows) == "c:app.exe"
             assert link_publish_lock_key_for("app.exe", .Some("C:"), .Windows) == "c:app.exe"

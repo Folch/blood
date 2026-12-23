@@ -163,23 +163,18 @@ priv fn client_fetch_tls_rule_kind(rule: tls.Rule) -> TlsErrorKind {
 
 priv fn client_fetch_tls_io_kind(kind: std.sys.IoKind) -> TlsErrorKind {
     match kind {
-        std.sys.IoKind.BrokenPipe | std.sys.IoKind.UnexpectedEof => TlsErrorKind.Closed,
-        std.sys.IoKind.Other { code } => {
-            if code == std.os.ECONNRESET || code == std.os.EPIPE {
-                TlsErrorKind.Closed
-            } else {
-                TlsErrorKind.Handshake
-            }
-        },
-        std.sys.IoKind.TimedOut
-            | std.sys.IoKind.NotFound
-            | std.sys.IoKind.Denied
-            | std.sys.IoKind.Exists
-            | std.sys.IoKind.NotDir
-            | std.sys.IoKind.IsDir
-            | std.sys.IoKind.Invalid
-            | std.sys.IoKind.NotEmpty
-            | std.sys.IoKind.WouldBlock => TlsErrorKind.Handshake,
+        .UnexpectedEof => .Closed,
+        .BrokenPipe | .Other { .. } =>
+            if http.internal.io_kind_is_peer_closed(kind) { .Closed } else { .Handshake },
+        .TimedOut
+            | .NotFound
+            | .Denied
+            | .Exists
+            | .NotDir
+            | .IsDir
+            | .Invalid
+            | .NotEmpty
+            | .WouldBlock => .Handshake,
     }
 }
 

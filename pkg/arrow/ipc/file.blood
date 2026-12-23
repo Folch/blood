@@ -30,7 +30,6 @@ pub fn FileWriter.new(move schema: Schema) -> FileWriter fails { Error } {
 }
 
 pub fn FileWriter.with_options(move schema: Schema, options: IpcWriteOptions) -> FileWriter fails { Error } {
-    schema.validate()?
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     out.push_bytes(ARROW_FILE_MAGIC)
     out.push_byte(0u8)

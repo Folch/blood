@@ -417,7 +417,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     }
     let orig_pgo_use: Option<str> = match eff_pgo {
         blood.drive_core.PgoMode.Use { profdata } => .Some(profdata.clone())
-        _ => Option<str>.None
+        _ => .None
     }
     let is_pgo_gen = eff_pgo is blood.drive_core.PgoMode.Generate { .. }
     let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
@@ -427,9 +427,9 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
         let info = try { blood.emit.emit_cc_digest_for_build(cc_path, prog_target, purpose, kind, sanitizer, knobs)? } catch {
             why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
         }
-        .Some { value: blood.emit.cc_identity_from_digest(info) }
+        .Some(blood.emit.cc_identity_from_digest(info))
     } else {
-        Option<blood.emit.CcIdentity>.None
+        .None
     }
     let pre_pgo_warning = ""
     let pre_snap_path = ""
@@ -450,7 +450,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
             PgoSidecarLoad.Missing => ""
         }
         let hdr_opt: Option<str> = match header {
-            .Some { value: (hp, _) } => .Some(hp.clone())
+            .Some((hp, _)) => .Some(hp.clone())
             .None => .None
         }
         qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
@@ -553,7 +553,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     // and Wasm stay per-DB (ld64 would prune its shared directory unsynchronized).
     let (shared_thinlto, used_host_thinlto) = qv2_plan_thinlto_cache_dir(purpose, kind, target, cc, dir, host_cache.clone(), host_cache_access)
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    if header is .Some { value: (hp, _) } && dest != "" {
+    if header is .Some((hp, _)) && dest != "" {
         if qv2_header_output_collision(blood.drive_core.pgo_vintage_path(dest), hp) {
             fail HostRefusal { text: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(dest)}" }
         }
@@ -588,7 +588,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let pgo_expected_parent: Option<std.sys.FileId> = .None
     if orig_pgo_use is .Some(orig_path) {
         let hdr_opt2: Option<str> = match header {
-            .Some { value: (hp, _) } => .Some(hp.clone())
+            .Some((hp, _)) => .Some(hp.clone())
             .None => .None
         }
         qv2_check_pgo_use_build_collisions(dest, target, kind, hdr_opt2, orig_path, pre_snap_path, loaded_sidecar_path, root.native.inputs.ld_flags.clone())?
@@ -647,22 +647,47 @@ priv fn qv2_path_is_strict_child(parent: str, child: str) -> bool {
     sep == '/' || (std.os.windows() && sep == '\\')
 }
 
-priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } fails { HostRefusal } {
-    if path == "" { return }
-    qv2_pgo_push_unique_path(mut out, label, path.clone())
-    // Walk through `std.path.ResolveWalk` so symlink targets (including `..`, relative, and
-    // Windows drive-rooted targets) expand left-to-right before `..` folds, keeping intermediate
-    // links and `..`-traversed directories (e.g. `input -> hop/../p`, `hop -> app.dSYM/sub`)
-    // in the protected set without recording every plain ancestor of a deep path. Use no-follow
-    // `stat` to distinguish symlinks from ordinary/missing components so undecodable or cyclic
-    // symlink chains fail closed instead of silently skipping a protected directory.
-    let flavor = std.path.host_flavor()
-    let base = if std.sys.resolve_needs_cwd_in(flavor, path) {
-        (try std.sys.Fs.resolve(".")).ok() ?? ""
+/// For ordinary (non-verbatim) Windows paths, anchor against logical `cwd` and fold `..`
+/// lexically to match Win32's lexical-before-reparse ordering.
+priv fn qv2_pgo_win_logical_path(label: str, path: str) -> str fails { HostRefusal } {
+    let base = if std.sys.resolve_needs_cwd_in(.Windows, path) {
+        try {
+            provide { std.sys.FsSys } { std.sys.cwd()? }
+        } catch {
+            std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot resolve working directory for ${label} path ${path}: ${kind.message()}" }
+        }
     } else {
         ""
     }
-    let w = std.path.resolve_start_in(flavor, base, path)
+    let combined = if base == "" { path.clone() } else { std.path.join_in(.Windows, base, path) }
+    std.path.normalize_in(.Windows, combined)
+}
+
+priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: str) needs { std.sys.Fs } fails { HostRefusal } {
+    if path == "" { return }
+    qv2_pgo_push_unique_path(mut out, label, path.clone())
+    // On POSIX (and verbatim Windows paths), walk left-to-right via `std.path.ResolveWalk` so
+    // symlink targets (including `..`) expand before `..` folds (keeping `input -> hop/../p`,
+    // `hop -> app.dSYM/sub` protected). On ordinary Windows paths, anchor against logical `cwd`
+    // and fold `..` lexically first to match Win32's lexical-before-reparse rule. Use no-follow
+    // `stat` to distinguish symlinks from ordinary/missing components so undecodable or cyclic
+    // symlink chains fail closed instead of silently skipping a protected directory.
+    let flavor = std.path.host_flavor()
+    let win_ordinary = flavor is .Windows && !std.path.win_is_verbatim_path(path)
+    let w = if win_ordinary {
+        std.path.resolve_start_in(flavor, "", qv2_pgo_win_logical_path(label, path)?)
+    } else {
+        let base = if std.sys.resolve_needs_cwd_in(flavor, path) {
+            try {
+                std.sys.Fs.resolve(".")?
+            } catch {
+                std.sys.IoError { kind, .. } => fail HostRefusal { text: "cannot resolve working directory for ${label} path ${path}: ${kind.message()}" }
+            }
+        } else {
+            ""
+        }
+        std.path.resolve_start_in(flavor, base, path)
+    }
     let prev_cand = ""
     loop {
         let .Some(cand) = std.path.resolve_next(mut w) else { break }
@@ -700,7 +725,8 @@ priv fn qv2_pgo_push_with_resolved(mut out: Vec<(str, str)>, label: str, path: s
     if fin != "" {
         qv2_pgo_push_unique_path(mut out, label, fin)
     }
-    if (try std.sys.Fs.resolve(path)).ok() is .Some(resolved) {
+    let probe_path = if win_ordinary { fin.clone() } else { path.clone() }
+    if probe_path != "" && (try std.sys.Fs.resolve(probe_path)).ok() is .Some(resolved) {
         qv2_pgo_push_unique_path(mut out, label, resolved)
     }
 }
@@ -711,7 +737,12 @@ priv fn qv2_pgo_protected_paths(orig_path: str, snap_path: str, loaded_sidecar: 
     qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(orig_path))?
     if snap_path != "" { qv2_pgo_push_with_resolved(mut out, "PGO profile snapshot", snap_path)? }
     if loaded_sidecar != "" { qv2_pgo_push_with_resolved(mut out, "PGO sidecar", loaded_sidecar)? }
-    if (try std.sys.Fs.resolve(orig_path)).ok() is .Some(resolved) && resolved != orig_path {
+    let orig_probe = if std.os.windows() && !std.path.win_is_verbatim_path(orig_path) && orig_path != "" {
+        qv2_pgo_win_logical_path("PGO profile", orig_path)?
+    } else {
+        orig_path.clone()
+    }
+    if (try std.sys.Fs.resolve(orig_probe)).ok() is .Some(resolved) && resolved != orig_path {
         qv2_pgo_push_with_resolved(mut out, "PGO sidecar", pgo_sidecar_path(resolved))?
     }
     out
@@ -839,7 +870,7 @@ priv fn qv2_collect_pgo_protected_fids(
             if std.os.lstat_code(parent, mut plst) == 0 {
                 if std.sys.stat_meta(plst).file_id() is .Some(plfid) { qv2_push_unique_fid(mut anc_fids, plfid) }
             }
-            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))).ok() is .Some(pst) && pst.kind is std.sys.FileKind.Dir {
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))).ok() is .Some(pst) && pst.kind is .Dir {
                 if pst.file_id() is .Some(pfid) { qv2_push_unique_fid(mut anc_fids, pfid) }
             }
             if qv2_pgo_is_terminal_parent(parent, cur) { break }
@@ -1039,9 +1070,32 @@ priv fn native_simulation_warning(link: blood.query.LinkInputs, request: blood.q
     .None
 }
 
-/// Collects a deterministic `warning[dbg_in_release]` line when a Release build reaches any
-/// trusted `std.dbg` unit, naming up to 8 sorted callers from `prog` / `link`.
-priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, is_emit_ir: bool) -> Option<str> {
+@derive(Copy)
+priv enum ReleaseDbgHint {
+    Build
+    EmitIr
+    Test
+}
+
+/// Deduplicated accumulator of trusted `std.dbg` callers reached during a release build or
+/// `blood test --release` run, formatted through [[release_dbg_finish]].
+priv struct ReleaseDbgCollector {
+    priv reached: bool = false
+    priv seen: Set<str> = Set.new()
+    priv callers: Vec<str> = []
+}
+
+priv fn release_dbg_collector() -> ReleaseDbgCollector { ReleaseDbgCollector {} }
+
+priv fn release_dbg_closed_has_unit(prog: blood.query.ClosedBundle) -> bool {
+    for fu in prog.units {
+        if blood.link.is_release_dbg_unit(fu.unit) { return true }
+    }
+    false
+}
+
+/// Records any trusted `std.dbg` units and their caller display names from `prog` / `link`.
+priv fn release_dbg_collect(mut c: ReleaseDbgCollector, link: blood.query.LinkInputs, prog: blood.query.ClosedBundle) {
     let dbg_ids = Set.new<blood.link.UnitId>()
     let dbg_hashes = Set.new<blood.Hash>()
     for fu in prog.units {
@@ -1050,38 +1104,39 @@ priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.Clos
             let _ = dbg_hashes.insert(fu.content)
         }
     }
-    if dbg_ids.len() == 0u64 { return .None }
+    if dbg_ids.len() == 0u64 { return }
+    c.reached = true
     let id_to_name = Map.with_capacity<blood.link.UnitId, str>(link.units.len())
     for row in link.units {
         id_to_name.insert(row.id, format_def_display(row.name))
     }
-    let seen = Set.new<str>()
-    let callers: Vec<str> = []
     for fu in prog.units {
         if dbg_ids.contains(fu.id) { continue }
-        let calls_dbg: bool = false
-        for r in fu.unit.refs {
-            if r is Option.Some(h) && dbg_hashes.contains(h) {
-                calls_dbg = true
-                break
-            }
-        }
+        let calls_dbg = for r in fu.unit.refs {
+            if r is .Some(h) && dbg_hashes.contains(h) { break true }
+        } else { false }
         if !calls_dbg { continue }
         let label: str = id_to_name.get_cloned(fu.id) ?? match fu.unit.symbol {
-            Option.Some(sym) => compiler.symbol_wire_name(sym),
-            Option.None => fu.content.hex(),
+            .Some(sym) => compiler.symbol_wire_name(sym),
+            .None => fu.content.hex(),
         }
-        if !seen.contains(label) {
-            let _ = seen.insert(label.clone())
-            callers.push(label)
+        if !c.seen.contains(label) {
+            let _ = c.seen.insert(label.clone())
+            c.callers.push(label)
         }
     }
-    let sorted = compiler.sorted_text(callers.view_of())
+}
+
+/// Formats one deterministic `warning[dbg_in_release]` line when `c` reached at least one
+/// trusted `std.dbg` unit, naming up to 8 sorted callers.
+priv fn release_dbg_finish(c: ReleaseDbgCollector, hint_kind: ReleaseDbgHint) -> Option<str> {
+    if !c.reached { return .None }
+    let sorted = compiler.sorted_text(c.callers.view_of())
     let shown: u64 = if sorted.len() > 8u64 { 8u64 } else { sorted.len() }
-    let hint: str = if is_emit_ir {
-        "`--emit-ir` always emits release IR"
-    } else {
-        "pass `--dev` or use `blood run` to print"
+    let hint: str = match hint_kind {
+        .EmitIr => "`--emit-ir` always emits release IR"
+        .Build => "pass `--dev` or use `blood run` to print"
+        .Test => "omit `--release` or pass `--dev` to print"
     }
     let msg: str = if shown == 0u64 {
         "warning[dbg_in_release]: `dbg` is stripped in release builds; $hint"
@@ -1097,6 +1152,14 @@ priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.Clos
         "warning[dbg_in_release]: `dbg` is stripped in release builds (called from ${listed}); $hint"
     }
     .Some(msg)
+}
+
+/// Collects a deterministic `warning[dbg_in_release]` line when a Release build reaches any
+/// trusted `std.dbg` unit, naming up to 8 sorted callers from `prog` / `link`.
+priv fn release_dbg_warning(link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, hint: ReleaseDbgHint) -> Option<str> {
+    let c = release_dbg_collector()
+    release_dbg_collect(mut c, link, prog)
+    release_dbg_finish(c, hint)
 }
 
 priv fn emit_should_release_session(retention: EmitSessionRetention, rss: Option<u64>) -> bool {
@@ -1148,6 +1211,7 @@ priv fn qv2_collect_unit_sources_with(
     units: [blood.query.DevRow],
     sites: ImportSites,
     request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
     filter: UnitSourceFilter,
     mut spec_memo: Map<blood_core.DefName, Option<compiler.UnitSource>>,
     mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
@@ -1159,9 +1223,9 @@ priv fn qv2_collect_unit_sources_with(
             .OnlyStd => if row.name.pkg != "std" { continue }
         }
         let found = if row.key.specialization is .Some {
-            unit_source_memo(mut spec_memo, sites, row.name, request)
+            unit_source_memo_with_std(mut spec_memo, sites, row.name, request, std_request)
         } else {
-            query_unit_source(sites, row.name, request)
+            query_unit_source_with_std(sites, row.name, request, std_request)
         }
         match move found {
             Option.Some(src) => sources.insert(row.id, move src)
@@ -1174,13 +1238,14 @@ priv fn qv2_collect_unit_sources(
     units: [blood.query.DevRow],
     sites: ImportSites,
     request: blood.emit.SourceRequest,
+    std_request: blood.emit.SourceRequest,
     filter: UnitSourceFilter,
     mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
 ) {
     // Only monomorphized rows share a generic `DefName` across instances; keep `spec_memo`
     // local to this pass so it drops before `qv2_image_with_pre_proof` and `cs.closed`.
     let spec_memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
-    qv2_collect_unit_sources_with(units, sites, request, filter, mut spec_memo, mut sources)
+    qv2_collect_unit_sources_with(units, sites, request, std_request, filter, mut spec_memo, mut sources)
 }
 
 /// Build-only. A selected test never reaches this driver: `dispatch_test_plan_k2` owns every
@@ -1236,8 +1301,9 @@ fn qv2_artifacts(
         } else {
             link.units.len()
         }
+        let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
         let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
-        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, if native { UnitSourceFilter.SkipStd } else { UnitSourceFilter.All }, mut sources)
+        qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
         let sources_complete = !native
         let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
@@ -1251,7 +1317,7 @@ fn qv2_artifacts(
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
             let library_prog = qv2_target_program(prog, env.shape.kind)
-            if release_dbg_warning(link, library_prog, true) is .Some(warning) { product.warnings.push(warning) }
+            if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let report = try {
                 blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
@@ -1306,14 +1372,14 @@ fn qv2_artifacts(
                 fail HostRefusal { text: "native dev backend fell back to LLVM (--no-fallback)" }
             }
             blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
-            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, UnitSourceFilter.OnlyStd, mut sources)
+            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .OnlyStd, mut sources)
             sources_complete = true
         }
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
         let prog = try { cs.closed(root.product)? } catch {
             why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
         }
-        if !dev && release_dbg_warning(link, prog, false) is .Some(warning) { product.warnings.push(warning) }
+        if !dev && release_dbg_warning(link, prog, .Build) is .Some(warning) { product.warnings.push(warning) }
         blood.drive_core.advance_span(mut prof, mut phase, .ProductPrep)
         let state = try { qv2_state_abi(prog, env.shape.state)? } catch {
             ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }

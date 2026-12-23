@@ -748,6 +748,19 @@ test "-z multiline anchors and dot use NUL boundaries and ignore embedded newlin
     }
 }
 
+test "-z multiline non-global zero-width substitution stops after replacing at segment end" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert std.bytes.eq(run_sed_nul("N;s/$$/Q/M", b"a\0b\0", false)?.view_of(), b"aQ\0b\0")
+        assert std.bytes.eq(run_sed_nul("N;s/$$/Q/m", b"a\0b\0", false)?.view_of(), b"aQ\0b\0")
+        assert std.bytes.eq(run_sed_nul("N;s/$$/Q/M", b"a\0b", false)?.view_of(), b"aQ\0b")
+        assert std.bytes.eq(run_sed_nul("N;s/^/Q/M", b"\0b\0", false)?.view_of(), b"Q\0b\0")
+        assert std.bytes.eq(run_sed_nul("N;N;s/$$/Q/2M", b"a\0b\0c\0", false)?.view_of(), b"a\0bQ\0c\0")
+        assert std.bytes.eq(run_sed_nul("N;s/a*/X/2M", b"b\0c\0", false)?.view_of(), b"bX\0c\0")
+        assert std.bytes.eq(run_sed_nul("N;s/a*/X/M", b"\0b\0", false)?.view_of(), b"X\0b\0")
+        assert std.bytes.eq(run_sed_nul("N;N;s/$$/Q/2gM", b"a\0b\0c\0", false)?.view_of(), b"a\0bQ\0cQ\0")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fast paths
 // ---------------------------------------------------------------------------
@@ -1356,6 +1369,217 @@ test "the same escapes expand in a and i text" {
         assert run_sed("1i\\\\o101", "1\n", false, false)? == "A\n1\n"
         assert run_sed("2a\\\\d65", "1\n2\n3\n", false, false)? == "1\n2\nA\n3\n"
         assert run_sed("1a\\\\cA", "1\n", false, false)? == "1\n\x01\n"
+    }
+}
+
+test "GNU control escapes match in BRE ERE addresses and bracket expressions" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed("s/\\f//g", "coffee\x0cflag\n", false, false)? == "coffeeflag\n"
+        assert run_sed("s/\\a//g", "a\x07b\x07c\n", false, false)? == "abc\n"
+        assert run_sed("s/\\v//g", "a\x0bb\x0bc\n", false, false)? == "abc\n"
+        assert run_sed("s/(\\a|\\f|\\v)//g", "a\x07f\x0cv\x0b\n", false, true)? == "afv\n"
+
+        assert run_sed("/\\f/d", "keep\nform\x0cfeed\nlast\n", false, false)? == "keep\nlast\n"
+        assert run_sed("\\fa\\ffd", "af\na\x0c\n", false, false)? == "a\x0c\n"
+        assert run_sed("\\fa\\x0cfd", "af\na\x0c\n", false, false)? == "af\n"
+        assert run_sed("/(\\a|\\v)/d", "bell\x07\nkeep\nvertical\x0b\n", false, true)? == "keep\n"
+        assert run_sed("s/[\\a\\f\\v]//g", "a\x07f\x0cv\x0b\n", false, false)? == "afv\n"
+        assert run_sed("s/[\\a\\f\\v]+//g", "a\x07f\x0cv\x0b\n", false, true)? == "afv\n"
+        assert run_sed("s/[\\f-\\r]//g", "f\x0bv\x0cr\x0d\n", false, false)? == "f\x0bvr\n"
+        assert run_sed("s/[\\x41\\o102\\d065\\cC]//g", "AB\x43\x03abc\n", false, false)? == "Cabc\n"
+    }
+}
+
+test "GNU escapes decode in replacements transliteration and command text" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let controls: str = "\x07\x0c\x0b"
+        assert run_sed("s/X/\\a\\f\\v/", "X\n", false, false)? == "$controls\n"
+        assert run_sed("y/\\a\\f\\v/AFV/", "$controls\n", false, false)? == "AFV\n"
+        assert run_sed("y/AFV/\\a\\f\\v/", "AFV\n", false, false)? == "$controls\n"
+        assert run_sed("y/b/\\x41/", "b\n", false, false)? == "A\n"
+        assert run_sed("y/abc/\\d065\\o102\\cC/", "abc\n", false, false)? == "AB\x03\n"
+        assert run_sed("y/\\\\/\\x41/", "\\\n", false, false)? == "A\n"
+
+        assert run_sed("1a\\\\a\\f\\v", "row\n", false, false)? == "row\n$controls\n"
+        assert run_sed("1i\\\\a\\f\\v", "row\n", false, false)? == "$controls\nrow\n"
+        assert run_sed("1c\\\\a\\f\\v", "row\n", false, false)? == "$controls\n"
+
+        let (sub_fast, sub_vm, sub_handled) = t_fast_pair("s/\\f//g", t_bytes("coffee\x0cflag\n"), false, false, false)?
+        assert sub_handled && std.bytes.eq(sub_fast.view_of(), sub_vm.view_of())
+        assert std.bytes.eq(sub_fast.view_of(), b"coffeeflag\n")
+        let (y_fast, y_vm, y_handled) = t_fast_pair("y/\\a\\f\\v/AFV/", t_bytes("$controls\n"), false, false, false)?
+        assert y_handled && std.bytes.eq(y_fast.view_of(), y_vm.view_of())
+        assert std.bytes.eq(y_fast.view_of(), b"AFV\n")
+        let (nl_fast, nl_vm, nl_handled) = t_fast_pair("y/\\x0a/Z/", t_bytes("a\nb\n"), false, false, false)?
+        assert nl_handled && std.bytes.eq(nl_fast.view_of(), nl_vm.view_of())
+        assert std.bytes.eq(nl_fast.view_of(), b"a\nb\n")
+        assert run_sed("N;y/\\x0a/Z/", "a\nb\n", false, false)? == "aZb\n"
+        let (nul_fast, nul_vm, nul_handled) = t_fast_pair("y/\\x00/Z/", t_nul(["a", "b"]), false, false, true)?
+        assert nul_handled && std.bytes.eq(nul_fast.view_of(), nul_vm.view_of())
+        assert std.bytes.eq(nul_fast.view_of(), t_nul(["a", "b"]).view_of())
+    }
+}
+
+test "escaped delimiters take precedence over every GNU escape letter" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for (script, want) in [
+            ("saza\\a41a", "a41\n"),
+            ("sfzf\\f41f", "f41\n"),
+            ("svzv\\v41v", "v41\n"),
+            ("snzn\\n41n", "n41\n"),
+            ("srzr\\r41r", "r41\n"),
+            ("stzt\\t41t", "t41\n"),
+            ("sxzx\\x41x", "x41\n"),
+            ("sozo\\o41o", "o41\n"),
+            ("sdzd\\d41d", "d41\n"),
+            ("sczc\\c41c", "c41\n"),
+        ] {
+            assert run_sed(script, "z\n", false, false)? == want
+        }
+        for (script, input) in [
+            ("ya\\aaZa", "a\n"),
+            ("yf\\ffZf", "f\n"),
+            ("yv\\vvZv", "v\n"),
+            ("yn\\nnZn", "n\n"),
+            ("yr\\rrZr", "r\n"),
+            ("yt\\ttZt", "t\n"),
+            ("yx\\xxZx", "x\n"),
+            ("yo\\ooZo", "o\n"),
+            ("yd\\ddZd", "d\n"),
+            ("yc\\ccZc", "c\n"),
+        ] {
+            assert run_sed(script, input, false, false)? == "Z\n"
+        }
+        assert run_sed("sfa\\ffbXf", "af\n", false, false)? == "bX\n"
+        assert run_sed("yfafbf", "a\n", false, false)? == "b\n"
+        assert run_sed("yf\\ffbf", "f\n", false, false)? == "b\n"
+    }
+    assert t_parse_fails("y/a\\", false)
+    assert t_parse_fails("y/a/b\\", false)
+    assert t_parse_fails("y/a/b/\\", false)
+}
+
+test "escaped backslashes keep the following escape letter literal" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed("s/\\\\f/X/", "\\f\n", false, false)? == "X\n"
+        assert run_sed("s/\\\\f/X/", "\x0cf\n", false, false)? == "\x0cf\n"
+        assert run_sed("s&a&\\&&", "a\n", false, false)? == "&\n"
+    }
+}
+
+test "numeric escapes stop before y and s delimiters" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed("y1a1\\x41", "a\n", false, false)? == "\x04\n"
+        assert t_parse_fails("y1a1\\x411", false)
+        assert run_sed("y4\\x14Z4", "\x01\n", false, false)? == "Z\n"
+        assert run_sed("s4a4\\x14", "a\n", false, false)? == "\x01\n"
+        assert run_sed("y9a9\\d69", "a\n", false, false)? == "\x06\n"
+        assert run_sed("y7a7\\o17", "a\n", false, false)? == "\x01\n"
+    }
+}
+
+test "control escapes observe y and s delimiter and newline boundaries" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert t_parse_fails("y/a/\\c//", false)
+        assert run_sed("s/a/\\c?/", "a\n", false, false)? == "\x7f\n"
+        assert run_sed("s/a/\\c0/", "a\n", false, false)? == "p\n"
+        assert run_sed("y/a/\\c\\\\/", "a\n", false, false)? == "\x1c\n"
+        assert run_sed("y/ab/\\c\\\\f/", "ab\n", false, false)? == "\x1cf\n"
+        assert run_sed("y/ab/\\c\\\\\\f/", "ab\n", false, false)? == "\x1c\x0c\n"
+        assert run_sed("s/a/\\c\\\\f/", "a\n", false, false)? == "\x1cf\n"
+        assert run_sed("s/\\c\\\\/X/", "\x1c\n", false, false)? == "X\n"
+        assert run_sed("s/[\\c\\\\f]/X/g", "\x1cf\\\n", false, false)? == "XX\\\n"
+        assert run_sed("1a\\\\c\\\\f", "row\n", false, false)? == "row\n\x1cf\n"
+        assert run_sed("y/a/\\c\\//", "a\n", false, false)? == "o\n"
+        assert run_sed("s/a/\\c\\//", "a\n", false, false)? == "o\n"
+        assert run_sed("y/a/\\\n/", "a\n", false, false)? == "\n\n"
+        assert t_parse_fails("y/a/\n/", false)
+        assert t_parse_fails("y/a/\\c\n/", false)
+    }
+}
+
+test "trailing \\c before newline in a/i/c text ends at newline" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let cases: [(str, str, str); 9] = [
+            ("1a\\\nfoo\\c\np\n", "line\n", "line\nline\nfooc\n"),
+            ("1a\\\nfoo\\c\nd\n", "line\n", "fooc\n"),
+            ("1a\\\nfoo\\c\n", "line\n", "line\nfooc\n"),
+            ("1a\\\nfoo\\c", "line\n", "line\nfooc\n"),
+            ("1a\\\nfoo\\\nbar\\c\np\n", "line\n", "line\nline\nfoo\nbarc\n"),
+            ("1i\\\nfoo\\c\np\n", "line\n", "fooc\nline\nline\n"),
+            ("1c\\\nfoo\\c\n2s/2/TWO/\n", "1\n2\n", "fooc\nTWO\n"),
+            // Valid control escapes right before the terminating newline still decode.
+            ("1a\\\nfoo\\cA\np\n", "line\n", "line\nline\nfoo\x01\n"),
+            ("1a\\\nfoo\\c\\\\\np\n", "line\n", "line\nline\nfoo\x1c\n"),
+        ]
+        for (script, input, want) in cases {
+            assert run_sed(script, input, false, false)? == want
+            assert run_sed_posix(script, input)? == want
+        }
+
+        // `bar` is parsed as `b ar` (unknown label, exit 4), and `{` is unclosed (exit 2).
+        for posix in [false, true] {
+            let bad_label = try {
+                let _ = t_prog("1a\\\nfoo\\c\nbar\n", t_cfg(false, false, false, posix))?
+                false
+            } catch {
+                SedError { code, msg } => code == 4 && msg.contains("can't find label"),
+            }
+            assert bad_label
+        }
+        assert t_parse_fails("1a\\\nfoo\\c\n{\n", false)
+        assert t_parse_fails_posix("1a\\\nfoo\\c\n{\n", false)
+        // Shared newline guard also keeps bracket `[\c\n]` unterminated.
+        assert t_parse_fails("s/[\\c\n]/X/", false)
+    }
+}
+
+test "NUL transliteration works inside newline-delimited records" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed("y/\\x00/Z/", "a\x00b\n", false, false)? == "aZb\n"
+        let (fast, vm, handled) = t_fast_pair("y/\\x00/Z/", t_bytes("a\x00b\n"), false, false, false)?
+        assert handled && std.bytes.eq(fast.view_of(), vm.view_of())
+        assert std.bytes.eq(fast.view_of(), b"aZb\n")
+    }
+}
+
+test "POSIX mode keeps GNU escapes active outside brackets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed_posix("s/X/\\a\\f\\v\\t\\r\\x41\\o101\\d065\\cA/", "X\n")? == "\x07\x0c\x0b\t\rAAA\x01\n"
+        assert run_sed_posix("s/X/\\n/", "X\n")? == "\n\n"
+        assert run_sed_posix("y/\\a\\f\\v/AFV/", "afv\x07\x0c\x0b\n")? == "afvAFV\n"
+        assert run_sed_posix("1a\\\\a\\f\\v", "row\n")? == "row\n\x07\x0c\x0b\n"
+        assert run_sed_posix("s/\\f//g", "f\x0c\n")? == "f\n"
+        assert run_sed_posix("s/[\\f]//g", "\\f\x0c\n")? == "\x0c\n"
+        assert run_sed_posix("s/\\x41//g", "x41A\n")? == "x41\n"
+    }
+    let (code, out, err) = t_exec_hermetic(["--posix", "-E", "s/\\f//g"], "f\x0c\n")?
+    assert code == 0u8 && out == "f\n" && err == ""
+}
+
+test "POSIX mode limits literal bracket backslashes to bracket expressions" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_sed("N;s/[\\n]/Z/g", "a\nn\n", false, false)? == "aZn\n"
+        assert run_sed_posix("N;s/[\\n]/Z/g", "a\nn\n")? == "a\nZ\n"
+        assert run_sed_posix("N;s/\\n/Z/", "a\nb\n")? == "aZb\n"
+    }
+}
+
+test "form feed substitution preserves letter f during in-place editing" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/gnu-escapes")?
+        std.sys.write_text("/gnu-escapes/input.txt", "coffee\x0cflag\n")?
+        let (code, out, err) = t_exec_in_fs(["-i", "s/\\f//g", "/gnu-escapes/input.txt"], "")?
+        assert code == 0u8 && out == "" && err == ""
+        assert std.sys.Fs.read_text("/gnu-escapes/input.txt")? == "coffeeflag\n"
+        assert !t_has_temp_files("/gnu-escapes")?
+
+        std.sys.Env.Test.set("POSIXLY_CORRECT", "1")
+        std.sys.write_text("/gnu-escapes/input.txt", "coffee\x0cflag\n")?
+        let (posix_code, posix_out, posix_err) = t_exec_in_fs(["-i", "s/\\f//g", "/gnu-escapes/input.txt"], "")?
+        assert posix_code == 0u8 && posix_out == "" && posix_err == ""
+        assert std.sys.Fs.read_text("/gnu-escapes/input.txt")? == "coffeeflag\n"
+        assert !t_has_temp_files("/gnu-escapes")?
     }
 }
 
@@ -3865,10 +4089,10 @@ test "wave 1 fast paths: non-global and icase literal, prefix filter, pipeline j
             assert fast_same_as_vm(s, "FOO foo FoO aBcDeFgHiJ _[A _{a \x7f[A\n", false, false)?
             assert fast_same_as_vm(s, "x", false, false)?
         }
-        let na_ip: FastIcasePair = fast_icase_pair_new(b"a\xe0z")
+        let na_ip = regex.fast_icase_pair_new(b"a\xe0z")
         assert fast_icase_find_from(b"x\xc0Y\xe0z A\xe0Z", 0u64, b"a\xe0z", na_ip) == 6u64
         assert fast_icase_find_from(b"x\xc0Y A\xc0Z", 0u64, b"a\xe0z", na_ip) == 7u64
-        let na_ip1: FastIcasePair = fast_icase_pair_new(b"\xe0")
+        let na_ip1 = regex.fast_icase_pair_new(b"\xe0")
         assert fast_icase_find_from(b"x\xc0y\xe0z", 0u64, b"\xe0", na_ip1) == 3u64
 
         // Prefix-literal filter (/^#/, /^#foo/, consecutive hits, empty lines, >64B line, unterminated, ^^, ^*, ^a$)

@@ -723,3 +723,39 @@ test "Terminal.feed decodes DEC Sixel DCS into KittyGraphicsStore without emitti
     assert tall.cursor().row == 3u64 && tall.cursor().col == 2u64
     assert wrap_add_u64(tall.primary.evicted_rows, tall.primary.live_abs_row(tall.cursor().row)) == 6u64
 }
+
+test "Sixel DCS uses MAX_SIXEL_DCS_BYTES and overflows cleanly above the cap" {
+    assert MAX_SIXEL_DCS_BYTES > DCS_MAX_BYTES
+
+    // '$' (0x24) is Sixel graphics carriage return, so decoding an all-'$' payload emits no image.
+    let over_dcs: Terminal = Terminal.new(4u64, 10u64)
+    over_dcs.feed_str("\x1bPq")
+    over_dcs.parser.str_buf.reserve(DCS_MAX_BYTES + 1u64)
+    over_dcs.parser.str_buf.resize(DCS_MAX_BYTES, 0x24u8)
+    over_dcs.feed(b"$")
+    assert !over_dcs.parser.str_overflow && over_dcs.parser.str_buf.len() == DCS_MAX_BYTES + 1u64
+    over_dcs.feed_str("\x1b\\")
+    assert !over_dcs.parser.str_overflow && over_dcs.parser.str_buf.cap() == 0u64
+    assert over_dcs.kitty_image_count() == 0u64
+
+    let ov: Terminal = Terminal.new(4u64, 10u64)
+    ov.feed_str("\x1bPq")
+    ov.parser.str_buf.reserve(MAX_SIXEL_DCS_BYTES)
+    ov.parser.str_buf.resize(MAX_SIXEL_DCS_BYTES - 1u64, 0x24u8)
+    ov.feed(b"$")
+    assert !ov.parser.str_overflow && ov.parser.str_buf.len() == MAX_SIXEL_DCS_BYTES
+    ov.feed(b"$")
+    assert ov.parser.str_overflow && ov.parser.str_buf.len() == 0u64
+    assert ov.parser.str_buf.cap() == 0u64
+    ov.feed_str("#1~\x1b\\")
+    assert ov.kitty_image_count() == 0u64 && ov.kitty_revision() == 0u64
+
+    ov.feed_str("\x1bPq#1~\x1b\\")
+    assert ov.kitty_image_count() == 1u64
+
+    let dec: Terminal = Terminal.new(4u64, 10u64)
+    dec.feed(b"\x1bP$q")
+    dec.parser.str_buf.resize(DCS_MAX_BYTES, 0x6Du8)
+    dec.feed(b"m")
+    assert dec.parser.str_overflow && dec.parser.str_buf.len() == 0u64
+}

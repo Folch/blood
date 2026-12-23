@@ -694,7 +694,7 @@ priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [View
 priv fn ss_query_bytes(q: Query) -> u64 {
     let n = q.exprs.len() * 64 + q.lits.len() + q.cols.len() * 48 +
         q.windows.len() * 128 + q.window_defs.len() * 48 +
-        q.win_parts.len() * 4 + q.win_orders.len() * 24
+        q.win_parts.len() * 4 + q.win_orders.len() * 24 + q.dup_coll_exprs.len() * 4
     for c in q.cols { n += c.label.len }
     n
 }

@@ -15,8 +15,8 @@ priv const FN_OWNERSHIP_COST: u64 = 16
 priv const BIR_FN_COST: u64 = 103
 /// `BirWireEnvelope`: `1 + 4 (str) + 1 (EntryAbi) + 5 * 1 (scalars/bools) + 15 * 5 (Vec) + 21 (Option<AbiPlan>)`.
 priv const WIRE_ENVELOPE_COST: u64 = 107
-/// `BirConstDef`: `1 + 2 * 1 (u32) + 103 (BirFunction) + 2 (Option<u32>) + 6 (Option<DefHash>) + 7 (Option<BirConstValue>)`.
-priv const CONST_DEF_COST: u64 = 121
+/// `BirConstDef`: `1 + 2 * 1 (u32) + BIR_FN_COST + 2 (Option<u32>) + 6 (Option<DefHash>) + 7 (Option<BirConstValue>)`.
+priv const CONST_DEF_COST: u64 = 1 + 2 + BIR_FN_COST + 2 + 6 + 7
 
 /// Bounded `bind.Reader` for BIR wire frames and envelopes starting at `at`.
 /// Enforces `bytes.len <= limit`, delegates overflow-clamped work budget and the
@@ -274,16 +274,16 @@ priv fn peek_counted_ownership_slots(bytes: [u8], mut r: bind.Reader, limit: u64
     if has_counted != 1u8 { fail std.Malformed { at: tag_at } }
     bind.enter_record(mut r, FN_OWNERSHIP_COST)?
     defer bind.leave(mut r)
-    let n_regs = stream_open_list<RcFlags>(bytes, mut r)?
+    let n_regs = bind.open_vec_header<RcFlags>(bytes, mut r)?
     defer bind.leave(mut r)
     if n_regs > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
     r.at += n_regs * 2u64
-    let n_slots = stream_open_list<RcFlags>(bytes, mut r)?
+    let n_slots = bind.open_vec_header<RcFlags>(bytes, mut r)?
     defer bind.leave(mut r)
     if n_slots > (bytes.len - r.at) / 2u64 { fail std.Malformed { at: bytes.len } }
     r.at += n_slots * 2u64
     let blocks_at = r.at
-    let n_blocks = stream_open_list<BlockOwnership>(bytes, mut r)?
+    let n_blocks = bind.open_vec_header<BlockOwnership>(bytes, mut r)?
     defer bind.leave(mut r)
     if !ownership_slots_within_cap(n_slots, n_blocks, limit) { fail std.Malformed { at: blocks_at } }
     n_slots * n_blocks

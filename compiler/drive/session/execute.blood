@@ -457,7 +457,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
             Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
         } else if out != "" && emit_header is .Some(hp) && qv2_header_output_collision(blood.drive_core.pgo_vintage_path(out), hp) {
-            Option<str>.Some { value: "--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(out)}" }
+            Option<str>.Some("--emit-header path must differ from the reserved PGO vintage companion path ${blood.drive_core.pgo_vintage_path(out)}")
         } else {
             qv2_link_refusal(kind, triple, emit_header)
         }

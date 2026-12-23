@@ -119,7 +119,7 @@ priv fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expe
     let .Some(installed) = std.mem.take(mut product.installed) else { return }
     let vp = blood.drive_core.pgo_vintage_path(bin_path)
     let want_digest = blood.digest(blood.emit.dev_output_file_domain(), expected)
-    if installed.output.companions.any(|c| c.path == vp && c.digest.eq(want_digest)) {
+    if installed.output.companions.any({ c => c.path == vp && c.digest.eq(want_digest) }) {
         product.installed = .Some(installed)
         return
     }
@@ -131,7 +131,7 @@ priv fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expe
     if bytes.view_of() != expected { return }
     let .Some(again) = blood.emit.stamp_output_file(vp, mut disk) else { return }
     if !(again == stamp) { return }
-    if !installed.output.companions.any(|c| c.path == vp && c == stamp) {
+    if !installed.output.companions.any({ c => c.path == vp && c == stamp }) {
         installed.output.companions.push(stamp)
     }
     product.installed = .Some(installed)

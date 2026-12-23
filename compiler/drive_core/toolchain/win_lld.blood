@@ -152,7 +152,7 @@ priv fn win_token_is_pdb_flag(tok: str) -> bool {
 }
 
 /// Tokens in `ld_flags` (splitting non-empty `-Wl,...` payloads on `,`) matching `pred`.
-priv fn win_ld_flags_matching(ld_flags: Vec<str>, pred: |str| -> bool) -> Vec<str> {
+priv fn win_ld_flags_matching(ld_flags: Vec<str>, pred: str -> bool) -> Vec<str> {
     let out: Vec<str> = []
     for f in ld_flags {
         if f.starts_with("-Wl,") && f.len() > 4u64 {
@@ -168,21 +168,21 @@ priv fn win_ld_flags_matching(ld_flags: Vec<str>, pred: |str| -> bool) -> Vec<st
 }
 
 /// Whether any flag in `ld_flags` (splitting non-empty `-Wl,...` payloads on `,`) matches `pred`.
-priv fn win_ld_flags_any(ld_flags: Vec<str>, pred: |str| -> bool) -> bool {
+priv fn win_ld_flags_any(ld_flags: Vec<str>, pred: str -> bool) -> bool {
     !win_ld_flags_matching(ld_flags, pred).is_empty()
 }
 
 /// Whether `ld_flags` explicitly supplies `/PDB:` or `-PDB:` (directly, via `-Xlinker`, or
 /// inside `-Wl,...`), opting out of Blood's staged `<stem>.pdb` management.
 pub fn win_ld_flags_has_pdb(ld_flags: Vec<str>) -> bool {
-    win_ld_flags_any(ld_flags, |tok| win_token_is_pdb_flag(tok))
+    win_ld_flags_any(ld_flags, { tok => win_token_is_pdb_flag(tok) })
 }
 
 priv fn win_token_is_implib_flag(tok: str) -> bool {
     ascii_starts_with_ignore_case(tok, "/implib:") || ascii_starts_with_ignore_case(tok, "-implib:")
 }
 
-priv fn win_ld_flags_opt_paths(ld_flags: Vec<str>, prefix_len: u64, pred: |str| -> bool) -> Vec<str> {
+priv fn win_ld_flags_opt_paths(ld_flags: Vec<str>, prefix_len: u64, pred: str -> bool) -> Vec<str> {
     let out: Vec<str> = []
     for tok in win_ld_flags_matching(ld_flags, pred) {
         if tok.len() > prefix_len {
@@ -195,13 +195,13 @@ priv fn win_ld_flags_opt_paths(ld_flags: Vec<str>, prefix_len: u64, pred: |str| 
 /// Non-empty paths supplied by `/PDB:<path>` or `-PDB:<path>` in `ld_flags` (directly, via
 /// `-Xlinker`, or inside `-Wl,...`), sharing the token scan of [[win_ld_flags_has_pdb]].
 pub fn win_ld_flags_pdb_paths(ld_flags: Vec<str>) -> Vec<str> {
-    win_ld_flags_opt_paths(ld_flags, 5u64, |t| win_token_is_pdb_flag(t))
+    win_ld_flags_opt_paths(ld_flags, 5u64, { t => win_token_is_pdb_flag(t) })
 }
 
 /// Non-empty paths supplied by `/IMPLIB:<path>` or `-IMPLIB:<path>` in `ld_flags` (directly, via
 /// `-Xlinker`, or inside `-Wl,...`), sharing the token scan of [[win_ld_flags_has_pdb]].
 pub fn win_ld_flags_implib_paths(ld_flags: Vec<str>) -> Vec<str> {
-    win_ld_flags_opt_paths(ld_flags, 8u64, |t| win_token_is_implib_flag(t))
+    win_ld_flags_opt_paths(ld_flags, 8u64, { t => win_token_is_implib_flag(t) })
 }
 
 pub fn windows_pe_stage(out_path: str, kind: LinkKind, pid: i32, nonce: u64, pdb_mode: WinPdbMode) -> WindowsPeStage {

@@ -23,8 +23,6 @@ priv const PGO_VINTAGE_ID_DOMAIN: str = "b2.pgo.vintage-id.v1"
 pub const PGO_VINTAGE_MAX_BYTES: u64 = blood.drive_core.PGO_VINTAGE_MAX_BYTES
 /// Largest PGO sidecar frame read or written.
 pub const PGO_SIDECAR_MAX_BYTES: u64 = OBJ_RECEIPT_MAX_BYTES
-/// Fixed digest head bytes on a sealed PGO frame.
-pub const PGO_FRAME_HEAD_BYTES: u64 = blood.drive_core.PGO_VINTAGE_HEAD_BYTES
 
 priv const PGO_MISMATCH_MARK: str = "function control flow change detected (hash mismatch) "
 priv const PGO_MISSING_MARK: str = "no profile data available for function "
@@ -441,7 +439,7 @@ priv fn pgo_write_atomic_no_mode_keep(path: str, frame: [u8]) -> i32 needs { std
         let tmp: std.path.OsPath = std.os.temp_name_bytes_in(flavor, dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
         attempt += 1u64
         let opened: std.Result<std.os.Fd, i32> = try {
-            std.Result<std.os.Fd, i32>.Ok { value: std.os.open_bytes(tmp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32)? }
+            .Ok(std.os.open_bytes(tmp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32)?)
         } catch {
             std.os.Errno { code } => std.Result<std.os.Fd, i32>.Err { error: code }
         }
@@ -635,7 +633,7 @@ pub fn emit_pgo_vintage(cc_path: str, target: str, cc: CcIdentity, emitter: comp
     let nl = std.text.find_byte_in(raw_ver, 0u64, raw_ver.len(), '\n')
     let first_line = std.text.trim(raw_ver[0u64..nl])
     let (vintage, leaf_policy) = emit_pgo_vintage_digest_and_policy(emitter, raw_ver, cc.target.clone(), cc.backend, cc.flags, purpose)
-    .Some { value: PgoVintageInfo { vintage, clang_version: first_line, leaf_policy } }
+    .Some(PgoVintageInfo { vintage, clang_version: first_line, leaf_policy })
 }
 
 /// Format `report` as the one compact multi-line PGO summary for a build (empty when clean

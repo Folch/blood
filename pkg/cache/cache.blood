@@ -947,9 +947,27 @@ priv fn cache_window_over_budget<K, V>(c: Cache<K, V>) -> bool {
 }
 
 @inline
+priv fn cache_protected_allowed<K, V>(c: Cache<K, V>) -> bool {
+    (c.config.max_entries == 0u64 || c.prot_max_entries > 0u64)
+        && (c.config.max_weight == 0u64 || c.prot_max_weight > 0u64)
+}
+
+@inline
 priv fn cache_protected_over_budget<K, V>(c: Cache<K, V>) -> bool {
-    (c.prot_max_entries > 0u64 && c.seg_count[2] > c.prot_max_entries)
-        || (c.prot_max_weight > 0u64 && c.seg_weight[2] > c.prot_max_weight)
+    if !cache_protected_allowed<K, V>(c) {
+        return c.seg_count[2] > 0u64
+    }
+    (c.config.max_entries > 0u64 && c.seg_count[2] > c.prot_max_entries)
+        || (c.config.max_weight > 0u64 && c.seg_weight[2] > c.prot_max_weight)
+}
+
+priv fn cache_drain_window<K, V>(mut c: Cache<K, V>) {
+    while c.seg_tail[0] != NO_SLOT && cache_window_over_budget<K, V>(c) {
+        let cand: u32 = c.seg_tail[0]
+        let w: u64 = entry_weight<K, V>(c, cand.to_u64())
+        seg_unlink<K, V>(mut c, SEG_WINDOW, cand, w)
+        seg_push_head<K, V>(mut c, SEG_PROBATION, cand, w)
+    }
 }
 
 priv fn cache_demote_protected<K, V>(mut c: Cache<K, V>) {
@@ -987,7 +1005,7 @@ priv fn cache_touch_hit<K, V>(mut c: Cache<K, V>, slot: u32, mixed32: u32, now_n
     if cur_seg == SEG_PROTECTED {
         seg_move_to_head<K, V>(mut c, SEG_PROTECTED, slot)
     } else if cur_seg == SEG_PROBATION {
-        if c.prot_max_entries > 0u64 || c.prot_max_weight > 0u64 {
+        if cache_protected_allowed<K, V>(c) {
             let w: u64 = entry_weight<K, V>(c, si)
             seg_unlink<K, V>(mut c, SEG_PROBATION, slot, w)
             seg_push_head<K, V>(mut c, SEG_PROTECTED, slot, w)
@@ -1003,12 +1021,7 @@ priv fn cache_touch_hit<K, V>(mut c: Cache<K, V>, slot: u32, mixed32: u32, now_n
 priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: bool, mut evicted: Vec<V>) {
     if !cache_over_capacity<K, V>(c) {
         if c.config.policy is Policy.TinyLfu {
-            while c.seg_tail[0] != NO_SLOT && cache_window_over_budget<K, V>(c) {
-                let cand: u32 = c.seg_tail[0]
-                let w: u64 = entry_weight<K, V>(c, cand.to_u64())
-                seg_unlink<K, V>(mut c, SEG_WINDOW, cand, w)
-                seg_push_head<K, V>(mut c, SEG_PROBATION, cand, w)
-            }
+            cache_drain_window<K, V>(mut c)
         }
         return
     }
@@ -1023,12 +1036,14 @@ priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: 
         return
     }
     // Policy.TinyLfu eviction loop.
-    // Note: in weighted mode, never bypass the TinyLFU admission filter while Window is
-    // non-empty and Main has a victim — otherwise heavy cold entries entering a below-budget
-    // Window would evict hot Main entries unconditionally.
+    // Keep the TinyLFU admission filter active while Window is non-empty on weight overflow or
+    // the weight-only MAX_ENTRIES hard limit -- otherwise heavy or zero-weight cold entries in a
+    // below-budget Window would evict Main entries unconditionally.
     while cache_over_capacity<K, V>(c) {
         let try_admit: bool = c.seg_tail[0] != NO_SLOT
-            && (cache_window_over_budget<K, V>(c) || (c.config.max_weight > 0u64 && c.total_weight > c.config.max_weight))
+            && (cache_window_over_budget<K, V>(c)
+                || (c.config.max_weight > 0u64 && c.total_weight > c.config.max_weight)
+                || (c.config.max_entries == 0u64 && c.slots.len() > MAX_ENTRIES))
         if try_admit {
             let cand: u32 = c.seg_tail[0]
             let victim: u32 = if c.seg_tail[1] != NO_SLOT {
@@ -1067,6 +1082,7 @@ priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: 
             break
         }
     }
+    cache_drain_window<K, V>(mut c)
     cache_demote_protected<K, V>(mut c)
 }
 
@@ -1711,7 +1727,8 @@ pub fn Cache.put_weighted<K: Eq + Hash, V>(
 
 /// Inserts or updates `(k, v)` with a per-entry TTL `ttl_ns` (overriding `config.ttl_ns` for
 /// this entry; `config.tti_ns`, if set, still applies).
-/// A ttl_ns of 0 does not store the entry and removes any existing key without counting the unstored entry toward evicted_expired.
+/// A `ttl_ns` of `0` does not store the entry and removes any existing key without counting
+/// the unstored entry toward `evicted_expired`.
 @inline
 pub fn Cache.put_with_ttl<K: Eq + Hash, V>(
     mut c: Cache<K, V>,
@@ -1724,7 +1741,8 @@ pub fn Cache.put_with_ttl<K: Eq + Hash, V>(
     cache_put_hashed<K, V>(mut c, move k, move v, m32, 1u64, true, ttl_ns, now_ns)
 }
 
-/// Inserts or updates `(k, v)` with explicit `weight` and a per-entry TTL `ttl_ns`.
+/// Inserts or updates `(k, v)` with explicit `weight` and a per-entry TTL `ttl_ns` (see
+/// [[Cache.put_with_ttl]] for `ttl_ns == 0` semantics).
 @inline
 pub fn Cache.put_weighted_with_ttl<K: Eq + Hash, V>(
     mut c: Cache<K, V>,
@@ -1852,15 +1870,17 @@ pub fn Cache.resize<K, V>(
         c.prot_max_entries = pe
         c.win_max_weight = ww
         c.prot_max_weight = pw
-        if new_max_entries > 0u64 {
-            sketch_maybe_grow(mut c.sketch, new_max_entries)
-        }
     }
     let before: u64 = c.slots.len()
-    if cache_has_any_expiry<K, V>(c) {
+    if cache_has_any_expiry<K, V>(c) && !cache_over_capacity<K, V>(c) {
         let _ = c.purge_expired(now_ns)
     }
     cache_evict_to_fit<K, V>(mut c, now_ns)
+    if c.config.policy is .TinyLfu {
+        cache_demote_protected<K, V>(mut c)
+        let sk_target: u64 = if new_max_entries > 0u64 { new_max_entries } else { c.slots.len() }
+        sketch_resize(mut c.sketch, sk_target)
+    }
     before - c.slots.len()
 }
 

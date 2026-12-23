@@ -155,7 +155,7 @@ pub fn std.sys.win32_error_to_errno(err: u32) -> i32 {
         8u32 | 14u32 => std.os.ENOMEM,
         17u32 => std.os.EXDEV,
         21u32 | 997u32 => std.os.EAGAIN,
-        39u32 | 112u32 => std.os.ENOSPC,
+        39u32 | 112u32 | 1295u32 => std.os.ENOSPC,
         50u32 => std.os.ENOTSUP,
         80u32 | 183u32 => std.os.EEXIST,
         109u32 | 232u32 | 233u32 => std.os.EPIPE,

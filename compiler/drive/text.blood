@@ -8,8 +8,6 @@ priv fn bytes_to_utf8(bs: Vec<u8>) -> str fails { blood.drive_core.Corrupt } {
     }
 }
 
-pub fn ws_utf8(bytes: Vec<u8>) -> str fails { std.Malformed } { std.bytes.to_str(bytes.view_of())? }
-
 /// `raw` as text, or the first byte that is not UTF-8: the one decode behind both a load
 /// rejection ([[ing_text_or_fault]]) and an edit's refused-path line.
 priv fn ing_utf8_at(raw: Vec<u8>) -> Result<str, u64> {

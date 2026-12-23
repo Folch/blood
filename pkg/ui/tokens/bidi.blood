@@ -31,7 +31,8 @@ pub const BIDI_ON: u8 = 10u8
 pub const BIDI_BN: u8 = 11u8
 
 /// The UAX #9 class of `cp` over Latin, Hebrew, Arabic, Syriac, Thaana, NKo, the general
-/// punctuation block, presentation forms and the supplementary RTL planes; anything else is `L`.
+/// punctuation block, combining marks, variation selectors, presentation forms, common symbols and
+/// the supplementary RTL planes; anything else is `L`.
 @budget(max_heap_allocs: 0)
 pub fn bidi_class(cp: u32) -> u8 {
     if cp < 0x80u32 {
@@ -99,6 +100,11 @@ pub fn bidi_class(cp: u32) -> u8 {
         if cp <= 0x07BFu32 || cp >= 0x0860u32 { return BIDI_AL }
         return BIDI_R
     }
+    // Mongolian free variation selectors (U+180E is BN in Unicode and excluded here) and
+    // Combining Diacritical Marks Supplement.
+    if (cp >= 0x180Bu32 && cp <= 0x180Du32) || cp == 0x180Fu32 || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) {
+        return BIDI_NSM
+    }
     // General Punctuation, spaces, bidi marks, super/subscripts, currency.
     if cp >= 0x2000u32 && cp <= 0x20CFu32 {
         if cp <= 0x200Au32 || cp == 0x2028u32 || cp == 0x205Fu32 { return BIDI_WS }
@@ -128,7 +134,8 @@ pub fn bidi_class(cp: u32) -> u8 {
     }
     if cp >= 0xFE70u32 && cp <= 0xFEFEu32 { return BIDI_AL }
     if cp == 0xFEFFu32 { return BIDI_BN }
-    if cp >= 0xFE00u32 && cp <= 0xFE0Fu32 { return BIDI_NSM }
+    // Variation Selectors and Combining Half Marks (before the 0xFE10..=0xFE6F ON range below).
+    if (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) { return BIDI_NSM }
     // Supplementary right-to-left scripts.
     if (cp >= 0x10800u32 && cp <= 0x10FFFu32) || (cp >= 0x1E800u32 && cp <= 0x1EFFFu32) {
         if cp >= 0x1EE00u32 && cp <= 0x1EEFFu32 { return BIDI_AL }
@@ -141,6 +148,8 @@ pub fn bidi_class(cp: u32) -> u8 {
         || (cp >= 0xFF5Bu32 && cp <= 0xFF65u32) || cp == 0xFFFDu32 || (cp >= 0x1F000u32 && cp <= 0x1FAFFu32) {
         return BIDI_ON
     }
+    // Variation Selectors Supplement.
+    if cp >= 0xE0100u32 && cp <= 0xE01EFu32 { return BIDI_NSM }
     BIDI_L
 }
 

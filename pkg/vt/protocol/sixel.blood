@@ -25,6 +25,10 @@ pub const MAX_SIXEL_REPEAT: u32 = 4096u32
 /// Maximum cumulative visible pixel writes permitted across a single decoded stream.
 pub const MAX_SIXEL_PIXEL_WRITES: u64 = 67_108_864u64
 
+/// Maximum buffered raw byte budget for a single `DCS ... q` Sixel payload (32 MiB; larger than
+/// `DCS_MAX_BYTES` to leave room for large Sixel payloads, which can exceed 1 MiB).
+pub const MAX_SIXEL_DCS_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
 priv const SX_U64_MAX_DIV10: u64 = 1_844_674_407_370_955_161u64
 priv const SX_U64_MAX_MOD10: u64 = 5u64
 

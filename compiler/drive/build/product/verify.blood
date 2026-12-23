@@ -343,8 +343,8 @@ fn build_product_verify_installed(mut product: BuildProduct, mut disk: blood.dri
     let info = blood.emit.emit_cc_digest_for_build(cc_path, target, purpose, kind, sanitizer, blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }) ?? return .Err("cc")
     let vp_path = blood.drive_core.pgo_vintage_path(out)
     let want_vp = blood.emit.cc_pgo_policy_with(cc_path, target, purpose, kind, pgo) is blood.drive_core.PgoMode.Generate { .. }
-    if want_vp && !saved.output.companions.any(|c| c.path == vp_path) { return .Err("pgo vintage") }
-    if !want_vp && saved.output.companions.any(|c| c.path == vp_path) { return .Err("pgo vintage") }
+    if want_vp && !saved.output.companions.any({ c => c.path == vp_path }) { return .Err("pgo vintage") }
+    if !want_vp && saved.output.companions.any({ c => c.path == vp_path }) { return .Err("pgo vintage") }
     let cc = blood.emit.cc_identity_from_digest(info)
     let recipe = build_product_recipe(spec, cc_path, cc, purpose, kind, target)
     let check_recipe = if is_dev_x64 {

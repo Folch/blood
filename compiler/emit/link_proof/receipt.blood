@@ -349,10 +349,7 @@ pub enum RetireVintageStatus {
     Failed { code: i32 },
 }
 
-/// Under `blood.drive_core.link_acquire_publish_lock(out_path)`, retire any compiler-owned sealed
-/// `${out_path}.pgo-vintage` stamp only after re-verifying that `out_path` still matches
-/// `want_digest` (and `want_mode` when `Some`, as a non-symlink non-empty regular file). Skips
-/// re-hashing `out_path` when `${out_path}.pgo-vintage` is absent or unowned.
+/// Whether `out_path` is a non-symlink regular file matching `want_digest` (and `want_mode` when `Some`).
 priv fn lp_primary_matches(out_path: str, want_digest: blood.Hash, want_mode: Option<u32>, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
     let .Some(now) = lp_stamp_regular_file_at(out_path, out_path, false, mut disk) else { return false }
     if !now.digest.eq(want_digest) { return false }
@@ -362,6 +359,10 @@ priv fn lp_primary_matches(out_path: str, want_digest: blood.Hash, want_mode: Op
     }
 }
 
+/// Under `blood.drive_core.link_acquire_publish_lock(out_path)`, retire any compiler-owned sealed
+/// `.pgo-vintage` stamp beside `out_path` only after re-verifying that `out_path` still matches
+/// `want_digest` (and `want_mode` when `Some`, as a non-symlink non-empty regular file). Skips
+/// re-hashing `out_path` when the stamp is absent or unowned.
 pub fn retire_output_pgo_vintage_if_primary(
     out_path: str,
     want_digest: blood.Hash,

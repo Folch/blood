@@ -46,8 +46,9 @@ pub fn load_purpose_takes_tests(purpose: LoadPurpose) -> bool {
     }
 }
 
-/// One pathspec, with the line it came from when its file has lines (`0` when not).
-pub struct PathSpec { spec: str, line: u64 }
+/// One pathspec, with the line it came from when its file has lines (`0` when not). `implicit`
+/// marks only the synthetic pathspec for default `src` discovery.
+pub struct PathSpec { spec: str, line: u64, implicit: bool = false }
 
 /// One batch: its name, its marks, and its pathspecs in file order.
 pub struct ManifestBatch {
@@ -185,7 +186,7 @@ priv fn claim_plan(plan: ManifestPlan, purpose: LoadPurpose, sorted: Vec<str>, m
             if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
             if compiled_matches(cs, spec.spec, p) { hits = hits + 1; unloaded.insert_str_view(p); () }
         }
-        if hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone() } }
+        if hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone(), implicit: spec.implicit } }
     }
     let has_unloaded: bool = unloaded.len() > 0u64
     let takes_tests: bool = load_purpose_takes_tests(purpose)
@@ -215,7 +216,7 @@ priv fn claim_plan(plan: ManifestPlan, purpose: LoadPurpose, sorted: Vec<str>, m
                     }
                 }
             }
-            if emit && hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone() } }
+            if emit && hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone(), implicit: spec.implicit } }
         }
     }
 }
@@ -1444,6 +1445,99 @@ priv fn pkg_walk_names(mut disk: Disk, root: str, rel: str, package_root: str) -
     (out, unnameable, visited)
 }
 
+/// Merges eligible unsaved checkout-relative `.blood` paths (such as open LSP buffers not yet
+/// written to disk) into one local package's walked file list before batch planning.
+///
+/// Mirrors `pkg_walk_names` confinement strictly: rejects empty, rooted, backslash, drive-prefixed,
+/// traversal (`..`), dot-segment, non-`.blood`, and manifest data (`package.blood` /
+/// `workspace.blood`) paths; restricts candidates to paths strictly beneath this package's `src`
+/// tree; skips any path already present on disk (so disk files, symlinks, directories, and special
+/// files remain owned by `pkg_walk_names`); and verifies every existing ancestor below `src` is a
+/// real directory rather than a symlink, file, or nested package boundary.
+priv fn pkg_merge_virtual_paths(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+    overlays: [str],
+    mut paths: Vec<str>,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    if overlays.len() == 0u64 { return }
+    let start: str = if pkg_at_root(rel) { "" } else { rel.clone() }
+    let seen = Set.with_capacity<str>(paths.len() + overlays.len())
+    for p in paths { let _ = seen.insert(p.clone()) }
+    for raw in overlays {
+        if raw.len() == 0u64 || raw == "." || raw.starts_with("/") || raw.ends_with("/") || raw.contains("//") {
+            continue
+        }
+        if pkg_invalid_rel_reason(raw) is .Some(_) { continue }
+        if !raw.ends_with(".blood") || manifest_data_file(raw) { continue }
+        let tail: str = if start == "" {
+            raw.clone()
+        } else {
+            if raw.len() <= start.len() + 1u64 || !raw.starts_with(start) || raw.byte(start.len()) != '/' {
+                continue
+            }
+            raw[start.len() + 1u64..raw.len()].clone()
+        }
+        let segs_ok = true
+        let tail_segs: Vec<str> = []
+        for seg in tail.split("/") {
+            if seg == "" || seg == "." || seg == ".." || seg.starts_with(".") {
+                segs_ok = false
+                break
+            }
+            tail_segs.push(seg.clone())
+        }
+        if !segs_ok || tail_segs.len() == 0u64 { continue }
+        if seen.contains_str(raw) { continue }
+        if disk.is_system() {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let code: i32 = std.os.lstat_code(join_root_rel(root, raw), mut st)
+            if code != std.os.ENOENT { continue }
+        } else {
+            if pkg_has_file(mut disk, join_root_rel(root, raw))? { continue }
+        }
+        let cur: str = start.clone()
+        let parent_ok = true
+        let dir_count = tail_segs.len() - 1u64
+        for si in 0u64..dir_count {
+            let seg = tail_segs[si]
+            cur = if cur == "" { seg.clone() } else { "$cur/$seg" }
+            if disk.is_system() {
+                let dst: std.sys.CStat = std.sys.zero_stat()
+                let dcode: i32 = std.os.lstat_code(join_root_rel(root, cur), mut dst)
+                if dcode == 0 {
+                    if !(std.sys.stat_meta(dst).kind is std.sys.FileKind.Dir) {
+                        parent_ok = false
+                        break
+                    }
+                    if pkg_is_nested_manifest(mut disk, root, cur)? {
+                        parent_ok = false
+                        break
+                    }
+                } else if dcode == std.os.ENOENT {
+                    break
+                } else {
+                    parent_ok = false
+                    break
+                }
+            } else {
+                if pkg_has_file(mut disk, join_root_rel(root, cur))? {
+                    parent_ok = false
+                    break
+                }
+                if pkg_is_nested_manifest(mut disk, root, cur)? {
+                    parent_ok = false
+                    break
+                }
+            }
+        }
+        if !parent_ok { continue }
+        let _ = seen.insert(raw.clone())
+        paths.push(raw.clone())
+    }
+}
+
 /// Whether raw entry bytes name a module: the last six are `.blood`.
 priv fn pkg_blood_name(raw: [u8]) -> bool {
     raw.len() >= 6u64 && std.bytes.eq(raw[raw.len() - 6u64..raw.len()], b".blood")
@@ -1556,7 +1650,7 @@ priv fn pkg_rel_to_src(src: str, path: str) -> str {
 priv fn pkg_plan(f: PkgFound, base: str, walked: [str]) -> ManifestPlan {
     let src = pkg_src(f.dir, f.manifest.src)
     let roots: Vec<str> = [src.clone()]
-    let name: str = if pkg_at_root(f.dir) { "package.blood" } else { "package ${f.dir}/package.blood" }
+    let name = pkg_manifest_name(f.dir)
     let plan = ManifestPlan { name, roots }
     plan.unloaded = pkg_specs(base, f.manifest.unloaded)
     if f.manifest.batches.len() == 0 {
@@ -1566,12 +1660,12 @@ priv fn pkg_plan(f: PkgFound, base: str, walked: [str]) -> ManifestPlan {
             if is_test_file_path(pkg_rel_to_src(src, p)) { test_paths.push(p.clone()) }
         }
         if test_paths.len() == 0u64 {
-            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0 }] })
+            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0, implicit: true }] })
         } else {
             test_paths.sort()
             let test_specs: Vec<PathSpec> = [PathSpec { spec: p.clone(), line: 0 } for p in test_paths]
             let test_name: str = if f.manifest.name == "tests" { "tests-tests" } else { "tests" }
-            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0 }], exclude: test_specs.clone() })
+            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0, implicit: true }], exclude: test_specs.clone() })
             plan.batches.push(ManifestBatch { name: test_name, marks: [ManifestMark.Test, ManifestMark.Leaf], include: test_specs })
         }
     }

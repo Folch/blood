@@ -156,7 +156,7 @@ priv fn zsh_cmd_func(s: cli.Spec, cmd: u64) -> str {
     }
     let arg_specs: Vec<str> = []
     let pos_args: Vec<u64> = []
-    let chain: Vec<u64> = cmpl_cmd_chain(s, cmd)
+    let chain: Vec<u64> = cmd_default_chain(s, cmd)
     for scope in chain {
         for idx in 0..s.args.len() {
             let a = s.args[idx]

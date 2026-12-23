@@ -297,6 +297,34 @@ test "--help usage puts FILE and a subcommand on separate lines, as the parser r
     assert parse_words(["--toml", "1.0", "fmt", "Cargo.toml"])?.action is .Fmt { .. }
 }
 
+test "subcommand --help lists only accepted global options, never default-action flags" {
+    let .Show(fmt_help) = parse_words(["fmt", "--help"])?.action else { assert false; return }
+    assert fmt_help.contains("Global Options:\n")
+    assert fmt_help.contains("--toml <VER>")
+    assert !fmt_help.contains("--tagged")
+    assert !fmt_help.contains("--get")
+    assert !fmt_help.contains("--set ")
+    assert !fmt_help.contains("--set-str")
+    assert !fmt_help.contains("--del")
+    assert !fmt_help.contains("--string") && !fmt_help.contains("--raw")
+    assert !fmt_help.contains("--if-exists")
+    assert parse_words(["fmt", "--toml", "1.0", "Cargo.toml"])?.action is .Fmt { .. }
+    assert parse_fails(["fmt", "--tagged"])
+    assert parse_fails(["--tagged", "fmt"])
+
+    let .Show(set_help) = parse_words(["set", "--help"])?.action else { assert false; return }
+    assert set_help.contains("--string, --raw") && set_help.contains("-i, --in-place") && set_help.contains("-o, --output")
+    assert set_help.contains("Global Options:\n") && set_help.contains("--toml <VER>")
+    assert !set_help.contains("--tagged") && !set_help.contains("--check") && !set_help.contains("--get")
+    assert !set_help.contains("--del") && !set_help.contains("--if-exists")
+
+    let .Show(del_help) = parse_words(["del", "--help"])?.action else { assert false; return }
+    assert del_help.contains("--if-exists") && del_help.contains("-i, --in-place") && del_help.contains("-o, --output")
+    assert del_help.contains("Global Options:\n") && del_help.contains("--toml <VER>")
+    assert !del_help.contains("--tagged") && !del_help.contains("--check") && !del_help.contains("--get")
+    assert !del_help.contains("--set ") && !del_help.contains("--string") && !del_help.contains("--raw")
+}
+
 test "bad queries stop before stdin and invalid documents never leak JSON to stdout" {
     provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("\"é\" = ?")

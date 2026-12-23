@@ -706,8 +706,8 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                 let workloads: Vec<PgoWorkloadRecord> = []
                 for raw in merge_workloads_raw.view_of() {
                     match profdata_parse_workload(raw.clone()) {
-                        .Ok { value } => workloads.push(value)
-                        .Err { error } => fail CliError.BadOperand { verb: "profile merge", arg: raw.clone(), want: error }
+                        .Ok(value) => workloads.push(value)
+                        .Err(error) => fail CliError.BadOperand { verb: "profile merge", arg: raw.clone(), want: error }
                     }
                 }
                 if profdata_validate_workloads(workloads.view_of()) is .Some(why) {

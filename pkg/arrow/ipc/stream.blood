@@ -21,7 +21,6 @@ pub fn StreamWriter.new(move schema: Schema) -> StreamWriter fails { Error } {
 
 /// Create a `StreamWriter` with explicit `IpcWriteOptions` and emit the Schema header.
 pub fn StreamWriter.with_options(move schema: Schema, options: IpcWriteOptions) -> StreamWriter fails { Error } {
-    schema.validate()?
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     let _ = write_schema_message(mut out, schema, options)?
     StreamWriter {

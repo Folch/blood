@@ -66,6 +66,15 @@
 _Static_assert(sizeof(uintptr_t) >= sizeof(uint64_t), "frame token requires 64-bit uintptr_t");
 _Static_assert(UI_MAX_WINDOWS >= 1u, "UI_MAX_WINDOWS must be >= 1");
 _Static_assert(UI_MAX_WINDOWS <= 0xFFFFu, "UI_MAX_WINDOWS must be <= 0xFFFF");
+_Static_assert(BLOOD_ANDROID_REQ_DRAGGING == 16u, "BLOOD_ANDROID_REQ_DRAGGING must be bit 4 (16u)");
+_Static_assert(
+    (BLOOD_ANDROID_REQ_DRAGGING &
+     (BLOOD_ANDROID_REQ_WANTS_FRAME | BLOOD_ANDROID_REQ_WANTS_KEYBOARD |
+      BLOOD_ANDROID_REQ_SNAPSHOT | BLOOD_ANDROID_REQ_HANDLED)) == 0u,
+    "BLOOD_ANDROID_REQ_DRAGGING must not overlap bits 0..3");
+_Static_assert(
+    BLOOD_ANDROID_REQ_DRAGGING < (1u << BLOOD_ANDROID_EDITOR_BYTES_SHIFT),
+    "BLOOD_ANDROID_REQ_DRAGGING must fit below editor byte budget shift");
 
 typedef struct BloodAndroidRetiredNode {
     BloodAndroidRenderer           *renderer;
@@ -105,6 +114,10 @@ typedef struct BloodAndroidHost {
     float                       previous_y_dp;
     bool                        has_renderer;
     bool                        dragging;
+    // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
+    // `sliding`: sideways movement locked this touch to the control instead of scrolling.
+    bool                        grabbed;
+    bool                        sliding;
     bool                        configured;
     bool                        configure_pending;
     bool                        blur_pending;
@@ -532,6 +545,8 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
 static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->active_pointer_id = -1;
     host->dragging = false;
+    host->grabbed = false;
+    host->sliding = false;
 }
 
 // Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
@@ -773,6 +788,8 @@ static bool blood_android_dispatch_pinned(
         host->trapped = true;
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         host->configure_pending = false;
         host->configure_force_resize = false;
         host->blur_pending = false;
@@ -792,7 +809,21 @@ static bool blood_android_dispatch_pinned(
         host->window == NULL || host->window_gen != wgen) {
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         return true;
+    }
+
+    if (kind == BLOOD_ANDROID_EV_DOWN && host->active_pointer_id >= 0) {
+        host->grabbed = (req & BLOOD_ANDROID_REQ_DRAGGING) != 0u;
+        if (!host->grabbed) {
+            host->sliding = false;
+        }
+    } else if (kind == BLOOD_ANDROID_EV_BLUR || kind == BLOOD_ANDROID_EV_UP ||
+               kind == BLOOD_ANDROID_EV_RESIZE || kind == BLOOD_ANDROID_EV_SCROLL ||
+               host->active_pointer_id < 0) {
+        host->grabbed = false;
+        host->sliding = false;
     }
 
     bool new_wants_keyboard = (req & BLOOD_ANDROID_REQ_WANTS_KEYBOARD) != 0u;
@@ -1188,6 +1219,32 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     return written;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
+    uint64_t host,
+    DisplayMetrics *out_ptr,
+    uint64_t out_len) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t written = 0uLL;
+    if (out_ptr != NULL && out_len >= 1uLL && s->configured &&
+        !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f) {
+        float w_dp = (float)s->width_px / s->scale;
+        float h_dp = (float)s->height_px / s->scale;
+        if (isfinite(w_dp) && isfinite(h_dp) && w_dp > 0.0f && h_dp > 0.0f) {
+            DisplayMetrics dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.frame = (blood_f32x4){ 0.0f, 0.0f, w_dp, h_dp };
+            dm.visible = dm.frame;
+            dm.scale = s->scale;
+            dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
+            memcpy(out_ptr, &dm, sizeof(dm));
+            written = 1uLL;
+        }
+    }
+    (void)blood_android_unpin(s);
+    return written;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     (void)host;
     return 0uLL;
@@ -1341,24 +1398,33 @@ static bool blood_android_track_touch(
     if (!isfinite(x_dp) || !isfinite(y_dp)) return true;
     int32_t ptr_id = host->active_pointer_id;
     uint64_t wgen = host->window_gen;
-    if (!host->dragging &&
-        hypotf(x_dp - host->origin_x_dp, y_dp - host->origin_y_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        host->dragging = true;
-        if (!blood_android_dispatch_pinned(
-                host,
-                BLOOD_ANDROID_EV_BLUR,
-                0u,
-                blood_android_fixed16_dp(host->origin_x_dp),
-                blood_android_fixed16_dp(host->origin_y_dp),
-                now_ns,
-                NULL,
-                0,
-                false)) {
-            return false;
-        }
-        if (blood_android_input_valid(token, queue, qgen) == NULL ||
-            host->active_pointer_id != ptr_id || host->window_gen != wgen) {
-            return false;
+    float dx_dp = x_dp - host->origin_x_dp;
+    float dy_dp = y_dp - host->origin_y_dp;
+    if (!host->dragging && !host->sliding &&
+        hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
+        // A sideways drag on a grabbed View.on_drag control belongs to the control;
+        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
+        if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
+            host->sliding = true;
+        } else {
+            host->dragging = true;
+            host->grabbed = false;
+            if (!blood_android_dispatch_pinned(
+                    host,
+                    BLOOD_ANDROID_EV_BLUR,
+                    0u,
+                    blood_android_fixed16_dp(host->origin_x_dp),
+                    blood_android_fixed16_dp(host->origin_y_dp),
+                    now_ns,
+                    NULL,
+                    0,
+                    false)) {
+                return false;
+            }
+            if (blood_android_input_valid(token, queue, qgen) == NULL ||
+                host->active_pointer_id != ptr_id || host->window_gen != wgen) {
+                return false;
+            }
         }
     }
     if (host->dragging) {
@@ -1454,6 +1520,8 @@ static int blood_android_handle_motion(
             host->origin_y_dp = y_dp;
             host->previous_y_dp = y_dp;
             host->dragging = false;
+            host->grabbed = false;
+            host->sliding = false;
             host->keyboard_shown_in_tap = false;
             host->tap_keyboard_dismiss_seq = host->keyboard_dismiss_seq;
             if (!blood_android_dispatch_pinned(

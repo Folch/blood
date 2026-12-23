@@ -5231,6 +5231,47 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
     // Multiple module-level `attributes #0` lines are each processed independently.
     let multi = "attributes #0 = { nounwind }\nattributes #0 = { optsize nounwind }\nattributes #0 = { uwtable }\n"
     assert emit_ir_with_size_attr(multi, LIBLLVM_LEVEL_OS) == "attributes #0 = { optsize nounwind }\nattributes #0 = { optsize nounwind }\nattributes #0 = { optsize uwtable }\n"
+    // Under -Os/-Oz, strip `inlinehint` from #0 defines while preserving `alwaysinline` (so
+    // explicit `@inline(always)` stays forced), #3 helpers, optnone, noinline, quoted names, and !dbg.
+    let defs = "define internal fastcc void @a() alwaysinline #0 {\n  ret void\n}\ndefine internal fastcc void @b() inlinehint nofree #0 !dbg !7 {\n  ret void\n}\ndefine internal fastcc void @c() inlinehint #3 {\n  ret void\n}\ndefine void @d() cold noinline #0 {\n  ret void\n}\ndefine void @e() inlinehint optnone #0 {\n  ret void\n}\ndefine void @\"alwaysinline\"(i64 %inlinehint) #0 {\n  ret void\n}\nattributes #0 = { nounwind }\n"
+    let defs_os = emit_ir_with_size_attr(defs, LIBLLVM_LEVEL_OS)
+    assert defs_os.contains("define internal fastcc void @a() alwaysinline #0 {")
+    assert defs_os.contains("define internal fastcc void @b() nofree #0 !dbg !7 {")
+    assert defs_os.contains("define internal fastcc void @c() inlinehint #3 {")
+    assert defs_os.contains("define void @d() cold noinline #0 {")
+    assert defs_os.contains("define void @e() inlinehint optnone #0 {")
+    assert defs_os.contains("define void @\"alwaysinline\"(i64 %inlinehint) #0 {")
+    assert emit_ir_with_size_attr(defs_os, LIBLLVM_LEVEL_OS) == defs_os
+    let defs_oz = emit_ir_with_size_attr(defs, LIBLLVM_LEVEL_OZ)
+    assert defs_oz.contains("define internal fastcc void @a() alwaysinline #0 {") && defs_oz.contains("define internal fastcc void @b() nofree #0 !dbg !7 {") && defs_oz.contains("attributes #0 = { minsize nounwind }")
+    assert emit_ir_with_size_attr("define void @f() #0 inlinehint inlinehint{\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @f() #0 {\n  ret void\n}\n"
+    assert emit_ir_with_size_attr("define void @tab()\tinlinehint\t#0 {\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @tab()\t#0 {\n  ret void\n}\n"
+    // Line comments starting with unquoted `;` are untouched and never supply `#0` or `inlinehint`,
+    // while quoted strings, parenthesized arguments, and substring identifiers are ignored.
+    let commented = "define void @cm() ; inlinehint #0\n{\n  ret void\n}\ndefine void @cm2() inlinehint #0 ; keep inlinehint\n{\n  ret void\n}\n"
+    assert emit_ir_with_size_attr(commented, LIBLLVM_LEVEL_OS) == "define void @cm() ; inlinehint #0\n{\n  ret void\n}\ndefine void @cm2() #0 ; keep inlinehint\n{\n  ret void\n}\n"
+    let tricky = "define void @tk() \"k\"=\"; #0 inlinehint\" foo(inlinehint) my_inlinehint inlinehint2 #0 {\n  ret void\n}\n"
+    assert emit_ir_with_size_attr(tricky, LIBLLVM_LEVEL_OS) == tricky
+    let tricky_strip = "define void @tk2() \"k\"=\"; #0 inlinehint\" foo(inlinehint) my_inlinehint inlinehint inlinehint2 #0 {\n  ret void\n}\n"
+    assert emit_ir_with_size_attr(tricky_strip, LIBLLVM_LEVEL_OS) == "define void @tk2() \"k\"=\"; #0 inlinehint\" foo(inlinehint) my_inlinehint inlinehint2 #0 {\n  ret void\n}\n"
+    assert emit_ir_with_size_attr(defs, 3i32) == defs
+    // `emit_obj_key` shares `emit_flags_opt_level` (`compiler.step_cc_flag`), so operand-taking
+    // flags (`-mllvm -O2`, `-I -O2`, `-Xclang -Os`) match `emit_llvm_options_at`.
+    let size_cases: Vec<Vec<str>> = [["-Os"], ["-Os", "-mllvm", "-O2"], ["-Os", "-I", "-O2"], ["-O2", "-Oz"]]
+    for size_flags in size_cases {
+        let cc_sz = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: size_flags.clone(), backend: .Clang }
+        let raw_sz = compiler.derive_key("blood.unit.obj.v4", cc_sz.clone(), "abc")
+        assert !blood.Hash.of_def(emit_obj_key(cc_sz, "abc")).eq(blood.Hash.of_def(raw_sz))
+    }
+    let ll_oz = CcIdentity { version: "libLLVM r22", target: "x86_64-pc-linux-gnu", flags: ["-Oz"], backend: .LibLlvm }
+    let ll_oz_raw = compiler.derive_key("blood.unit.obj.v4", ll_oz.clone(), "abc")
+    assert !blood.Hash.of_def(emit_obj_key(ll_oz, "abc")).eq(blood.Hash.of_def(ll_oz_raw))
+    let speed_cases: Vec<Vec<str>> = [["-O2"], ["-Os", "-O2"], ["-Xclang", "-Os"], ["-mllvm", "-Os"]]
+    for speed_flags in speed_cases {
+        let cc_sp = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: speed_flags.clone(), backend: .Clang }
+        let raw_sp = compiler.derive_key("blood.unit.obj.v4", cc_sp.clone(), "abc")
+        assert blood.Hash.of_def(emit_obj_key(cc_sp, "abc")).eq(blood.Hash.of_def(raw_sp))
+    }
 
     // `emit_stage_jobs` writes the patched IR for Clang `-Os`/`-Oz` while keeping `-O2` raw,
     // and keeps `const_shard_*` under libLLVM `-Os` at level 0.
@@ -5801,11 +5842,11 @@ priv fn tool_test_push_note(mut out: binfmt.ByteSink, align: u64, ntype: u32, na
     out.push_u32_le(ntype)
     out.push_bytes(name)
     let name_end: u64 = 12u64 + name.len()
-    let desc_off: u64 = tool_align_up(name_end, align) ?? name_end
+    let desc_off: u64 = compiler.align_up(name_end, align) ?? name_end
     if desc_off > name_end { out.zeros(desc_off - name_end) }
     out.push_bytes(desc)
     let desc_end: u64 = desc_off + desc.len()
-    let next_off: u64 = tool_align_up(desc_end, align) ?? desc_end
+    let next_off: u64 = compiler.align_up(desc_end, align) ?? desc_end
     if next_off > desc_end { out.zeros(next_off - desc_end) }
 }
 
@@ -7558,4 +7599,79 @@ test "b2685: emit_cc_flags_for_cpu includes -Werror=frame-larger-than and stderr
     assert win.contains("-Werror=frame-larger-than")
     let wasm = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "wasm32-wasip1", "", blood.drive_core.LtoMode.Off)
     assert wasm.contains("-Werror=frame-larger-than")
+}
+
+/// Issue #1308: `emit_ir_with_size_attr` strips large-switch call-site `alwaysinline` on `-Os`/`-Oz`
+/// (preserving `define ... alwaysinline` and `@__blood_sso_pack`), and real `clang` inlines
+/// switch-arm helpers at `-O3` while keeping both plain and `inlinehint` helpers out of line at `-Os`/`-Oz`.
+test "issue 1308: emit_ir_with_size_attr strips switch-arm call alwaysinline and clang honors -O3 vs -Os/-Oz" {
+    let sample = "define internal fastcc i64 @user_always(i64 %x) alwaysinline #0 {\n  ret i64 %x\n}\n"
+    sample.push("define i64 @caller(ptr %p, i64 %k) #0 {\n")
+    sample.push("  %a = call fastcc i64 @small_fn(ptr %p, i64 %k) alwaysinline\n")
+    sample.push("  %b = call fastcc i64 @small_fn(ptr %p, i64 %k) alwaysinline, !dbg !7\n")
+    sample.push("  %s = call fastcc { ptr, i64, i64 } @__blood_sso_pack(ptr %p, i64 %k, i64 0) alwaysinline\n")
+    sample.push("  ret i64 %a\n}\nattributes #0 = { nounwind }\n")
+    assert emit_ir_with_size_attr(sample, 3i32) == sample
+    let patched_os = emit_ir_with_size_attr(sample, LIBLLVM_LEVEL_OS)
+    assert patched_os.contains("define internal fastcc i64 @user_always(i64 %x) alwaysinline #0")
+    assert patched_os.contains("call fastcc i64 @small_fn(ptr %p, i64 %k)\n")
+    assert patched_os.contains("call fastcc i64 @small_fn(ptr %p, i64 %k), !dbg !7\n")
+    assert patched_os.contains("@__blood_sso_pack(ptr %p, i64 %k, i64 0) alwaysinline\n")
+    assert patched_os.contains("attributes #0 = { optsize nounwind }")
+    assert emit_ir_with_size_attr(patched_os, LIBLLVM_LEVEL_OS) == patched_os
+
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-1308")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc_path = blood.drive_core.cc_program()
+        let rel_cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let ir = libllvm_issue_1308_ir(rel_cc.target)
+
+        // -O3: both read_small and read_hint inline across all 100 switch arms.
+        let o3_ll = "$dir/sw100_o3.ll"
+        let o3_s = "$dir/sw100_o3.s"
+        let o3_bytes = std.bytes.of_str(ir)
+        std.os.replace_file(o3_ll, o3_bytes.view_of(), std.os.Durability.RenameOnly)?
+        let cmd = std.sys.command(cc_path)
+        cmd.env = Option.Some(native_cc_env())
+        std.sys.arg(mut cmd, "-S")
+        for f in rel_cc.flags {
+            if f == "-flto=thin" || f == "-flto=full" { continue }
+            std.sys.arg(mut cmd, f)
+        }
+        std.sys.arg(mut cmd, "-o"); std.sys.arg(mut cmd, o3_s); std.sys.arg(mut cmd, "--"); std.sys.arg(mut cmd, o3_ll)
+        let r = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert blood.drive_core.exit_code(r.status) == 0u32
+        let o3_buf = std.bytes.Bytes.new()
+        std.os.read_file(o3_s, mut o3_buf)?
+        let asm_o3 = std.bytes.to_str(o3_buf.view_of())?
+        assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_small")
+        assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_hint")
+        assert libllvm_asm_defines_sym(asm_o3, "issue1308_never_fn")
+        assert libllvm_asm_defines_sym(asm_o3, "issue1308_cold_fn")
+
+        // -Os and -Oz: emit_ir_with_size_attr strips call-site alwaysinline and stamps optsize/minsize,
+        // keeping both plain read_small and inlinehint read_hint out of line.
+        for (tag, opt, lv) in [("os", blood.drive_core.OptLevel.Os, LIBLLVM_LEVEL_OS), ("oz", blood.drive_core.OptLevel.Oz, LIBLLVM_LEVEL_OZ)] {
+            let sz_ll = "$dir/sw100_$tag.ll"
+            let sz_s = "$dir/sw100_$tag.s"
+            let sz_bytes = std.bytes.of_str(emit_ir_with_size_attr(ir, lv))
+            std.os.replace_file(sz_ll, sz_bytes.view_of(), std.os.Durability.RenameOnly)?
+            let sz_cmd = std.sys.command(cc_path)
+            sz_cmd.env = Option.Some(native_cc_env())
+            std.sys.arg(mut sz_cmd, "-S")
+            for f in emit_cc_flags_with_opt(rel_cc.flags, Option.Some(opt)) {
+                if f == "-flto=thin" || f == "-flto=full" { continue }
+                std.sys.arg(mut sz_cmd, f)
+            }
+            std.sys.arg(mut sz_cmd, "-o"); std.sys.arg(mut sz_cmd, sz_s); std.sys.arg(mut sz_cmd, "--"); std.sys.arg(mut sz_cmd, sz_ll)
+            let sr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(sz_cmd)? }
+            assert blood.drive_core.exit_code(sr.status) == 0u32
+            let sz_buf = std.bytes.Bytes.new()
+            std.os.read_file(sz_s, mut sz_buf)?
+            let asm_sz = std.bytes.to_str(sz_buf.view_of())?
+            assert libllvm_asm_defines_sym(asm_sz, "issue1308_read_small")
+            assert libllvm_asm_defines_sym(asm_sz, "issue1308_read_hint")
+        }
+    }
 }

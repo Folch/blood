@@ -140,12 +140,6 @@ pub fn Rect.split_top(r: Rect, h: f32, gap: f32) -> (Rect, Rect) {
     (Rect { h: th, ..r }, Rect { y: r.y + used, h: rest, ..r })
 }
 
-/// Whether all four coordinates of `r` (`x`, `y`, `w`, `h`) are finite.
-@budget(max_heap_allocs: 0)
-priv fn rect_finite(r: Rect) -> bool {
-    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
-}
-
 /// Axis-aligned intersection of `a` and `b`, clamping width and height at `0.0` when disjoint.
 @budget(max_heap_allocs: 0)
 priv fn rect_intersect(a: Rect, b: Rect) -> Rect {

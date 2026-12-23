@@ -204,6 +204,7 @@ priv struct Source {
     priv hint: IndexHint = .Auto,
     priv in_main: bool = false,
     priv is_main_table: bool = false,
+    priv is_base_table: bool = false,
     priv after_with: bool = false,
     priv cross: bool = false,
     priv name: str,
@@ -387,7 +388,7 @@ pub struct Query {
 }
 
 @derive(Copy, Eq)
-priv enum SyntaxUse { Direct, SchemaExpr, StoredRead, Track }
+priv enum SyntaxUse { Direct, SchemaExpr, StoredRead, StoredDefault, Track }
 
 /// The parse cursor: tokens over the source bytes plus the current position.
 struct Parser {
