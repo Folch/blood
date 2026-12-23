@@ -679,7 +679,7 @@ priv fn rt_parity_check(
 }
 
 test "runtime needs bounds shared visits across wide tuple DAGs" {
-    let types: Vec<BirTypeNode> = [.Unit, ty_scalar(BirScalar.U64)]
+    let types: Vec<BirTypeNode> = [.Unit, ty_scalar(.U64)]
     let child: u32 = 1
     for _ in 0..6 {
         let items: Vec<u32> = Vec.with_capacity(256)
@@ -690,8 +690,8 @@ test "runtime needs bounds shared visits across wide tuple DAGs" {
     types.push(.Buf { elem: child })
 
     assert ty_may_reach_nominal_or_cycle(types, child, 8)
-    let empty_f = rt_parity_fn([], BirTerminator.Return { value: 0u32, origin: Option.None }, [])
-    let needed = needed_unit_rt_syms(empty_f, StepCount.Off, false, types, [])
+    let empty_f = rt_parity_fn([], .Return { value: 0, origin: .None }, [])
+    let needed = needed_unit_rt_syms(empty_f, .Off, false, types, [])
     assert needed.contains("@__blood_schedule_clone")
 }
 
@@ -741,15 +741,15 @@ test "needed_unit_rt_syms and check_unit_rt_missing agree across headers, types,
     let fn_and_enum: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Fn { params: [], ret: 0 }, BirTypeNode.Enum { def: 7 }]
     assert rt_parity_check(table, empty_f, StepCount.Off, BoundsPolicy.Checked, fn_and_enum, rec_enum)?.len() == 8
     let buf_types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Buf { elem: 1 }]
-    let flat_buf_syms = rt_parity_check(table, empty_f, StepCount.Off, BoundsPolicy.Checked, buf_types, [])?
+    let flat_buf_syms = rt_parity_check(table, empty_f, .Off, .Checked, buf_types, [])?
     assert flat_buf_syms.len() == 5 && !flat_buf_syms.contains("@__blood_schedule_clone")
-    let nom_buf_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Enum { def: 7 }, BirTypeNode.Buf { elem: 1 }]
-    let nom_buf_syms = rt_parity_check(table, empty_f, StepCount.Off, BoundsPolicy.Checked, nom_buf_types, flat_enum)?
+    let nom_buf_types: Vec<BirTypeNode> = [.Unit, .Enum { def: 7 }, .Buf { elem: 1 }]
+    let nom_buf_syms = rt_parity_check(table, empty_f, .Off, .Checked, nom_buf_types, flat_enum)?
     assert nom_buf_syms.len() == 6 && nom_buf_syms.contains("@__blood_schedule_clone") && nom_buf_syms.contains("@__blood_schedule_drop")
-    let tup_nom_buf_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Struct { def: 3 }, BirTypeNode.Tuple { items: [0, 1] }, BirTypeNode.Buf { elem: 2 }]
-    assert rt_parity_check(table, empty_f, StepCount.Off, BoundsPolicy.Checked, tup_nom_buf_types, [])?.contains("@__blood_schedule_clone")
-    let oob_buf_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Buf { elem: 99 }]
-    assert rt_parity_check(table, empty_f, StepCount.Off, BoundsPolicy.Checked, oob_buf_types, [])?.contains("@__blood_schedule_clone")
+    let tup_nom_buf_types: Vec<BirTypeNode> = [.Unit, .Struct { def: 3 }, .Tuple { items: [0, 1] }, .Buf { elem: 2 }]
+    assert rt_parity_check(table, empty_f, .Off, .Checked, tup_nom_buf_types, [])?.contains("@__blood_schedule_clone")
+    let oob_buf_types: Vec<BirTypeNode> = [.Unit, .Buf { elem: 99 }]
+    assert rt_parity_check(table, empty_f, .Off, .Checked, oob_buf_types, [])?.contains("@__blood_schedule_clone")
 
     // Every BirTrapKind terminator (15 variants): checked vs unchecked and blame extras.
     let trap_count: u64 = 0

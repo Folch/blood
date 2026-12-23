@@ -340,8 +340,10 @@ priv fn op_places_need_bounds(op: BirOp) -> bool {
 
 /// Shallow, zero-allocation over-approximation of whether `ty` can reach a `Struct`/`Enum`
 /// nominal or a cycle in `types` (fail-closed at `depth == 0`, `budget == 0`, or out-of-bounds
-/// type ids). Unlike `ty_may_own_buf_shallow`, one match is insufficient because tuples and
-/// transparent wrappers can hide a nominal. The shared visit budget bounds repeated edges through
+/// type ids). This bounded traversal keeps `scan_unit_rt_needs` independent of `AbiMemo` and
+/// avoids allocating a `Map` or worklist. Unlike `ty_may_own_buf_shallow`, one match is
+/// insufficient because tuples and transparent wrappers can hide a nominal. The shared visit
+/// budget bounds repeated edges through
 /// wide tuple DAGs without allocating a worklist.
 /// When `false` for a `Buf { elem }` element, `type_is_cyclic_or_unknown` on that buffer (and any
 /// `std.Box<elem>` wrapping it) is guaranteed `false`, so retain/COW glue never emits
@@ -427,10 +429,10 @@ priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolic
     for ti in 0..types.len() {
         match types[ti] {
             BirTypeNode.Fn { .. } => lo = lo.union(RT_LO_CELL_MASK)
-            BirTypeNode.Buf { elem } => {
+            .Buf { elem } => {
                 lo = lo.union(RT_LO_BUF_MASK)
-                if !lo.contains(RtLoBit.ScheduleClone) && ty_may_reach_nominal_or_cycle(types, elem, 8u32) {
-                    lo = lo.with(RtLoBit.ScheduleClone)
+                if !lo.contains(.ScheduleClone) && ty_may_reach_nominal_or_cycle(types, elem, 8) {
+                    lo = lo.with(.ScheduleClone)
                 }
             }
             BirTypeNode.Enum { def } => if !lo.contains_all(RT_LO_ENUM_CELL_MASK) && unit_enum_has_group_indexed(enums, def, mut enum_groups) { lo = lo.union(RT_LO_ENUM_CELL_MASK) }
