@@ -12,7 +12,9 @@ pub struct RowGuard { id: u32, views: PatLeaf }
 pub struct DecisionRow { tests: Vec<PatTest>, leaf: PatLeaf, guard: Option<RowGuard> = Option<RowGuard>.None }
 /// `split`: an earlier test, guard or switch already divided the rows, so a row can be reached here
 /// and from another leaf of the same decision.
-pub struct DecisionEnv { root: u32, origin: std.meta.Expr, columns: Vec<PatColumn> = [], borrow: bool = false, split: bool = false }
+/// `tree_op`: first CFG op emitted by this decision tree (`u64.MAX` before entry), so
+/// `pat_reread_since` ignores earlier enclosing/sibling decision-tree reads emitted after arm bodies.
+pub struct DecisionEnv { root: u32, origin: std.meta.Expr, columns: Vec<PatColumn> = [], borrow: bool = false, split: bool = false, tree_op: u64 = std.u64.MAX }
 /// The switch case a leaf is reached from directly: the place switched on and the switched value's
 /// place, so a bind below it binds there (Op.Bind), as the old lowering's case binds did.
 pub struct PatCase { place: PatPlace, whole: blood.cfg.PlaceId, stacked: bool = false }
@@ -300,10 +302,11 @@ priv fn pat_switches(s: State, probe: PatTest, g: PatGroups) -> bool {
 /// block on) or a matched arm's subtree. Such a re-read leaves `temp` only lending, so the default
 /// arm must keep reading the root instead of inheriting a lent switch temp. A use under another
 /// root (a stacked temp) is not seen: missing it can only refuse, never accept, a move.
-priv fn pat_reread_since(s: State, rows: Vec<DecisionRow>, temp: blood.cfg.TempId) -> bool {
+priv fn pat_reread_since(s: State, rows: Vec<DecisionRow>, temp: blood.cfg.TempId, tree_op: u64) -> bool {
     let .Some(site) = s.b.read_site(temp) else { return true }
     let si = blood.Ordinal.index(site)
     if si >= s.b.uses.len() { return true }
+    let si_op = blood.Ordinal.index(s.b.uses[si].op)
     let src = s.b.g.place(s.b.uses[si].place)
     let first_block = std.u64.MAX
     for row in rows {
@@ -322,7 +325,9 @@ priv fn pat_reread_since(s: State, rows: Vec<DecisionRow>, temp: blood.cfg.TempI
     let i = s.b.uses.len()
     while i > 0 {
         i -= 1
-        if blood.Ordinal.index(s.b.uses[i].op) < first_op { break }
+        let oi = blood.Ordinal.index(s.b.uses[i].op)
+        if oi < first_op { break }
+        if oi >= tree_op && oi <= si_op { continue }
         if i != si && blood.place.cfg_places_alias(src, s.b.g.place(s.b.uses[i].place)) { return true }
     }
     false
@@ -449,7 +454,15 @@ priv fn pat_switch(env: Env, mut s: State, d: DecisionEnv, move rows: Vec<Decisi
         next.push(PatCase { place: probe.place.clone(), whole, stacked })
         next
     }
-    let inner = DecisionEnv { split: true, ..d.clone() }
+    // A partition with no fallback rows, no shared or-pattern leaf, no stacked consume, and no
+    // cell-bearing outer enum keeps every row in a single arm without crossing a recursive cell, so
+    // nested non-consuming switches can still carry `PatCase` into an unguarded catch-all. Crossing
+    // a cell-bearing enum stays split so a nested fallback keeps root `Op.Read` + `use_cell_copy`.
+    let shared_rows = pat_rows_share_local(rows)
+    let cell_outer = tagged && !d.split && g.rest.len() == 0 && !shared_rows && !stacked
+        && g.members.any(|m| m.len() >= 2)
+        && blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, pat_peel_views(s.b.g.types, on_ty, site(d.origin))?)
+    let inner = DecisionEnv { split: d.split || g.rest.len() > 0 || shared_rows || stacked || cell_outer, ..d.clone() }
     for k in 0..arms.len() {
         s.b.enter(arms[k].to)?
         pat_tree_rows(env, mut s, inner, move pat_group_rows(rows, g, k), arm_cases, mut fuel)?
@@ -460,14 +473,13 @@ priv fn pat_switch(env: Env, mut s: State, d: DecisionEnv, move rows: Vec<Decisi
     // Keep the switch's PatCase on an unguarded catch-all leaf (e.g. `other => ...`) when nothing
     // else in the match re-reads the switched place, so it binds from `temp` instead of re-reading
     // the root and forcing `temp` (and every concrete arm's payload binding) to lend (#149). Only
-    // the match's first decision keeps it, and only when no or-pattern binds a local in two rows:
-    // a local bound at two leaves must bind from one place there, or one leaf would own what the
-    // other only lends.
+    // when no earlier split duplicated rows or shared an or-pattern leaf: a local bound at two
+    // leaves must bind from one place there, or one leaf would own what the other only lends.
     let rest_disjoint = d.columns.len() != 0 && (probe.place.input is PatInput.Consume)
         && pat_rest_disjoint_col(rows, g.rest, probe.place, d.columns)
     let keep = tagged && !probe_borrow && !slot_bind && (!d.split || rest_disjoint) && !guarded && g.rest.len() > 0
         && (rows[g.rest[0]].tests.len() == 0 || rest_disjoint)
-        && !pat_rows_share_local(rows) && !pat_reread_since(s, rows, temp)
+        && !shared_rows && !pat_reread_since(s, rows, temp, d.tree_op)
     let rest_cases: Vec<PatCase> = if keep { move arm_cases } else if probe_borrow || slot_bind || lone { move disjoint } else { cases.clone() }
     .Some(pat_group_rest(move rows, g, move rest_cases))
 }
@@ -523,7 +535,7 @@ priv fn pat_tree_rows(env: Env, mut s: State, d: DecisionEnv, move rows: Vec<Dec
     let from: u64 = 0
     // Once a guard or switch has divided the rows here, what goes on is no longer the match's
     // first decision.
-    let here = d.clone()
+    let here = if d.tree_op == std.u64.MAX { DecisionEnv { tree_op: s.b.g.ops.rows.len(), ..d.clone() } } else { d.clone() }
     loop {
         if fuel == 0 { fail gap(site(d.origin), blood.Feature.Budget) }
         fuel -= 1

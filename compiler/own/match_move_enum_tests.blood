@@ -669,3 +669,332 @@ test "match move: post-match use-after-move and immutable-borrow mutation stay r
     let imm_param = "${pre}fn bad(e: E) -> u64 { match e { .Pair { a, b } => touch(mut a) + b.len, .Empty => 0u64 } }"
     assert probe_actual(compile_probe(imm_param, ".bad")?) == "check:cannot_mutate_immutable_borrow"
 }
+
+test "match move: nested enum fallback keeps PatCase owned through lowering" {
+    let hdr = """
+namespace std
+enum Result<T, E> { Ok { value: T }, Err { error: E } }
+namespace p
+pub struct Detail { pub text: str }
+pub struct Pair { pub a: str, pub b: str }
+pub enum Error { Server(Detail), Two(Pair), Auth(str) }
+pub enum CellErr { Server(Detail), Wrap(CellErr), Auth(str) }
+pub enum CellWrap { Wrap(CellWrap), Outer(Error), Nil }
+pub struct Wrap { pub res: std.Result<u64, Error> }
+pub enum Inner { X, Y }
+pub enum Msg { Hello { body: str }, Nested { inner: Inner }, Ping }
+pub struct Req { pub code: u64, pub msg: Msg }
+pub enum MsgN { Hello { body: str }, Ping { n: u64 } }
+priv fn take_str(move s: str) -> u64 { s.len }
+priv fn take_detail(move d: Detail) -> u64 { d.text.len }
+priv fn take_err(move e: Error) -> Error { e }
+priv fn peek_err(e: Error) -> u64 { 1u64 }
+priv fn peek_m(m: Msg) -> u64 { 1u64 }
+priv fn peek_opt(o: std.Option<Error>) -> u64 { 1u64 }
+priv fn run(n: u64) -> u64 fails { Error } {
+    if n == 0u64 { fail Error.Server(Detail { text: "no" }) }
+    if n == 2u64 { fail Error.Two(Pair { a: "hi", b: "bye" }) }
+    n
+}
+priv fn run_str(n: u64) -> str fails { Error } {
+    if n == 0u64 { fail Error.Server(Detail { text: "no" }) }
+    std.text.concat("o", "k")
+}
+priv fn run_det(n: u64) -> Detail fails { Error } {
+    if n == 0u64 { fail Error.Server(Detail { text: "no" }) }
+    Detail { text: std.text.concat("o", "k") }
+}
+priv fn step_try(n: u64) -> u64 fails { Error } {
+    match move (try run(n)) {
+        .Ok(v) => v,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_try_no_move(n: u64) -> u64 fails { Error } {
+    match (try run(n)) {
+        .Ok(v) => v,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_try_err_first(n: u64) -> u64 fails { Error } {
+    match move (try run(n)) {
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+        .Ok(v) => v,
+    }
+}
+priv fn step_try_multi(n: u64) -> u64 fails { Error } {
+    match move (try run(n)) {
+        .Ok(v) => v,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(.Auth(s)) => fail Error.Auth(s),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_two(n: u64) -> u64 fails { Error } {
+    match move (try run(n)) {
+        .Ok(v) => v,
+        .Err(.Two(pair)) => fail Error.Auth(pair.a),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_deep3(move o: std.Option<std.Option<Error>>) -> Error {
+    match move o {
+        .None => Error.Auth(""),
+        .Some(.None) => Error.Auth("x"),
+        .Some(.Some(.Server(e))) => Error.Auth(e.text),
+        .Some(.Some(other)) => other,
+    }
+}
+priv fn step_cell(move o: std.Option<CellErr>) -> u64 fails { CellErr } {
+    match move o {
+        .None => 0u64,
+        .Some(.Server(e)) => fail CellErr.Auth(e.text),
+        .Some(e) => fail e,
+    }
+}
+priv fn step_deep3_cell(move o: std.Option<std.Option<CellErr>>) -> CellErr {
+    match move o {
+        .None => CellErr.Auth(""),
+        .Some(.None) => CellErr.Auth("x"),
+        .Some(.Some(.Server(e))) => CellErr.Auth(e.text),
+        .Some(.Some(e)) => e,
+    }
+}
+priv fn step_ret_str(move o: std.Option<Error>) -> str fails { Error } {
+    match move o {
+        .None => "",
+        .Some(.Server(e)) => e.text,
+        .Some(other) => fail other,
+    }
+}
+priv fn step_let_field(move o: std.Option<Error>) -> u64 fails { Error } {
+    match move o {
+        .None => 0u64,
+        .Some(.Server(e)) => { let s = e.text; fail Error.Auth(s) },
+        .Some(other) => fail other,
+    }
+}
+priv fn step_struct_wrap(move w: Wrap) -> u64 fails { Error } {
+    match move w {
+        Wrap { res: .Ok(v) } => v,
+        Wrap { res: .Err(.Server(e)) } => fail Error.Auth(e.text),
+        Wrap { res: .Err(e) } => fail e,
+    }
+}
+priv fn step_tuple_col(move p: (Error, u64)) -> u64 fails { Error } {
+    match move p {
+        (.Server(e), _) => fail Error.Auth(e.text),
+        (other, _) => fail other,
+    }
+}
+priv fn step_still_used(move o: std.Option<Error>) -> u64 fails { Error } {
+    let n = match o {
+        .None => 0u64,
+        .Some(.Server(e)) => e.text.len,
+        .Some(other) => match other { .Auth(s) => s.len, _ => 0u64 },
+    }
+    match move o { .None => n, .Some(x) => fail x }
+}
+priv fn step_str_ok_read(n: u64) -> u64 fails { Error } {
+    match move (try run_str(n)) {
+        .Ok(s) => s.len,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_sibling_req(move r: Req) -> u64 {
+    match r {
+        Req { code: 0u64, msg: .Nested { inner: .X } } => 1u64,
+        Req { msg: .Hello { body }, .. } => body.len,
+        Req { msg: .Nested { inner: .Y }, .. } => 2u64,
+        Req { code: 1u64, msg: other } => peek_m(other),
+        Req { msg: _, .. } => 0u64,
+    }
+}
+priv fn step_cell_outer_ret(move c: CellWrap) -> Error {
+    match move c {
+        .Outer(.Server(_)) => Error.Auth(""),
+        .Outer(other) => return move other,
+        .Wrap(_) => Error.Auth("w"),
+        .Nil => Error.Auth("n"),
+    }
+}
+priv fn step_cell_outer_self_ret(move c: CellErr) -> CellErr {
+    match move c {
+        .Wrap(.Server(_)) => CellErr.Auth(""),
+        .Wrap(other) => return move other,
+        .Server(_) => CellErr.Auth("s"),
+        .Auth(_) => CellErr.Auth("a"),
+    }
+}
+priv fn step_opt_cell_outer_self_ret(move o: std.Option<CellErr>) -> CellErr {
+    match move o {
+        .Some(.Wrap(.Server(_))) => CellErr.Auth(""),
+        .Some(.Wrap(other)) => return move other,
+        .Some(.Server(_)) => CellErr.Auth("s"),
+        .Some(.Auth(_)) => CellErr.Auth("a"),
+        .None => CellErr.Auth("n"),
+    }
+}
+priv fn step_str_ok_ret(n: u64) -> str fails { Error } {
+    match move (try run_str(n)) {
+        .Ok(s) => s,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_det_ok_ret(n: u64) -> Detail fails { Error } {
+    match move (try run_det(n)) {
+        .Ok(d) => d,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+}
+priv fn step_det_ok_let(n: u64) -> Detail fails { Error } {
+    let d = match move (try run_det(n)) {
+        .Ok(v) => v,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+    d
+}
+priv fn step_str_ok_let(n: u64) -> str fails { Error } {
+    let s = match move (try run_str(n)) {
+        .Ok(v) => v,
+        .Err(.Server(e)) => fail Error.Auth(e.text),
+        .Err(e) => fail e,
+    }
+    s
+}
+priv fn step_peek_nomove_before(move o: std.Option<Error>) -> u64 {
+    match o {
+        .None => peek_opt(o),
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => peek_err(e),
+    }
+}
+priv fn step_peek_nomove_after(move o: std.Option<Error>) -> u64 {
+    match o {
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => peek_err(e),
+        .None => peek_opt(o),
+    }
+}
+priv fn bad_peek_nomove_before(move o: std.Option<Error>) -> u64 fails { Error } {
+    match o {
+        .None => peek_opt(o),
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => fail e,
+    }
+}
+priv fn bad_peek_nomove_after(move o: std.Option<Error>) -> u64 fails { Error } {
+    match o {
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => fail e,
+        .None => peek_opt(o),
+    }
+}
+priv fn step_sibling_guard(move c: u64, move m: MsgN) -> u64 {
+    match (c, m) {
+        (0u64, .Ping { n }) if n == 0u64 => 0u64,
+        (_, .Hello { body }) => body.len,
+        (_, .Ping { n: 1u64 }) => 1u64,
+        (_, _) => 2u64,
+    }
+}
+priv fn bad_double_move(move o: std.Option<Error>) -> u64 fails { Error } {
+    match move o {
+        .None => 0u64,
+        .Some(.Server(e)) => { let a = move e.text; let _ = a.len; fail Error.Auth(e.text) },
+        .Some(e) => fail e,
+    }
+}
+priv fn bad_borrow_inner(o: std.Option<Error>) -> u64 {
+    match o {
+        .Some(.Server(e)) => take_detail(move e),
+        .Some(_) => 0u64,
+        .None => 0u64,
+    }
+}
+priv fn bad_borrow_inner_fb(o: std.Option<Error>) -> u64 {
+    match o {
+        .Some(.Server(e)) => take_detail(move e),
+        .Some(other) => 0u64,
+        .None => 0u64,
+    }
+}
+priv fn bad_borrow_fb(o: std.Option<Error>) -> Error {
+    match o {
+        .Some(.Server(_)) => Error.Auth("a"),
+        .Some(other) => take_err(move other),
+        .None => Error.Auth(""),
+    }
+}
+priv fn bad_borrow_outer_fb(o: std.Option<Error>) -> u64 {
+    match o {
+        .Some(.Server(e)) => take_detail(move e),
+        other => 0u64,
+    }
+}
+priv fn bad_borrow_req(r: Req) -> u64 {
+    match r {
+        Req { code: 0u64, msg: .Ping } => 1u64,
+        Req { msg: .Hello { body }, .. } => take_str(move body),
+        Req { msg: other, .. } => peek_m(other),
+    }
+}
+priv fn bad_live_after_fb(move o: std.Option<Error>) -> u64 {
+    let n = match o {
+        .Some(.Server(e)) => e.text.len,
+        .Some(other) => { let _ = take_err(move other); 1u64 },
+        .None => 0u64,
+    }
+    n + match o { .None => 0u64, .Some(_) => 1u64 }
+}
+priv fn bad_arm_peek_after(move o: std.Option<Error>) -> u64 fails { Error } {
+    match move o {
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => fail e,
+        .None => peek_opt(o),
+    }
+}
+priv fn bad_arm_peek_before(move o: std.Option<Error>) -> u64 fails { Error } {
+    match move o {
+        .None => peek_opt(o),
+        .Some(.Server(_)) => 0u64,
+        .Some(e) => fail e,
+    }
+}
+"""
+    for name in [
+        ".step_try", ".step_try_no_move", ".step_try_err_first", ".step_try_multi",
+        ".step_two", ".step_deep3", ".step_cell", ".step_deep3_cell", ".step_ret_str",
+        ".step_let_field", ".step_struct_wrap", ".step_tuple_col", ".step_still_used",
+        ".step_str_ok_read", ".step_sibling_req", ".step_sibling_guard",
+        ".step_cell_outer_ret", ".step_cell_outer_self_ret", ".step_opt_cell_outer_self_ret",
+        ".step_str_ok_ret", ".step_det_ok_ret", ".step_det_ok_let", ".step_str_ok_let",
+        ".step_peek_nomove_before", ".step_peek_nomove_after",
+    ] {
+        let pb = compile_probe_closed(hdr, name)?
+        assert pb.verdict == "accepted"
+        let _ = gate_run_body(move pb)?
+    }
+    for (name, want) in [
+        (".bad_double_move", "use_after_move"),
+        (".bad_borrow_inner", "view_escapes"),
+        (".bad_borrow_inner_fb", "view_escapes"),
+        (".bad_borrow_fb", "view_escapes"),
+        (".bad_borrow_outer_fb", "view_escapes"),
+        (".bad_borrow_req", "view_escapes"),
+        (".bad_live_after_fb", "view_escapes"),
+        (".bad_arm_peek_after", "use_after_move"),
+        (".bad_arm_peek_before", "use_after_move"),
+        (".bad_peek_nomove_before", "view_escapes"),
+        (".bad_peek_nomove_after", "view_escapes"),
+    ] {
+        assert probe_actual(compile_probe_closed(hdr, name)?) == want
+    }
+}
