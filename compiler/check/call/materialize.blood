@@ -783,6 +783,29 @@ priv fn call_coerce_arg(env: Env, mut s: State, t: Target, value: u32, expected:
     arg
 }
 
+priv fn call_reject_temp_mut_vec_slice(
+    env: Env,
+    mut s: State,
+    t: Target,
+    inf: Infer,
+    pty: blood.TyId,
+    pre: u32,
+    at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    let pre_ty = v_ty(s, pre)
+    if std_vec(env, s, pre_ty, at)? is .None { return }
+    if blood.Ordinal.index(pty) >= t.sig.types.nodes.len() { return }
+    if !(t.sig.types.nodes[blood.Ordinal.index(pty)] is .Slice { .. }) { return }
+    let trial = MatchState { binds: inf.fixed(), self_ty: inf.self_ty }
+    let mctx = MatchContext { self_mode: inf.self_mode, rel: .Read, at, array_slice: .Allow }
+    if !match_sig_type(env, s.b.g.types, t.sig.types, t.path, mctx, pty, pre_ty, mut trial)? { return }
+    fail reject(at, .TypeMismatch, [
+        .Word { text: "a temporary `Vec` cannot be passed as `mut [T]`; bind it to a local first and pass that local with `mut`" },
+        .Ty { ty: infer_expected_ty(env, mut s, t.sig, t.path, inf, pty, at)? },
+        .Ty { ty: infer_evidence_ty(env, s.b.g.types, pre_ty) },
+    ])
+}
+
 priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, p: blood.SigParam, m: CMark, n: u32, access: blood.Binder, hint: Option<blood.TyId>, e: std.meta.Expr, i: u64) -> CArg fails { blood.Rejected, blood.Unsupported } {
     let a = site(e)
     let open = node_open(mut s, n)?
@@ -790,6 +813,9 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
         let refined = refine_read_known(env, mut s, n, value, access, e, r.scope)?
         call_coerce_arg(env, mut s, t, refined, value, access, e)?
     } else { n }
+    if access is .Mut && !open && !coerce_mut_addressable(env, s, pre) {
+        call_reject_temp_mut_vec_slice(env, mut s, t, inf, p.ty, pre, a)?
+    }
     // Array, Vec and Bytes conversions build a slice only from the container itself.
     let array_slice = if hint is Option.None && !open && v_view_elem(s, v_ty(s, pre)) is Option.None
         && (access is blood.Binder.View || (access is blood.Binder.Mut && coerce_mut_addressable(env, s, pre))) {

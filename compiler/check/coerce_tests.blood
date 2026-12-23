@@ -415,8 +415,18 @@ test "mut [u8; 32] coerces to mut [u8] and mutates caller array in place across 
     }
 }
 
-priv fn coerce_own_verdict(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    blood.own.compile_probe_closed("${blood.own.STRICT_STD}${src}", want)?.verdict
+priv fn coerce_own_probe(
+    src: str,
+    want: str,
+) -> blood.own.ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    blood.own.compile_probe_closed("${blood.own.STRICT_STD}${src}", want)?
+}
+
+priv fn coerce_own_verdict(
+    src: str,
+    want: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    coerce_own_probe(src, want)?.verdict
 }
 
 const COERCE_ZERO: str = "fn std.mem.volatile_zero(mut bytes: [u8]) = @intrinsic(\"volatile_zero_bytes\")\n"
@@ -552,6 +562,172 @@ test "nested Vec indexes still reject escaping locals and mutation under a live 
         assert coerce_vb_probe("${write}fn bad(mut g: std.Vec<std.Vec<u64>>) -> view u64 from { g } { g[0][{ write(mut g); ${tail} }] }", ".bad")?.verdict == "view_escapes"
     }
     assert coerce_vb_probe("${write}fn bad(mut g: std.Vec<std.Vec<u64>>) -> u64 { let v: view u64 = g[0][0]; write(mut g); v }", ".bad")?.verdict == "live_view"
+}
+
+test "list comprehension slice forwarding covers calls, bindings, aggregates, dot-calls, and nesting" {
+    let hdr = "fn size(xs: [u64]) -> u64 { xs.len }\nfn size_opt(xs: [std.Option<u64>]) -> u64 { xs.len }\nfn size_vv(xs: [std.Vec<u64>]) -> u64 { xs.len }\nfn generic_size<T>(xs: [T]) -> u64 { xs.len }\nfn consume(xs: std.Vec<u64>) -> u64 { xs.len() }\nfn consume_gen<T>(x: T, xs: std.Vec<T>) -> u64 { xs.len() }\nfn generic_size_after<T>(x: T, xs: [T]) -> u64 { xs.len }\nfn keep_slice(xs: [u64]) -> [u64] from { xs } { xs }\nfn text(s: str) -> u64 { 0 }\nfn strings(ss: [str]) -> u64 { 0 }\nfn mutate(mut xs: [u64]) { () }\nfn mk_opt_vec<T>() -> std.Vec<std.Option<T>> { std.Vec.new() }\nfn mk_u64_vec() -> std.Vec<u64> { std.Vec.new() }\nfn mk_str_vec() -> std.Vec<str> { std.Vec.new() }\nstruct SliceBox { xs: [u64] }\nenum SliceWrap { Items { xs: [u64] } }\nstruct Bag { n: u64 }\nfn Bag.add(mut b: Bag, xs: [u64]) { b.n = b.n + xs.len }\nfn Bag.add_gen<T>(mut b: Bag, xs: [T]) { b.n = b.n + xs.len }\nfn Bag.add_second(mut b: Bag, pad: u64, xs: [u64]) { b.n = b.n + pad + xs.len }\n"
+    // Calls: plain, untyped literal, annotated binder, subtraction, generic, Vec, and view-returning.
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size([n * 2 for n in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size([0 for _i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size([i for i: u64 in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(counts: std.Vec<u64>) -> u64 { size([100u64 - x for x in counts]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { generic_size([n for n in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { generic_size<u64>([0 for _i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { consume([n for n in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { consume_gen(1u64, [0 for _i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { generic_size_after(1u64, [0 for _i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { keep_slice([i for i in 0..n]).len }", ".ok")? == "accepted"
+    // Bindings, chained lets, struct fields, enum variants, tuples, and branches.
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let xs: [u64] = [i for i in 0..n]; size(xs) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let xs: [u64] = [0 for _i in 0..n]; size(xs) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let xs: [u64] = [i for i: u64 in 0..n]; size(xs) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let xs: [u64] = { let a = n; [i for i in 0..a] }; size(xs) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let b = SliceBox { xs: [i for i in 0..n] }; b.xs.len }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let w = SliceWrap.Items([i for i in 0..n]); match w { .Items(xs) => xs.len } }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let w = SliceWrap.Items { xs: [0 for _i in 0..n] }; match w { .Items { xs } => xs.len } }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let o: std.Option<[u64]> = .Some([i for i in 0..n]); match o { .Some(xs) => xs.len, .None => 0 } }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let pair: ([u64], u64) = ([i for i in 0..n], 1u64); pair.0.len + pair.1 }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(flag: bool, n: u64) -> u64 { let xs: [u64] = if flag { [i for i in 0..n] } else { [0 for _i in 0..n] }; xs.len }", ".ok")? == "accepted"
+    // Generic and concrete 0-arg Vec-returning open lets match the element type rather than substituting [E] for T.
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { size_opt({ let v = mk_opt_vec(); v }) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { size_opt({ let v = mk_opt_vec(); v.push(.Some(1)); v }) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { let xs: [std.Option<u64>] = { let v = mk_opt_vec(); v }; xs.len }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { size({ let v = mk_u64_vec(); v }) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { let xs: [u64] = { let v = std.Vec.new<u64>(); v }; xs.len }", ".ok")? == "accepted"
+    // Dot-calls and nested comprehensions.
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { let b = Bag { n: 0 }; b.add([x * 2 for x in 0..3u64]); b.add_gen([x for x in 0..2u64]); b.add_second(1u64, [0 for _i in 0..2u64]); b.n }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size_vv([[j for j in 0..i] for i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size_vv([[0 for _j in 0..i] for i in 0..n]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { size([xs.len() for xs in [[j for j in 0..i] for i in 0..n]]) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn ok(n: u64) -> u64 { let v = [i for i in 0..n]; mutate(mut v); v.len() }", ".ok")? == "accepted"
+    // Escaping temporary borrows are rejected by ownership.
+    assert coerce_own_verdict("${hdr}fn bad() -> [u64] { [i for i in 0..4] }", ".bad")? == "view_escapes"
+    assert coerce_own_verdict("${hdr}fn bad() -> [u64] { return [i for i in 0..4] }", ".bad")? == "view_escapes"
+    assert coerce_own_verdict("${hdr}fn bad() -> [u64] { let xs: [u64] = [i for i in 0..4]; xs }", ".bad")? == "view_escapes"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> [u64] { keep_slice([i for i in 0..n]) }", ".bad")? == "view_escapes"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> SliceBox { SliceBox { xs: [i for i in 0..n] } }", ".bad")? == "view_escapes"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> SliceWrap { SliceWrap.Items([i for i in 0..n]) }", ".bad")? == "view_escapes"
+    // Leading-dot 0-arg call in an open let resolves for Vec and fails cleanly (never Malformed) for a slice.
+    assert coerce_own_verdict("${hdr}fn ok() -> u64 { consume({ let v = .new(); v }) }", ".ok")? == "accepted"
+    assert coerce_own_verdict("${hdr}fn bad() -> u64 { size({ let v = .new(); v }) }", ".bad")? == "check:dot_call"
+    // Mismatches remain rejected.
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> u64 { text([n for n in 0..n]) }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> u64 { strings([n for n in 0..n]) }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad() -> u64 { size({ let v = mk_opt_vec(); v.push(std.Option.Some(1u64)); v }) }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad() -> u64 { size({ let v = mk_opt_vec(); v }) }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad() -> u64 { size({ let v = mk_str_vec(); v }) }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> u64 { let s: str = [n for n in 0..n]; 0 }", ".bad")? == "check:type_mismatch"
+    assert coerce_own_verdict("${hdr}fn bad(n: u64) -> u64 { mutate(mut [n for n in 0..n]); 0 }", ".bad")? == "check:type_mismatch"
+}
+
+priv fn coerce_diag_ty_root(d: blood.Diag, index: u64) -> Option<blood.TyNode> {
+    if index >= d.args.len() { return .None }
+    let blood.DiagArg.Ty { ty } = d.args[index] else { return .None }
+    if blood.Ordinal.index(ty.root) >= ty.types.nodes.len() { return .None }
+    .Some(ty.types.nodes[blood.Ordinal.index(ty.root)].clone())
+}
+
+priv fn coerce_diag_word(d: blood.Diag, index: u64) -> Option<str> {
+    if index >= d.args.len() { return .None }
+    let blood.DiagArg.Word { text } = d.args[index] else { return .None }
+    .Some(text.clone())
+}
+
+priv fn coerce_diag_named_is(pb: blood.own.ProbeBody, d: blood.Diag, index: u64, ns: str, name: str) -> bool {
+    let .Some(blood.TyNode.Named { slot, .. }) = coerce_diag_ty_root(d, index) else { return false }
+    let .Some(row) = blood.row_at(pb.env, slot) else { return false }
+    let want = sn_origin(blood.resolve.origin(ns, name, 0))
+    match pb.env.sig_view(row.to_u64()).node {
+        .Struct { origin, .. } | .Enum { origin, .. } => origin == want
+        _ => false
+    }
+}
+
+test "list comprehension diagnostics, rebased generic slots, and mut slice wording" {
+    let hdr = "namespace app;\nfn decoy() -> u64 { 0 }\nstruct Box<T> { val: T }\nfn text(s: str) -> u64 { 0 }\nfn strings(ss: [str]) -> u64 { 0 }\nfn take_opt<T>(x: std.Option<T>) -> u64 { 0 }\nfn take_box<T>(x: Box<T>) -> u64 { 0 }\nfn mutate(mut xs: [u64]) { () }\nfn mutate_gen<T>(mut xs: [T]) { () }\n"
+
+    let pb_text = coerce_own_probe("${hdr}pub fn run(n: u64) -> u64 { text([n for n in 0..n]) }", "app.run")?
+    assert pb_text.diags.len() == 1 && pb_text.diags[0].code is .TypeMismatch
+    assert coerce_diag_ty_root(pb_text.diags[0], 0) is .Some(.Str)
+    assert coerce_diag_named_is(pb_text, pb_text.diags[0], 1, "std", "Vec")
+
+    let pb_str = coerce_own_probe("${hdr}pub fn run(n: u64) -> u64 { strings([n for n in 0..n]) }", "app.run")?
+    assert pb_str.diags.len() == 1 && pb_str.diags[0].code is .TypeMismatch
+    assert coerce_diag_ty_root(pb_str.diags[0], 0) is .Some(.Str)
+    assert coerce_diag_ty_root(pb_str.diags[0], 1) is .Some(.Int { signed: false, bits: 64 })
+
+    // Generic Named param with fixed T: do not restore the suppressed Option<u64> hint on Vec.new.
+    let pb_opt_fixed = coerce_own_probe("${hdr}pub fn run(n: u64) -> u64 { take_opt<u64>([i for i in 0..n]) }", "app.run")?
+    assert pb_opt_fixed.diags.len() == 1 && pb_opt_fixed.diags[0].code is .TypeMismatch
+    assert coerce_diag_named_is(pb_opt_fixed, pb_opt_fixed.diags[0], 0, "std", "Option")
+    assert coerce_diag_named_is(pb_opt_fixed, pb_opt_fixed.diags[0], 1, "std", "Vec")
+
+    // Generic Named param with unbound T: expected slot path rebases instead of aliasing caller slot 0.
+    let pb_opt_open = coerce_own_probe("${hdr}pub fn run(n: u64) -> u64 { let _ = decoy(); take_opt([i for i in 0..n]) }", "app.run")?
+    assert pb_opt_open.diags.len() == 1 && pb_opt_open.diags[0].code is .TypeMismatch
+    assert coerce_diag_named_is(pb_opt_open, pb_opt_open.diags[0], 0, "std", "Option")
+    assert coerce_diag_named_is(pb_opt_open, pb_opt_open.diags[0], 1, "std", "Vec")
+
+    // Direct regression for un-rebased sig.types slot 0 in infer_bind_rel on a place argument.
+    let pb_box = coerce_own_probe("${hdr}pub fn run(n: u64) -> u64 { let _ = decoy(); take_box(n) }", "app.run")?
+    assert pb_box.diags.len() == 1 && pb_box.diags[0].code is .TypeMismatch
+    assert coerce_diag_named_is(pb_box, pb_box.diags[0], 0, "app", "Box")
+    assert coerce_diag_ty_root(pb_box.diags[0], 1) is .Some(.Int { signed: false, bits: 64 })
+
+    // Temporary Vec passed as mut [T] uses accurate wording for both comprehensions and open Vec blocks.
+    let want_mut = "a temporary `Vec` cannot be passed as `mut [T]`; bind it to a local first and pass that local with `mut`"
+    let pb_mut_comp = coerce_own_probe("${hdr}pub fn run(n: u64) { mutate(mut [i for i in 0..n]) }", "app.run")?
+    assert pb_mut_comp.diags.len() == 1 && pb_mut_comp.diags[0].code is .TypeMismatch
+    assert coerce_diag_word(pb_mut_comp.diags[0], 0) == .Some(want_mut.clone())
+
+    let pb_mut_block = coerce_own_probe("${hdr}pub fn run() { mutate(mut { let v = std.Vec.new(); v }) }", "app.run")?
+    assert pb_mut_block.diags.len() == 1 && pb_mut_block.diags[0].code is .TypeMismatch
+    assert coerce_diag_word(pb_mut_block.diags[0], 0) == .Some(want_mut.clone())
+
+    let pb_mut_gen = coerce_own_probe("${hdr}pub fn run(n: u64) { mutate_gen(mut [i for i in 0..n]) }", "app.run")?
+    assert pb_mut_gen.diags.len() == 1 && pb_mut_gen.diags[0].code is .TypeMismatch
+    assert coerce_diag_word(pb_mut_gen.diags[0], 0) == .Some(want_mut)
+
+    let pb_mut_wrong = coerce_own_probe("${hdr}pub fn run() { mutate(mut { let v: std.Vec<str> = std.Vec.new(); v }) }", "app.run")?
+    assert pb_mut_wrong.diags.len() == 1 && pb_mut_wrong.diags[0].code is .TypeMismatch
+    assert coerce_diag_word(pb_mut_wrong.diags[0], 0) is .None
+}
+
+test "infer_bind_rel rebases unbound generic slots and rolls back speculative type nodes" {
+    let decoy = fx_sig([], .Fn {
+        params: [], ret: blood.Ordinal.of(0), needs: [], fails: [],
+        has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [],
+    })
+    let box_sig = gs_vec_sig()
+    let fn_sig = fx_sig(
+        [.Param { index: 0 }, .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(0)] }],
+        .Test { params: [] },
+    )
+    fn_sig.generics = [blood.SigGeneric { bounds: [] }]
+    let env = fx_env([], decoy)
+    env.d.slots = [fx_slot(10), fx_slot(11)]
+    env.sigs = blood.Sigs {
+        slot: [0, 1],
+        defs: [fx_hash(10), fx_hash(11), fx_hash(12)],
+        sigs: [decoy, fn_sig.clone(), box_sig],
+        edges: [[], [.Some(2)], []],
+    }
+    let s = fx_state(env)
+    let word = ty(mut s, .Int { signed: false, bits: 64 }, blood.Site.Whole)?
+    let before = s.b.g.types.nodes.len()
+    let inf = Infer { binds: [.Open], self_ty: .None, self_mode: .Closed }
+    let policy = InferBindPolicy { rel: .Read, origin: .Param { site: blood.Site.Whole, index: 0 } }
+    let diag = try {
+        infer_bind_rel(env, mut s, mut inf, fn_sig, blood.SlotPath { slots: [1] }, blood.Ordinal.of(1), word, policy)?
+        fail emit_malformed()
+    } catch {
+        blood.Rejected { diags } => diags[0].clone()
+        _ => ?
+    }
+    assert s.b.g.types.nodes.len() == before
+    assert diag.code is .TypeMismatch
+    let .Some(.Named { slot, .. }) = coerce_diag_ty_root(diag, 0) else { assert false; return }
+    assert slot.slots == [1, 0]
 }
 
 test "mut Vec<T> and mut Bytes coerce to mut [T] / mut [u8] across plain, generic, field, and intrinsic calls" {
